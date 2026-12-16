@@ -93,14 +93,29 @@ impl PtySession {
             bail!("pty size must be at least 1x1");
         }
         let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|error| anyhow::anyhow!("cannot open pty: {error}"))?;
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        // A parallel test suite or a burst of panes can exhaust the pty pool
+        // for a moment; the kernel then answers ENXIO. Retry that open a few
+        // times before reporting, which costs nothing when the first try wins.
+        let mut opened = None;
+        for attempt in 0..4 {
+            match pty_system.openpty(size) {
+                Ok(pair) => {
+                    opened = Some(pair);
+                    break;
+                }
+                Err(_) if attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(anyhow::anyhow!("cannot open pty: {error}")),
+            }
+        }
+        let pair = opened.expect("openpty loop returns a pair or an error");
         let mut command = CommandBuilder::new(program);
         command.args(args);
         command.cwd(cwd);

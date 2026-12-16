@@ -2296,11 +2296,23 @@ impl AcpAdapter {
     /// The Antigravity adapter. `agy usage` needs the same isolated profile as
     /// `agy acp`, but it runs in a short-lived process owned by this adapter.
     pub fn new_antigravity(spawner: HalvesSpawner, command: PathBuf, profile_dir: PathBuf) -> Self {
+        Self::new_antigravity_with_argv(spawner, vec![command.into_os_string()], profile_dir)
+    }
+
+    /// The Antigravity adapter with the full launch argv, so a configured
+    /// command override reaches the usage read as well as the chat.
+    pub fn new_antigravity_with_argv(
+        spawner: HalvesSpawner,
+        argv: Vec<std::ffi::OsString>,
+        profile_dir: PathBuf,
+    ) -> Self {
         let mut adapter = Self::new(ProviderId::Antigravity, spawner);
-        adapter.antigravity_usage = Some(crate::antigravity_usage::AntigravityUsageProbe::new(
-            command,
-            profile_dir.clone(),
-        ));
+        adapter.antigravity_usage = Some(
+            crate::antigravity_usage::AntigravityUsageProbe::new_with_argv(
+                argv,
+                profile_dir.clone(),
+            ),
+        );
         adapter.antigravity_profile = Some(profile_dir);
         adapter
     }

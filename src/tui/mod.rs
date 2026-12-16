@@ -47173,6 +47173,28 @@ mod tests {
     }
 
     #[test]
+    fn every_slash_command_is_in_the_pty_sweep_or_excluded() {
+        // The sweep runs from source, so a registered command that is neither
+        // in its COMMANDS list nor in its UNSWEPT table would go unexercised.
+        // The sweep also checks this at run time; this test catches the gap in
+        // CI before anyone runs a sweep.
+        let sweep = include_str!("../../.agents/skills/verify-baton/scripts/slash_sweep.py");
+        let mut uncovered = Vec::new();
+        for (command, _) in SLASH_COMMANDS {
+            let listed = sweep.contains(&format!("(\"{command}\""));
+            let listed_with_argument = sweep.contains(&format!("(\"{command} "));
+            let excluded = sweep.contains(&format!("\"{command}\":"));
+            if !listed && !listed_with_argument && !excluded {
+                uncovered.push(*command);
+            }
+        }
+        assert!(
+            uncovered.is_empty(),
+            "missing from the sweep: {uncovered:?}"
+        );
+    }
+
+    #[test]
     fn free_form_commands_show_their_usage() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

@@ -468,7 +468,10 @@ impl ClaudeAdapter {
         session: Option<&NativeSessionRef>,
         recorder: Option<&ProcessRecorder>,
     ) -> Result<TransportHalves> {
-        let mut command = tokio::process::Command::new("claude");
+        let (program, leading) = crate::config::configured_command_override(ProviderId::Claude)
+            .unwrap_or_else(|| ("claude".to_string(), Vec::new()));
+        let mut command = tokio::process::Command::new(program);
+        command.args(leading);
         command.args(Self::command_args(input, session));
         command.kill_on_drop(true);
         command.stdin(std::process::Stdio::piped());

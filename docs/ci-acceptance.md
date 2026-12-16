@@ -4,6 +4,59 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 where the test step goes, and a serial timing map
+
+The Test step already marks its hidden phases. On run 49752280864 the 62
+second test step of `lib-2` was 40.4 seconds inside `cargo test --lib --
+--list`, which is where the test binary is built, then 0.7 seconds planning
+the shard and 20.6 seconds running the tests. Every library shard pays that
+build, so the build is the floor of a pull request.
+
+The committed map covered 2314 of 2614 tests and summed to 138.9 seconds.
+Recording the same suite under nextest at its default concurrency summed to
+2204 seconds locally against 127 seconds of wall time, so a concurrent
+recording measures contention rather than work. The recorder now runs one
+test at a time and refuses a map whose rows exceed 1.25 times the wall it
+measured. Dispatch run 49763482585 recorded 2615 tests summing to 168.1
+seconds against 168.4 seconds of wall time.
+
+The heaviest entries were real, not a measurement defect: seven MCP OAuth
+tests took 3 to 15 seconds each because every fixture generates a 2048-bit
+RSA key in unoptimized number-theory code. Optimizing only `rsa` and
+`num-bigint-dig` in the test profile cut one test from 8.97 to 0.42 seconds
+and the module from 48 seconds to 0.29 seconds of reported test time. Run
+49765662779 measured the effect on the same map and a cold cache: the run
+phase fell from 8.4 to 20.6 seconds to 6.7 to 9.7 seconds, and the spread
+across shards fell from 12.2 to 3.0 seconds. The build phase stayed in its
+band at 30.8 to 43.3 seconds, so the optimized dependencies did not move the
+compile floor.
+
+Dispatch run 49767382784 re-recorded the map after that change: 2615 tests
+summing to 75.3 seconds against 75.5 seconds of wall time, with a heaviest
+test of 3.1 seconds. The refreshed map plans 18.8 seconds of work per
+library shard instead of 34.8. Run 49768455374 with the refreshed map shows
+where a pull request now stands: the build phase ran 31.2 to 41.0 seconds,
+the run phase 6.8 to 9.1 seconds, the slowest job finished at 70 seconds,
+and `Verify` completed 87 seconds after the run was created.
+
+The remaining floor is the build plus the fixed setup, which ran 14 to 30
+seconds across the shards. Going under one minute from here needs a smaller
+build, which means the recorded crate split, or a larger runner, which is the
+recorded spend item. The one minute median target is not met.
+
+## 2026-12-16 the follow-up fixture no longer races the quiet window
+
+`a_silent_worker_gets_one_follow_up_and_recovers` failed once in a full
+library run with `worker produced no activity twice`. The fixture chose
+between its two invocations with a marker file written by the first one, and
+the quiet window starts when the process is spawned, so a machine slow enough
+to spend the window starting processes killed the first invocation before it
+reached the marker. The fixture now reads the follow-up prompt instead, which
+only the second invocation carries, and this test uses a three second window.
+With the old fixture and a two second delay before the marker write the test
+fails with the reported message; with the new fixture and the same delay it
+passes. The fixed test passed 12 times under eight busy cores.
+
 ## 2026-12-16 v0.4.342 release
 
 v0.4.342 is released at `a1da74d3`, tag `v0.4.342`, release run

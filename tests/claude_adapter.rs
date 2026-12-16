@@ -1,5 +1,5 @@
-use baton::adapters::{duplex_halves, BatonAdapter};
 use baton::adapters::claude::ClaudeAdapter;
+use baton::adapters::{duplex_halves, BatonAdapter};
 use baton::types::{ApprovalDecision, PermissionMode};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -68,14 +68,24 @@ async fn fake_claude_gated_streaming(
 async fn claude_adapter_streams_deltas_before_turn_completion() {
     let (release_sender, release_receiver) = tokio::sync::oneshot::channel::<()>();
     let release_slot = std::sync::Mutex::new(Some(release_receiver));
-    let spawner: baton::adapters::claude::ClaudeSpawner =
-        Arc::new(move |input: &baton::adapters::TurnStartInput, _session: Option<&baton::types::NativeSessionRef>| {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
             let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-            let release = release_slot.lock().unwrap().take().expect("spawner called once");
-            tokio::spawn(fake_claude_gated_streaming(server_read, server_write, release));
+            let release = release_slot
+                .lock()
+                .unwrap()
+                .take()
+                .expect("spawner called once");
+            tokio::spawn(fake_claude_gated_streaming(
+                server_read,
+                server_write,
+                release,
+            ));
             let _ = input;
             Ok(halves)
-        });
+        },
+    );
     let mut adapter = ClaudeAdapter::new(spawner);
 
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
@@ -114,13 +124,21 @@ async fn claude_adapter_streams_deltas_before_turn_completion() {
     .await
     .expect("text delta arrives while the turn is in flight");
     assert_eq!(first_delta, "streamed ");
-    assert!(!turn_task.is_finished(), "turn must not complete before release");
+    assert!(
+        !turn_task.is_finished(),
+        "turn must not complete before release"
+    );
 
     let _ = release_sender.send(());
-    tokio::time::timeout(Duration::from_secs(10), turn_task).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), turn_task)
+        .await
+        .unwrap()
+        .unwrap();
 
-    let events: Vec<baton::adapters::TurnEvent> =
-        early_events.into_iter().chain(event_receiver.iter()).collect();
+    let events: Vec<baton::adapters::TurnEvent> = early_events
+        .into_iter()
+        .chain(event_receiver.iter())
+        .collect();
     let deltas: String = std::iter::once(first_delta)
         .chain(events.iter().filter_map(|event| match event {
             baton::adapters::TurnEvent::TextDelta { text } => Some(text.clone()),
@@ -139,9 +157,11 @@ async fn claude_adapter_streams_deltas_before_turn_completion() {
     let completed = events
         .iter()
         .find_map(|event| match event {
-            baton::adapters::TurnEvent::TurnCompleted { final_text, native_session_id, .. } => {
-                Some((final_text.clone(), native_session_id.clone()))
-            }
+            baton::adapters::TurnEvent::TurnCompleted {
+                final_text,
+                native_session_id,
+                ..
+            } => Some((final_text.clone(), native_session_id.clone())),
             _ => None,
         })
         .expect("turn completed event");
@@ -555,7 +575,10 @@ async fn another_claude_error_is_not_a_missing_conversation() {
     );
 }
 
-async fn fake_claude_tool_result(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
+async fn fake_claude_tool_result(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();
     line.clear();
@@ -601,14 +624,117 @@ async fn fake_claude_tool_result(read: tokio::io::DuplexStream, mut write: tokio
     .await;
 }
 
+async fn fake_claude_failed_tool_result(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    line.clear();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    send(
+        &mut write,
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "tool-fail", "name": "Bash", "input": { "command": "cargo test" } }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tool-fail", "is_error": true,
+                      "content": "Compiling\nerror: command failed\n" }
+                ]
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "result": "checked",
+            "session_id": "claude-session-3",
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_claude_tool_names_its_last_output_line() {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_failed_tool_result(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let completed = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolCompleted {
+            tool,
+            detail,
+            exit_code,
+            ..
+        } => Some((tool.clone(), detail.clone(), *exit_code)),
+        _ => None,
+    });
+    assert_eq!(
+        completed,
+        Some((
+            "Bash".to_string(),
+            Some("cargo test | error: command failed".to_string()),
+            Some(1)
+        ))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_adapter_pairs_tool_use_with_tool_result() {
-    let spawner: baton::adapters::claude::ClaudeSpawner =
-        Arc::new(move |_input: &baton::adapters::TurnStartInput, _session: Option<&baton::types::NativeSessionRef>| {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
             let (halves, server_read, server_write) = duplex_halves(64 * 1024);
             tokio::spawn(fake_claude_tool_result(server_read, server_write));
             Ok(halves)
-        });
+        },
+    );
     let mut adapter = ClaudeAdapter::new(spawner);
 
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
@@ -635,15 +761,20 @@ async fn claude_adapter_pairs_tool_use_with_tool_result() {
 
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
     let started = events.iter().find_map(|event| match event {
-        baton::adapters::TurnEvent::ToolStarted { tool, detail, .. } => Some((tool.clone(), detail.clone())),
+        baton::adapters::TurnEvent::ToolStarted { tool, detail, .. } => {
+            Some((tool.clone(), detail.clone()))
+        }
         _ => None,
     });
     assert_eq!(started, Some(("Bash".to_string(), Some("ls".to_string()))));
 
     let completed = events.iter().find_map(|event| match event {
-        baton::adapters::TurnEvent::ToolCompleted { tool, detail, exit_code, .. } => {
-            Some((tool.clone(), detail.clone(), *exit_code))
-        }
+        baton::adapters::TurnEvent::ToolCompleted {
+            tool,
+            detail,
+            exit_code,
+            ..
+        } => Some((tool.clone(), detail.clone(), *exit_code)),
         _ => None,
     });
     assert_eq!(
@@ -652,7 +783,6 @@ async fn claude_adapter_pairs_tool_use_with_tool_result() {
         "tool_result completes the matching tool_use with the same label"
     );
 }
-
 
 async fn fake_claude_steer(
     read: tokio::io::DuplexStream,
@@ -698,12 +828,18 @@ async fn fake_claude_steer(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_steer_writes_a_user_message_into_the_live_turn() {
     let (observed_sender, observed_receiver) = std::sync::mpsc::channel::<String>();
-    let spawner: baton::adapters::claude::ClaudeSpawner =
-        Arc::new(move |_input: &baton::adapters::TurnStartInput, _session: Option<&baton::types::NativeSessionRef>| {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
             let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-            tokio::spawn(fake_claude_steer(server_read, server_write, observed_sender.clone()));
+            tokio::spawn(fake_claude_steer(
+                server_read,
+                server_write,
+                observed_sender.clone(),
+            ));
             Ok(halves)
-        });
+        },
+    );
     let mut adapter = ClaudeAdapter::new(spawner);
     let steer = adapter.steer_handle().expect("claude exposes steering");
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
@@ -728,7 +864,10 @@ async fn claude_steer_writes_a_user_message_into_the_live_turn() {
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if matches!(event_receiver.try_recv(), Ok(baton::adapters::TurnEvent::TextDelta { .. })) {
+            if matches!(
+                event_receiver.try_recv(),
+                Ok(baton::adapters::TurnEvent::TextDelta { .. })
+            ) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -758,7 +897,10 @@ async fn claude_steer_writes_a_user_message_into_the_live_turn() {
     .expect("steer reaches the claude input stream");
     assert_eq!(observed, "change direction");
 
-    let result = tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(result.is_ok());
     assert_eq!(
         steer(request("too late")).await,

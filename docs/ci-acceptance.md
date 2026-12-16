@@ -4,6 +4,25 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.343 release
+
+v0.4.343 is released at `b981e95e`, tag `v0.4.343`, release run
+[49773022863](https://github.com/billy-enrizky/baton/actions/runs/49773022863),
+every target green. The tap is `c8c3133`; curl and brew both report
+`baton 0.4.343 (b981e95e)` with binary SHA-256
+`b81a260d0c7c0a12cbeb656fee0c08c59a2920406ddc13b379f4f0e0d1eecb05`, and
+`brew test` passed. Archive SHA-256: `62b06922` (arm mac), `f488b718`
+(intel mac), `25c56531` (arm linux), `853adba7` (intel linux), `80240c55`
+(Windows).
+
+It carries the `/pin` usage line and its registry guard, the follow-up
+fixture repair, and the RSA test-profile optimization. Verification on the
+installed binary: `scripts/release_verify.py --tag v0.4.343` passes all 12
+checks, `pin_usage_hint_probe.py` passes with provenance true and renders
+`/pin [<id>] | pin move <id> up or down`, and the fresh slash sweep passes
+69 of 69 commands at `slash-sweep-1797416825-12796` with no command missing
+and none forbidden.
+
 ## 2026-12-16 where the test step goes, and a serial timing map
 
 The Test step already marks its hidden phases. On run 49752280864 the 62

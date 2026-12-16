@@ -837,7 +837,9 @@ impl CodexAdapter {
                                 let _ = emit.send(TurnEvent::ToolCompleted {
                                     id: call_id,
                                     tool: "shell".into(),
-                                    detail: Some(command_detail(&command, failed, output)),
+                                    detail: Some(crate::adapters::detail_with_failure(
+                                        &command, failed, output,
+                                    )),
                                     exit_code,
                                 });
                             }
@@ -1995,54 +1997,6 @@ mod rate_limit_tests {
     }
 }
 
-/// Drops ESC and any CSI sequence that follows it, so a colored compiler
-/// line reads as plain text in the row.
-fn strip_ansi(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\u{1b}' {
-            output.push(character);
-            continue;
-        }
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            while let Some(&next) = chars.peek() {
-                chars.next();
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        }
-    }
-    output
-}
-
-/// The command row shows the command; a failed command also shows the last
-/// non-empty output line, which is where compilers and shells put the error.
-fn command_detail(command: &str, failed: bool, output: Option<&str>) -> String {
-    if !failed {
-        return command.to_string();
-    }
-    let Some(line) = output
-        .map(str::lines)
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-    else {
-        return command.to_string();
-    };
-    let cleaned = strip_ansi(line);
-    let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
-    let mut capped: String = sanitized.chars().take(160).collect();
-    if sanitized.chars().count() > 160 {
-        capped.push('…');
-    }
-    format!("{command} | {capped}")
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -2452,27 +2406,35 @@ mod tests {
     #[test]
     fn a_failed_command_appends_its_last_output_line() {
         assert_eq!(
-            command_detail("cargo test", true, Some("Compiling\nerror: boom\n")),
+            crate::adapters::detail_with_failure(
+                "cargo test",
+                true,
+                Some("Compiling\nerror: boom\n")
+            ),
             "cargo test | error: boom"
         );
         assert_eq!(
-            command_detail("cargo test", false, Some("error: unrelated")),
+            crate::adapters::detail_with_failure("cargo test", false, Some("error: unrelated")),
             "cargo test"
         );
-        assert_eq!(command_detail("cargo test", true, None), "cargo test");
         assert_eq!(
-            command_detail("cargo test", true, Some("   \n  ")),
+            crate::adapters::detail_with_failure("cargo test", true, None),
+            "cargo test"
+        );
+        assert_eq!(
+            crate::adapters::detail_with_failure("cargo test", true, Some("   \n  ")),
             "cargo test"
         );
     }
 
     #[test]
     fn a_failed_command_sanitizes_and_caps_the_output_line() {
-        let escaped = command_detail("run", true, Some("\u{1b}[31mboom\u{1b}[0m"));
+        let escaped =
+            crate::adapters::detail_with_failure("run", true, Some("\u{1b}[31mboom\u{1b}[0m"));
         assert!(!escaped.contains('\u{1b}'), "{escaped}");
         assert!(escaped.ends_with("boom"), "{escaped}");
         let long = "x".repeat(400);
-        let capped = command_detail("run", true, Some(&long));
+        let capped = crate::adapters::detail_with_failure("run", true, Some(&long));
         assert_eq!(capped.chars().count(), "run | ".chars().count() + 161);
         assert!(capped.ends_with('…'));
     }

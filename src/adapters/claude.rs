@@ -388,8 +388,7 @@ impl ClaudeAdapter {
                 cwd.join(&path)
             };
             if crate::attachments::file_media_type(&absolute) == "application/pdf" {
-                let (media_type, data) =
-                    crate::attachments::read_document_base64(&absolute)?;
+                let (media_type, data) = crate::attachments::read_document_base64(&absolute)?;
                 content.push(json!({
                     "type": "document",
                     "source": {
@@ -449,7 +448,10 @@ impl ClaudeAdapter {
         args
     }
 
-    pub fn spawn_halves(input: &TurnStartInput, session: Option<&NativeSessionRef>) -> Result<TransportHalves> {
+    pub fn spawn_halves(
+        input: &TurnStartInput,
+        session: Option<&NativeSessionRef>,
+    ) -> Result<TransportHalves> {
         Self::spawn_halves_inner(input, session, None)
     }
 
@@ -487,10 +489,7 @@ impl ClaudeAdapter {
         process::spawn_parent_watchdog(pid)?;
         recorder.record(pid, ProviderId::Claude, None, "")?;
         let recorder = recorder.clone();
-        child_halves_with_cleanup(
-            child,
-            Some(Box::new(move || recorder.forget(pid))),
-        )
+        child_halves_with_cleanup(child, Some(Box::new(move || recorder.forget(pid))))
     }
 }
 
@@ -532,9 +531,18 @@ fn context_window_from_model_usage(value: Option<&Value>) -> Option<i64> {
 
 fn parse_usage(usage: &Value) -> TurnUsage {
     TurnUsage {
-        input_tokens: usage.get("input_tokens").and_then(Value::as_i64).unwrap_or(0),
-        output_tokens: usage.get("output_tokens").and_then(Value::as_i64).unwrap_or(0),
-        cache_read_tokens: usage.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0),
+        input_tokens: usage
+            .get("input_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        output_tokens: usage
+            .get("output_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cache_read_tokens: usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         cache_creation_tokens: usage
             .get("cache_creation_input_tokens")
             .and_then(Value::as_i64)
@@ -559,14 +567,13 @@ fn tool_result_text(block: &Value) -> Option<String> {
     let content = block.get("content")?;
     let raw = if let Some(text) = content.as_str() {
         text.to_string()
-    } else if let Some(parts) = content.as_array() {
-        parts
+    } else {
+        content
+            .as_array()?
             .iter()
             .filter_map(|part| part.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join(" ")
-    } else {
-        return None;
     };
     let text = crate::sanitize::sanitize_single_line(raw.trim());
     if text.is_empty() {
@@ -574,6 +581,27 @@ fn tool_result_text(block: &Value) -> Option<String> {
     } else {
         Some(text.chars().take(240).collect())
     }
+}
+
+/// The last non-empty line of a tool result before the display text is
+/// flattened, so a failed tool names the actual error line.
+fn tool_result_failure_line(block: &Value) -> Option<String> {
+    let content = block.get("content")?;
+    let raw = if let Some(text) = content.as_str() {
+        text.to_string()
+    } else {
+        content
+            .as_array()?
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    raw.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 /// A Claude subagent question carries its parent Task tool-use id. Prefer the
@@ -602,7 +630,10 @@ fn permission_response(request: &Value, tool_input: &Value, decision: ApprovalDe
         "decisionClassification": classification,
     });
     if decision == ApprovalDecision::AcceptAlways {
-        if let Some(suggestions) = request.get("permission_suggestions").and_then(Value::as_array) {
+        if let Some(suggestions) = request
+            .get("permission_suggestions")
+            .and_then(Value::as_array)
+        {
             result["updatedPermissions"] = Value::Array(suggestions.clone());
         }
     }
@@ -1064,7 +1095,9 @@ impl BatonAdapter for ClaudeAdapter {
                             if parent.is_none() {
                                 if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                     if !text.is_empty() {
-                                        let _ = emit.send(TurnEvent::TextDelta { text: text.to_string() });
+                                        let _ = emit.send(TurnEvent::TextDelta {
+                                            text: text.to_string(),
+                                        });
                                     }
                                 }
                             }
@@ -1086,15 +1119,20 @@ impl BatonAdapter for ClaudeAdapter {
                     if let Some(inner) = message.get("message") {
                         if let Some(content) = inner.get("content").and_then(Value::as_array) {
                             for block in content {
-                                let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+                                let block_type =
+                                    block.get("type").and_then(Value::as_str).unwrap_or("");
                                 if block_type == "text" {
                                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                                         if !text.is_empty() && !saw_stream_events {
-                                            let _ = emit.send(TurnEvent::TextDelta { text: text.to_string() });
+                                            let _ = emit.send(TurnEvent::TextDelta {
+                                                text: text.to_string(),
+                                            });
                                         }
                                     }
                                 } else if block_type == "thinking" {
-                                    if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                                    if let Some(text) =
+                                        block.get("thinking").and_then(Value::as_str)
+                                    {
                                         if !text.is_empty() {
                                             let _ = emit.send(TurnEvent::ReasoningDelta {
                                                 text: text.to_string(),
@@ -1192,17 +1230,21 @@ impl BatonAdapter for ClaudeAdapter {
                     if let Some(inner) = message.get("message") {
                         if let Some(content) = inner.get("content").and_then(Value::as_array) {
                             for block in content {
-                                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                                if block.get("type").and_then(Value::as_str) != Some("tool_result")
+                                {
                                     continue;
                                 }
-                                let id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
-                                let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                                let id = block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let is_error = block
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
                                 if let Some((tool, detail, subagent)) = tool_calls.remove(id) {
-                                    if let Some(tools) = self
-                                        .active_tools
-                                        .lock()
-                                        .await
-                                        .get_mut(&thread_id)
+                                    if let Some(tools) =
+                                        self.active_tools.lock().await.get_mut(&thread_id)
                                     {
                                         tools.remove(id);
                                     }
@@ -1216,6 +1258,21 @@ impl BatonAdapter for ClaudeAdapter {
                                             effort: None,
                                         });
                                     }
+                                    let failure = if is_error {
+                                        tool_result_failure_line(block)
+                                    } else {
+                                        None
+                                    };
+                                    let detail = if is_error {
+                                        Some(super::detail_with_failure(
+                                            detail.as_deref().unwrap_or(""),
+                                            true,
+                                            failure.as_deref(),
+                                        ))
+                                        .filter(|detail| !detail.is_empty())
+                                    } else {
+                                        detail
+                                    };
                                     let _ = emit.send(TurnEvent::ToolCompleted {
                                         id: (!id.is_empty()).then_some(id.to_string()),
                                         tool,
@@ -1263,9 +1320,7 @@ impl BatonAdapter for ClaudeAdapter {
                             .to_string();
                         let tool_input = request.get("input").cloned().unwrap_or(Value::Null);
                         if tool_name == QUESTION_TOOL {
-                            let parent = message
-                                .get("parent_tool_use_id")
-                                .and_then(Value::as_str);
+                            let parent = message.get("parent_tool_use_id").and_then(Value::as_str);
                             let name = parent
                                 .and_then(|id| tool_calls.get(id))
                                 .and_then(|(_, _, subagent)| subagent.as_deref());
@@ -1284,8 +1339,8 @@ impl BatonAdapter for ClaudeAdapter {
                             .await?;
                             continue;
                         }
-                        let summary = tool_input_summary(&tool_input)
-                            .unwrap_or_else(|| tool_name.clone());
+                        let summary =
+                            tool_input_summary(&tool_input).unwrap_or_else(|| tool_name.clone());
                         let (respond, receiver) = oneshot::channel::<ApprovalDecision>();
                         let _ = emit.send(TurnEvent::ApprovalRequest {
                             id: format!("claude:{request_id}"),
@@ -1311,7 +1366,8 @@ impl BatonAdapter for ClaudeAdapter {
                     if let Some(text) = message.get("result").and_then(Value::as_str) {
                         final_text = text.to_string();
                     }
-                    if let Some(result_session) = message.get("session_id").and_then(Value::as_str) {
+                    if let Some(result_session) = message.get("session_id").and_then(Value::as_str)
+                    {
                         if !result_session.is_empty() {
                             session_id = result_session.to_string();
                         }
@@ -1412,7 +1468,9 @@ impl BatonAdapter for ClaudeAdapter {
                         reason: Some(error.to_string()),
                     });
                 } else {
-                    let _ = emit.send(TurnEvent::TurnFailed { error: error.to_string() });
+                    let _ = emit.send(TurnEvent::TurnFailed {
+                        error: error.to_string(),
+                    });
                 }
                 Err(error)
             }
@@ -1649,16 +1707,25 @@ mod tests {
         };
         let args = ClaudeAdapter::command_args(&input, None);
         assert!(args.contains(&"--include-partial-messages".to_string()));
-        let effort = args.iter().position(|arg| arg == "--effort").expect("effort flag");
+        let effort = args
+            .iter()
+            .position(|arg| arg == "--effort")
+            .expect("effort flag");
         assert_eq!(args[effort + 1], "max");
         assert!(args.contains(&"--output-format".to_string()));
         assert!(args.contains(&"stream-json".to_string()));
 
         let resumed = ClaudeAdapter::command_args(
             &input,
-            Some(&NativeSessionRef { native_session_id: "s-1".into(), rollout_path: None }),
+            Some(&NativeSessionRef {
+                native_session_id: "s-1".into(),
+                rollout_path: None,
+            }),
         );
-        let position = resumed.iter().position(|arg| arg == "--resume").expect("resume flag");
+        let position = resumed
+            .iter()
+            .position(|arg| arg == "--resume")
+            .expect("resume flag");
         assert_eq!(resumed[position + 1], "s-1");
         assert!(resumed.contains(&"--include-partial-messages".to_string()));
     }
@@ -1683,7 +1750,10 @@ mod tests {
         assert_eq!(always["decisionClassification"], "user_permanent");
         assert_eq!(always["toolUseID"], "tool-1");
         assert_eq!(always["updatedInput"], tool_input);
-        assert_eq!(always["updatedPermissions"], request["permission_suggestions"]);
+        assert_eq!(
+            always["updatedPermissions"],
+            request["permission_suggestions"]
+        );
 
         let once = permission_response(&request, &tool_input, ApprovalDecision::Accept);
         assert_eq!(once["decisionClassification"], "user_temporary");

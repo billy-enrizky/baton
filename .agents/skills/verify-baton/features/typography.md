@@ -74,3 +74,4 @@ bash local_docs/verification/vs16-repair-state-machine/run.sh
 - The highlighter is intentionally small and line-based. A multiline string, a nested block comment, or template interpolation can keep the default code color; the block and its width remain correct.
 
 The palette does not change typing latency: `palette_typing_probe.py` measures key-to-echo p50 and p95 in a dark and a light session against a 50 ms p95 budget.
+The terminal cursor stays hidden but parks on the composer caret after each draw, so an IME candidate window appears at the text instead of at the last painted cell; an open overlay suspends the anchor.

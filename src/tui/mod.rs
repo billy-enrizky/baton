@@ -313,6 +313,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/settings",
         "configure global preferences and inspect harness settings",
     ),
+    (
+        "/theme",
+        "choose auto, light, or dark, or open the settings theme row",
+    ),
     ("/keymap", "rebind the global expand and palette keys"),
     ("/mcp", "manage MCP servers and sync across harnesses"),
     ("/skills", "insert, install, update, or remove a skill"),
@@ -8980,6 +8984,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/mcp", "login") => Some("mcp login <name>"),
         ("/mcp", "remove") => Some("mcp remove <name>"),
         ("/mcp", "toggle") => Some("mcp toggle <name>"),
+        ("/theme", _) => Some("theme auto|light|dark"),
         ("/mcp", _) => Some("mcp list|add|remove|toggle|login|sync"),
         ("/copy", _) => Some("copy [reply number, 1 = latest]"),
         ("/help", _) => Some("help [all]"),
@@ -9581,6 +9586,15 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &index.to_string(),
                     format!("assistant reply {index} from the end"),
                 );
+            }
+        }
+        "/theme" => {
+            for (value, description) in [
+                ("auto", "follow the background the terminal reports"),
+                ("light", "always use the light palette"),
+                ("dark", "always use the dark palette"),
+            ] {
+                push_suggestion(&mut suggestions, command, value, description);
             }
         }
         "/mcp" => {
@@ -25199,6 +25213,34 @@ fn handle_command(
                 value_index,
             };
         }
+        "/theme" => match args.first().map(String::as_str) {
+            None => {
+                let categories = settings_categories(state);
+                let category_index = categories
+                    .iter()
+                    .position(|category| category.action == SettingsAction::Theme)
+                    .unwrap_or(0);
+                let value_index = categories
+                    .get(category_index)
+                    .map(|category| category.current)
+                    .unwrap_or(0);
+                state.overlay = Overlay::SettingsPicker {
+                    provider: state.thread.current_provider,
+                    categories,
+                    category_index,
+                    value_index,
+                };
+            }
+            Some(value) if crate::config::ThemeChoice::parse(value).is_some() => {
+                let notice = match write_global_setting(state, store, SettingsAction::Theme, value)
+                {
+                    Ok(notice) => notice,
+                    Err(error) => error,
+                };
+                state.notice = Some(notice);
+            }
+            Some(_) => state.notice = Some("theme auto|light|dark".to_string()),
+        },
         "/mcp" => {
             if let Some(action) = args.first().map(String::as_str) {
                 handle_mcp_command(state, action, &args[1..]);
@@ -45859,6 +45901,57 @@ mod tests {
             ),
             capability::Background::Light
         );
+    }
+
+    #[test]
+    fn the_theme_command_sets_the_palette_and_lists_its_values() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let values: Vec<String> = argument_suggestions(&state, "/theme")
+            .into_iter()
+            .map(|row| row.insert)
+            .collect();
+        assert_eq!(values, ["/theme auto", "/theme light", "/theme dark"]);
+
+        handle_command(&mut state, &store, &engine_command_sender, "/theme light");
+        assert_eq!(state.theme_choice, crate::config::ThemeChoice::Light);
+        assert_eq!(state.background, capability::Background::Light);
+        assert!(state.background_repaint);
+        assert_eq!(state.notice.as_deref(), Some("theme set to light"));
+        assert_eq!(
+            crate::config::theme_choice(home.path()),
+            crate::config::ThemeChoice::Light
+        );
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert_eq!(events[0].target.as_deref(), Some("theme"));
+
+        handle_command(&mut state, &store, &engine_command_sender, "/theme sepia");
+        assert_eq!(state.notice.as_deref(), Some("theme auto|light|dark"));
+    }
+
+    #[test]
+    fn bare_theme_opens_the_settings_picker_on_the_theme_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/theme");
+        match &state.overlay {
+            Overlay::SettingsPicker {
+                categories,
+                category_index,
+                ..
+            } => {
+                assert_eq!(
+                    categories[*category_index].action,
+                    SettingsAction::Theme,
+                    "the picker opens on the theme row"
+                );
+            }
+            _ => panic!("expected the settings picker"),
+        }
     }
 
     #[test]

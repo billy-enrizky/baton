@@ -283,6 +283,15 @@ impl<B> ColorBackend<B> {
         }
     }
 
+    /// Switches the palette. The mapped-color cache is keyed by source color
+    /// only, so it must be cleared or the old background keeps its mapping.
+    pub fn set_background(&mut self, background: Background) {
+        if self.background != background {
+            self.background = background;
+            self.cache.clear();
+        }
+    }
+
     fn map(&mut self, color: Color) -> Color {
         if let Some((_, mapped)) = self.cache.iter().find(|(source, _)| *source == color) {
             return *mapped;
@@ -607,6 +616,17 @@ mod tests {
         draw_into(&mut backend, Style::default().fg(Color::Rgb(229, 231, 235)));
         let inner = backend.into_inner();
         assert_eq!(inner.buffer().content[0].fg, Color::Black);
+    }
+
+    #[test]
+    fn changing_the_background_clears_the_mapped_color_cache() {
+        let inner = TestBackend::new(8, 1);
+        let mut backend = ColorBackend::new(inner, ColorMode::TrueColor, Background::Dark, &[]);
+        draw_into(&mut backend, Style::default().fg(Color::Rgb(229, 231, 235)));
+        backend.set_background(Background::Light);
+        draw_into(&mut backend, Style::default().fg(Color::Rgb(229, 231, 235)));
+        let inner = backend.into_inner();
+        assert_eq!(inner.buffer().content[0].fg, Color::Rgb(31, 41, 55));
     }
 
     #[test]

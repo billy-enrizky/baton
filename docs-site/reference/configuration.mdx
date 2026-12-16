@@ -268,7 +268,7 @@ Baton uses RGB colors only when `COLORTERM` is `truecolor` or `24bit`, or when `
 
 At startup Baton asks the terminal for its background color. On a light background every palette role switches to a dark-ink, tinted-fill equivalent, so text, borders, selections, and diff tints stay readable without a setting. A terminal that does not answer within a short budget gets the dark palette, and the query never delays a terminal that answers.
 
-The `theme` row in `/settings` chooses `auto`, `light`, or `dark`. `auto` follows the reported background; the other values force a palette and are stored as `theme` in `config.json`. A change repaints immediately, and the choice applies to every thread.
+The `theme` row in `/settings` chooses `auto`, `light`, or `dark`. `auto` follows the reported background; the other values force a palette and are stored as `theme` in `config.json`. A change repaints immediately, and the choice applies to every thread. With `auto`, a focus gain or a return from an external editor asks the terminal again after a short idle pause, so switching the terminal to a light or dark theme is picked up without a restart; typing pauses the check until the next idle moment.
 
 Set `NO_COLOR` to any non-empty value, or run with `TERM=dumb`, to draw without palette colors. Both also skip the background query.
 

@@ -327,6 +327,49 @@ fn spawn_sse_reader(
     });
 }
 
+/// Summarize the line counts of an OpenCode edit or patch tool result. OpenCode
+/// 2 reports each changed file's unified patch and counts under metadata.files;
+/// a missing or non-edit shape returns None so the row keeps its usual detail.
+fn edit_summary(tool: &str, data: &Value) -> Option<String> {
+    if !matches!(tool, "edit" | "patch" | "apply_patch") {
+        return None;
+    }
+    let files = data.get("metadata")?.get("files")?.as_array()?;
+    let mut paths = Vec::new();
+    let mut additions = 0i64;
+    let mut deletions = 0i64;
+    let mut counted = false;
+    for file in files {
+        if file.get("patch").and_then(Value::as_str).is_none() {
+            continue;
+        }
+        counted = true;
+        if let Some(path) = file
+            .get("movePath")
+            .or_else(|| file.get("filePath"))
+            .or_else(|| file.get("file"))
+            .and_then(Value::as_str)
+        {
+            paths.push(path.to_string());
+        }
+        if let Some(count) = file.get("additions").and_then(Value::as_i64) {
+            additions += count;
+        }
+        if let Some(count) = file.get("deletions").and_then(Value::as_i64) {
+            deletions += count;
+        }
+    }
+    if !counted {
+        return None;
+    }
+    let label = match paths.as_slice() {
+        [one] => one.clone(),
+        [] => "edit".to_string(),
+        many => format!("{} files", many.len()),
+    };
+    Some(format!("{label} +{additions} -{deletions}"))
+}
+
 fn summarize_tool_input(input: &Value) -> Option<String> {
     let input = input.get("input").unwrap_or(input);
     for key in [
@@ -723,10 +766,11 @@ fn handle_event(
                 .get("callID")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            let detail = edit_summary(&name, data);
             let _ = emit.send(TurnEvent::ToolCompleted {
                 id,
                 tool: name,
-                detail: None,
+                detail,
                 exit_code: Some(if event_type.ends_with("failed") { 1 } else { 0 }),
             });
             false
@@ -1757,5 +1801,43 @@ mod tests {
         let lines = drain_sse_lines(&mut buffer);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("\"two\""));
+    }
+    #[test]
+    fn edit_summary_reads_file_patches_and_line_counts() {
+        let data = json!({"metadata": {"files": [
+            {"filePath": "src/a.rs", "patch": "@@ -1 +1 @@\n-old\n+new\n", "additions": 1, "deletions": 1},
+            {"file": "src/b.rs", "patch": "@@ -0,0 +1 @@\n+x\n", "additions": 1, "deletions": 0}
+        ]}});
+        assert_eq!(
+            edit_summary("edit", &data).as_deref(),
+            Some("2 files +2 -1")
+        );
+    }
+
+    #[test]
+    fn edit_summary_names_one_file_and_uses_a_move_target() {
+        let data = json!({"metadata": {"files": [
+            {"filePath": "src/old.rs", "movePath": "src/new.rs", "patch": "@@", "additions": 3, "deletions": 2}
+        ]}});
+        assert_eq!(
+            edit_summary("apply_patch", &data).as_deref(),
+            Some("src/new.rs +3 -2")
+        );
+    }
+
+    #[test]
+    fn edit_summary_ignores_other_tools_and_files_without_patches() {
+        assert_eq!(
+            edit_summary("bash", &json!({"metadata": {"files": []}})),
+            None
+        );
+        assert_eq!(
+            edit_summary(
+                "edit",
+                &json!({"metadata": {"files": [{"filePath": "src/a.rs"}]}})
+            ),
+            None
+        );
+        assert_eq!(edit_summary("edit", &json!({})), None);
     }
 }

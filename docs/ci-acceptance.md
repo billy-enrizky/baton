@@ -4,6 +4,18 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.339 release
+
+v0.4.339 is released at `8c46e773`, tag `v0.4.339`, release run
+[49720980645](https://github.com/billy-enrizky/baton/actions/runs/49720980645),
+every target green. The
+tap is `b41b7d2`; curl and brew both report `baton 0.4.339 (8c46e773)` with
+binary SHA-256
+`08732d6777e47338418456953498280a18f45d00c973b1b212d5449dae2bac60`, and
+`brew test` passed. It carries the bounded pty-pool retry and the IME cursor
+anchor. Installed IME anchor, focus background, settings theme, and light
+background probes all pass.
+
 ## 2026-12-16 v0.4.338 release
 
 v0.4.338 is released at `51a3b34c`, tag `v0.4.338`, release run

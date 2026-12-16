@@ -36,6 +36,27 @@ Release sections below this point use these terms.
   two picker cursors). "None forbidden" is not a command deny-list. Evidence
   lands in a `slash-sweep-<epoch>-<pid>` directory.
 
+## 2026-12-16 v0.4.345 release
+
+v0.4.345 is released at `efa18f86`, tag `v0.4.345`, release run
+[49854700128](https://github.com/billy-enrizky/baton/actions/runs/49854700128),
+every target green. The tap commit is `b77932f`; curl and brew both report
+version 0.4.345 at `efa18f86` with binary SHA-256
+`512f7bfd1ae0325573add43b70dd4c0bb35354fbeae3d7d234e8ff094506ebf4`, and
+`brew test` passed. Archive digest prefixes: `7b8900b9` (arm mac), `f0e23fda`
+(intel mac), `0b4bb3d7` (arm linux), `0880e514` (intel linux), and
+`dc9f7177` (Windows).
+
+It carries the OpenCode stream fix that buffers bytes and decodes complete
+lines, so a multibyte character split across network chunks no longer becomes
+replacement glyphs, and the 83-entry slash sweep that covers every registry
+command with `/quit` as the terminator. Verification on the installed binary:
+the release gate passes all 12 checks, `opencode_unicode_stream_probe.py`
+passes 4 of 4 at `opencode-unicode-1797441536` with no replacement glyph (the
+installed 0.4.344 binary failed that check and rendered `���好`), and the fresh
+slash sweep passes 83 of 83 commands at `slash-sweep-1797441573-78064` with
+provenance true and no missing or forbidden entries.
+
 ## 2026-12-16 the current-design 100-run feedback window is complete
 
 [The CI plan](ci.md) defines the current-design acceptance window as the first

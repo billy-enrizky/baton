@@ -3855,6 +3855,49 @@ where
     Ok(())
 }
 
+/// The composer caret cell, used to park the hidden terminal cursor so an IME
+/// candidate window appears at the text instead of wherever the last painted
+/// cell happened to leave the cursor. Overlays own their own input, so the
+/// composer anchor only applies when no overlay is open.
+fn ime_anchor(state: &TuiState) -> Option<(u16, u16)> {
+    if !matches!(state.overlay, Overlay::None) {
+        return None;
+    }
+    let layout = state.input_layout.borrow();
+    let chars: Vec<char> = state.input.chars().collect();
+    let cursor = state.input_cursor.min(chars.len());
+    let mut fallback = None;
+    for row in layout.iter() {
+        let start = row.char_start;
+        let end = row.char_start + row.line_len;
+        if cursor >= start && cursor <= end {
+            let width: usize = chars[start..cursor]
+                .iter()
+                .map(|character| UnicodeWidthChar::width(*character).unwrap_or(0))
+                .sum();
+            let cell = (row.screen_x_start + width as u16, row.screen_y);
+            if cursor < end {
+                return Some(cell);
+            }
+            fallback = Some(cell);
+        }
+    }
+    fallback
+}
+
+fn park_hidden_cursor<B>(terminal: &mut Terminal<B>, state: &TuiState) -> Result<()>
+where
+    B: ratatui::backend::Backend + std::io::Write,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let Some((x, y)) = ime_anchor(state) else {
+        return Ok(());
+    };
+    crossterm::execute!(terminal.backend_mut(), crossterm::cursor::MoveTo(x, y))?;
+    ratatui::backend::Backend::flush(terminal.backend_mut())?;
+    Ok(())
+}
+
 fn draw_tui_frame<W: std::io::Write>(
     terminal: &mut Terminal<capability::ColorBackend<CrosstermBackend<W>>>,
     state: &TuiState,
@@ -3863,7 +3906,8 @@ fn draw_tui_frame<W: std::io::Write>(
 ) -> Result<()> {
     render_tui_frame(terminal, previous_pairs, |frame| {
         draw(frame, state, spinner_frame)
-    })
+    })?;
+    park_hidden_cursor(terminal, state)
 }
 
 fn suspend_tui<W: std::io::Write>(
@@ -69565,6 +69609,16 @@ exit 1
         }
     }
 
+    impl std::io::Write for TerminalBackend {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.inner.write(buffer)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
     impl ratatui::backend::Backend for TerminalBackend {
         type Error = std::io::Error;
 
@@ -69626,6 +69680,82 @@ exit 1
         );
         parser.process(&writer.snapshot());
         parser.screen().contents()
+    }
+
+    #[test]
+    fn ime_anchor_tracks_the_composer_caret() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "hi".to_string();
+        state.input_cursor = 2;
+        let _ = buffer_lines(&render_state(&state, 40, 12));
+        let (x, y) = ime_anchor(&state).expect("a composer caret");
+        let layout = state.input_layout.borrow();
+        let row = layout.first().expect("one input row");
+        assert_eq!(y, row.screen_y);
+        assert_eq!(x, row.screen_x_start + 2);
+    }
+
+    #[test]
+    fn ime_anchor_wraps_with_a_full_composer_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "abcdefghij".to_string();
+        state.input_cursor = 10;
+        let _ = buffer_lines(&render_state(&state, 10, 12));
+        let layout: Vec<InputRow> = state.input_layout.borrow().clone();
+        assert!(layout.len() >= 2, "{layout:?}");
+        let (x, y) = ime_anchor(&state).expect("a composer caret");
+        // A cursor at the end of a full row lands on its own empty row.
+        let last = layout.last().unwrap();
+        assert_eq!(last.line_len, 0);
+        assert_eq!(y, last.screen_y);
+        assert_eq!(x, last.screen_x_start);
+    }
+
+    #[test]
+    fn ime_anchor_is_skipped_while_an_overlay_owns_input() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "hi".to_string();
+        state.input_cursor = 2;
+        let _ = buffer_lines(&render_state(&state, 40, 12));
+        assert!(ime_anchor(&state).is_some());
+        state.overlay = Overlay::KeymapPicker {
+            selected: 0,
+            capturing: false,
+        };
+        assert!(ime_anchor(&state).is_none());
+    }
+
+    #[test]
+    fn parking_the_hidden_cursor_moves_to_the_composer_caret() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "hi".to_string();
+        state.input_cursor = 2;
+        let _ = buffer_lines(&render_state(&state, 40, 12));
+        let (x, y) = ime_anchor(&state).expect("a composer caret");
+        let (backend, writer) = TerminalBackend::new(40, 12);
+        let mut terminal = Terminal::new(capability::ColorBackend::new(
+            backend,
+            capability::ColorMode::TrueColor,
+            capability::Background::Dark,
+            &[],
+        ))
+        .unwrap();
+        park_hidden_cursor(&mut terminal, &state).unwrap();
+        let bytes = writer.snapshot();
+        let expected = format!("\x1b[{};{}H", y + 1, x + 1).into_bytes();
+        assert!(
+            bytes.ends_with(&expected),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
+        );
     }
 
     #[test]

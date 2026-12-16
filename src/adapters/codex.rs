@@ -92,12 +92,21 @@ fn spawn_reader(runtime: Arc<CodexRuntime>) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let method = frame.get("method").and_then(Value::as_str).map(str::to_string);
+            let method = frame
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let id = frame.get("id").cloned();
             let response_id = id.clone();
             match (method, id) {
                 (Some(method), Some(id)) => {
-                    handle_server_request(&runtime, id, &method, frame.get("params").cloned().unwrap_or(Value::Null)).await;
+                    handle_server_request(
+                        &runtime,
+                        id,
+                        &method,
+                        frame.get("params").cloned().unwrap_or(Value::Null),
+                    )
+                    .await;
                 }
                 (Some(method), None) => {
                     let _ = runtime
@@ -163,8 +172,14 @@ fn approval_response(method: &str, params: &Value, decision: ApprovalDecision) -
             json!({ "decision": decision })
         }
         Some(ApprovalKind::Permissions) => {
-            let granted = if matches!(&decision, ApprovalDecision::Accept | ApprovalDecision::AcceptAlways) {
-                params.get("permissions").cloned().unwrap_or_else(|| json!({}))
+            let granted = if matches!(
+                &decision,
+                ApprovalDecision::Accept | ApprovalDecision::AcceptAlways
+            ) {
+                params
+                    .get("permissions")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}))
             } else {
                 json!({})
             };
@@ -454,7 +469,6 @@ fn question_response(questions: &[QuestionPrompt], answers: &[QuestionAnswer]) -
     json!({ "answers": map })
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CodexUsageCounters {
     input: i64,
@@ -565,7 +579,11 @@ impl CodexAdapter {
     }
 
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<CodexRuntime>> {
-        steer_debug(&format!("ensure adapter={:x} slot={:x}", self as *const Self as usize, Arc::as_ptr(&self.runtime) as usize));
+        steer_debug(&format!(
+            "ensure adapter={:x} slot={:x}",
+            self as *const Self as usize,
+            Arc::as_ptr(&self.runtime) as usize
+        ));
         let signature = auth_signature(auth_env);
         let identity = (self.cli_identity)();
         let signature_changed =
@@ -584,7 +602,8 @@ impl CodexAdapter {
                 let _ = writer.shutdown().await;
             }
             let (reader, writer) = (self.spawner)(auth_env)?;
-            let (notification_sender, notification_receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (notification_sender, notification_receiver) =
+                tokio::sync::mpsc::unbounded_channel();
             let runtime = Arc::new(CodexRuntime {
                 reader: AsyncMutex::new(reader),
                 writer: AsyncMutex::new(writer),
@@ -597,7 +616,12 @@ impl CodexAdapter {
             });
             spawn_reader(runtime.clone());
             *slot = Some(runtime.clone());
-            steer_debug(&format!("runtime spawned adapter={:x} slot={:x} runtime={:p}", self as *const Self as usize, Arc::as_ptr(&self.runtime) as usize, Arc::as_ptr(&runtime)));
+            steer_debug(&format!(
+                "runtime spawned adapter={:x} slot={:x} runtime={:p}",
+                self as *const Self as usize,
+                Arc::as_ptr(&self.runtime) as usize,
+                Arc::as_ptr(&runtime)
+            ));
             self.notification_receiver = Some(notification_receiver);
             *self.auth_signature.lock().unwrap() = Some(signature);
             *self.spawned_identity.lock().unwrap() = identity;
@@ -610,8 +634,20 @@ impl CodexAdapter {
             .expect("codex runtime spawned"))
     }
 
-    async fn request(&self, runtime: &Arc<CodexRuntime>, method: &str, params: Value) -> Result<Value> {
-        request_on(runtime, &self.next_id, method, params, Duration::from_secs(60)).await
+    async fn request(
+        &self,
+        runtime: &Arc<CodexRuntime>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        request_on(
+            runtime,
+            &self.next_id,
+            method,
+            params,
+            Duration::from_secs(60),
+        )
+        .await
     }
 
     /// A failed request can leave the app-server child holding the turn's
@@ -746,7 +782,9 @@ impl CodexAdapter {
             "item/agentMessage/delta" => {
                 if let Some(delta) = params.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
-                        let _ = emit.send(TurnEvent::TextDelta { text: delta.to_string() });
+                        let _ = emit.send(TurnEvent::TextDelta {
+                            text: delta.to_string(),
+                        });
                     }
                 }
             }
@@ -769,24 +807,38 @@ impl CodexAdapter {
                             if !text.is_empty() {
                                 *final_text = text.to_string();
                                 if completed {
-                                    let _ = emit.send(TurnEvent::AssistantText { text: text.to_string() });
+                                    let _ = emit.send(TurnEvent::AssistantText {
+                                        text: text.to_string(),
+                                    });
                                 }
                             }
                         }
                     }
                     "commandExecution" => {
-                        let command = item.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+                        let command = item
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
-                            let _ = emit.send(TurnEvent::ToolStarted { id: call_id, tool: "shell".into(), detail: Some(command) });
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool: "shell".into(),
+                                detail: Some(command),
+                            });
                         } else {
                             let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                             if status == "completed" || status == "failed" {
+                                let exit_code = item.get("exitCode").and_then(Value::as_i64);
+                                let failed =
+                                    status == "failed" || exit_code.is_some_and(|code| code != 0);
+                                let output = item.get("aggregatedOutput").and_then(Value::as_str);
                                 let _ = emit.send(TurnEvent::ToolCompleted {
                                     id: call_id,
                                     tool: "shell".into(),
-                                    detail: Some(command),
-                                    exit_code: item.get("exitCode").and_then(Value::as_i64),
+                                    detail: Some(command_detail(&command, failed, output)),
+                                    exit_code,
                                 });
                             }
                         }
@@ -1031,9 +1083,18 @@ impl CodexAdapter {
                             .unwrap_or_default();
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
-                            let _ = emit.send(TurnEvent::ToolStarted { id: call_id, tool: "edit".into(), detail: Some(paths) });
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool: "edit".into(),
+                                detail: Some(paths),
+                            });
                         } else {
-                            let _ = emit.send(TurnEvent::ToolCompleted { id: call_id, tool: "edit".into(), detail: Some(paths), exit_code: None });
+                            let _ = emit.send(TurnEvent::ToolCompleted {
+                                id: call_id,
+                                tool: "edit".into(),
+                                detail: Some(paths),
+                                exit_code: None,
+                            });
                         }
                     }
                     _ => {}
@@ -1185,7 +1246,15 @@ impl BatonAdapter for CodexAdapter {
                     "expectedTurnId": native_turn_id,
                     "input": [ { "type": "text", "text": request.text } ]
                 });
-                match request_on(&runtime, &next_id, "turn/steer", params, Duration::from_secs(10)).await {
+                match request_on(
+                    &runtime,
+                    &next_id,
+                    "turn/steer",
+                    params,
+                    Duration::from_secs(10),
+                )
+                .await
+                {
                     Ok(_) => SteerOutcome::Delivered,
                     Err(error) => SteerOutcome::Unavailable(error.to_string()),
                 }
@@ -1208,7 +1277,11 @@ impl BatonAdapter for CodexAdapter {
             let response = self.request(&runtime, "model/list", params).await?;
             if let Some(data) = response.get("data").and_then(Value::as_array) {
                 for model in data {
-                    if model.get("hidden").and_then(Value::as_bool).unwrap_or(false) {
+                    if model
+                        .get("hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let slug = model
@@ -1355,8 +1428,13 @@ impl BatonAdapter for CodexAdapter {
         // child thread.
         *runtime.session_thread.lock().await = Some(thread_id.clone());
         let (approval_policy, sandbox_policy) = match input.permission_mode {
-            PermissionMode::BypassPermissions => ("never".to_string(), json!({ "type": "dangerFullAccess" })),
-            PermissionMode::Plan => ("on-request".to_string(), json!({ "type": "readOnly", "networkAccess": false })),
+            PermissionMode::BypassPermissions => {
+                ("never".to_string(), json!({ "type": "dangerFullAccess" }))
+            }
+            PermissionMode::Plan => (
+                "on-request".to_string(),
+                json!({ "type": "readOnly", "networkAccess": false }),
+            ),
             _ => (
                 "on-request".to_string(),
                 json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false }),
@@ -1388,7 +1466,12 @@ impl BatonAdapter for CodexAdapter {
             .and_then(|turn| turn.get("id"))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| started.get("turnId").and_then(Value::as_str).map(str::to_string));
+            .or_else(|| {
+                started
+                    .get("turnId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
         *runtime.active_turn.lock().await = Some(ActiveTurn {
             thread_id: input.thread_id.clone(),
             turn: input.turn,
@@ -1396,7 +1479,9 @@ impl BatonAdapter for CodexAdapter {
             native_turn_id: turn_id.clone(),
         });
         if let Some(turn_id) = turn_id.as_ref() {
-            let _ = emit.send(TurnEvent::ProviderTurnId { id: turn_id.clone() });
+            let _ = emit.send(TurnEvent::ProviderTurnId {
+                id: turn_id.clone(),
+            });
         }
 
         let mut receiver = match self.notification_receiver.take() {
@@ -1413,7 +1498,8 @@ impl BatonAdapter for CodexAdapter {
             };
             match method.as_str() {
                 "turn/started" => {
-                    let started_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                    let started_thread =
+                        params.get("threadId").and_then(Value::as_str).unwrap_or("");
                     if started_thread == thread_id {
                         if let Some(id) = params
                             .get("turn")
@@ -1431,7 +1517,8 @@ impl BatonAdapter for CodexAdapter {
                     }
                 }
                 "turn/completed" => {
-                    let completed_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                    let completed_thread =
+                        params.get("threadId").and_then(Value::as_str).unwrap_or("");
                     if completed_thread == thread_id {
                         let turn = params.get("turn").cloned().unwrap_or(Value::Null);
                         let status = turn
@@ -1482,20 +1569,26 @@ impl BatonAdapter for CodexAdapter {
                                 break Err(anyhow::anyhow!(message));
                             }
                             "failed" => {
-                                let message = error.unwrap_or_else(|| "codex turn failed".to_string());
-                                let _ = emit.send(TurnEvent::TurnFailed { error: message.clone() });
+                                let message =
+                                    error.unwrap_or_else(|| "codex turn failed".to_string());
+                                let _ = emit.send(TurnEvent::TurnFailed {
+                                    error: message.clone(),
+                                });
                                 break Err(anyhow::anyhow!(message));
                             }
                             other => {
                                 let message = format!("codex turn ended with status {other}");
-                                let _ = emit.send(TurnEvent::TurnFailed { error: message.clone() });
+                                let _ = emit.send(TurnEvent::TurnFailed {
+                                    error: message.clone(),
+                                });
                                 break Err(anyhow::anyhow!(message));
                             }
                         }
                     }
                 }
                 "turn/failed" => {
-                    let failed_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                    let failed_thread =
+                        params.get("threadId").and_then(Value::as_str).unwrap_or("");
                     if failed_thread == thread_id {
                         let error = params
                             .get("error")
@@ -1503,7 +1596,9 @@ impl BatonAdapter for CodexAdapter {
                             .and_then(Value::as_str)
                             .or_else(|| params.get("error").and_then(Value::as_str))
                             .unwrap_or("codex turn failed");
-                        let _ = emit.send(TurnEvent::TurnFailed { error: error.to_string() });
+                        let _ = emit.send(TurnEvent::TurnFailed {
+                            error: error.to_string(),
+                        });
                         break Err(anyhow::anyhow!("{error}"));
                     }
                 }
@@ -1900,6 +1995,54 @@ mod rate_limit_tests {
     }
 }
 
+/// Drops ESC and any CSI sequence that follows it, so a colored compiler
+/// line reads as plain text in the row.
+fn strip_ansi(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\u{1b}' {
+            output.push(character);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        }
+    }
+    output
+}
+
+/// The command row shows the command; a failed command also shows the last
+/// non-empty output line, which is where compilers and shells put the error.
+fn command_detail(command: &str, failed: bool, output: Option<&str>) -> String {
+    if !failed {
+        return command.to_string();
+    }
+    let Some(line) = output
+        .map(str::lines)
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return command.to_string();
+    };
+    let cleaned = strip_ansi(line);
+    let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
+    let mut capped: String = sanitized.chars().take(160).collect();
+    if sanitized.chars().count() > 160 {
+        capped.push('…');
+    }
+    format!("{command} | {capped}")
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2102,7 +2245,10 @@ mod tests {
             &params,
             ApprovalDecision::Deny,
         );
-        assert_eq!(deny["decision"], "decline", "deny is not a v2 decision value");
+        assert_eq!(
+            deny["decision"], "decline",
+            "deny is not a v2 decision value"
+        );
     }
 
     #[test]
@@ -2227,7 +2373,10 @@ mod tests {
         });
         let questions = question_prompts(&params);
         assert_eq!(questions[0].id, " choice ");
-        assert!(questions[0].allow_custom, "an empty option list needs the custom row");
+        assert!(
+            questions[0].allow_custom,
+            "an empty option list needs the custom row"
+        );
     }
 
     #[test]
@@ -2298,5 +2447,33 @@ mod tests {
         );
         assert_eq!(deny["permissions"], json!({}));
         assert_eq!(deny["scope"], "turn");
+    }
+
+    #[test]
+    fn a_failed_command_appends_its_last_output_line() {
+        assert_eq!(
+            command_detail("cargo test", true, Some("Compiling\nerror: boom\n")),
+            "cargo test | error: boom"
+        );
+        assert_eq!(
+            command_detail("cargo test", false, Some("error: unrelated")),
+            "cargo test"
+        );
+        assert_eq!(command_detail("cargo test", true, None), "cargo test");
+        assert_eq!(
+            command_detail("cargo test", true, Some("   \n  ")),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn a_failed_command_sanitizes_and_caps_the_output_line() {
+        let escaped = command_detail("run", true, Some("\u{1b}[31mboom\u{1b}[0m"));
+        assert!(!escaped.contains('\u{1b}'), "{escaped}");
+        assert!(escaped.ends_with("boom"), "{escaped}");
+        let long = "x".repeat(400);
+        let capped = command_detail("run", true, Some(&long));
+        assert_eq!(capped.chars().count(), "run | ".chars().count() + 161);
+        assert!(capped.ends_with('…'));
     }
 }

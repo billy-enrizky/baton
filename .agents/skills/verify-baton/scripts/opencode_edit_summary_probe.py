@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove an OpenCode edit tool result shows its patch line counts."""
+"""Prove an OpenCode edit tool result shows its operation and line counts."""
 
 from __future__ import annotations
 
@@ -86,7 +86,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
                 self.wfile.flush()
             send({"type": "session.next.tool.called", "data": {"sessionID": "ses_probe", "callID": "call_1", "tool": "edit", "input": {"filePath": "src/a.rs"}}})
-            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_1", "name": "edit", "metadata": {"files": [{"filePath": "src/a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n", "additions": 3, "deletions": 2}]}}})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_1", "name": "edit", "metadata": {"files": [{"filePath": "src/a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n", "additions": 3, "deletions": 2, "status": "modified"}]}}})
             send({"type": "session.next.text.ended", "data": {"sessionID": "ses_probe", "text": "EDIT_DONE"}})
             send({"type": "session.next.step.ended", "data": {"sessionID": "ses_probe", "finish": "stop", "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}}})
             time.sleep(5)
@@ -180,14 +180,14 @@ def main() -> int:
         checks.append(
             (
                 "edit line counts visible",
-                wait_for_screen(master, "src/a.rs +3 -2", args.timeout, transcript, args.width, args.height),
+                wait_for_screen(master, "updated src/a.rs +3 -2", args.timeout, transcript, args.width, args.height),
             )
         )
         pump(master, 0.5, transcript)
         screen = screen_text(transcript, args.width, args.height)
         (evidence / "screen.txt").write_text(screen + "\n")
         compact = "".join(screen.split())
-        checks.append(("line counts stay together", "src/a.rs+3-2" in compact))
+        checks.append(("line counts stay together", "updatedsrc/a.rs+3-2" in compact))
         checks.append(("turn text visible", "EDIT_DONE" in screen))
     finally:
         try:

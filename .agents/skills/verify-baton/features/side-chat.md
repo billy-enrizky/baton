@@ -8,7 +8,7 @@
 - `/fork` remains the plain fork; only `/btw` writes the side-chat marker.
 - `/merge-back [prompt]` appends the side chat's messages created after the fork to the source as one redacted "Merge-back context" message, opens the source, and prefills the prompt. A source with open work refuses the merge.
 
-## How to get to it
+## How to get to it (user POV)
 Run one turn, then type `/btw why does this work?` or a bare `/btw`.
 
 ## Proof

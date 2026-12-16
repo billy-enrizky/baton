@@ -31,7 +31,7 @@
 - MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
 - `/mcp toggle <name>` and the picker flip an entry between enabled and disabled and save the registry
 
-## How to get to it
+## How to get to it (user POV)
 Point an MCP client at `baton mcp`. The server's working directory decides the
 default thread for tools that omit `thread`.
 

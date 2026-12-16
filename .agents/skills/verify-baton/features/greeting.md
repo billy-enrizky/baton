@@ -6,7 +6,7 @@
 - The reply streams into the transcript with the provider footer
 - A non-greeting prompt in the same mode still goes to the coordinator
 
-## How to get to it
+## How to get to it (user POV)
 Start `baton` in an empty orchestrate-mode thread and type `hi`.
 
 ## Driving it with the PTY/CLI harness

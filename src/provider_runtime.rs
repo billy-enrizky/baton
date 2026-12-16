@@ -31,10 +31,7 @@ pub fn spawn_tracked_provider(
     let _ = process::spawn_parent_watchdog(pid);
     recorder.record(pid, provider, None, "")?;
     let recorder = recorder.clone();
-    crate::adapters::child_halves_with_cleanup(
-        child,
-        Some(Box::new(move || recorder.forget(pid))),
-    )
+    crate::adapters::child_halves_with_cleanup(child, Some(Box::new(move || recorder.forget(pid))))
 }
 
 pub fn build_codex_adapter(store: &SharedStore, cwd: &std::path::Path) -> SharedAdapter {
@@ -42,14 +39,25 @@ pub fn build_codex_adapter(store: &SharedStore, cwd: &std::path::Path) -> Shared
     build_codex_adapter_with_recorder(cwd, recorder)
 }
 
+/// The configured Codex command override, if any. Every Codex spawn path
+/// (engine, fork, resume, compact) reads it, so a wrapper cannot be bypassed.
+fn codex_override() -> Option<(String, Vec<String>)> {
+    crate::config::load_config_file(&crate::paths::baton_home())
+        .and_then(|file| crate::config::command_override(&file, ProviderId::Codex))
+}
+
 pub fn build_codex_adapter_with_recorder(
     cwd: &std::path::Path,
     recorder: ProcessRecorder,
 ) -> SharedAdapter {
+    let (program, leading) = codex_override().unwrap_or_else(|| ("codex".to_string(), Vec::new()));
     let cwd_for_codex = cwd.to_path_buf();
+    let spawn_program = program.clone();
+    let spawn_leading = leading.clone();
     let spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> Result<TransportHalves> {
-            let mut command = tokio::process::Command::new("codex");
+            let mut command = tokio::process::Command::new(&spawn_program);
+            command.args(&spawn_leading);
             command.args(["app-server"]);
             command.current_dir(&cwd_for_codex);
             command.stdin(std::process::Stdio::piped());
@@ -61,18 +69,19 @@ pub fn build_codex_adapter_with_recorder(
             spawn_tracked_provider(command, ProviderId::Codex, &recorder)
         },
     );
+    let identity_program = program;
     Arc::new(tokio::sync::Mutex::new(
         Box::new(CodexAdapter::with_identity(
             spawner,
-            Arc::new(codex_cli_identity),
+            Arc::new(move || codex_cli_identity(&identity_program)),
         )) as Box<dyn BatonAdapter>,
     ))
 }
 
-/// The identity of the `codex` file on PATH. A package upgrade replaces the
-/// file, so the adapter can retire a runtime spawned from the old one.
-fn codex_cli_identity() -> Option<String> {
-    let path = crate::doctor::find_executable("codex")?;
+/// The identity of the configured `codex` program. A package upgrade replaces
+/// the file, so the adapter can retire a runtime spawned from the old one.
+fn codex_cli_identity(program: &str) -> Option<String> {
+    let path = crate::doctor::find_executable(program)?;
     cli_identity_for(&path)
 }
 
@@ -270,12 +279,18 @@ pub async fn fork_native_session(
         )?;
     }
     match source.current_provider {
-        ProviderId::Codex => Ok(fork_codex_session(store, home, source, through_turn, recorder)
-            .await?
-            .map(|(id, model)| (ProviderId::Codex, id, model))),
-        ProviderId::OpenCode => Ok(fork_opencode_session(store, home, source, through_turn, recorder)
-            .await?
-            .map(|(id, model)| (ProviderId::OpenCode, id, model))),
+        ProviderId::Codex => Ok(
+            fork_codex_session(store, home, source, through_turn, recorder)
+                .await?
+                .map(|(id, model)| (ProviderId::Codex, id, model)),
+        ),
+        ProviderId::OpenCode => {
+            Ok(
+                fork_opencode_session(store, home, source, through_turn, recorder)
+                    .await?
+                    .map(|(id, model)| (ProviderId::OpenCode, id, model)),
+            )
+        }
         _ => anyhow::bail!(
             "{} has no native fork; omit --native to fork this transcript",
             source.provider_key
@@ -419,8 +434,7 @@ pub async fn revert_opencode_session(
         .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
     let message_id = opencode_revert_message_id(store, &source.id, from_turn)?;
     let provider_config = pinned_provider_config(store, home, source, ProviderId::OpenCode)?;
-    let adapter =
-        build_opencode_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
+    let adapter = build_opencode_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
     let mut adapter = adapter.lock().await;
     let result = adapter
         .revert_session(RevertSessionInput {
@@ -445,7 +459,9 @@ fn opencode_revert_message_id(
         .get_turn_record(thread_id, from_turn)?
         .ok_or_else(|| anyhow::anyhow!("turn {from_turn} not found in thread"))?;
     if !turn.phase.is_terminal() {
-        anyhow::bail!("turn {from_turn} is not terminal; interrupt it or use the transcript rewind");
+        anyhow::bail!(
+            "turn {from_turn} is not terminal; interrupt it or use the transcript rewind"
+        );
     }
     turn.provider_turn_id.ok_or_else(|| {
         anyhow::anyhow!(
@@ -473,7 +489,9 @@ pub async fn revert_codex_session(
         .get_turn_record(&source.id, from_turn)?
         .ok_or_else(|| anyhow::anyhow!("turn {from_turn} not found in thread"))?;
     if !turn.phase.is_terminal() {
-        anyhow::bail!("turn {from_turn} is not terminal; interrupt it or use the transcript rewind");
+        anyhow::bail!(
+            "turn {from_turn} is not terminal; interrupt it or use the transcript rewind"
+        );
     }
     let before_turn_id = turn
         .provider_turn_id
@@ -650,6 +668,22 @@ mod tests {
     }
 
     #[test]
+    fn an_override_program_uses_its_own_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("wrapper");
+        std::fs::write(&path, b"codex-wrapper").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let identity =
+            codex_cli_identity(&path.to_string_lossy()).expect("the wrapper has an identity");
+        assert!(identity.contains("wrapper"), "{identity}");
+        assert!(codex_cli_identity("/missing/codex-wrapper").is_none());
+    }
+
+    #[test]
     fn a_replaced_cli_file_changes_its_identity() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("codex");
@@ -743,7 +777,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("source thread has no opencode session"));
+        assert!(error
+            .to_string()
+            .contains("source thread has no opencode session"));
     }
 
     #[test]
@@ -779,7 +815,10 @@ mod tests {
             .finish_turn_record(&thread.id, 2, TurnPhase::Completed, None)
             .unwrap();
         let error = opencode_revert_message_id(&store, &thread.id, 2).unwrap_err();
-        assert!(error.to_string().contains("no opencode message id"), "{error}");
+        assert!(
+            error.to_string().contains("no opencode message id"),
+            "{error}"
+        );
 
         store
             .start_turn_record(&thread.id, 3, ProviderId::OpenCode, Some("model"))

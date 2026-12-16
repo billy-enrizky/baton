@@ -3329,10 +3329,10 @@ fn reviewer_prompt(
     diff: &str,
     base: Option<&str>,
 ) -> String {
-    let reported = match task.text.as_deref() {
-        Some(text) => text,
-        None => "(the worker reported no text)",
-    };
+    let reported = task
+        .text
+        .as_deref()
+        .unwrap_or("(the worker reported no text)");
     let evidence = bounded_review_text(
         reported,
         MAX_REVIEW_EVIDENCE_CHARS,

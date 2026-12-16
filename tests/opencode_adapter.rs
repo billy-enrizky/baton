@@ -57,8 +57,16 @@ fn handle_connection(
                 };
                 request.extend_from_slice(&buffer[..read]);
             }
-            let path = head_text.lines().next().unwrap_or("").split(' ').nth(1).unwrap_or("").to_string();
-            let body = String::from_utf8_lossy(&request[..content_length.min(request.len())]).to_string();
+            let path = head_text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            let body =
+                String::from_utf8_lossy(&request[..content_length.min(request.len())]).to_string();
             respond(stream, &path, release, requests, &body);
             return;
         }
@@ -66,7 +74,10 @@ fn handle_connection(
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|index| index + 4)
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
 }
 
 fn respond(
@@ -160,7 +171,11 @@ fn respond(
         }
         "/api/event" => {
             if release.lock().unwrap().is_none() {
-                respond_json(&mut stream, "503 Service Unavailable", "{\"error\":\"event stream disabled\"}");
+                respond_json(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "{\"error\":\"event stream disabled\"}",
+                );
                 return;
             }
             let headers = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\n\r\n";
@@ -173,20 +188,57 @@ fn respond(
                 let _ = stream.flush();
             };
             let session = "ses_test";
-            send(&mut stream, &json!({"type": "session.next.text.delta", "data": {"sessionID": session, "delta": "streamed "}}));
-            send(&mut stream, &json!({"type": "session.created", "data": {"sessionID": "ses_child", "parentID": session, "title": "Explore", "agent": "general"}}));
-            send(&mut stream, &json!({"type": "session.execution.succeeded", "data": {"sessionID": "ses_child"}}));
-            send(&mut stream, &json!({"type": "session.created", "data": {"sessionID": "ses_child_2", "parentID": session, "title": "Review"}}));
-            send(&mut stream, &json!({"type": "session.next.tool.input.started", "data": {"sessionID": session, "callID": "call-1", "name": "read"}}));
-            send(&mut stream, &json!({"type": "session.next.tool.called", "data": {"sessionID": session, "callID": "call-1", "tool": "read", "input": {"path": "/work"}}}));
+            send(
+                &mut stream,
+                &json!({"type": "session.next.text.delta", "data": {"sessionID": session, "delta": "streamed "}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.created", "data": {"sessionID": "ses_child", "parentID": session, "title": "Explore", "agent": "general"}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.execution.succeeded", "data": {"sessionID": "ses_child"}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.created", "data": {"sessionID": "ses_child_2", "parentID": session, "title": "Review"}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.next.tool.input.started", "data": {"sessionID": session, "callID": "call-1", "name": "read"}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.next.tool.called", "data": {"sessionID": session, "callID": "call-1", "tool": "read", "input": {"path": "/work"}}}),
+            );
             // The real 1.19 server omits the tool name on success; only the callID identifies it.
-            send(&mut stream, &json!({"type": "session.next.tool.success", "data": {"sessionID": session, "callID": "call-1"}}));
-            send(&mut stream, &json!({"type": "session.next.step.ended", "data": {"sessionID": session, "finish": "tool-calls", "tokens": {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}));
-            send(&mut stream, &json!({"type": "session.next.text.delta", "data": {"sessionID": session, "delta": "live"}}));
-            let release = release.lock().unwrap().take().expect("release channel present");
+            send(
+                &mut stream,
+                &json!({"type": "session.next.tool.success", "data": {"sessionID": session, "callID": "call-1"}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.next.step.ended", "data": {"sessionID": session, "finish": "tool-calls", "tokens": {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.next.text.delta", "data": {"sessionID": session, "delta": "live"}}),
+            );
+            let release = release
+                .lock()
+                .unwrap()
+                .take()
+                .expect("release channel present");
             let _ = release.blocking_recv();
-            send(&mut stream, &json!({"type": "session.next.text.ended", "data": {"sessionID": session, "text": "streamed live"}}));
-            send(&mut stream, &json!({"type": "session.next.step.ended", "data": {"sessionID": session, "finish": "stop", "tokens": {"input": 5, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}));
+            send(
+                &mut stream,
+                &json!({"type": "session.next.text.ended", "data": {"sessionID": session, "text": "streamed live"}}),
+            );
+            send(
+                &mut stream,
+                &json!({"type": "session.next.step.ended", "data": {"sessionID": session, "finish": "stop", "tokens": {"input": 5, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}),
+            );
         }
         _ => respond_json(&mut stream, "404 Not Found", "{}"),
     }
@@ -255,14 +307,20 @@ async fn opencode_adapter_forks_a_whole_native_session() {
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_for_server = requests.clone();
-    std::thread::spawn(move || serve_opencode(listener, Arc::new(Mutex::new(None)), requests_for_server));
+    std::thread::spawn(move || {
+        serve_opencode(listener, Arc::new(Mutex::new(None)), requests_for_server)
+    });
 
     let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
         let child = tokio::process::Command::new("sleep")
             .arg("60")
             .stdout(std::process::Stdio::null())
             .spawn()?;
-        Ok(OpenCodeChild { port, password: "pw".to_string(), child })
+        Ok(OpenCodeChild {
+            port,
+            password: "pw".to_string(),
+            child,
+        })
     });
     let mut adapter = OpenCodeAdapter::new(spawner);
     let forked = adapter
@@ -308,7 +366,9 @@ async fn opencode_dispose_removes_the_tracked_process() {
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_for_server = requests.clone();
-    std::thread::spawn(move || serve_opencode(listener, Arc::new(Mutex::new(None)), requests_for_server));
+    std::thread::spawn(move || {
+        serve_opencode(listener, Arc::new(Mutex::new(None)), requests_for_server)
+    });
 
     let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
     let recorder = ProcessRecorder::new(store.clone(), "/work");
@@ -320,8 +380,17 @@ async fn opencode_dispose_removes_the_tracked_process() {
                 .stdout(std::process::Stdio::null())
                 .spawn()?;
             let pid = child.id().expect("sleep child pid");
-            recorder.record(pid, ProviderId::OpenCode, Some(port), "fallback-not-from-ps")?;
-            Ok(OpenCodeChild { port, password: "pw".to_string(), child })
+            recorder.record(
+                pid,
+                ProviderId::OpenCode,
+                Some(port),
+                "fallback-not-from-ps",
+            )?;
+            Ok(OpenCodeChild {
+                port,
+                password: "pw".to_string(),
+                child,
+            })
         })
     };
     let mut adapter = OpenCodeAdapter::with_recorder(spawner, recorder);
@@ -341,7 +410,12 @@ async fn opencode_dispose_removes_the_tracked_process() {
 
     adapter.dispose().await.unwrap();
 
-    assert!(store.lock().unwrap().list_provider_processes().unwrap().is_empty());
+    assert!(store
+        .lock()
+        .unwrap()
+        .list_provider_processes()
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -359,7 +433,11 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
             .arg("60")
             .stdout(std::process::Stdio::null())
             .spawn()?;
-        Ok(OpenCodeChild { port, password: "pw".to_string(), child })
+        Ok(OpenCodeChild {
+            port,
+            password: "pw".to_string(),
+            child,
+        })
     });
     let mut adapter = OpenCodeAdapter::new(spawner);
     let models = adapter
@@ -418,7 +496,10 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
     .await
     .expect("text delta arrives while the turn is in flight");
     assert_eq!(first_delta, "streamed ");
-    assert!(!turn_task.is_finished(), "a tool-calls step must not complete the turn");
+    assert!(
+        !turn_task.is_finished(),
+        "a tool-calls step must not complete the turn"
+    );
     {
         let requests = requests.lock().unwrap();
         let clear = requests
@@ -442,10 +523,9 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
     let steer_body = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let bodies = requests.lock().unwrap().clone();
-            if let Some((_, body)) = bodies
-                .iter()
-                .find(|(path, body)| path == "/api/session/ses_test/prompt" && body.contains("delivery"))
-            {
+            if let Some((_, body)) = bodies.iter().find(|(path, body)| {
+                path == "/api/session/ses_test/prompt" && body.contains("delivery")
+            }) {
                 break body.clone();
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -482,10 +562,15 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
     .expect("interrupt request reaches opencode");
 
     let _ = release_sender.send(());
-    tokio::time::timeout(Duration::from_secs(10), turn_task).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), turn_task)
+        .await
+        .unwrap()
+        .unwrap();
 
-    let events: Vec<baton::adapters::TurnEvent> =
-        early_events.into_iter().chain(event_receiver.iter()).collect();
+    let events: Vec<baton::adapters::TurnEvent> = early_events
+        .into_iter()
+        .chain(event_receiver.iter())
+        .collect();
     let deltas: String = std::iter::once(first_delta)
         .chain(events.iter().filter_map(|event| match event {
             baton::adapters::TurnEvent::TextDelta { text } => Some(text.clone()),
@@ -538,14 +623,24 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
     let completed = events
         .iter()
         .find_map(|event| match event {
-            baton::adapters::TurnEvent::TurnCompleted { final_text, usage, native_session_id, .. } => {
-                Some((final_text.clone(), usage.clone(), native_session_id.clone()))
-            }
+            baton::adapters::TurnEvent::TurnCompleted {
+                final_text,
+                usage,
+                native_session_id,
+                ..
+            } => Some((final_text.clone(), *usage, native_session_id.clone())),
             _ => None,
         })
         .expect("turn completed event");
-    assert_eq!(completed.0, "streamed live", "final text comes from session.next.text.ended");
-    assert_eq!(completed.1.unwrap().input_tokens, 15, "usage sums across steps");
+    assert_eq!(
+        completed.0, "streamed live",
+        "final text comes from session.next.text.ended"
+    );
+    assert_eq!(
+        completed.1.unwrap().input_tokens,
+        15,
+        "usage sums across steps"
+    );
     assert_eq!(completed.2.as_deref(), Some("ses_test"));
     assert!(
         events.iter().any(|event| matches!(
@@ -567,14 +662,20 @@ async fn opencode_adapter_stages_and_commits_a_history_only_revert() {
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_for_server = requests.clone();
-    std::thread::spawn(move || serve_opencode(listener, Arc::new(Mutex::new(None)), requests_for_server));
+    std::thread::spawn(move || {
+        serve_opencode(listener, Arc::new(Mutex::new(None)), requests_for_server)
+    });
 
     let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
         let child = tokio::process::Command::new("sleep")
             .arg("60")
             .stdout(std::process::Stdio::null())
             .spawn()?;
-        Ok(OpenCodeChild { port, password: "pw".to_string(), child })
+        Ok(OpenCodeChild {
+            port,
+            password: "pw".to_string(),
+            child,
+        })
     });
     let mut adapter = OpenCodeAdapter::new(spawner);
     let reverted = adapter

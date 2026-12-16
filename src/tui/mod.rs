@@ -4151,18 +4151,16 @@ fn handle_mouse_with_store(
                     .set(Some((anchor.min(point), anchor.max(point))));
             }
         }
-        MouseEventKind::Up(MouseButton::Left) => {
-            if state.transcript_anchor.get().is_some() {
-                if state
-                    .transcript_selection
-                    .get()
-                    .map(|(start, end)| start != end)
-                    .unwrap_or(false)
-                {
-                    copy_transcript_selection(state);
-                } else {
-                    clear_transcript_selection(state);
-                }
+        MouseEventKind::Up(MouseButton::Left) if state.transcript_anchor.get().is_some() => {
+            if state
+                .transcript_selection
+                .get()
+                .map(|(start, end)| start != end)
+                .unwrap_or(false)
+            {
+                copy_transcript_selection(state);
+            } else {
+                clear_transcript_selection(state);
             }
         }
         _ => {}
@@ -5225,7 +5223,7 @@ fn apply_engine_event(
                 });
             }
             if !ok && phase == TurnPhase::Failed {
-                queue_limit_resume(state, &store);
+                queue_limit_resume(state, store);
             }
             // Only advance the queue after a clean turn. A failure or an
             // interrupt should not automatically fire the next prompt.
@@ -21901,13 +21899,12 @@ fn handle_review_key(
                     Err(error) => state.notice = Some(format!("cannot copy note: {error}")),
                 }
             }
-            KeyCode::Char(character) => {
+            KeyCode::Char(character)
                 if !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                {
-                    input.push(character);
-                }
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                input.push(character);
             }
             _ => {}
         }
@@ -22656,19 +22653,18 @@ fn handle_composer_key_inner(
                 key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
             cycle_open_tab(state, store, if backwards { -1 } else { 1 });
         }
-        KeyCode::Char(character) => {
-            if altgr_text(key).is_some()
+        KeyCode::Char(character)
+            if (altgr_text(key).is_some()
                 || !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-            {
-                state.insert_input_char(character);
-                state.suggestion_index = 0;
-                state.esc_primed = false;
-                state.selection = None;
-                state.selection_anchor = None;
-                state.prompt_history_index = None;
-            }
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)) =>
+        {
+            state.insert_input_char(character);
+            state.suggestion_index = 0;
+            state.esc_primed = false;
+            state.selection = None;
+            state.selection_anchor = None;
+            state.prompt_history_index = None;
         }
         _ => {}
     }
@@ -28162,7 +28158,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                         .sum::<usize>()
                     + 3;
                 let width = (area.width as usize).max(1);
-                let command_rows = ((command_chars + width - 1) / width).clamp(1, 12);
+                let command_rows = command_chars.div_ceil(width).clamp(1, 12);
                 command_rows + pane_env.len().min(4) + 9
             }
             Overlay::ProjectSetup { .. } => 10,

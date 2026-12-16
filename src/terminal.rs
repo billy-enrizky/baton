@@ -629,6 +629,20 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_reset_clears_earlier_output() {
+        let (program, args) = sh("printf before-reset; printf '\\033c'; printf after-reset");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
+
+        let exit = pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("after-reset"));
+
+        assert!(exit.success(), "{exit:?}");
+        let text = rendered_text(&pane);
+        assert!(text.contains("after-reset"), "{text}");
+        assert!(!text.contains("before-reset"), "{text}");
+    }
+
+    #[test]
     fn a_pane_renders_command_output() {
         let (program, args) = sh("printf hello-pane");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();

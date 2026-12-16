@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::adapters::{BatonAdapter, ModelListInput, SteerHandle, SteerOutcome, SteerRequest, TurnEvent, TurnStartInput};
-use crate::checkpoints::{
-    capture_checkpoint_from_snapshot, capture_checkpoint_tree_from_snapshot,
+use crate::adapters::{
+    BatonAdapter, ModelListInput, SteerHandle, SteerOutcome, SteerRequest, TurnEvent,
+    TurnStartInput,
 };
+use crate::checkpoints::{capture_checkpoint_from_snapshot, capture_checkpoint_tree_from_snapshot};
 use crate::config::{provider_auth_env, resolve_config};
 use crate::handoff::{derive_title, git_status_summary, HandoffMessage};
 use crate::store::{BatonStore, NewThread, SubmitRefused, ThreadRow};
@@ -268,11 +269,26 @@ pub enum EngineCommand {
 }
 
 pub enum EngineEvent {
-    UserEcho { thread_id: String, turn: i64, text: String, provider: crate::types::ProviderKey, model: Option<String> },
-    TurnQueued { thread_id: String, provider: crate::types::ProviderKey },
-    TurnStarted { thread_id: String },
+    UserEcho {
+        thread_id: String,
+        turn: i64,
+        text: String,
+        provider: crate::types::ProviderKey,
+        model: Option<String>,
+    },
+    TurnQueued {
+        thread_id: String,
+        provider: crate::types::ProviderKey,
+    },
+    TurnStarted {
+        thread_id: String,
+    },
     Turn(TurnEvent),
-    SteerRejected { thread_id: String, text: String, reason: String },
+    SteerRejected {
+        thread_id: String,
+        text: String,
+        reason: String,
+    },
     ModelsLoaded {
         thread_id: String,
         provider: ProviderId,
@@ -304,7 +320,12 @@ pub enum EngineEvent {
         reason: String,
         retry: bool,
     },
-    TurnFinished { thread_id: String, ok: bool, error: Option<String>, phase: TurnPhase },
+    TurnFinished {
+        thread_id: String,
+        ok: bool,
+        error: Option<String>,
+        phase: TurnPhase,
+    },
 }
 
 struct TurnOutcome {
@@ -554,9 +575,18 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
                     return;
                 }
             }
-            records.push(ToolRecord { id: id.clone(), label, ok: None });
+            records.push(ToolRecord {
+                id: id.clone(),
+                label,
+                ok: None,
+            });
         }
-        TurnEvent::ToolCompleted { id, tool, detail, exit_code } => {
+        TurnEvent::ToolCompleted {
+            id,
+            tool,
+            detail,
+            exit_code,
+        } => {
             let label = match detail {
                 Some(detail) => format!("{tool} {detail}"),
                 None => tool.clone(),
@@ -569,14 +599,35 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
                     .iter_mut()
                     .rev()
                     .find(|record| record.ok.is_none() && record.id.as_deref() == Some(id)),
-                None => records
-                    .iter_mut()
-                    .rev()
-                    .find(|record| record.ok.is_none() && record.label == label),
+                None => {
+                    let position = records
+                        .iter()
+                        .rposition(|record| record.ok.is_none() && record.label == label)
+                        .or_else(|| {
+                            // A completed row may carry more detail than its
+                            // start row, such as a failed command's error line.
+                            let prefix = format!("{tool} ");
+                            records.iter().rposition(|record| {
+                                record.ok.is_none()
+                                    && (record.label.as_str() == tool.as_str()
+                                        || record.label.starts_with(&prefix))
+                            })
+                        });
+                    position.map(|index| &mut records[index])
+                }
             };
             match matched {
-                Some(record) => record.ok = Some(!failed),
-                None => records.push(ToolRecord { id: id.clone(), label, ok: Some(!failed) }),
+                Some(record) => {
+                    // The completion may carry more detail than the start row,
+                    // such as a failed command's last output line.
+                    record.label = label;
+                    record.ok = Some(!failed);
+                }
+                None => records.push(ToolRecord {
+                    id: id.clone(),
+                    label,
+                    ok: Some(!failed),
+                }),
             }
         }
         _ => {}
@@ -977,11 +1028,10 @@ pub fn build_adapters(
                     crate::adapters::child_halves(child)
                 },
             );
-            adapters.push(Arc::new(tokio::sync::Mutex::new(
-                Box::new(crate::adapters::acp::AcpAdapter::configured(
-                    agent.key, spawner,
-                )) as Box<dyn crate::adapters::BatonAdapter>,
-            )));
+            adapters.push(Arc::new(tokio::sync::Mutex::new(Box::new(
+                crate::adapters::acp::AcpAdapter::configured(agent.key, spawner),
+            )
+                as Box<dyn crate::adapters::BatonAdapter>)));
         }
     }
     adapters
@@ -1180,7 +1230,8 @@ pub async fn run_engine(
                 let adapters = adapters.clone();
                 let sender = engine_event_sender.clone();
                 tokio::spawn(async move {
-                    let result = load_provider_models(&store, &home, &adapters, &thread_id, provider).await;
+                    let result =
+                        load_provider_models(&store, &home, &adapters, &thread_id, provider).await;
                     let (models, live, cached, cached_age, error) = match result {
                         Ok(catalog) => (
                             catalog.models,
@@ -1349,19 +1400,14 @@ pub async fn run_engine(
                         .unwrap()
                         .get(&provider)
                         .map(|claim| claim.thread_id.clone());
-                    let cancel = turn_cancellations
-                        .lock()
-                        .unwrap()
-                        .get(&thread_id)
-                        .cloned();
+                    let cancel = turn_cancellations.lock().unwrap().get(&thread_id).cloned();
                     if let Some(cancel) = cancel {
                         let _ = cancel.send(true);
                     }
                     if owner.as_deref() == Some(thread_id.as_str()) {
-                        if let Some((_, handle)) =
-                            interrupt_handles.iter().find(|(candidate, _)| {
-                                *candidate == provider
-                            })
+                        if let Some((_, handle)) = interrupt_handles
+                            .iter()
+                            .find(|(candidate, _)| *candidate == provider)
                         {
                             handle();
                         }
@@ -2209,7 +2255,9 @@ async fn execute_turn(
         return Err(anyhow::anyhow!(message));
     }
     turn_ledger.set_phase(TurnPhase::Running);
-    let _ = engine_event_sender.send(EngineEvent::TurnStarted { thread_id: thread_id.to_string() });
+    let _ = engine_event_sender.send(EngineEvent::TurnStarted {
+        thread_id: thread_id.to_string(),
+    });
     retry_pending_worktree_setup(
         store,
         home,
@@ -2289,11 +2337,7 @@ async fn execute_turn(
             match &event {
                 TurnEvent::ProviderTurnId { id } => {
                     if let Ok(store) = store_for_forwarder.lock() {
-                        let _ = store.set_turn_provider_id(
-                            &event_thread_id,
-                            turn,
-                            id,
-                        );
+                        let _ = store.set_turn_provider_id(&event_thread_id, turn, id);
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
@@ -2313,7 +2357,12 @@ async fn execute_turn(
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
-                TurnEvent::TurnCompleted { final_text, usage, native_session_id, rollout_path } => {
+                TurnEvent::TurnCompleted {
+                    final_text,
+                    usage,
+                    native_session_id,
+                    rollout_path,
+                } => {
                     pre_tool_text.clear();
                     *outcome_for_thread.lock().unwrap() = Some(TurnOutcome {
                         final_text: final_text.clone(),
@@ -2374,7 +2423,9 @@ async fn execute_turn(
         native_session_id: session.native_session_id,
         rollout_path: session.rollout_path,
     });
-    let adapter_result = adapter_guard.start_turn(input, session_ref, event_sender).await;
+    let adapter_result = adapter_guard
+        .start_turn(input, session_ref, event_sender)
+        .await;
     let _ = forwarder.join();
     // A provider that lost its saved conversation must not resume the same id
     // on the next turn. Clear it here, before any later branch settles the turn.
@@ -2471,10 +2522,7 @@ async fn execute_turn(
                     TurnPhase::Unverified,
                     "provider ended without a result".to_string(),
                 ),
-                Err(error) => (
-                    TurnPhase::Failed,
-                    format!("provider turn failed: {error}"),
-                ),
+                Err(error) => (TurnPhase::Failed, format!("provider turn failed: {error}")),
             };
             if let Some(provider) = builtin {
                 record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &message);
@@ -3103,7 +3151,10 @@ mod tests {
         thread.reasoning_effort = Some("high".to_string());
         ensure_persisted(&store, &mut thread).unwrap();
         assert_eq!(thread.permission_mode, PermissionMode::BypassPermissions);
-        let stored = store.get_thread(&thread.id).unwrap().expect("thread persisted");
+        let stored = store
+            .get_thread(&thread.id)
+            .unwrap()
+            .expect("thread persisted");
         assert_eq!(stored.permission_mode, PermissionMode::BypassPermissions);
         assert_eq!(stored.reasoning_effort.as_deref(), Some("high"));
     }
@@ -3475,9 +3526,10 @@ mod tests {
                 current_model: Some("m".into()),
             })
             .unwrap();
-        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
-            Box::new(ScriptAdapter { mode }) as Box<dyn BatonAdapter>
-        ))];
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ScriptAdapter { mode },
+        )
+            as Box<dyn BatonAdapter>))];
         let adapter_indices =
             HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
@@ -3644,7 +3696,9 @@ mod tests {
         assert!(!prompt.contains("$memories"), "{prompt}");
         let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
         assert!(
-            messages.iter().any(|message| message.role == "user" && message.text == "hello $memories"),
+            messages
+                .iter()
+                .any(|message| message.role == "user" && message.text == "hello $memories"),
             "the transcript keeps the raw prompt"
         );
     }
@@ -3743,10 +3797,46 @@ mod tests {
             .unwrap();
         {
             let store = store.lock().unwrap();
-            store.add_message(&thread.id, 1, "user", Some("codex"), Some("m"), "first question").unwrap();
-            store.add_message(&thread.id, 1, "assistant", Some("codex"), Some("m"), "first answer").unwrap();
-            store.add_message(&thread.id, 2, "user", Some("claude"), Some("m"), "claude question").unwrap();
-            store.add_message(&thread.id, 2, "assistant", Some("claude"), Some("m"), "claude answer").unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    2,
+                    "user",
+                    Some("claude"),
+                    Some("m"),
+                    "claude question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    2,
+                    "assistant",
+                    Some("claude"),
+                    Some("m"),
+                    "claude answer",
+                )
+                .unwrap();
             store
                 .upsert_provider_session(
                     &thread.id,
@@ -3768,7 +3858,8 @@ mod tests {
                 prompt: captured.clone(),
                 session_id: Some("s1".into()),
             },
-        ) as Box<dyn BatonAdapter>))];
+        )
+            as Box<dyn BatonAdapter>))];
         let adapter_indices =
             HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
@@ -4270,10 +4361,46 @@ mod tests {
             .unwrap();
         {
             let store = store.lock().unwrap();
-            store.add_message(&thread.id, 1, "user", Some("codex"), Some("m"), "first question").unwrap();
-            store.add_message(&thread.id, 1, "assistant", Some("codex"), Some("m"), "first answer").unwrap();
-            store.add_message(&thread.id, 2, "user", Some("claude"), Some("m"), "claude question").unwrap();
-            store.add_message(&thread.id, 2, "assistant", Some("claude"), Some("m"), "claude answer").unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    2,
+                    "user",
+                    Some("claude"),
+                    Some("m"),
+                    "claude question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    2,
+                    "assistant",
+                    Some("claude"),
+                    Some("m"),
+                    "claude answer",
+                )
+                .unwrap();
             store
                 .upsert_provider_session(
                     &thread.id,
@@ -4295,7 +4422,8 @@ mod tests {
                 prompt: captured.clone(),
                 session_id: Some("s1".into()),
             },
-        ) as Box<dyn BatonAdapter>))];
+        )
+            as Box<dyn BatonAdapter>))];
         let adapter_indices =
             HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
@@ -4431,7 +4559,10 @@ mod tests {
                 error.to_string().contains("resets the native session"),
                 "{text}: {error}"
             );
-            assert!(captured.lock().unwrap().is_none(), "{text}: provider started");
+            assert!(
+                captured.lock().unwrap().is_none(),
+                "{text}: provider started"
+            );
         }
         run_capture_turn(
             &store,
@@ -4621,18 +4752,26 @@ mod tests {
                 )
                 .unwrap();
             store
-                .add_message(&thread.id, 1, "assistant", Some("claude"), Some("m"), "noted")
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("claude"),
+                    Some("m"),
+                    "noted",
+                )
                 .unwrap();
         }
 
         let captured = Arc::new(Mutex::new(None));
-        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
-            Box::new(CapturingAdapter {
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
                 provider: ProviderId::Codex,
                 prompt: captured.clone(),
                 session_id: None,
-            }) as Box<dyn BatonAdapter>,
-        ))];
+            },
+        )
+            as Box<dyn BatonAdapter>))];
         let adapter_indices =
             HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
@@ -4684,8 +4823,26 @@ mod tests {
             .unwrap();
         {
             let store = store.lock().unwrap();
-            store.add_message(&thread.id, 1, "user", Some("codex"), Some("m"), "first question").unwrap();
-            store.add_message(&thread.id, 1, "assistant", Some("codex"), Some("m"), "first answer").unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
             store
                 .upsert_provider_session(
                     &thread.id,
@@ -4707,7 +4864,8 @@ mod tests {
                 prompt: captured.clone(),
                 session_id: Some("s1".into()),
             },
-        ) as Box<dyn BatonAdapter>))];
+        )
+            as Box<dyn BatonAdapter>))];
         let adapter_indices =
             HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
@@ -4826,7 +4984,11 @@ mod tests {
         }
     }
 
-    fn gate_shared(provider: ProviderId, started: &tokio::sync::mpsc::UnboundedSender<String>, release: &Arc<tokio::sync::Notify>) -> SharedAdapter {
+    fn gate_shared(
+        provider: ProviderId,
+        started: &tokio::sync::mpsc::UnboundedSender<String>,
+        release: &Arc<tokio::sync::Notify>,
+    ) -> SharedAdapter {
         gate_shared_key(provider.into(), started, release)
     }
 
@@ -4949,9 +5111,10 @@ mod tests {
                 text: "try this".into(),
             })
             .unwrap();
-        wait_engine_event(&event_receiver, |event| {
-            matches!(event, EngineEvent::UserEcho { text, .. } if text == "try this")
-        })
+        wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::UserEcho { text, .. } if text == "try this"),
+        )
         .await;
         {
             let requests = observed.lock().unwrap();
@@ -4977,9 +5140,10 @@ mod tests {
                 text: "queue me".into(),
             })
             .unwrap();
-        wait_engine_event(&event_receiver, |event| {
-            matches!(event, EngineEvent::SteerRejected { text, .. } if text == "queue me")
-        })
+        wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::SteerRejected { text, .. } if text == "queue me"),
+        )
         .await;
 
         command_sender.send(EngineCommand::Quit).unwrap();
@@ -5011,9 +5175,10 @@ mod tests {
                 text: "too late".into(),
             })
             .unwrap();
-        let rejected = wait_engine_event(&event_receiver, |event| {
-            matches!(event, EngineEvent::SteerRejected { text, .. } if text == "too late")
-        })
+        let rejected = wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::SteerRejected { text, .. } if text == "too late"),
+        )
         .await;
         match rejected {
             EngineEvent::SteerRejected { reason, .. } => {
@@ -5400,9 +5565,10 @@ mod tests {
             "the thread keeps the configured name"
         );
 
-        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
-            Box::new(NamedAdapter { key: key.clone() }) as Box<dyn BatonAdapter>,
-        ))];
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            NamedAdapter { key: key.clone() },
+        )
+            as Box<dyn BatonAdapter>))];
         let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (event_sender, event_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
@@ -6017,18 +6183,16 @@ mod tests {
             })
             .unwrap();
         let adapters: Vec<SharedAdapter> = vec![
-            Arc::new(tokio::sync::Mutex::new(
-                Box::new(TaggedAdapter {
-                    provider: ProviderId::Codex,
-                    reply: "codex-reply",
-                }) as Box<dyn BatonAdapter>,
-            )),
-            Arc::new(tokio::sync::Mutex::new(
-                Box::new(TaggedAdapter {
-                    provider: ProviderId::Claude,
-                    reply: "claude-reply",
-                }) as Box<dyn BatonAdapter>,
-            )),
+            Arc::new(tokio::sync::Mutex::new(Box::new(TaggedAdapter {
+                provider: ProviderId::Codex,
+                reply: "codex-reply",
+            })
+                as Box<dyn BatonAdapter>)),
+            Arc::new(tokio::sync::Mutex::new(Box::new(TaggedAdapter {
+                provider: ProviderId::Claude,
+                reply: "claude-reply",
+            })
+                as Box<dyn BatonAdapter>)),
         ];
         let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (event_sender, _event_receiver) = std::sync::mpsc::channel();
@@ -6242,9 +6406,11 @@ mod tests {
                 current_model: Some("m".into()),
             })
             .unwrap();
-        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
-            Box::new(ScriptAdapter { mode: AdapterMode::Slow }) as Box<dyn BatonAdapter>
-        ))];
+        let adapters: Vec<SharedAdapter> =
+            vec![Arc::new(tokio::sync::Mutex::new(Box::new(ScriptAdapter {
+                mode: AdapterMode::Slow,
+            })
+                as Box<dyn BatonAdapter>))];
         let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (event_sender, event_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
@@ -6404,9 +6570,11 @@ mod tests {
                 current_model: Some("m".into()),
             })
             .unwrap();
-        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
-            Box::new(ScriptAdapter { mode: AdapterMode::Panic }) as Box<dyn BatonAdapter>,
-        ))];
+        let adapters: Vec<SharedAdapter> =
+            vec![Arc::new(tokio::sync::Mutex::new(Box::new(ScriptAdapter {
+                mode: AdapterMode::Panic,
+            })
+                as Box<dyn BatonAdapter>))];
         let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
         let (event_sender, event_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
@@ -6442,11 +6610,17 @@ mod tests {
             .await;
             assert!(matches!(
                 event,
-                EngineEvent::TurnFinished { ok: false, phase: TurnPhase::Unverified, .. }
+                EngineEvent::TurnFinished {
+                    ok: false,
+                    phase: TurnPhase::Unverified,
+                    ..
+                }
             ));
         }
         assert!(
-            !event_receiver.try_iter().any(|event| matches!(event, EngineEvent::TurnRejected { .. })),
+            !event_receiver
+                .try_iter()
+                .any(|event| matches!(event, EngineEvent::TurnRejected { .. })),
             "the second submit must be accepted after the first panic"
         );
         command_sender.send(EngineCommand::Quit).unwrap();
@@ -6611,9 +6785,8 @@ mod tests {
     fn finished_guard_does_not_remove_a_newer_turn_claim() {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let active = Arc::new(Mutex::new(HashSet::from(["thread-1".to_string()])));
-        let cancellations: Arc<
-            Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let cancellations: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let (old_sender, _old_receiver) = tokio::sync::watch::channel(false);
         cancellations
             .lock()
@@ -6666,7 +6839,9 @@ mod tests {
         assert!(turn.ended_at.is_some());
         assert_eq!(turn.provider_turn_id.as_deref(), Some("provider-turn-1"));
         let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
-        assert!(messages.iter().any(|message| message.role == "assistant" && message.text == "done"));
+        assert!(messages
+            .iter()
+            .any(|message| message.role == "assistant" && message.text == "done"));
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         let submit = events
             .iter()
@@ -6827,28 +7002,79 @@ mod tests {
     #[test]
     fn tool_events_pair_into_ordered_records() {
         let mut records = Vec::new();
-        record_tool_event(&mut records, &TurnEvent::ToolStarted { id: Some("c1".into()), tool: "shell".into(), detail: Some("cargo test".into()) });
-        record_tool_event(&mut records, &TurnEvent::ToolStarted { id: Some("c2".into()), tool: "edit".into(), detail: Some("src/lib.rs".into()) });
-        record_tool_event(&mut records, &TurnEvent::ToolCompleted {
-            id: Some("c1".into()),
-            tool: "shell".into(),
-            detail: Some("cargo test".into()),
-            exit_code: Some(101),
-        });
-        record_tool_event(&mut records, &TurnEvent::ToolCompleted {
-            id: Some("c2".into()),
-            tool: "edit".into(),
-            detail: Some("src/lib.rs".into()),
-            exit_code: None,
-        });
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolStarted {
+                id: Some("c1".into()),
+                tool: "shell".into(),
+                detail: Some("cargo test".into()),
+            },
+        );
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolStarted {
+                id: Some("c2".into()),
+                tool: "edit".into(),
+                detail: Some("src/lib.rs".into()),
+            },
+        );
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolCompleted {
+                id: Some("c1".into()),
+                tool: "shell".into(),
+                detail: Some("cargo test".into()),
+                exit_code: Some(101),
+            },
+        );
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolCompleted {
+                id: Some("c2".into()),
+                tool: "edit".into(),
+                detail: Some("src/lib.rs".into()),
+                exit_code: None,
+            },
+        );
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].label, "shell cargo test");
-        assert_eq!(records[0].ok, Some(false), "non-zero exit marks the record failed");
+        assert_eq!(
+            records[0].ok,
+            Some(false),
+            "non-zero exit marks the record failed"
+        );
         assert_eq!(records[1].label, "edit src/lib.rs");
         assert_eq!(records[1].ok, Some(true));
 
         // a completion with no running match becomes its own record
-        record_tool_event(&mut records, &TurnEvent::ToolCompleted { id: Some("c3".into()), tool: "shell".into(), detail: Some("ls".into()), exit_code: Some(0) });
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolCompleted {
+                id: Some("c3".into()),
+                tool: "shell".into(),
+                detail: Some("ls".into()),
+                exit_code: Some(0),
+            },
+        );
+        {
+            let mut records = vec![ToolRecord {
+                id: None,
+                label: "shell cargo test".into(),
+                ok: None,
+            }];
+            record_tool_event(
+                &mut records,
+                &TurnEvent::ToolCompleted {
+                    id: None,
+                    tool: "shell".into(),
+                    detail: Some("cargo test | error: boom".into()),
+                    exit_code: Some(1),
+                },
+            );
+            assert_eq!(records.len(), 1, "one started row settles in place");
+            assert_eq!(records[0].label, "shell cargo test | error: boom");
+            assert_eq!(records[0].ok, Some(false));
+        }
         assert_eq!(records.len(), 3);
         assert_eq!(records[2].label, "shell ls");
         assert_eq!(records[2].ok, Some(true));
@@ -6986,8 +7212,16 @@ mod tests {
             })
             .unwrap();
         let records = vec![
-            ToolRecord { id: None, label: "shell cargo test".into(), ok: Some(false) },
-            ToolRecord { id: None, label: "edit src/lib.rs".into(), ok: Some(true) },
+            ToolRecord {
+                id: None,
+                label: "shell cargo test".into(),
+                ok: Some(false),
+            },
+            ToolRecord {
+                id: None,
+                label: "edit src/lib.rs".into(),
+                ok: Some(true),
+            },
         ];
         persist_tool_records(
             &store,
@@ -6997,14 +7231,19 @@ mod tests {
             &records,
         )
         .unwrap();
-        store.add_message(&thread.id, 1, "assistant", Some("codex"), None, "done").unwrap();
+        store
+            .add_message(&thread.id, 1, "assistant", Some("codex"), None, "done")
+            .unwrap();
 
         let messages = store.list_messages(&thread.id).unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].role, "tool");
         assert_eq!(messages[0].text, "✗ shell cargo test");
         assert_eq!(messages[1].text, "✓ edit src/lib.rs");
-        assert_eq!(messages[2].role, "assistant", "tool history lands before the reply");
+        assert_eq!(
+            messages[2].role, "assistant",
+            "tool history lands before the reply"
+        );
     }
 
     #[test]

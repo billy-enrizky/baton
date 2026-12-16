@@ -8946,6 +8946,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/preview", _) => Some("preview <path>"),
         ("/grep", _) => Some("grep [--case|--case-sensitive] [--word] [--regex] <query>"),
         ("/pin", "move") => Some("pin move <id> up or down"),
+        ("/pin", _) => Some("pin [<id>] | pin move <id> up or down"),
         ("/pane", _) => Some("pane [open <tab>|close|focus|wider|narrower|reset]"),
         ("/snooze", _) => Some("snooze [1h|4h|tomorrow|week|forever|off]"),
         ("/schedule", _) => Some(
@@ -43916,6 +43917,38 @@ mod tests {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    #[test]
+    fn every_slash_command_states_its_arguments_in_the_composer_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut unstated = Vec::new();
+        let mut unshown = Vec::new();
+        for (command, _) in SLASH_COMMANDS {
+            state.input = format!("{command} ");
+            state.input_cursor = state.input.chars().count();
+            state.suggestion_index = 0;
+            if command_usage(&state.input).is_none() {
+                unstated.push(*command);
+                continue;
+            }
+            // The composer names the syntax before anything is typed, so the
+            // hint is the surface a user reads when a command takes an
+            // argument they do not remember.
+            if composer_hint(&state).is_none() {
+                unshown.push(*command);
+            }
+        }
+        assert!(
+            unstated.is_empty(),
+            "commands with no usage line: {unstated:#?}"
+        );
+        assert!(
+            unshown.is_empty(),
+            "commands whose composer hint is empty: {unshown:#?}"
+        );
     }
 
     #[test]

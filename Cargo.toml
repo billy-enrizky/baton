@@ -60,3 +60,12 @@ strip = "symbols"
 # when a test needs a readable backtrace.
 [profile.test]
 debug = 0
+
+# The MCP OAuth tests generate 2048-bit RSA keys, and the number-theory code
+# behind that takes seconds per key when it is not optimized. Optimize the
+# dependency only, so test code and its backtraces stay as they are.
+[profile.test.package."rsa"]
+opt-level = 3
+
+[profile.test.package."num-bigint-dig"]
+opt-level = 3

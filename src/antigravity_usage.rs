@@ -14,16 +14,19 @@ const SIGN_IN_MESSAGE: &str = "sign in with a Google account to read Antigravity
 
 #[derive(Debug, Clone)]
 pub struct AntigravityUsageProbe {
-    command: PathBuf,
+    argv: Vec<std::ffi::OsString>,
     profile_dir: PathBuf,
 }
 
 impl AntigravityUsageProbe {
     pub fn new(command: PathBuf, profile_dir: PathBuf) -> Self {
-        Self {
-            command,
-            profile_dir,
-        }
+        Self::new_with_argv(vec![command.into_os_string()], profile_dir)
+    }
+
+    /// The probe runs the configured program and its leading arguments, then
+    /// appends `usage --json`, so a wrapper override reaches the usage read.
+    pub fn new_with_argv(argv: Vec<std::ffi::OsString>, profile_dir: PathBuf) -> Self {
+        Self { argv, profile_dir }
     }
 
     /// Reads account quota through `agy usage --json`. API-key billing has no
@@ -37,7 +40,12 @@ impl AntigravityUsageProbe {
         }
         let usage_home = self.profile_dir.join("usage-home");
         prepare_usage_home(&self.profile_dir, &usage_home).await?;
-        let mut command = tokio::process::Command::new(&self.command);
+        let (program, leading) = self
+            .argv
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("Antigravity usage probe has no command"))?;
+        let mut command = tokio::process::Command::new(program);
+        command.args(leading);
         command.args(["usage", "--json"]);
         command.current_dir(&usage_home);
         command.env("HOME", &usage_home);
@@ -75,7 +83,15 @@ impl AntigravityUsageProbe {
         let output = tokio::time::timeout(USAGE_TIMEOUT, command.output())
             .await
             .map_err(|_| anyhow::anyhow!("Antigravity usage read timed out"))?
-            .with_context(|| format!("cannot run {} usage", self.command.display()))?;
+            .with_context(|| {
+                format!(
+                    "cannot run {} usage",
+                    self.argv
+                        .first()
+                        .map(|program| program.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            })?;
         if output.stdout.len() > MAX_OUTPUT_BYTES || output.stderr.len() > MAX_OUTPUT_BYTES {
             anyhow::bail!("Antigravity usage output exceeded the 256 KiB limit");
         }
@@ -335,5 +351,36 @@ mod tests {
         fs::rename(&staged, &script).unwrap();
         let error = rt.block_on(probe.read(&[])).unwrap_err().to_string();
         assert!(error.contains("1.5.22"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leading_arguments_reach_the_usage_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+        fs::write(
+            profile.join("antigravity-acp/antigravity-oauth-token"),
+            "token",
+        )
+        .unwrap();
+        let script = root.path().join("wrapper");
+        let staged = root.path().join("wrapper.new");
+        fs::write(
+            &staged,
+            format!("#!/bin/sh\n[ \"$1\" = lead ] || exit 9\ncat <<'JSON'\n{USAGE}\nJSON\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&staged, &script).unwrap();
+        let probe = AntigravityUsageProbe::new_with_argv(
+            vec![script.into_os_string(), "lead".into()],
+            profile,
+        );
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let info = rt.block_on(probe.read(&[])).unwrap().unwrap();
+        assert_eq!(info.windows.len(), 3);
     }
 }

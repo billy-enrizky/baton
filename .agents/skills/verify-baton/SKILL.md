@@ -122,6 +122,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
 | OpenCode stream text split across network chunks | `scripts/opencode_unicode_stream_probe.py` | zero, fake OpenCode server; a Unicode delta is split mid-character across two writes, and the settled transcript must show the text with no replacement glyph |
 | OpenCode edit tool result line counts | `scripts/opencode_edit_summary_probe.py` | zero, fake OpenCode server; an edit result carries three additions and two deletions, and the tool row must show `src/a.rs +3 -2` |
+| Antigravity command override | `scripts/antigravity_command_override_probe.py` | zero, fake wrapper off PATH; `commandOverrides.antigravity` must launch the wrapper with its leading arg and answer the turn |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Subscription sign-in from `/auth` or `/login` and the bare pickers | `scripts/auth_login_probe.py` (surfaces `auth`, `login`, `picker-auth`, `picker-login`, `picker-api`) | zero, uses a fake harness binary |

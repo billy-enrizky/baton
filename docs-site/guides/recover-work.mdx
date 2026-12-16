@@ -91,7 +91,7 @@ The queue lists messages that were sent during a turn on a harness that cannot s
 
 ## Keep a long turn awake
 
-While a turn runs, Baton holds an OS idle-sleep inhibitor: `caffeinate -i` on macOS, and `systemd-inhibit --what=idle` on Linux when it is available. The guard starts with the turn and stops when the turn completes, fails, or is cancelled, so a laptop does not sleep through a long response and no inhibitor is left behind.
+While a turn runs, Baton holds an OS idle-sleep inhibitor: `caffeinate -i` on macOS, and `systemd-inhibit --what=idle` on Linux when it is available. The guard starts with the turn and stops when the turn completes, fails, or is cancelled, so a laptop does not sleep through a long response and no inhibitor is left behind. When a background task outlives its turn, Baton keeps a second inhibitor while any thread reports a live background roster, including a thread you are not viewing. The last empty roster, a failed or interrupted turn, or quitting Baton releases it, so the machine does not sleep with the work and no guard is left behind.
 
 `BATON_KEEP_AWAKE_COMMAND` names a different executable for the guard; an empty value disables it. Background work that outlives its turn is not covered yet, and Windows has no backend.
 

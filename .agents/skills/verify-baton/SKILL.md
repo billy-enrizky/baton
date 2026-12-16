@@ -122,6 +122,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
 | OpenCode stream text split across network chunks | `scripts/opencode_unicode_stream_probe.py` | zero, fake OpenCode server; a Unicode delta is split mid-character across two writes, and the settled transcript must show the text with no replacement glyph |
 | OpenCode edit tool result line counts | `scripts/opencode_edit_summary_probe.py` | zero, fake OpenCode server; an edit result carries three additions and two deletions, and the tool row must show `src/a.rs +3 -2` |
+| OpenCode shell tool output tail | `scripts/opencode_shell_output_probe.py` | zero, fake OpenCode server; the completed tool part carries two output lines and the row must show `echo SHELL_TAIL \| 2 lines \| SHELL_TAIL` |
 | Antigravity command override | `scripts/antigravity_command_override_probe.py` | zero, fake wrapper off PATH; `commandOverrides.antigravity` must launch the wrapper with its leading arg and answer the turn |
 | Codex command override | `scripts/codex_command_override_probe.py` | zero, fake app-server off PATH; `commandOverrides.codex` must launch the wrapper with its leading arg and answer the turn |
 | Claude command override | `scripts/claude_command_override_probe.py` | zero, fake stream-json wrapper off PATH; `commandOverrides.claude` must launch the wrapper with its leading arg and answer the turn |

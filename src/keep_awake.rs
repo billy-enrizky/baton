@@ -83,7 +83,7 @@ fn platform_inhibitor() -> Option<Command> {
     {
         let mut command = Command::new("caffeinate");
         command.arg("-i");
-        return Some(command);
+        Some(command)
     }
     #[cfg(target_os = "linux")]
     {

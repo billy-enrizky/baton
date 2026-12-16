@@ -1283,7 +1283,12 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "recent_files", "seq", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(db, "orchestration_tasks", "commit_sha", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "merged_at", "TEXT")?;
-    ensure_column(db, "orchestration_tasks", "position", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        db,
+        "orchestration_tasks",
+        "position",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column(db, "orchestration_tasks", "pr_url", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "review_status", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "review_text", "TEXT")?;
@@ -1291,7 +1296,12 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "orchestration_tasks", "snapshot_base", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "snapshot_tree", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "reasoning_effort", "TEXT")?;
-    ensure_column(db, "orchestration_runs", "dirty_source", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        db,
+        "orchestration_runs",
+        "dirty_source",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column(db, "orchestration_runs", "archived_at", "TEXT")?;
     ensure_column(db, "orchestration_runs", "owner_pid", "INTEGER")?;
     ensure_column(db, "orchestration_runs", "owner_start", "TEXT")?;
@@ -1339,7 +1349,12 @@ fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -
 }
 
 fn ensure_thread_columns(db: &Connection) -> Result<()> {
-    ensure_column(db, "threads", "permission_mode", "TEXT NOT NULL DEFAULT 'default'")?;
+    ensure_column(
+        db,
+        "threads",
+        "permission_mode",
+        "TEXT NOT NULL DEFAULT 'default'",
+    )?;
     ensure_column(db, "threads", "reasoning_effort", "TEXT")?;
     ensure_column(db, "threads", "goal", "TEXT")?;
     ensure_column(db, "threads", "goal_paused", "INTEGER NOT NULL DEFAULT 0")?;
@@ -1514,35 +1529,32 @@ fn migrate_thread_model_nullable(db: &Connection) -> Result<()> {
             |row| row.get(0),
         )
         .optional()?;
-    match not_null {
-        Some(1) => {
-            db.execute_batch(
-                r#"
-                CREATE TABLE threads_migrated (
-                  id TEXT PRIMARY KEY,
-                  title TEXT NOT NULL,
-                  cwd TEXT NOT NULL,
-                  current_provider TEXT NOT NULL,
-                  current_model TEXT,
-                  permission_mode TEXT NOT NULL DEFAULT 'default',
-                  goal TEXT,
-                  goal_paused INTEGER NOT NULL DEFAULT 0,
-                  pinned INTEGER NOT NULL DEFAULT 0,
-                  pin_order_key TEXT,
-                  created_at TEXT NOT NULL,
-                  updated_at TEXT NOT NULL
-                );
-                INSERT INTO threads_migrated (id, title, cwd, current_provider, current_model, permission_mode, goal, goal_paused, pinned, pin_order_key, created_at, updated_at)
-                  SELECT id, title, cwd, current_provider,
-                    CASE WHEN current_model IN ('gpt-6.1-sol', 'claude-sonnet-4-5') THEN NULL ELSE current_model END,
-                    'default', NULL, 0, 0, NULL, created_at, updated_at
-                  FROM threads;
-                DROP TABLE threads;
-                ALTER TABLE threads_migrated RENAME TO threads;
-                "#,
-            )?;
-        }
-        _ => {}
+    if let Some(1) = not_null {
+        db.execute_batch(
+            r#"
+            CREATE TABLE threads_migrated (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              cwd TEXT NOT NULL,
+              current_provider TEXT NOT NULL,
+              current_model TEXT,
+              permission_mode TEXT NOT NULL DEFAULT 'default',
+              goal TEXT,
+              goal_paused INTEGER NOT NULL DEFAULT 0,
+              pinned INTEGER NOT NULL DEFAULT 0,
+              pin_order_key TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO threads_migrated (id, title, cwd, current_provider, current_model, permission_mode, goal, goal_paused, pinned, pin_order_key, created_at, updated_at)
+              SELECT id, title, cwd, current_provider,
+                CASE WHEN current_model IN ('gpt-6.1-sol', 'claude-sonnet-4-5') THEN NULL ELSE current_model END,
+                'default', NULL, 0, 0, NULL, created_at, updated_at
+              FROM threads;
+            DROP TABLE threads;
+            ALTER TABLE threads_migrated RENAME TO threads;
+            "#,
+        )?;
     }
     Ok(())
 }
@@ -2724,7 +2736,10 @@ impl BatonStore {
             let rows = statement.query_map(params_from_iter(chunk.iter()), |row| {
                 let id: String = row.get(0)?;
                 let phase: String = row.get(1)?;
-                Ok((id, TurnPhase::parse(&phase).unwrap_or(TurnPhase::Unverified)))
+                Ok((
+                    id,
+                    TurnPhase::parse(&phase).unwrap_or(TurnPhase::Unverified),
+                ))
             })?;
             for row in rows {
                 let (id, phase) = row?;
@@ -2767,8 +2782,12 @@ impl BatonStore {
             ))?,
         };
         let rows = match cwd {
-            Some(cwd) => statement.query_map(params![cwd], map_thread)?.collect::<rusqlite::Result<Vec<_>>>()?,
-            None => statement.query_map([], map_thread)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(cwd) => statement
+                .query_map(params![cwd], map_thread)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => statement
+                .query_map([], map_thread)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)
     }
@@ -4073,10 +4092,7 @@ impl BatonStore {
     }
 
     pub fn remove_plans_for_thread(&self, thread_id: &str) -> Result<()> {
-        self.write_execute(
-            "DELETE FROM plans WHERE thread_id = ?",
-            params![thread_id],
-        )?;
+        self.write_execute("DELETE FROM plans WHERE thread_id = ?", params![thread_id])?;
         Ok(())
     }
 
@@ -4127,7 +4143,11 @@ impl BatonStore {
         Ok(rows)
     }
 
-    pub fn find_thread_by_native_session(&self, provider: ProviderId, native_session_id: &str) -> Result<Option<ThreadRow>> {
+    pub fn find_thread_by_native_session(
+        &self,
+        provider: ProviderId,
+        native_session_id: &str,
+    ) -> Result<Option<ThreadRow>> {
         self.db
             .query_row(
                 &format!(
@@ -4285,8 +4305,14 @@ impl BatonStore {
         let created_at = now_iso();
         let provider: crate::types::ProviderKey = provider.into();
         let tx = self.write()?;
-        let turn =
-            Self::insert_turn_on(&tx, thread_id, provider.clone(), selection, text, drain_queued)?;
+        let turn = Self::insert_turn_on(
+            &tx,
+            thread_id,
+            provider.clone(),
+            selection,
+            text,
+            drain_queued,
+        )?;
         let id = Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok((turn, Self::audit_event_row(id, created_at, event)))
@@ -4394,7 +4420,12 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn set_turn_provider_id(&self, thread_id: &str, turn: i64, provider_turn_id: &str) -> Result<()> {
+    pub fn set_turn_provider_id(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        provider_turn_id: &str,
+    ) -> Result<()> {
         self.write_execute(
             "UPDATE turns SET provider_turn_id = ? WHERE thread_id = ? AND turn = ?",
             params![provider_turn_id, thread_id, turn],
@@ -5231,7 +5262,9 @@ impl BatonStore {
                 Ok(ProviderProcessRow {
                     pid: row.get::<_, i64>(0)?.max(0) as u32,
                     provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
-                    port: row.get::<_, Option<i64>>(2)?.map(|port| port.clamp(0, u16::MAX as i64) as u16),
+                    port: row
+                        .get::<_, Option<i64>>(2)?
+                        .map(|port| port.clamp(0, u16::MAX as i64) as u16),
                     command: row.get(3)?,
                     process_start: row.get(4)?,
                     cwd: row.get(5)?,
@@ -5812,10 +5845,7 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn native_rewind_pending(
-        &self,
-        thread_id: &str,
-    ) -> Result<Option<NativeRewindPending>> {
+    pub fn native_rewind_pending(&self, thread_id: &str) -> Result<Option<NativeRewindPending>> {
         let row = self
             .db
             .query_row(
@@ -5948,7 +5978,10 @@ impl BatonStore {
             params![thread_id, from_turn],
         )?;
         if !keep_provider_sessions {
-            tx.execute("DELETE FROM provider_sessions WHERE thread_id = ?", params![thread_id])?;
+            tx.execute(
+                "DELETE FROM provider_sessions WHERE thread_id = ?",
+                params![thread_id],
+            )?;
         }
         tx.execute(
             "UPDATE threads SET updated_at = ? WHERE id = ?",
@@ -6641,7 +6674,10 @@ impl BatonStore {
         if tasks.is_empty() {
             return Ok(());
         }
-        let completed = tasks.iter().filter(|task| task.status == "completed").count();
+        let completed = tasks
+            .iter()
+            .filter(|task| task.status == "completed")
+            .count();
         let cancelled = tasks.iter().any(|task| task.status == "cancelled");
         let needs_input = tasks.iter().any(|task| task.status == "needs_input");
         let running = tasks.iter().any(|task| task.status == "running");
@@ -6668,7 +6704,15 @@ impl BatonStore {
         };
         self.write_execute(
             "UPDATE orchestration_runs SET status = ?, finished_at = ? WHERE id = ?",
-            params![status, if status == "running" { None } else { Some(now_iso()) }, run_id],
+            params![
+                status,
+                if status == "running" {
+                    None
+                } else {
+                    Some(now_iso())
+                },
+                run_id
+            ],
         )?;
         Ok(())
     }
@@ -8242,7 +8286,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<NotTheHost>(),
-            Some(NotTheHost { owner_pid: None, .. })
+            Some(NotTheHost {
+                owner_pid: None,
+                ..
+            })
         ));
         assert!(matches!(
             acquire(&host, dir.path(), &host_id, &SystemProbe).unwrap(),
@@ -9825,7 +9872,11 @@ CREATE TABLE audit_events (
         let sooner = (chrono::Utc::now() + chrono::Duration::days(1))
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let outcome = store
-            .renew_grant_row_with_audit(&grant.grant_id, &sooner, &sample_audit_event("grant.renew"))
+            .renew_grant_row_with_audit(
+                &grant.grant_id,
+                &sooner,
+                &sample_audit_event("grant.renew"),
+            )
             .unwrap();
         let RenewGrantOutcome::Renewed(payload) = outcome else {
             panic!("a live grant renews: {outcome:?}");

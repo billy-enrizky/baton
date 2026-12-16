@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use adapters::TurnEvent;
 use config::resolve_config;
 use runtime::{run_engine, EngineCommand, EngineEvent};
 use store::{BatonStore, NewThread};
@@ -22,7 +23,6 @@ use types::{
     is_effort_clear, normalize_reasoning_effort, PermissionMode, ProviderId, ProviderKey,
     SessionMode, TurnPhase,
 };
-use adapters::TurnEvent;
 use usage::{cache_hit_rate, format_usage_line, group_usage, sum_usage, UsageGroup};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -548,7 +548,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 }
                                 None => println!("updates | {}", loaded.update_mode()),
                             }
-                            print_policy_keymap(&loaded);
+                            print_policy_keymap(loaded);
                             for (key, setting) in &loaded.policy.settings {
                                 println!("setting | {key}={}", setting.value.display());
                             }
@@ -615,7 +615,7 @@ fn main_result(started: Instant) -> Result<()> {
                     }
                 );
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::Exec {
             prompt,
@@ -775,10 +775,7 @@ fn main_result(started: Instant) -> Result<()> {
                 let guard = store.lock().unwrap();
                 if let Some(provider) = requested_provider {
                     if provider != thread.current_provider {
-                        let model = cli
-                            .model
-                            .clone()
-                            .or_else(|| thread.current_model.clone());
+                        let model = cli.model.clone().or_else(|| thread.current_model.clone());
                         guard.set_thread_provider(&thread.id, provider, model.clone())?;
                         thread.current_provider = provider;
                         thread.provider_key = provider.into();
@@ -855,7 +852,8 @@ fn main_result(started: Instant) -> Result<()> {
                     handles
                 });
 
-            let (engine_command_sender, engine_command_receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (engine_command_sender, engine_command_receiver) =
+                tokio::sync::mpsc::unbounded_channel();
             let (engine_event_sender, engine_event_receiver) = std::sync::mpsc::channel();
             let (turn_event_sender, turn_event_receiver) = std::sync::mpsc::channel();
 
@@ -954,8 +952,17 @@ fn main_result(started: Instant) -> Result<()> {
                                 None => eprintln!("- {tool}"),
                             }
                         }
-                        TurnEvent::ToolCompleted { tool, detail, exit_code, .. } if show_progress => {
-                            let marker = if exit_code.unwrap_or(0) == 0 { "✓" } else { "✗" };
+                        TurnEvent::ToolCompleted {
+                            tool,
+                            detail,
+                            exit_code,
+                            ..
+                        } if show_progress => {
+                            let marker = if exit_code.unwrap_or(0) == 0 {
+                                "✓"
+                            } else {
+                                "✗"
+                            };
                             match detail {
                                 Some(detail) => eprintln!("{marker} {tool} {detail}"),
                                 None => eprintln!("{marker} {tool}"),
@@ -973,7 +980,9 @@ fn main_result(started: Instant) -> Result<()> {
                         result_error = Some(reason);
                         break;
                     }
-                    Ok(EngineEvent::TurnFinished { ok, error, phase, .. }) => {
+                    Ok(EngineEvent::TurnFinished {
+                        ok, error, phase, ..
+                    }) => {
                         result_ok = Some(ok);
                         result_phase = Some(phase);
                         result_error = error.clone();
@@ -1132,7 +1141,9 @@ fn main_result(started: Instant) -> Result<()> {
                     thread_id: &thread.id,
                     effort: requested_effort.as_deref(),
                     ok: machine_ok,
-                    phase: result_phase.map(|phase| phase.as_str()).unwrap_or("unverified"),
+                    phase: result_phase
+                        .map(|phase| phase.as_str())
+                        .unwrap_or("unverified"),
                     error: machine_error.as_deref(),
                     text,
                     worker_followup: worker_followup.as_ref(),
@@ -1181,7 +1192,7 @@ fn main_result(started: Instant) -> Result<()> {
             if !result_ok || !stream.saw_output {
                 std::process::exit(1);
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::Task {
             number,
@@ -1276,7 +1287,7 @@ fn main_result(started: Instant) -> Result<()> {
             if setup.failed {
                 anyhow::bail!("task setup failed");
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::Spawn {
             prompt,
@@ -1302,7 +1313,9 @@ fn main_result(started: Instant) -> Result<()> {
                 anyhow::bail!(hint);
             }
             worktree::repo_root(&cwd).map_err(|_| {
-                anyhow::anyhow!("spawn needs a git repository; run it inside one or use `baton exec`")
+                anyhow::anyhow!(
+                    "spawn needs a git repository; run it inside one or use `baton exec`"
+                )
             })?;
             let resolved = resolve_config(&home, &cwd);
             let model = cli
@@ -1390,7 +1403,7 @@ fn main_result(started: Instant) -> Result<()> {
             if !ok {
                 std::process::exit(1);
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::Update => {
             let exe = std::env::current_exe()?;
@@ -1402,13 +1415,13 @@ fn main_result(started: Instant) -> Result<()> {
             println!("updating baton...");
             let home = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("cannot find the OS home directory"))?;
-            return run_update(&exe, &home, &cwd);
+            run_update(&exe, &home, &cwd)
         }
         cli::Commands::Bench {
             target,
             json,
             repeat,
-        } => return run_bench(&home, started, &target, json, repeat),
+        } => run_bench(&home, started, &target, json, repeat),
         cli::Commands::Chat { ssh: None } => run_chat(
             cli,
             &home,
@@ -1739,9 +1752,7 @@ fn main_result(started: Instant) -> Result<()> {
                 let turn_count = turns.len();
                 let latest_phase = turns.into_iter().last().map(|turn| turn.phase);
                 if latest_phase
-                    .map(|phase| {
-                        !phase.is_terminal()
-                    })
+                    .map(|phase| !phase.is_terminal())
                     .unwrap_or(false)
                 {
                     has_open = true;
@@ -1775,7 +1786,9 @@ fn main_result(started: Instant) -> Result<()> {
                 );
             }
             if has_open {
-                println!("note: one or more turns are open; use `baton status <id>` to inspect them");
+                println!(
+                    "note: one or more turns are open; use `baton status <id>` to inspect them"
+                );
             }
             Ok(())
         }
@@ -1812,7 +1825,7 @@ fn main_result(started: Instant) -> Result<()> {
                 }
                 return Err(error.into());
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::New { title } => {
             let store = open_store(None)?;
@@ -1894,7 +1907,12 @@ fn main_result(started: Instant) -> Result<()> {
             );
             Ok(())
         }
-        cli::Commands::Fork { title, turn, native, json } => {
+        cli::Commands::Fork {
+            title,
+            turn,
+            native,
+            json,
+        } => {
             let store = open_store(None)?;
             let source = match cli.thread.as_deref() {
                 Some(thread_id) => resolve_thread(&store, thread_id)?,
@@ -1920,11 +1938,7 @@ fn main_result(started: Instant) -> Result<()> {
                 let recorder_store = Arc::new(Mutex::new(open_store(None)?));
                 let recorder = process::ProcessRecorder::new(recorder_store, source.cwd.clone());
                 native_session = runtime.block_on(provider_runtime::fork_native_session(
-                    &store,
-                    &home,
-                    &source,
-                    turn,
-                    recorder,
+                    &store, &home, &source, turn, recorder,
                 ))?;
                 if native_session.is_none() {
                     anyhow::bail!(
@@ -1975,7 +1989,11 @@ fn main_result(started: Instant) -> Result<()> {
                         .unwrap_or_default(),
                     forked.provider_key,
                     forked.current_model.as_deref().unwrap_or("default"),
-                    if native_session.is_some() { " native" } else { "" },
+                    if native_session.is_some() {
+                        " native"
+                    } else {
+                        ""
+                    },
                 );
             }
             Ok(())
@@ -2053,7 +2071,11 @@ fn main_result(started: Instant) -> Result<()> {
                             run.coordinator_provider,
                             run.coordinator_model,
                             run.summary.unwrap_or_else(|| run.goal.clone()),
-                            if run.archived_at.is_some() { " (archived)" } else { "" }
+                            if run.archived_at.is_some() {
+                                " (archived)"
+                            } else {
+                                ""
+                            }
                         );
                     }
                 }
@@ -2068,11 +2090,7 @@ fn main_result(started: Instant) -> Result<()> {
                         serde_json::to_string_pretty(&orchestrate::to_json(&report))?
                     );
                 } else {
-                    println!(
-                        "run {}  {}",
-                        &run_id[..8.min(run_id.len())],
-                        report.status
-                    );
+                    println!("run {}  {}", &run_id[..8.min(run_id.len())], report.status);
                     println!("goal: {}", report.goal);
                     if let Some(summary) = report.summary.as_deref() {
                         println!("summary: {summary}");
@@ -2083,11 +2101,7 @@ fn main_result(started: Instant) -> Result<()> {
                         for task in &report.tasks {
                             println!(
                                 "{}  {:<9}  {}/{}  {}",
-                                task.id,
-                                task.status,
-                                task.provider,
-                                task.model,
-                                task.title
+                                task.id, task.status, task.provider, task.model, task.title
                             );
                             if let Some(worktree) = &task.worktree {
                                 println!("  worktree: {}", worktree.path.display());
@@ -2277,11 +2291,12 @@ fn main_result(started: Instant) -> Result<()> {
                         println!("reply: {reply}");
                     }
                     for (index, task) in plan.tasks.iter().enumerate() {
-                        let task_provider = ProviderId::parse(task.provider.trim())
-                            .unwrap_or(ProviderId::Codex);
-                        let effective_model = task.model.clone().unwrap_or_else(|| {
-                            resolved.for_provider(task_provider).model.clone()
-                        });
+                        let task_provider =
+                            ProviderId::parse(task.provider.trim()).unwrap_or(ProviderId::Codex);
+                        let effective_model = task
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| resolved.for_provider(task_provider).model.clone());
                         println!(
                             "  [{}] {} | {}/{}{}",
                             index + 1,
@@ -2302,9 +2317,7 @@ fn main_result(started: Instant) -> Result<()> {
             }
             let report = if stream_json {
                 let sink = |event: orchestrate::OrchestrationProgress| {
-                    if let Ok(line) =
-                        serde_json::to_string(&orchestrate::progress_json(&event))
-                    {
+                    if let Ok(line) = serde_json::to_string(&orchestrate::progress_json(&event)) {
                         println!("{line}");
                         let _ = std::io::stdout().flush();
                     }
@@ -2449,8 +2462,7 @@ fn main_result(started: Instant) -> Result<()> {
                         println!("  {} -> {}", repository.source, repository.path);
                     }
                 }
-                let (setup_rows, setup_failed) =
-                    run_task_folder_setups(&home, &record, json)?;
+                let (setup_rows, setup_failed) = run_task_folder_setups(&home, &record, json)?;
                 if json {
                     let mut value = serde_json::to_value(&record)?;
                     value["setup"] = serde_json::Value::Array(setup_rows);
@@ -2801,7 +2813,12 @@ fn main_result(started: Instant) -> Result<()> {
             }
             Ok(())
         }
-        cli::Commands::Rewind { thread_id, turn, native, json } => {
+        cli::Commands::Rewind {
+            thread_id,
+            turn,
+            native,
+            json,
+        } => {
             if turn < 1 {
                 anyhow::bail!("--turn must be at least 1");
             }
@@ -2819,15 +2836,10 @@ fn main_result(started: Instant) -> Result<()> {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()?;
-                let recorder_store =
-                    Arc::new(Mutex::new(open_store(None)?));
+                let recorder_store = Arc::new(Mutex::new(open_store(None)?));
                 let recorder = process::ProcessRecorder::new(recorder_store, source.cwd.clone());
                 let outcome = runtime.block_on(provider_runtime::rewind_to_turn(
-                    &store,
-                    &home,
-                    &source,
-                    turn,
-                    recorder,
+                    &store, &home, &source, turn, recorder,
                 ))?;
                 provider_retry_skipped = outcome.provider_retry_skipped;
                 true
@@ -2997,7 +3009,10 @@ fn main_result(started: Instant) -> Result<()> {
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("no checkpoints"))?,
             };
-            let diff = checkpoints::diff_checkpoint_against_worktree(Path::new(&thread.cwd), &checkpoint.git_ref)?;
+            let diff = checkpoints::diff_checkpoint_against_worktree(
+                Path::new(&thread.cwd),
+                &checkpoint.git_ref,
+            )?;
             if diff.is_empty() {
                 println!("(no differences)");
             } else {
@@ -3094,10 +3109,9 @@ fn main_result(started: Instant) -> Result<()> {
                     continue;
                 }
                 let totals = sum_usage(&rows);
-                let model = thread
-                    .current_model
-                    .clone()
-                    .unwrap_or_else(|| resolved.for_provider(thread.current_provider).model.clone());
+                let model = thread.current_model.clone().unwrap_or_else(|| {
+                    resolved.for_provider(thread.current_provider).model.clone()
+                });
                 if json {
                     entries.push(serde_json::json!({
                         "thread_id": thread.id,
@@ -3141,7 +3155,9 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::Memories { action, json } => {
             if cli.thread.is_some() {
-                anyhow::bail!("memories uses -C/--cwd for a project; -t/--thread is only for threads");
+                anyhow::bail!(
+                    "memories uses -C/--cwd for a project; -t/--thread is only for threads"
+                );
             }
             let store = open_store(None)?;
             let project = baton::memory::project_key(&cwd.to_string_lossy());
@@ -3151,14 +3167,16 @@ fn main_result(started: Instant) -> Result<()> {
                     if json {
                         let memories: Vec<_> = rows
                             .iter()
-                            .map(|memory| serde_json::json!({
-                                "id": memory.id,
-                                "scope": memory.scope,
-                                "cwd": memory.cwd,
-                                "text": memory.text,
-                                "created_at": memory.created_at,
-                                "updated_at": memory.updated_at,
-                            }))
+                            .map(|memory| {
+                                serde_json::json!({
+                                    "id": memory.id,
+                                    "scope": memory.scope,
+                                    "cwd": memory.cwd,
+                                    "text": memory.text,
+                                    "created_at": memory.created_at,
+                                    "updated_at": memory.updated_at,
+                                })
+                            })
                             .collect();
                         println!(
                             "{}",
@@ -3732,11 +3750,18 @@ fn main_result(started: Instant) -> Result<()> {
             let usage = store.list_usage(Some(&thread.id))?;
             let rows = activity::build(&thread, &turns, &messages, &usage);
             if json {
-                println!("{}", serde_json::to_string_pretty(&activity::to_json(&thread.id, &rows))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&activity::to_json(&thread.id, &rows))?
+                );
             } else if rows.is_empty() {
                 println!("activity: no turns");
             } else {
-                println!("thread: {} {}", &thread.id[..8.min(thread.id.len())], thread.title);
+                println!(
+                    "thread: {} {}",
+                    &thread.id[..8.min(thread.id.len())],
+                    thread.title
+                );
                 for row in &rows {
                     println!("{}", activity::summary(row));
                 }
@@ -3781,7 +3806,11 @@ fn main_result(started: Instant) -> Result<()> {
             if turns.is_empty() {
                 println!("no turn records");
             } else {
-                println!("thread: {} {}", &thread.id[..8.min(thread.id.len())], thread.title);
+                println!(
+                    "thread: {} {}",
+                    &thread.id[..8.min(thread.id.len())],
+                    thread.title
+                );
                 println!("turns: {}", turns.len());
                 let mut has_open = false;
                 for turn in turns {
@@ -3821,7 +3850,11 @@ fn main_result(started: Instant) -> Result<()> {
             Ok(())
         }
         cli::Commands::Schedule { command } => run_schedule(&home, &cwd, command),
-        cli::Commands::Queue { thread_id, clear, json } => {
+        cli::Commands::Queue {
+            thread_id,
+            clear,
+            json,
+        } => {
             let store = open_store(None)?;
             let thread = match thread_id.as_deref().or(cli.thread.as_deref()) {
                 Some(thread_id) => resolve_thread(&store, thread_id)?,
@@ -3843,7 +3876,11 @@ fn main_result(started: Instant) -> Result<()> {
                         }))?
                     );
                 } else {
-                    println!("thread: {} {}", &thread.id[..8.min(thread.id.len())], thread.title);
+                    println!(
+                        "thread: {} {}",
+                        &thread.id[..8.min(thread.id.len())],
+                        thread.title
+                    );
                     println!("queue cleared");
                 }
                 return Ok(());
@@ -3861,7 +3898,11 @@ fn main_result(started: Instant) -> Result<()> {
                 );
                 return Ok(());
             }
-            println!("thread: {} {}", &thread.id[..8.min(thread.id.len())], thread.title);
+            println!(
+                "thread: {} {}",
+                &thread.id[..8.min(thread.id.len())],
+                thread.title
+            );
             if queued.is_empty() {
                 println!("queue: empty");
             } else {
@@ -3883,7 +3924,10 @@ fn main_result(started: Instant) -> Result<()> {
             let store = open_store(None)?;
             let report = doctor::build(&home, &cwd, &store)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&doctor::to_json(&report))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&doctor::to_json(&report))?
+                );
             } else {
                 println!("{}", doctor::render(&report));
             }
@@ -3951,7 +3995,7 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                 }
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::Registry {
             query,
@@ -4070,7 +4114,7 @@ fn main_result(started: Instant) -> Result<()> {
                         Ok(command) => {
                             let preview = std::iter::once(command.program.as_str())
                                 .chain(command.args.iter().map(String::as_str))
-                                .map(|part| sanitize::sanitize_single_line(part))
+                                .map(sanitize::sanitize_single_line)
                                 .collect::<Vec<_>>()
                                 .join(" ");
                             println!(
@@ -4095,7 +4139,7 @@ fn main_result(started: Instant) -> Result<()> {
                     }
                 }
             }
-            return Ok(());
+            Ok(())
         }
         cli::Commands::Ps { json } => {
             let store = open_store(None)?;
@@ -4136,7 +4180,10 @@ fn main_result(started: Instant) -> Result<()> {
                 println!("no tracked provider processes");
                 return Ok(());
             }
-            println!("{:<7} {:<11} {:<6} {:<8} {}", "PID", "PROVIDER", "PORT", "OWNER", "COMMAND");
+            println!(
+                "{:<7} {:<11} {:<6} {:<8} COMMAND",
+                "PID", "PROVIDER", "PORT", "OWNER"
+            );
             for row in &rows {
                 let state = process::probe(row);
                 let status = if !state.alive {
@@ -4148,7 +4195,10 @@ fn main_result(started: Instant) -> Result<()> {
                 } else {
                     "mismatch"
                 };
-                let port = row.port.map(|port| port.to_string()).unwrap_or_else(|| "-".into());
+                let port = row
+                    .port
+                    .map(|port| port.to_string())
+                    .unwrap_or_else(|| "-".into());
                 println!(
                     "{:<7} {:<11} {:<6} {:<8} {:<8} {}  {}",
                     row.pid,
@@ -4290,7 +4340,10 @@ fn main_result(started: Instant) -> Result<()> {
                 usage,
             };
             if json {
-                println!("{}", serde_json::to_string_pretty(&status::to_json(&report))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status::to_json(&report))?
+                );
             } else {
                 println!("{}", status::render(&report));
             }
@@ -4401,11 +4454,12 @@ fn main_result(started: Instant) -> Result<()> {
                     let provider = ProviderId::parse(&provider).ok_or_else(|| {
                         anyhow::anyhow!("unknown provider {provider}, expected one of {expected}")
                     })?;
-                    let mode = config::AuthMode::parse(&mode)
-                        .ok_or_else(|| anyhow::anyhow!("unknown auth mode {mode}, expected subscription or api"))?;
+                    let mode = config::AuthMode::parse(&mode).ok_or_else(|| {
+                        anyhow::anyhow!("unknown auth mode {mode}, expected subscription or api")
+                    })?;
                     let provider_config = resolved.for_provider(provider);
                     if mode == config::AuthMode::Api
-                        && !config::api_credentials_present(&provider_config)
+                        && !config::api_credentials_present(provider_config)
                     {
                         anyhow::bail!(
                             "no API key configured for {provider}. Set {} in the environment, the harness config, or {}/config.json first, or run /auth {provider} api in the TUI.",
@@ -4413,8 +4467,7 @@ fn main_result(started: Instant) -> Result<()> {
                             home.display()
                         );
                     }
-                    if mode == config::AuthMode::Api && !config::api_recipe_ready(&provider_config)
-                    {
+                    if mode == config::AuthMode::Api && !config::api_recipe_ready(provider_config) {
                         anyhow::bail!(
                             "the saved recipe for {provider} is missing its endpoint. Run `/auth {provider} api` in the TUI and finish the form."
                         );
@@ -6227,8 +6280,8 @@ fn list_grants(json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<36} {:<8} {:<18} {:<24} {:<26} {}",
-        "ID", "STATE", "CEILING", "SCOPES", "EXPIRES", "LABEL"
+        "{:<36} {:<8} {:<18} {:<24} {:<26} LABEL",
+        "ID", "STATE", "CEILING", "SCOPES", "EXPIRES"
     );
     for grant in &grants {
         let label = grant
@@ -6695,7 +6748,7 @@ fn run_chat(
         }
         None => {
             let provider =
-                requested_provider.unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
+                requested_provider.unwrap_or_else(|| default_provider_from_configs(home, cwd));
             let agent_model = requested_agent.as_ref().and_then(|key| {
                 crate::config::configured_agents(home)
                     .ok()
@@ -6760,7 +6813,7 @@ fn run_chat(
         .enable_all()
         .build()?;
 
-    let adapters = baton::runtime::build_adapters(&store, &home, &cwd);
+    let adapters = baton::runtime::build_adapters(&store, home, cwd);
     let (interrupt_handles, steer_handles, adapter_lifecycles) = tokio_runtime.block_on(async {
         let mut handles = Vec::new();
         let mut steer_handles = Vec::new();

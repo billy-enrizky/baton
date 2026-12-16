@@ -42,6 +42,7 @@ use crate::usage::{
 
 pub mod viewport;
 
+mod background;
 mod capability;
 mod diff_render;
 mod file_preview;
@@ -3246,6 +3247,15 @@ pub fn run_tui(
     }
 
     terminal::enable_raw_mode()?;
+    // The background probe reads the OSC 11 reply from stdin itself, so it
+    // must run before the event stream exists. It is skipped when output is
+    // monochrome, where the answer cannot change a cell.
+    let color_mode = capability::color_mode_requested();
+    let background_probe = if color_mode == capability::ColorMode::Monochrome {
+        background::Probe::disabled()
+    } else {
+        background::Probe::start()
+    };
     let mut stdout = std::io::stdout();
     execute!(
         stdout,
@@ -3269,7 +3279,8 @@ pub fn run_tui(
     );
     let backend = capability::ColorBackend::new(
         ratatui::backend::CrosstermBackend::new(stdout),
-        capability::color_mode_requested(),
+        color_mode,
+        background_probe.finish(),
         &BASIC_FALLBACKS,
     );
     let mut terminal = Terminal::new(backend)?;
@@ -42974,6 +42985,19 @@ mod tests {
     }
 
     #[test]
+    fn every_palette_role_translates_for_a_light_background() {
+        for role in COLORS.roles() {
+            let light = capability::light_role(role);
+            assert_ne!(light, role, "no light mapping for {role:?}");
+            assert_eq!(
+                capability::light_role(light),
+                light,
+                "a light mapping must not itself be remapped"
+            );
+        }
+    }
+
+    #[test]
     fn basic_fallbacks_cover_every_palette_role() {
         let roles = COLORS.roles();
         let mut seen = std::collections::BTreeSet::new();
@@ -69323,6 +69347,7 @@ exit 1
         let mut terminal = Terminal::new(capability::ColorBackend::new(
             backend,
             capability::ColorMode::TrueColor,
+            capability::Background::Dark,
             &[],
         ))
         .unwrap();

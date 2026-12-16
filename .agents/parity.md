@@ -432,6 +432,25 @@ The 2026-12-14 sixth refresh moved T3 from `c4833bced5` to `889a6d7d1b` (326 com
 The slash-completion contract landed in PR #86. Rows that depend on it cite the tests, not the PR.
 
 
+### 2026-12-16 upstream refresh dispositions
+Window: Codex TUI commits since 2026-12-12 (64), Orca since 2026-12-12 (1413), T3 Code since 2026-12-12 (1115).
+
+| Upstream change | Disposition |
+|---|---|
+| Codex `91b5939cf6` inline code on 256-color terminals | Covered: inline code keeps its own role color on the 256 cube, proven by `inline_code_stays_distinct_on_a_256_color_terminal`. |
+| Codex `04cea358b0` expand an individual command inside a transcript group | Not applicable: a Baton tool row is a label plus a status, not an output body, so there is nothing to expand per row; Ctrl+T still expands long diffs. |
+| Codex `f97d449bb6`, `6837a0f914` Vim motions and Enter to open links in transcript select mode | Not applicable yet: Baton transcript selection is pointer-driven for copy and has no row cursor. Recorded as a candidate if a keyboard select mode lands. |
+| Codex `23084c6593` `/mcp login` server-name completion | Covered: `/mcp` suggests `login <name>` for every HTTP server, plus `remove` and `toggle` for every server. |
+| Codex `4a0dc51109` show the model next to `/model` | Covered: the suggestion names the current harness and model (`the_model_suggestion_names_the_current_harness_and_model`). |
+| Codex `3bf328077c` park the cursor above the approval footer | Not applicable: Baton hides the cursor and approvals are keyboard-driven. |
+| Codex `b0d9131e0e` live palette notifications in iTerm2 and Herdr | Not applicable: Baton reads the background and never pushes a palette. |
+| Codex `30afbf6544`, `b603c70cda` Windows theme refresh and ambiguous widths | Blocked on a Windows host run, as named in the terminal capability row. |
+| Codex `959f6a8874` background terminal checks after `/cd` | Covered in another form: the terminal pane respawns on a directory change. |
+| Codex `59c6df9f86`, `6b5312b8cd`, `91020f9e1c`, `32734e51a9`, `ef213bf75f` | Not applicable: harness-config warnings, approve-for-me, log-dir, multi-backend defaults, and animation-timer skips have no Baton surface. |
+| Codex cloud, voice, Agent Center, plugin, desktop sidebar, and analytics commits in the window | Not applicable in a terminal-only tool: no cloud account surface, voice calls, agent center, desktop sidebar, or plugin marketplace. The terminal drops are covered by existing rows: keymap preview, question paging, side-chat effort, retry status, and file links. |
+| Orca window (1413 commits) | Scanned commit subjects; the window is bots, native chat, floating windows, accounts, desktop and mobile, and CI signing. No terminal-surfaced feature found; the Orca rows already in this ledger remain the tracked set. |
+| T3 Code window (1115 commits) | Scanned commit subjects; the window is web, desktop, mobile, i18n, and shared previews. No terminal-surfaced feature found; the T3 rows already in this ledger remain the tracked set. |
+
 ### 2026-12-12 upstream refresh dispositions
 
 | Capability | Upstream evidence | Baton status | Baton evidence and proof surface | Terminal decision | First slice | Plan |

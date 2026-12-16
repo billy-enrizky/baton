@@ -72,3 +72,5 @@ bash local_docs/verification/vs16-repair-state-machine/run.sh
 - The dedupe compares the live buffer with the stored text exactly. A provider that rewrites the final text after the stored row lands can still show a second copy.
 - The typography probe is zero-cost: it uses a fake harness, not a model turn.
 - The highlighter is intentionally small and line-based. A multiline string, a nested block comment, or template interpolation can keep the default code color; the block and its width remain correct.
+
+The palette does not change typing latency: `palette_typing_probe.py` measures key-to-echo p50 and p95 in a dark and a light session against a 50 ms p95 budget.

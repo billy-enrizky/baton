@@ -26,19 +26,22 @@ async fn retry_pending_worktree_setup(
     store: &SharedStore,
     home: &std::path::Path,
     cwd: &std::path::Path,
+    thread_id: &str,
     cancel_receiver: &mut tokio::sync::watch::Receiver<bool>,
-    engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
+    turn_event_sender: &ThreadTurnEventSender,
 ) -> Result<()> {
     let pending = crate::project_setup::pending_setups_for_root(home, cwd)?;
     if pending.is_empty() {
         return Ok(());
     }
-    let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
-        text: format!(
+    send_turn_notice(
+        turn_event_sender,
+        thread_id,
+        format!(
             "worktree setup is pending for {} checkout(s); running the trusted setup",
             pending.len()
         ),
-    }));
+    );
     for item in pending {
         let decision = {
             let guard = store.lock().unwrap();
@@ -98,9 +101,11 @@ async fn retry_pending_worktree_setup(
             )
         };
         if let Some(warning) = warning {
-            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
-                text: format!("pending worktree setup audit warning: {warning}"),
-            }));
+            send_turn_notice(
+                turn_event_sender,
+                thread_id,
+                format!("pending worktree setup audit warning: {warning}"),
+            );
         }
         if report.status != "completed" {
             anyhow::bail!(
@@ -110,9 +115,11 @@ async fn retry_pending_worktree_setup(
             );
         }
         if let Some(warning) = crate::project_setup::clear_pending(home, &item.worktree) {
-            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
-                text: format!("pending worktree setup warning: {warning}"),
-            }));
+            send_turn_notice(
+                turn_event_sender,
+                thread_id,
+                format!("pending worktree setup warning: {warning}"),
+            );
         }
     }
     Ok(())
@@ -137,7 +144,7 @@ impl TurnHookPhase {
 /// list comes from the same `baton.json` digest as worktree setup. An untrusted
 /// config is named once and skipped; a before failure refuses the turn and an
 /// after failure is reported without changing the completed turn.
-fn send_hook_notice(turn_event_sender: &ThreadTurnEventSender, thread_id: &str, text: String) {
+fn send_turn_notice(turn_event_sender: &ThreadTurnEventSender, thread_id: &str, text: String) {
     // TurnEvent on the engine channel is ignored by the TUI; the thread
     // channel is the one path the TUI, serve, and baton exec all read.
     let _ = turn_event_sender.send((thread_id.to_string(), TurnEvent::Notice { text }));
@@ -168,7 +175,7 @@ async fn run_turn_hooks(
         .project_trust_digest(&trust_root_text)?;
     if trusted.as_deref() != Some(hooks.sha256.as_str()) {
         if phase == TurnHookPhase::Before {
-            send_hook_notice(
+            send_turn_notice(
                 turn_event_sender,
                 thread_id,
                 format!(
@@ -188,7 +195,7 @@ async fn run_turn_hooks(
     }
     let count = commands.len();
     let noun = if count == 1 { "command" } else { "commands" };
-    send_hook_notice(
+    send_turn_notice(
         turn_event_sender,
         thread_id,
         format!(
@@ -234,7 +241,7 @@ async fn run_turn_hooks(
         HOOK_FIRST_NOTICE,
         HOOK_REPEAT_NOTICE,
         |elapsed| {
-            send_hook_notice(
+            send_turn_notice(
                 &heartbeat,
                 &heartbeat_thread,
                 format!("{} still running after {elapsed}s", phase.label()),
@@ -2347,8 +2354,9 @@ async fn execute_turn(
         store,
         home,
         std::path::Path::new(&cwd_for_checkpoint),
+        thread_id,
         &mut cancel_receiver,
-        engine_event_sender,
+        turn_event_sender,
     )
     .await?;
     if let Err(error) = run_turn_hooks(
@@ -7520,13 +7528,14 @@ mod tests {
         let (home, source, worktree, store) =
             prepare_pending_setup("printf retried > setup.txt").await;
         let (cancel_sender, mut cancel_receiver) = tokio::sync::watch::channel(false);
-        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, turn_receiver) = std::sync::mpsc::channel();
         let result = retry_pending_worktree_setup(
             &store,
             home.path(),
             worktree.path(),
+            "thread",
             &mut cancel_receiver,
-            &event_sender,
+            &turn_sender,
         )
         .await;
         drop(cancel_sender);
@@ -7541,11 +7550,11 @@ mod tests {
                 .is_none(),
             "the marker clears only after setup completes"
         );
-        let events: Vec<EngineEvent> = event_receiver.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(
-            event,
-            EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("setup is pending")
-        )));
+        let events: Vec<(String, TurnEvent)> = turn_receiver.try_iter().collect();
+        assert!(events.iter().any(|(thread, event)| {
+            thread == "thread"
+                && matches!(event, TurnEvent::Notice { text } if text.contains("setup is pending"))
+        }));
         drop(source);
     }
 
@@ -7726,13 +7735,14 @@ mod tests {
     async fn a_failed_pending_worktree_setup_keeps_the_marker_for_the_next_turn() {
         let (home, source, worktree, store) = prepare_pending_setup("exit 7").await;
         let (_cancel_sender, mut cancel_receiver) = tokio::sync::watch::channel(false);
-        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let error = retry_pending_worktree_setup(
             &store,
             home.path(),
             worktree.path(),
+            "thread",
             &mut cancel_receiver,
-            &event_sender,
+            &turn_sender,
         )
         .await
         .expect_err("a failed setup refuses the turn");

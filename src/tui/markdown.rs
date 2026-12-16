@@ -1338,7 +1338,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         if let Some(header) = table_cells(line) {
-            if let Some(separator) = raw_lines.get(index + 1).and_then(|line| table_cells(*line)) {
+            if let Some(separator) = raw_lines.get(index + 1).and_then(|line| table_cells(line)) {
                 if table_separator(&separator) {
                     let columns = header.len();
                     let aligns = (0..columns)

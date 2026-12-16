@@ -32,7 +32,11 @@ async fn fake_acp_agent(read: tokio::io::DuplexStream, mut write: tokio::io::Dup
             Ok(value) => value,
             Err(_) => continue,
         };
-        let method = frame.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let id = frame.get("id").cloned();
         match method.as_str() {
             "initialize" => {
@@ -67,7 +71,11 @@ async fn fake_acp_agent(read: tokio::io::DuplexStream, mut write: tokio::io::Dup
                 .await;
             }
             "session/set_model" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
             }
             "session/prompt" => {
                 prompt_id = id;
@@ -805,7 +813,11 @@ async fn fake_acp_session_error(read: tokio::io::DuplexStream, mut write: tokio:
         let id = frame.get("id").cloned();
         match method {
             "initialize" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                )
+                .await;
             }
             "session/new" => {
                 send(
@@ -1274,11 +1286,13 @@ async fn fake_acp_models(read: tokio::io::DuplexStream, mut write: tokio::io::Du
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_adapter_lists_session_model_options() {
-    let spawner = Arc::new(move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
-        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-        tokio::spawn(fake_acp_models(server_read, server_write));
-        Ok(halves)
-    });
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_models(server_read, server_write));
+            Ok(halves)
+        },
+    );
     let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
     let models = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1408,28 +1422,33 @@ async fn acp_goal_updates_reach_the_thread_goal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_adapter_runs_a_full_turn_with_streaming() {
-    let spawner = Arc::new(move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
-        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-        tokio::spawn(fake_acp_agent(server_read, server_write));
-        Ok(halves)
-    });
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent(server_read, server_write));
+            Ok(halves)
+        },
+    );
     let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
 
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
-    tokio::time::timeout(Duration::from_secs(10), adapter.start_turn(
-        baton::adapters::TurnStartInput {
-            turn: 1,
-            thread_id: "bt".into(),
-            cwd: "/work".into(),
-            model: "grok-build".into(),
-            effort: None,
-            prompt: "hello".into(),
-            permission_mode: PermissionMode::Default,
-            auth_env: vec![],
-        },
-        None,
-        event_sender,
-    ))
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "grok-build".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
     .await
     .expect("turn completes within 10s")
     .expect("turn should complete");
@@ -1438,9 +1457,12 @@ async fn acp_adapter_runs_a_full_turn_with_streaming() {
     let completed = events
         .iter()
         .find_map(|event| match event {
-            baton::adapters::TurnEvent::TurnCompleted { final_text, usage, native_session_id, .. } => {
-                Some((final_text.clone(), usage.clone(), native_session_id.clone()))
-            }
+            baton::adapters::TurnEvent::TurnCompleted {
+                final_text,
+                usage,
+                native_session_id,
+                ..
+            } => Some((final_text.clone(), *usage, native_session_id.clone())),
             _ => None,
         })
         .expect("turn completed event");
@@ -1851,11 +1873,19 @@ async fn fake_acp_agent_with_permission(
             Ok(value) => value,
             Err(_) => continue,
         };
-        let method = frame.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let id = frame.get("id").cloned();
         match method.as_str() {
-            "initialize" | "session/resume" | "session/load" | "session/set_mode"
-            | "session/set_model" | "session/set_config_option" => {
+            "initialize"
+            | "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_model"
+            | "session/set_config_option" => {
                 send(
                     &mut write,
                     json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -2121,12 +2151,18 @@ async fn fake_acp_agent_with_antigravity_question(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_adapter_maps_permission_decisions_to_options() {
     let (responses, mut response_receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let spawner = Arc::new(move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
-        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-        let responses = responses.clone();
-        tokio::spawn(fake_acp_agent_with_permission(server_read, server_write, responses));
-        Ok(halves)
-    });
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            let responses = responses.clone();
+            tokio::spawn(fake_acp_agent_with_permission(
+                server_read,
+                server_write,
+                responses,
+            ));
+            Ok(halves)
+        },
+    );
     let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     let turn = tokio::spawn(async move {
@@ -2188,8 +2224,14 @@ async fn acp_adapter_maps_permission_decisions_to_options() {
         .await
         .expect("server receives permission response")
         .expect("response present");
-    assert!(response.contains("\"id\":41"), "response addressed to request 41: {response}");
-    assert!(response.contains("opt-always"), "acceptAlways maps to allow_always option: {response}");
+    assert!(
+        response.contains("\"id\":41"),
+        "response addressed to request 41: {response}"
+    );
+    assert!(
+        response.contains("opt-always"),
+        "acceptAlways maps to allow_always option: {response}"
+    );
     let _ = turn.await;
 }
 
@@ -3578,7 +3620,10 @@ async fn an_antigravity_quota_notice_reports_a_rate_limit_before_the_failure() {
         .iter()
         .position(|event| matches!(event, TurnEvent::TurnFailed { .. }))
         .expect("the quota notice still fails the turn");
-    assert!(limit_index < fail_index, "the limit arrives before the failure");
+    assert!(
+        limit_index < fail_index,
+        "the limit arrives before the failure"
+    );
     let (provider, window) = events
         .iter()
         .find_map(|event| match event {

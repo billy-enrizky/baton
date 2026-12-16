@@ -151,10 +151,11 @@ pub fn start(home: &Path) -> Result<HostStatus> {
         // A transient store-busy error while the host claims the store is
         // not a failure: keep polling until the deadline.
         if let Ok(state) = status(home) {
-            if state.running && state.pid == Some(pid) {
-                if std::os::unix::net::UnixStream::connect(&state.socket).is_ok() {
-                    return Ok(state);
-                }
+            if state.running
+                && state.pid == Some(pid)
+                && std::os::unix::net::UnixStream::connect(&state.socket).is_ok()
+            {
+                return Ok(state);
             }
         }
         if Instant::now() >= deadline {

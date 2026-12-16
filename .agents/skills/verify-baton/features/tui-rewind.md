@@ -10,7 +10,7 @@
 - A checkpoint opens the code-restore confirmation; failed turns have none
 - The durable recovery marker still applies when the store step fails after the provider revert
 
-## How to get to it
+## How to get to it (user POV)
 Run two turns, then `/rewind --native`, select the second user message, and press Enter.
 
 ## Driving it with the PTY/CLI harness

@@ -82,6 +82,35 @@ rm -rf "$BATON_HOME" "$WORKDIR"
 
 Do not remove `local_docs/verification/evidence/`.
 
+## Helpers
+
+Everything under `scripts/` is executable and takes `--binary` plus
+`--evidence-dir`, so any of them can be run on the debug build or on an
+installed release. `tui_probe.py` is the shared PTY harness: the probes import
+it rather than run it, and it owns the screen model, `set_size`, `reap`, and
+`binary_identity`, which stamps each summary with the binary digest and both
+commits.
+
+Run them from the repository root, the same way the journeys below do:
+
+```sh
+# One feature probe against the build, then against an installed release.
+uv run python .agents/skills/verify-baton/scripts/settings_theme_probe.py \
+  --binary target/debug/baton
+uv run python .agents/skills/verify-baton/scripts/settings_theme_probe.py \
+  --binary "$(command -v baton)"
+
+# The whole slash surface, with a fresh store per command.
+uv run python .agents/skills/verify-baton/scripts/slash_sweep.py \
+  --binary "$(command -v baton)" --fresh
+```
+
+`slash_sweep.py` and `slash_probe.py` are the two entry points a command
+change must pass. Everything else is one feature: pick the probe whose name
+matches the file in `features/`. A probe that exits non-zero prints its
+failing check and leaves the rendered screen under the evidence directory it
+names, so a failure is diagnosable without a rerun.
+
 ## Journeys
 
 Use the focused probe for the workflow you changed. Each one prints one JSON summary and exits non-zero on a failed step.

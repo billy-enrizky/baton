@@ -927,15 +927,12 @@ fn serve_socket_submit_runs_a_turn_through_the_host_engine() {
     let mut pairing = String::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        match err_receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(line) => {
-                pairing.push_str(&line);
-                pairing.push('\n');
-                if line.contains("ceiling acceptEdits") && line.contains("projects 2") {
-                    break;
-                }
+        if let Ok(line) = err_receiver.recv_timeout(Duration::from_millis(50)) {
+            pairing.push_str(&line);
+            pairing.push('\n');
+            if line.contains("ceiling acceptEdits") && line.contains("projects 2") {
+                break;
             }
-            Err(_) => {}
         }
     }
     assert!(

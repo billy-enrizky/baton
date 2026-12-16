@@ -108,45 +108,6 @@ fn qwen_code_skills_dir_from(
     fallback
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qwen_code_skill_homes_follow_each_override_shape() {
-        let home = PathBuf::from("/home/user");
-        let fallback = home.join(".qwen").join("skills");
-        assert_eq!(qwen_code_skills_dir_from(&home, None, None, None), fallback);
-        assert_eq!(
-            qwen_code_skills_dir_from(&home, Some("/opt/qwen"), None, None),
-            PathBuf::from("/opt/qwen/skills")
-        );
-        assert_eq!(
-            qwen_code_skills_dir_from(&home, None, Some("/opt/cli"), None),
-            PathBuf::from("/opt/cli/.qwen/skills")
-        );
-        assert_eq!(
-            qwen_code_skills_dir_from(&home, None, None, Some("/opt/qwen-home")),
-            PathBuf::from("/opt/qwen-home/skills")
-        );
-        assert_eq!(
-            qwen_code_skills_dir_from(&home, Some("  "), Some("/opt/cli"), None),
-            PathBuf::from("/opt/cli/.qwen/skills"),
-            "an empty override falls through to the next one"
-        );
-        assert_eq!(
-            qwen_code_skills_dir_from(&home, Some("/"), None, None),
-            fallback,
-            "a filesystem root is refused"
-        );
-        assert_eq!(
-            qwen_code_skills_dir_from(&home, None, None, Some("/home")),
-            fallback,
-            "an ancestor of home is refused"
-        );
-    }
-}
-
 pub fn dsh_home() -> PathBuf {
     if let Ok(home) = std::env::var("DSH_HOME") {
         let trimmed = home.trim().to_string();
@@ -233,4 +194,43 @@ pub fn opencode_global_config_dir() -> PathBuf {
 
 pub fn muse_global_config_dir() -> PathBuf {
     xdg_config_home().join("muse")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_code_skill_homes_follow_each_override_shape() {
+        let home = PathBuf::from("/home/user");
+        let fallback = home.join(".qwen").join("skills");
+        assert_eq!(qwen_code_skills_dir_from(&home, None, None, None), fallback);
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, Some("/opt/qwen"), None, None),
+            PathBuf::from("/opt/qwen/skills")
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, None, Some("/opt/cli"), None),
+            PathBuf::from("/opt/cli/.qwen/skills")
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, None, None, Some("/opt/qwen-home")),
+            PathBuf::from("/opt/qwen-home/skills")
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, Some("  "), Some("/opt/cli"), None),
+            PathBuf::from("/opt/cli/.qwen/skills"),
+            "an empty override falls through to the next one"
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, Some("/"), None, None),
+            fallback,
+            "a filesystem root is refused"
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, None, None, Some("/home")),
+            fallback,
+            "an ancestor of home is refused"
+        );
+    }
 }

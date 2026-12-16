@@ -1974,7 +1974,7 @@ async fn execute_turn(
             project_root = Some(refreshed);
         }
     }
-    let adapter_index = adapter_index_for(&adapter_indices, &key)?;
+    let adapter_index = adapter_index_for(adapter_indices, &key)?;
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
     let (turn_profile, model, mut auth_env, agent_api_key) = match builtin {

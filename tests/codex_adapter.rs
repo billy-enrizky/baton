@@ -1037,7 +1037,7 @@ async fn codex_adapter_runs_a_full_turn() {
     let mut adapter = CodexAdapter::new(spawner);
 
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
-    let result = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(10),
         adapter.start_turn(
             baton::adapters::TurnStartInput {
@@ -1058,7 +1058,7 @@ async fn codex_adapter_runs_a_full_turn() {
     .expect("turn completes within 10s")
     .expect("turn should complete");
 
-    let _ = result;
+    ();
     let params = tokio::time::timeout(Duration::from_secs(2), params_receiver.recv())
         .await
         .expect("turn/start params arrive")
@@ -1075,7 +1075,7 @@ async fn codex_adapter_runs_a_full_turn() {
                 rollout_path,
             } => Some((
                 final_text.clone(),
-                usage.clone(),
+                *usage,
                 native_session_id.clone(),
                 rollout_path.clone(),
             )),
@@ -1223,7 +1223,7 @@ async fn codex_adapter_accumulates_usage_across_two_responses() {
     let usage = events
         .iter()
         .find_map(|event| match event {
-            baton::adapters::TurnEvent::TurnCompleted { usage, .. } => usage.clone(),
+            baton::adapters::TurnEvent::TurnCompleted { usage, .. } => *usage,
             _ => None,
         })
         .expect("turn completed event with usage");
@@ -1236,7 +1236,7 @@ async fn codex_adapter_accumulates_usage_across_two_responses() {
             baton::adapters::TurnEvent::ContextUsed { tokens } => Some(*tokens),
             _ => None,
         })
-        .last();
+        .next_back();
     assert_eq!(context_used, Some(670));
 }
 

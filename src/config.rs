@@ -865,6 +865,10 @@ impl LinearConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatonConfigFile {
+    /// The palette choice: `auto` follows the terminal background reported at
+    /// startup, and `light` or `dark` forces one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
@@ -1090,6 +1094,44 @@ pub fn missed_run_policy_with(
     managed
         .and_then(|policy| policy.setting_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
         .and_then(MissedRunPolicy::parse)
+        .unwrap_or_default()
+}
+
+/// The palette choice recorded in the config file. `Auto` follows the
+/// background the terminal reports at startup; the other values force one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeChoice {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
+/// An unreadable file or an unknown value falls back to `auto` instead of
+/// rejecting the config.
+pub fn theme_choice(home: &Path) -> ThemeChoice {
+    load_config_file(home)
+        .and_then(|file| file.theme)
+        .and_then(|value| ThemeChoice::parse(&value))
         .unwrap_or_default()
 }
 
@@ -2006,6 +2048,20 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn theme_choice_reads_the_config_and_falls_back_to_auto() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(theme_choice(home.path()), ThemeChoice::Auto);
+        std::fs::write(config_path(home.path()), r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(theme_choice(home.path()), ThemeChoice::Light);
+        std::fs::write(config_path(home.path()), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(theme_choice(home.path()), ThemeChoice::Dark);
+        std::fs::write(config_path(home.path()), r#"{"theme":"sepia"}"#).unwrap();
+        assert_eq!(theme_choice(home.path()), ThemeChoice::Auto);
+        std::fs::write(config_path(home.path()), "{not json").unwrap();
+        assert_eq!(theme_choice(home.path()), ThemeChoice::Auto);
     }
 
     #[test]
@@ -3165,6 +3221,7 @@ mod tests {
         // A fully named literal: a new field breaks this test at compile time,
         // so the doc cannot fall behind the struct without a visible failure.
         let sample = BatonConfigFile {
+            theme: None,
             notifications: NotificationsConfig {
                 bell: Some(true),
                 extra: BTreeMap::new(),

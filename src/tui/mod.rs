@@ -2020,6 +2020,7 @@ enum SettingsAction {
     DefaultMode,
     Bell,
     ScheduleMissedRun,
+    Theme,
     ReadOnly,
 }
 
@@ -2030,6 +2031,7 @@ impl SettingsAction {
             SettingsAction::DefaultMode => "default_mode",
             SettingsAction::Bell => "bell",
             SettingsAction::ScheduleMissedRun => "schedule_missed_run",
+            SettingsAction::Theme => "theme",
             SettingsAction::ReadOnly => "read_only",
         }
     }
@@ -2039,6 +2041,7 @@ impl SettingsAction {
             SettingsAction::DefaultMode => crate::policy::SETTING_DEFAULT_MODE,
             SettingsAction::Bell => crate::policy::SETTING_NOTIFICATIONS_BELL,
             SettingsAction::ScheduleMissedRun => crate::policy::SETTING_SCHEDULE_MISSED_RUN,
+            SettingsAction::Theme => "",
             SettingsAction::ReadOnly => "",
         }
     }
@@ -2048,6 +2051,7 @@ impl SettingsAction {
             SettingsAction::DefaultMode => "default session mode",
             SettingsAction::Bell => "notifications bell",
             SettingsAction::ScheduleMissedRun => "schedule missed run",
+            SettingsAction::Theme => "theme",
             SettingsAction::ReadOnly => "read-only setting",
         }
     }
@@ -2770,10 +2774,17 @@ pub struct TuiState {
     /// A focus event asks the loop to clear the terminal and repaint the
     /// frame, so content the terminal dropped while unfocused is restored.
     focus_repaint: bool,
+    /// The palette choice from `/settings` and the background the terminal
+    /// reported at startup. `background` is the one the frame is drawn with.
+    theme_choice: crate::config::ThemeChoice,
+    detected_background: capability::Background,
+    background: capability::Background,
+    /// A theme change asks the loop to swap the backend palette and clear the
+    /// viewport once, so the next frame is built for the new background.
+    background_repaint: bool,
     /// The last page read for each (grant, thread), so reopening a remote
     /// thread paints the stored transcript before the refresh returns.
-    remote_pages:
-        std::collections::HashMap<(String, String), Vec<crate::attach::RemoteMessage>>,
+    remote_pages: std::collections::HashMap<(String, String), Vec<crate::attach::RemoteMessage>>,
     /// A prompt submitted while the page was still loading, sent once the
     /// page for the same pairing and thread arrives.
     remote_pending_send: Option<(crate::attach::PairingCredential, String, String)>,
@@ -3110,6 +3121,10 @@ pub fn run_tui(
         remote_draft: String::new(),
         remote_live: None,
         focus_repaint: false,
+        theme_choice: crate::config::ThemeChoice::Auto,
+        detected_background: capability::Background::Dark,
+        background: capability::Background::Dark,
+        background_repaint: false,
         remote_pages: std::collections::HashMap::new(),
         remote_pending_send: None,
         pending_editor_open: None,
@@ -3277,10 +3292,15 @@ pub fn run_tui(
                 | crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         )
     );
+    let detected_background = background_probe.finish();
+    state.detected_background = detected_background;
+    let theme_choice = crate::config::theme_choice(&state.home);
+    state.theme_choice = theme_choice;
+    state.background = resolve_background(state.theme_choice, detected_background);
     let backend = capability::ColorBackend::new(
         ratatui::backend::CrosstermBackend::new(stdout),
         color_mode,
-        background_probe.finish(),
+        state.background,
         &BASIC_FALLBACKS,
     );
     let mut terminal = Terminal::new(backend)?;
@@ -3653,6 +3673,16 @@ pub fn run_tui(
             terminal_frame_pending = true;
         }
         if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
+            redraw = true;
+        }
+        if state.background_repaint {
+            state.background_repaint = false;
+            // Swap the palette and clear the viewport the same way a focus
+            // gain does, so the next draw repaints every cell in the new
+            // background's colors instead of leaving stale ones behind.
+            terminal.backend_mut().set_background(state.background);
+            let size = terminal.size()?;
+            terminal.resize(Rect::new(0, 0, size.width, size.height))?;
             redraw = true;
         }
         if state.focus_repaint {
@@ -12635,8 +12665,9 @@ fn handle_key(
                 .unwrap_or_else(|| "ctrl+b".to_string());
             state.secondary_terminal = Some(pane);
             state.terminal_focus = false;
-            state.notice =
-                Some(format!("terminal stays open | {chord} focuses it | ctrl+g closes"));
+            state.notice = Some(format!(
+                "terminal stays open | {chord} focuses it | ctrl+g closes"
+            ));
             return;
         }
         if terminal_key(state, &mut pane, key) == TerminalOutcome::Handled {
@@ -12992,8 +13023,9 @@ fn handle_key(
                         .binding("open_terminal")
                         .map(|binding| binding.spec())
                         .unwrap_or_else(|| "ctrl+b".to_string());
-                    state.notice =
-                        Some(format!("terminal focused | {chord} leaves focus | ctrl+g closes"));
+                    state.notice = Some(format!(
+                        "terminal focused | {chord} leaves focus | ctrl+g closes"
+                    ));
                 } else {
                     handle_command(state, store, engine_command_sender, "/term --split");
                 }
@@ -14708,13 +14740,15 @@ fn handle_key(
                                         category.label
                                     ));
                                 }
-                                action => match write_global_setting(state, store, action, &value) {
-                                    Ok(notice) => {
-                                        category.current = value_index;
-                                        state.notice = Some(notice);
+                                action => {
+                                    match write_global_setting(state, store, action, &value) {
+                                        Ok(notice) => {
+                                            category.current = value_index;
+                                            state.notice = Some(notice);
+                                        }
+                                        Err(error) => state.notice = Some(error),
                                     }
-                                    Err(error) => state.notice = Some(error),
-                                },
+                                }
                             }
                         }
                     }
@@ -21351,10 +21385,7 @@ fn compact_banner_lines(banner: Vec<Line<'static>>, width: usize) -> Vec<Line<'s
             let (mut prefix, _, used) = markdown::take_prefix_by_width(&line.spans, limit);
             let plain: usize = line.spans.iter().map(|span| span.content.width()).sum();
             if used < plain {
-                let style = prefix
-                    .last()
-                    .map(|span| span.style)
-                    .unwrap_or_default();
+                let style = prefix.last().map(|span| span.style).unwrap_or_default();
                 if used < limit {
                     prefix.push(Span::styled("…", style));
                 } else if let Some(last) = prefix.last_mut() {
@@ -23475,6 +23506,24 @@ fn locked_setting_label(state: &TuiState, action: SettingsAction) -> Option<Stri
         })
 }
 
+fn resolve_background(
+    choice: crate::config::ThemeChoice,
+    detected: capability::Background,
+) -> capability::Background {
+    match choice {
+        crate::config::ThemeChoice::Auto => detected,
+        crate::config::ThemeChoice::Light => capability::Background::Light,
+        crate::config::ThemeChoice::Dark => capability::Background::Dark,
+    }
+}
+
+fn background_theme_label(background: capability::Background) -> &'static str {
+    match background {
+        capability::Background::Dark => "dark",
+        capability::Background::Light => "light",
+    }
+}
+
 fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
     let mode_values = ["orchestrate", "single"];
     let default_mode = effective_default_session_mode(state);
@@ -23509,6 +23558,17 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             current: usize::from(missed_run == crate::config::MissedRunPolicy::Skip),
             action: SettingsAction::ScheduleMissedRun,
             locked: locked_setting_label(state, SettingsAction::ScheduleMissedRun),
+        },
+        SettingsCategory {
+            label: "theme".to_string(),
+            values: vec!["auto".to_string(), "light".to_string(), "dark".to_string()],
+            current: match state.theme_choice {
+                crate::config::ThemeChoice::Auto => 0,
+                crate::config::ThemeChoice::Light => 1,
+                crate::config::ThemeChoice::Dark => 2,
+            },
+            action: SettingsAction::Theme,
+            locked: locked_setting_label(state, SettingsAction::Theme),
         },
     ];
     categories.extend(
@@ -23554,6 +23614,23 @@ fn write_global_setting(
                 .ok_or_else(|| "invalid missed-run choice".to_string())?;
             format!("schedule missed run set to {}", policy.as_str())
         }
+        SettingsAction::Theme => {
+            let choice = crate::config::ThemeChoice::parse(value)
+                .ok_or_else(|| "invalid theme choice".to_string())?;
+            let effective = resolve_background(choice, state.detected_background);
+            if effective != state.background {
+                state.background = effective;
+                state.background_repaint = true;
+            }
+            if choice == crate::config::ThemeChoice::Auto {
+                format!(
+                    "theme set to auto; the terminal background is {}",
+                    background_theme_label(effective)
+                )
+            } else {
+                format!("theme set to {}", choice.as_str())
+            }
+        }
         SettingsAction::ReadOnly => unreachable!(),
     };
     crate::config::update_config_file(&state.home, true, |file| {
@@ -23568,6 +23645,10 @@ fn write_global_setting(
                 file.schedule.missed_run =
                     Some(serde_json::Value::String(policy.as_str().to_string()));
             }
+            SettingsAction::Theme => {
+                let choice = crate::config::ThemeChoice::parse(value).expect("validated above");
+                file.theme = Some(choice.as_str().to_string());
+            }
             SettingsAction::ReadOnly => unreachable!(),
         }
         Ok(())
@@ -23575,6 +23656,9 @@ fn write_global_setting(
     .map_err(|error| format!("cannot save config: {error}"))?;
     if action == SettingsAction::Bell {
         state.bell_enabled = value == "on";
+    }
+    if action == SettingsAction::Theme {
+        state.theme_choice = crate::config::ThemeChoice::parse(value).expect("validated above");
     }
     let note = match record_settings_write(store, state, action, value) {
         Ok(()) => String::new(),
@@ -43201,6 +43285,10 @@ mod tests {
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
             monochrome: false,
+            theme_choice: crate::config::ThemeChoice::Auto,
+            detected_background: capability::Background::Dark,
+            background: capability::Background::Dark,
+            background_repaint: false,
             expand_diffs: false,
             expand_planner: false,
             keymap: Default::default(),
@@ -45520,7 +45608,9 @@ mod tests {
 
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
 
-        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        // The theme row makes the global section one row taller, so give the
+        // picker enough height to show every provider row.
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(text.contains("settings | claude + global"), "{text}");
         assert!(
             text.contains("esc close"),
@@ -45529,9 +45619,13 @@ mod tests {
         assert!(text.contains("default session mode: single"), "{text}");
         assert!(text.contains("notifications bell: on"), "{text}");
         assert!(text.contains("schedule missed run: coalesce"), "{text}");
+        assert!(text.contains("theme: auto"), "{text}");
         assert!(text.contains("options: orchestrate | [single]"), "{text}");
         assert!(text.contains("permission mode | read-only"), "{text}");
-        assert!(text.contains("api key | read-only"), "{text}");
+        assert!(
+            !text.contains("api key | read-only"),
+            "the fifth row is the window; later rows scroll into view: {text}"
+        );
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(narrow.contains("settings |"), "{narrow}");
@@ -45623,6 +45717,79 @@ mod tests {
         assert!(events.iter().all(|event| event.thread_id.is_none()));
         assert_eq!(events[0].target.as_deref(), Some("bell"));
         assert_eq!(events[1].target.as_deref(), Some("default_mode"));
+    }
+
+    #[test]
+    fn theme_choice_resolves_auto_to_the_detected_background() {
+        assert_eq!(
+            resolve_background(
+                crate::config::ThemeChoice::Auto,
+                capability::Background::Light
+            ),
+            capability::Background::Light
+        );
+        assert_eq!(
+            resolve_background(
+                crate::config::ThemeChoice::Auto,
+                capability::Background::Dark
+            ),
+            capability::Background::Dark
+        );
+        assert_eq!(
+            resolve_background(
+                crate::config::ThemeChoice::Dark,
+                capability::Background::Light
+            ),
+            capability::Background::Dark
+        );
+        assert_eq!(
+            resolve_background(
+                crate::config::ThemeChoice::Light,
+                capability::Background::Dark
+            ),
+            capability::Background::Light
+        );
+    }
+
+    #[test]
+    fn settings_picker_sets_the_theme_and_requests_a_repaint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.detected_background = capability::Background::Dark;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/settings");
+        for _ in 0..3 {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Down),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Right),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.theme_choice, crate::config::ThemeChoice::Light);
+        assert_eq!(state.background, capability::Background::Light);
+        assert!(state.background_repaint);
+        assert_eq!(state.notice.as_deref(), Some("theme set to light"));
+        assert_eq!(
+            crate::config::theme_choice(home.path()),
+            crate::config::ThemeChoice::Light
+        );
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].target.as_deref(), Some("theme"));
     }
 
     #[test]
@@ -45743,7 +45910,7 @@ mod tests {
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             handle_key(
                 &mut state,
                 &store,
@@ -45770,6 +45937,26 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("claude permission mode option: acceptEdits | read-only"));
+
+        // The next row is the provider's API key, scrolled into view.
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("claude api key option"));
+        assert!(state.notice.as_deref().unwrap_or("").contains("read-only"));
         assert!(!crate::config::config_path(home.path()).exists());
     }
 
@@ -55862,7 +56049,10 @@ JSON
             }
         ));
         let notice = state.notice.clone().unwrap_or_default();
-        assert!(notice.contains("Example Corp policy locks the keymap"), "{notice}");
+        assert!(
+            notice.contains("Example Corp policy locks the keymap"),
+            "{notice}"
+        );
         assert_eq!(
             state.keymap.binding("expand_diffs").unwrap().spec(),
             "ctrl+t"
@@ -59484,8 +59674,13 @@ exit 1
         handle_command(&mut state, &store, &sender, "/new");
         assert_eq!(state.thread.session_mode, SessionMode::Single);
 
-        write_global_setting(&mut state, &store, SettingsAction::DefaultMode, "orchestrate")
-            .unwrap();
+        write_global_setting(
+            &mut state,
+            &store,
+            SettingsAction::DefaultMode,
+            "orchestrate",
+        )
+        .unwrap();
         write_global_setting(&mut state, &store, SettingsAction::Bell, "off").unwrap();
         write_global_setting(
             &mut state,
@@ -62541,10 +62736,7 @@ exit 1
         state.thread.current_provider = ProviderId::Antigravity;
         state.thread.provider_key = ProviderId::Antigravity.into();
         let outline = rate_limit_outline(&state);
-        assert!(
-            outline.contains("Gemini | 5-hour 10% used"),
-            "{outline}"
-        );
+        assert!(outline.contains("Gemini | 5-hour 10% used"), "{outline}");
         assert!(
             outline.contains("Claude & GPT | Weekly 60% used"),
             "{outline}"
@@ -68986,7 +69178,9 @@ exit 1
         state.input = " /auth ".to_string();
         let choices = argument_suggestions(&state, "/auth");
         assert!(
-            choices.iter().any(|row| row.insert.starts_with("/auth codex")),
+            choices
+                .iter()
+                .any(|row| row.insert.starts_with("/auth codex")),
             "{choices:?}"
         );
     }
@@ -70042,7 +70236,11 @@ exit 1
         );
         assert!(state.pending_login.is_none(), "running turn must refuse");
         assert!(
-            state.notice.as_deref().unwrap_or("").contains("wait for the current work"),
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("wait for the current work"),
             "{:?}",
             state.notice
         );
@@ -78093,7 +78291,10 @@ exit 1
         assert_eq!(state.secondary_split, 80);
     }
 
-    fn nested_pane_state(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> (TuiState, String) {
+    fn nested_pane_state(
+        home: &std::path::Path,
+        store: &Arc<Mutex<BatonStore>>,
+    ) -> (TuiState, String) {
         let (mut state, _first, second) = two_thread_state(home, store);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
@@ -78128,7 +78329,10 @@ exit 1
         assert!(text.contains("pane 2second"), "{text}");
         assert!(text.contains("terminal |"), "{text}");
         let (cols, rows) = state.terminal_area.get();
-        assert!(cols > 0 && rows > 0, "the nested terminal is sized: {cols}x{rows}");
+        assert!(
+            cols > 0 && rows > 0,
+            "the nested terminal is sized: {cols}x{rows}"
+        );
         assert!(
             rows < 40,
             "the terminal takes part of the secondary column, not the whole screen: {rows}"
@@ -78490,7 +78694,10 @@ exit 1
         state.set_input("draft".into());
         state.scroll_offset = 8;
         handle_key(&mut state, &store, &sender, key(KeyCode::End));
-        assert_eq!(state.scroll_offset, 8, "End still moves the composer cursor");
+        assert_eq!(
+            state.scroll_offset, 8,
+            "End still moves the composer cursor"
+        );
     }
 
     #[test]
@@ -80533,7 +80740,11 @@ exit 1
         let last = state.history.last().expect("recorded user message");
         assert_eq!(last.role, "user");
         assert_eq!(last.text, "show me the failing test");
-        let stored = store.lock().unwrap().list_messages(&state.thread.id).unwrap();
+        let stored = store
+            .lock()
+            .unwrap()
+            .list_messages(&state.thread.id)
+            .unwrap();
         assert_eq!(stored.last().map(|row| row.role.as_str()), Some("user"));
         assert_eq!(
             stored.last().map(|row| row.text.as_str()),

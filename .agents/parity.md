@@ -49,12 +49,12 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `889a6d7d1bea654bf502ba698d76c52bf33b9418` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `ae17668b66610f2b6e78a57d76f52cedae4c6960` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `9548fd7bcfe32fc3972976e68ad07ec470226c05` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `fc14c9873082f4a801bb6eb235749372dd18bfb2` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `24c6ab91abc8467075f42fda5d28a40da32807bd` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `58c431d48970ad6c3cbfba8098be01933634bbf7` |
 | Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `969d563a` |
 
-The T3, Orca, and Codex rows use the sixth-refresh `origin/main` pins from 2026-12-14. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. The next refresh starts from these pins and the local checkouts, then moves the table, dispositions, and Baton baseline together.
+The T3, Orca, and Codex rows use the seventh-refresh `origin/main` pins from 2026-12-16. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. The next refresh starts from these pins and the local checkouts, then moves the table, dispositions, and Baton baseline together.
 
 The 2026-12-12 refresh covered 183 T3 commits, 573 Orca commits, and 34 Codex commits from the prior pins. The failed-turn checkpoint, the SKILL.md body fallback, the restricted-refspec PR open, and session search are delivered as Equivalent rows in PRs #1328, #1331, #1334, and #1341. The remaining terminal-relevant changes are Partial rows with a named first slice, or recorded with a reason where the upstream behavior depends on Cloud, plan data, or a runtime model Baton does not have. The 2026-12-12 disposition table follows.
 
@@ -431,6 +431,18 @@ The 2026-12-14 sixth refresh moved T3 from `c4833bced5` to `889a6d7d1b` (326 com
 
 The slash-completion contract landed in PR #86. Rows that depend on it cite the tests, not the PR.
 
+
+### 2026-12-16 upstream refresh dispositions, second window
+
+Window: the commits that landed after the first refresh merged, Codex 5, Orca 79, T3 Code 48.
+
+| Upstream change | Disposition |
+|---|---|
+| Codex `58c431d489`, `1d81b7db0f`, `45b87b451a`, `b0e2a7c8fc`, `cfbce2dbd8` feature-list filtering, origin metadata, and Windows sandbox profile access | Not applicable: app-server protocol and Windows sandbox plumbing with no terminal surface. |
+| Orca `2f16d7c84a` pane account attribution, plus the native chat, status, and markdown-preview commits in the window | Not applicable: the pane is the embedded terminal of the desktop app, and the rest is GUI chat behaviour. |
+| T3 Code `75558eff28` expand a local skill into the prompt with a colon | Covered in another form: a `$name` mention is tinted in the composer and expanded into the provider prompt by `skill_dispatch::known_mentions` and `prompt_for_provider_at`, pinned to the text after the role contract by `BATON_SKILL_DISPATCH_FROM`. |
+| T3 Code terminal-link parsing (`c51ff61021`, `3143d0f57e`, `a5224cb3c0`, `6f1fd4a076`, `14d6e097a7`, `0975217a61`) and the remaining web, mobile, and i18n commits | Not applicable: clicking a compiler message in a web transcript has no terminal counterpart. |
+| Codex `959f6a8874` background terminal checks after `/cd` | Already covered in another form by the first window's disposition: the terminal pane respawns on a directory change. |
 
 ### 2026-12-16 upstream refresh dispositions
 Window: Codex TUI commits since 2026-12-12 (64), Orca since 2026-12-12 (1413), T3 Code since 2026-12-12 (1115).

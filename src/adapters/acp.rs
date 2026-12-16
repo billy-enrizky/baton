@@ -292,7 +292,7 @@ fn merged_tool_call(request: Option<&Value>, remembered: Option<&Value>) -> Opti
             merged.insert(key.to_string(), value.clone());
         }
     }
-    (!merged.is_empty()).then(|| Value::Object(merged))
+    (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
 /// Remembers the fields a permission card can show, capped so a tool-heavy

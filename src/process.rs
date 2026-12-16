@@ -97,7 +97,10 @@ impl ProcessRecorder {
         #[cfg(unix)]
         let child = match child {
             Some(child)
-                if child.command.as_deref().is_some_and(|command| !command.is_empty())
+                if child
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| !command.is_empty())
                     && child.start.is_some() =>
             {
                 child
@@ -195,7 +198,7 @@ pub fn probe(row: &ProviderProcessRow) -> ProcessState {
         start_matches: row
             .process_start
             .as_deref()
-            .map_or(false, |start| process_start.as_deref() == Some(start)),
+            .is_some_and(|start| process_start.as_deref() == Some(start)),
         process_start,
         command,
     }
@@ -1099,7 +1102,10 @@ mod tests {
         assert!(state.alive);
         assert!(state.process_start.is_some());
         assert!(state.command_matches);
-        assert!(!state.start_matches, "a missing start is not an identity match");
+        assert!(
+            !state.start_matches,
+            "a missing start is not an identity match"
+        );
         let _ = child.0.try_wait();
     }
 
@@ -1184,7 +1190,10 @@ mod tests {
                 assert!(!status.success(), "the watchdog terminates the server");
                 break;
             }
-            assert!(Instant::now() < deadline, "watchdog did not kill the server");
+            assert!(
+                Instant::now() < deadline,
+                "watchdog did not kill the server"
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
     }

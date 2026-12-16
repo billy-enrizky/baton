@@ -15,8 +15,16 @@ use std::process::Command;
 fn message(role: &str, text: &str) -> HandoffMessage {
     HandoffMessage {
         role: role.to_string(),
-        provider: if role == "assistant" { Some("claude".to_string()) } else { None },
-        model: if role == "assistant" { Some("m".to_string()) } else { None },
+        provider: if role == "assistant" {
+            Some("claude".to_string())
+        } else {
+            None
+        },
+        model: if role == "assistant" {
+            Some("m".to_string())
+        } else {
+            None
+        },
         text: text.to_string(),
     }
 }
@@ -339,7 +347,7 @@ fn cli_reference_lists_exactly_the_registered_subcommands() {
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     let mut documented = std::collections::BTreeSet::new();
     for line in doc.lines() {
-        let mut words = line.trim().split_whitespace();
+        let mut words = line.split_whitespace();
         if words.next() != Some("baton") {
             continue;
         }
@@ -599,7 +607,11 @@ fn shipped_worktree_branches_are_only_the_ones_with_pr_urls() {
         )
         .unwrap();
     for (id, branch, pr) in [
-        ("task-1", "baton/run-1/one", Some("https://example.test/pr/1")),
+        (
+            "task-1",
+            "baton/run-1/one",
+            Some("https://example.test/pr/1"),
+        ),
         ("task-2", "baton/run-1/two", None),
     ] {
         store
@@ -724,12 +736,7 @@ fn worker_followup_updates_task_and_clears_merge_and_pr_markers() {
         .mark_orchestration_task_pr("task-followup", "https://example.test/pr/2")
         .unwrap();
     store
-        .update_orchestration_task_success(
-            &task.id,
-            Some("no file changes"),
-            None,
-            false,
-        )
+        .update_orchestration_task_success(&task.id, Some("no file changes"), None, false)
         .unwrap();
     let task = store
         .orchestration_task_for_thread("thread-worker")
@@ -786,14 +793,11 @@ fn worker_failure_without_a_commit_updates_task_and_run_status() {
         .unwrap();
 
     store
-        .update_orchestration_task_failure(
-            "task-failure",
-            "failed",
-            Some("last attempt"),
-            "boom",
-        )
+        .update_orchestration_task_failure("task-failure", "failed", Some("last attempt"), "boom")
         .unwrap();
-    store.refresh_orchestration_run_status("run-failure").unwrap();
+    store
+        .refresh_orchestration_run_status("run-failure")
+        .unwrap();
     let task = store
         .orchestration_task_for_thread("thread-failure")
         .unwrap()
@@ -810,7 +814,9 @@ fn worker_failure_without_a_commit_updates_task_and_run_status() {
     store
         .update_orchestration_task_failure("task-failure", "cancelled", None, "interrupted")
         .unwrap();
-    store.refresh_orchestration_run_status("run-failure").unwrap();
+    store
+        .refresh_orchestration_run_status("run-failure")
+        .unwrap();
     assert_eq!(
         store.list_orchestration_runs(10).unwrap()[0].status,
         "cancelled"
@@ -840,7 +846,9 @@ fn pending_native_rewind_blocks_other_turns_and_clears_on_retry() {
         .unwrap();
     let error = store.rewind_thread(&thread.id, 3).unwrap_err();
     assert!(
-        error.to_string().contains("pending codex native rewind to turn 2"),
+        error
+            .to_string()
+            .contains("pending codex native rewind to turn 2"),
         "{error}"
     );
     assert_eq!(
@@ -872,7 +880,10 @@ fn store_crud_and_thread_lifecycle() {
             current_model: None,
         })
         .unwrap();
-    assert_eq!(store.get_thread(&thread.id).unwrap().unwrap().title, "New thread");
+    assert_eq!(
+        store.get_thread(&thread.id).unwrap().unwrap().title,
+        "New thread"
+    );
     assert_eq!(store.list_threads(Some("/tmp/project")).unwrap().len(), 1);
     assert_eq!(store.list_threads(Some("/tmp/other")).unwrap().len(), 0);
 
@@ -885,14 +896,38 @@ fn store_crud_and_thread_lifecycle() {
         SessionMode::Orchestrate
     );
 
-    store.set_thread_provider(&thread.id, ProviderId::Codex, Some("gpt-6.1-sol".to_string())).unwrap();
+    store
+        .set_thread_provider(
+            &thread.id,
+            ProviderId::Codex,
+            Some("gpt-6.1-sol".to_string()),
+        )
+        .unwrap();
     let updated = store.get_thread(&thread.id).unwrap().unwrap();
     assert_eq!(updated.current_provider, ProviderId::Codex);
     assert_eq!(updated.current_model.as_deref(), Some("gpt-6.1-sol"));
     assert_eq!(store.next_turn_number(&thread.id).unwrap(), 1);
 
-    store.add_message(&thread.id, 1, "user", Some("codex"), Some("gpt-6.1-sol"), "hello").unwrap();
-    store.add_message(&thread.id, 1, "assistant", Some("codex"), Some("gpt-6.1-sol"), "hi").unwrap();
+    store
+        .add_message(
+            &thread.id,
+            1,
+            "user",
+            Some("codex"),
+            Some("gpt-6.1-sol"),
+            "hello",
+        )
+        .unwrap();
+    store
+        .add_message(
+            &thread.id,
+            1,
+            "assistant",
+            Some("codex"),
+            Some("gpt-6.1-sol"),
+            "hi",
+        )
+        .unwrap();
     assert_eq!(store.next_turn_number(&thread.id).unwrap(), 2);
     assert_eq!(store.list_messages(&thread.id).unwrap().len(), 2);
 }
@@ -2722,7 +2757,10 @@ fn policy_check_reports_a_locked_keymap() {
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("keymap | locked"), "{text}");
-    assert!(text.contains("keymap binding | expand_diffs=ctrl+x"), "{text}");
+    assert!(
+        text.contains("keymap binding | expand_diffs=ctrl+x"),
+        "{text}"
+    );
 
     let empty = root.path().join("empty.json");
     std::fs::write(
@@ -3586,14 +3624,26 @@ fn store_fork_copies_conversation_and_config_but_not_sessions() {
     store
         .set_thread_goal(&source.id, Some("ship the fork"), true)
         .unwrap();
+    store.set_thread_role(&source.id, Some("reviewer")).unwrap();
     store
-        .set_thread_role(&source.id, Some("reviewer"))
+        .add_message(
+            &source.id,
+            1,
+            "user",
+            Some("codex"),
+            Some("model-1"),
+            "hello",
+        )
         .unwrap();
     store
-        .add_message(&source.id, 1, "user", Some("codex"), Some("model-1"), "hello")
-        .unwrap();
-    store
-        .add_message(&source.id, 1, "assistant", Some("codex"), Some("model-1"), "hi")
+        .add_message(
+            &source.id,
+            1,
+            "assistant",
+            Some("codex"),
+            Some("model-1"),
+            "hi",
+        )
         .unwrap();
     store
         .add_message(&source.id, 1, "tool", Some("codex"), None, "✓ shell ls")
@@ -3646,7 +3696,10 @@ fn store_fork_copies_conversation_and_config_but_not_sessions() {
     assert_eq!(forked_turns.len(), 1);
     assert_eq!(forked_turns[0].phase, TurnPhase::Completed);
     assert_eq!(store.next_turn_number(&forked.id).unwrap(), 2);
-    assert_eq!(store.list_messages(&source.id).unwrap().len(), source_messages.len());
+    assert_eq!(
+        store.list_messages(&source.id).unwrap().len(),
+        source_messages.len()
+    );
 }
 
 #[test]
@@ -3748,26 +3801,40 @@ fn store_provider_sessions_per_provider() {
             current_model: None,
         })
         .unwrap();
-    assert!(store.get_provider_session(&thread.id, ProviderId::Codex).unwrap().is_none());
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .is_none());
     store
-        .upsert_provider_session(&thread.id, ProviderId::Codex, "native-1", Some("gpt-6.1-sol".into()), Some("/rollout.jsonl".into()))
+        .upsert_provider_session(
+            &thread.id,
+            ProviderId::Codex,
+            "native-1",
+            Some("gpt-6.1-sol".into()),
+            Some("/rollout.jsonl".into()),
+        )
         .unwrap();
     store
         .upsert_provider_session(&thread.id, ProviderId::Claude, "session-a", None, None)
         .unwrap();
     assert_eq!(
-        store.get_provider_session(&thread.id, ProviderId::Codex).unwrap().unwrap().native_session_id,
+        store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap()
+            .native_session_id,
         "native-1"
     );
     store
         .upsert_provider_session(&thread.id, ProviderId::Codex, "native-2", None, None)
         .unwrap();
-    let codex = store.get_provider_session(&thread.id, ProviderId::Codex).unwrap().unwrap();
+    let codex = store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .unwrap();
     assert_eq!(codex.native_session_id, "native-2");
     assert_eq!(codex.rollout_path.as_deref(), Some("/rollout.jsonl"));
-    store
-        .set_thread_role(&thread.id, Some("planner"))
-        .unwrap();
+    store.set_thread_role(&thread.id, Some("planner")).unwrap();
     let found = store
         .find_thread_by_native_session(ProviderId::Codex, "native-2")
         .unwrap()
@@ -3958,7 +4025,11 @@ fn role_pin_refuses_a_thread_with_turns_at_the_write() {
     let stored = store.get_thread(&thread.id).unwrap().unwrap();
     assert!(stored.role.is_none());
     assert_eq!(stored.current_provider, ProviderId::Codex);
-    assert_eq!(stored.session_mode, SessionMode::Orchestrate, "no partial pin");
+    assert_eq!(
+        stored.session_mode,
+        SessionMode::Orchestrate,
+        "no partial pin"
+    );
 }
 
 #[test]
@@ -4299,7 +4370,10 @@ fn renaming_a_profile_moves_only_its_pins_and_sessions() {
         .rename_profile_references(ProviderId::Codex, "office", "taken")
         .unwrap_err()
         .to_string();
-    assert!(conflict.contains("already has thread references"), "{conflict}");
+    assert!(
+        conflict.contains("already has thread references"),
+        "{conflict}"
+    );
     assert_eq!(
         store
             .get_thread_profile(&thread.id, ProviderId::Codex)
@@ -4317,16 +4391,12 @@ fn renaming_a_profile_moves_only_its_pins_and_sessions() {
         Some("office"),
         "a refused rename leaves the session name unchanged"
     );
-    assert!(
-        store
-            .rename_profile_references(ProviderId::Codex, "office", "office")
-            .is_err()
-    );
-    assert!(
-        store
-            .rename_profile_references(ProviderId::Codex, "", "next")
-            .is_err()
-    );
+    assert!(store
+        .rename_profile_references(ProviderId::Codex, "office", "office")
+        .is_err());
+    assert!(store
+        .rename_profile_references(ProviderId::Codex, "", "next")
+        .is_err());
 }
 
 #[test]
@@ -4341,30 +4411,77 @@ fn store_rewind_truncates_and_clears_sessions() {
             current_model: None,
         })
         .unwrap();
-    store.add_message(&thread.id, 1, "user", None, None, "one").unwrap();
-    store.add_message(&thread.id, 1, "assistant", None, None, "reply one").unwrap();
-    store.add_message(&thread.id, 2, "user", None, None, "two").unwrap();
-    store.add_message(&thread.id, 2, "assistant", None, None, "reply two").unwrap();
-    store.upsert_provider_session(&thread.id, ProviderId::Claude, "native-a", None, None).unwrap();
     store
-        .add_usage(&thread.id, 1, ProviderId::Claude, None, &TurnUsage { input_tokens: 1, output_tokens: 1, cache_read_tokens: 1, cache_creation_tokens: 1, cost_usd: None })
+        .add_message(&thread.id, 1, "user", None, None, "one")
         .unwrap();
     store
-        .add_usage(&thread.id, 2, ProviderId::Claude, None, &TurnUsage { input_tokens: 2, output_tokens: 2, cache_read_tokens: 2, cache_creation_tokens: 2, cost_usd: None })
+        .add_message(&thread.id, 1, "assistant", None, None, "reply one")
+        .unwrap();
+    store
+        .add_message(&thread.id, 2, "user", None, None, "two")
+        .unwrap();
+    store
+        .add_message(&thread.id, 2, "assistant", None, None, "reply two")
+        .unwrap();
+    store
+        .upsert_provider_session(&thread.id, ProviderId::Claude, "native-a", None, None)
+        .unwrap();
+    store
+        .add_usage(
+            &thread.id,
+            1,
+            ProviderId::Claude,
+            None,
+            &TurnUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 1,
+                cache_creation_tokens: 1,
+                cost_usd: None,
+            },
+        )
+        .unwrap();
+    store
+        .add_usage(
+            &thread.id,
+            2,
+            ProviderId::Claude,
+            None,
+            &TurnUsage {
+                input_tokens: 2,
+                output_tokens: 2,
+                cache_read_tokens: 2,
+                cache_creation_tokens: 2,
+                cost_usd: None,
+            },
+        )
         .unwrap();
 
-    store.start_turn_record(&thread.id, 1, ProviderId::Claude, None).unwrap();
-    store.finish_turn_record(&thread.id, 1, TurnPhase::Completed, None).unwrap();
-    store.start_turn_record(&thread.id, 2, ProviderId::Claude, None).unwrap();
+    store
+        .start_turn_record(&thread.id, 1, ProviderId::Claude, None)
+        .unwrap();
+    store
+        .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+        .unwrap();
+    store
+        .start_turn_record(&thread.id, 2, ProviderId::Claude, None)
+        .unwrap();
 
     store.rewind_thread(&thread.id, 2).unwrap();
     let messages = store.list_messages(&thread.id).unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].text, "one");
-    assert!(store.get_provider_session(&thread.id, ProviderId::Claude).unwrap().is_none());
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Claude)
+        .unwrap()
+        .is_none());
     assert_eq!(store.list_usage(Some(&thread.id)).unwrap().len(), 1);
     assert_eq!(store.next_turn_number(&thread.id).unwrap(), 2);
-    assert_eq!(store.list_turn_records(&thread.id).unwrap().len(), 1, "rewind removes turn records at or after the cutoff");
+    assert_eq!(
+        store.list_turn_records(&thread.id).unwrap().len(),
+        1,
+        "rewind removes turn records at or after the cutoff"
+    );
 }
 
 #[test]
@@ -4383,7 +4500,13 @@ fn rewind_can_keep_a_provider_session_for_native_rollback() {
         .add_message(&thread.id, 1, "user", Some("codex"), Some("m"), "one")
         .unwrap();
     store
-        .upsert_provider_session(&thread.id, ProviderId::Codex, "native-a", Some("m".into()), None)
+        .upsert_provider_session(
+            &thread.id,
+            ProviderId::Codex,
+            "native-a",
+            Some("m".into()),
+            None,
+        )
         .unwrap();
     store
         .rewind_thread_keeping_provider_sessions(&thread.id, 1)
@@ -4413,9 +4536,15 @@ fn store_turn_records_and_reconcile() {
             current_model: Some("m".into()),
         })
         .unwrap();
-    store.start_turn_record(&thread.id, 1, ProviderId::Codex, Some("m")).unwrap();
-    store.finish_turn_record(&thread.id, 1, TurnPhase::Completed, None).unwrap();
-    store.start_turn_record(&thread.id, 2, ProviderId::Codex, Some("m")).unwrap();
+    store
+        .start_turn_record(&thread.id, 1, ProviderId::Codex, Some("m"))
+        .unwrap();
+    store
+        .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+        .unwrap();
+    store
+        .start_turn_record(&thread.id, 2, ProviderId::Codex, Some("m"))
+        .unwrap();
 
     let running = store.get_turn_record(&thread.id, 2).unwrap().unwrap();
     assert_eq!(running.phase, TurnPhase::Running);
@@ -4437,11 +4566,14 @@ fn store_turn_records_and_reconcile() {
     assert_eq!(turns[1].phase, TurnPhase::Unverified);
     assert!(turns[1].ended_at.is_some());
     let phases = store
-        .latest_turn_phases(&[thread.id.clone()])
+        .latest_turn_phases(std::slice::from_ref(&thread.id))
         .unwrap();
     assert_eq!(phases.get(&thread.id), Some(&TurnPhase::Unverified));
     assert_eq!(
-        store.reconcile_running_turns(Some("/tmp/project")).unwrap().len(),
+        store
+            .reconcile_running_turns(Some("/tmp/project"))
+            .unwrap()
+            .len(),
         0,
         "reconcile is idempotent"
     );
@@ -4530,19 +4662,41 @@ fn store_search_is_project_scoped_and_matches_titles_or_text() {
         .add_message(&first.id, 1, "user", None, None, "Fix the LOGIN redirect")
         .unwrap();
     store
-        .add_message(&first.id, 2, "assistant", None, None, "coverage is 100% now")
+        .add_message(
+            &first.id,
+            2,
+            "assistant",
+            None,
+            None,
+            "coverage is 100% now",
+        )
         .unwrap();
     store
-        .add_message(&second.id, 1, "assistant", None, None, "login also appears here")
+        .add_message(
+            &second.id,
+            1,
+            "assistant",
+            None,
+            None,
+            "login also appears here",
+        )
         .unwrap();
-    let scoped = store.search_messages(Some("/tmp/one"), "login", 20).unwrap();
+    let scoped = store
+        .search_messages(Some("/tmp/one"), "login", 20)
+        .unwrap();
     assert_eq!(scoped.len(), 1);
     assert_eq!(scoped[0].thread_id, first.id);
     let by_title = store
         .search_messages(Some("/tmp/one"), "AUTHENTICATION", 20)
         .unwrap();
-    assert_eq!(by_title.len(), 2, "a title match returns each matching message");
-    assert!(by_title.iter().all(|result| result.title == "authentication refactor"));
+    assert_eq!(
+        by_title.len(),
+        2,
+        "a title match returns each matching message"
+    );
+    assert!(by_title
+        .iter()
+        .all(|result| result.title == "authentication refactor"));
     let all = store.search_messages(None, "login", 20).unwrap();
     assert_eq!(all.len(), 2);
     assert_eq!(store.search_messages(None, "", 20).unwrap().len(), 0);
@@ -4633,7 +4787,15 @@ fn store_review_notes_track_sent_state_and_rewind() {
         .add_review_note(&thread.id, 1, "src/lib.rs", 2, true, "fix this", "diff-a")
         .unwrap();
     store
-        .add_review_note(&thread.id, 2, "src/main.rs", 7, false, "remove this", "diff-b")
+        .add_review_note(
+            &thread.id,
+            2,
+            "src/main.rs",
+            7,
+            false,
+            "remove this",
+            "diff-b",
+        )
         .unwrap();
     assert_eq!(
         store
@@ -4712,7 +4874,10 @@ fn store_queue_is_fifo_and_cleared_on_rewind() {
         store.list_queued_messages(&thread.id).unwrap(),
         vec!["first", "second"]
     );
-    assert_eq!(store.pop_queued_message(&thread.id).unwrap().as_deref(), Some("first"));
+    assert_eq!(
+        store.pop_queued_message(&thread.id).unwrap().as_deref(),
+        Some("first")
+    );
     assert_eq!(
         store.list_queued_messages(&thread.id).unwrap(),
         vec!["second"]
@@ -4738,7 +4903,9 @@ fn store_thread_mode_and_goal_persist() {
     assert_eq!(thread.goal, None);
     assert!(!thread.goal_paused);
 
-    store.set_thread_permission_mode(&thread.id, PermissionMode::Plan).unwrap();
+    store
+        .set_thread_permission_mode(&thread.id, PermissionMode::Plan)
+        .unwrap();
     store
         .set_thread_goal(&thread.id, Some("ship the fix"), true)
         .unwrap();
@@ -4790,7 +4957,12 @@ fn store_migration_resets_stale_defaults() {
     assert!(!stale.goal_paused);
     assert!(!stale.pinned);
     assert_eq!(
-        store.get_thread("fresh-id").unwrap().unwrap().current_model.as_deref(),
+        store
+            .get_thread("fresh-id")
+            .unwrap()
+            .unwrap()
+            .current_model
+            .as_deref(),
         Some("claude-opus-5-5")
     );
 }
@@ -4810,14 +4982,30 @@ fn store_import_thread() {
             "native-import",
             None,
             &[
-                ImportedMessage { role: "user", text: "fix the bug".into(), created_at: "2026-01-01".into() },
-                ImportedMessage { role: "assistant", text: "done".into(), created_at: "2026-01-01".into() },
-                ImportedMessage { role: "user", text: "thanks".into(), created_at: "2026-01-01".into() },
+                ImportedMessage {
+                    role: "user",
+                    text: "fix the bug".into(),
+                    created_at: "2026-01-01".into(),
+                },
+                ImportedMessage {
+                    role: "assistant",
+                    text: "done".into(),
+                    created_at: "2026-01-01".into(),
+                },
+                ImportedMessage {
+                    role: "user",
+                    text: "thanks".into(),
+                    created_at: "2026-01-01".into(),
+                },
             ],
         )
         .unwrap();
     assert_eq!(
-        store.get_provider_session(&thread.id, ProviderId::Claude).unwrap().unwrap().native_session_id,
+        store
+            .get_provider_session(&thread.id, ProviderId::Claude)
+            .unwrap()
+            .unwrap()
+            .native_session_id,
         "native-import"
     );
     assert_eq!(store.list_messages(&thread.id).unwrap().len(), 3);
@@ -4883,7 +5071,10 @@ fn an_unknown_provider_session_key_round_trips_without_becoming_claude() {
         None,
         "an unknown stored provider must not be coerced to a built-in"
     );
-    assert!(store.get_provider_session(&thread.id, key).unwrap().is_some());
+    assert!(store
+        .get_provider_session(&thread.id, key)
+        .unwrap()
+        .is_some());
     assert!(
         store
             .get_provider_session(&thread.id, ProviderId::Claude)
@@ -4939,7 +5130,10 @@ fn handoff_prompt_includes_the_user_prompt_once() {
     let prompt = handoff_prompt(
         "/work/repo",
         "fix login",
-        &[message("user", "fix the login bug"), message("assistant", "done, tests pass")],
+        &[
+            message("user", "fix the login bug"),
+            message("assistant", "done, tests pass"),
+        ],
         Some("M src/auth.rs"),
         "now add a test",
         None,
@@ -5130,7 +5324,10 @@ fn exec_handoff_prompt_cancels_without_starting_a_turn() {
     reader_thread.join().unwrap();
     assert!(status.success());
     let text = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
-    assert!(text.contains("handoff cancelled; no turn was sent"), "{text}");
+    assert!(
+        text.contains("handoff cancelled; no turn was sent"),
+        "{text}"
+    );
     let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
     assert_eq!(store.list_messages("handoff-thread").unwrap().len(), 2);
 }
@@ -5162,7 +5359,12 @@ fn handoff_truncation_keeps_utf8_intact() {
 
 #[test]
 fn usage_math_and_formatting() {
-    let rate = cache_hit_rate(&TurnUsage { input_tokens: 100, cache_read_tokens: 900, cache_creation_tokens: 0, ..Default::default() });
+    let rate = cache_hit_rate(&TurnUsage {
+        input_tokens: 100,
+        cache_read_tokens: 900,
+        cache_creation_tokens: 0,
+        ..Default::default()
+    });
     assert!((rate.unwrap() - 0.9).abs() < 1e-9);
     assert!(cache_hit_rate(&TurnUsage::default()).is_none());
 
@@ -5175,7 +5377,13 @@ fn usage_math_and_formatting() {
         turn: 1,
         provider: ProviderId::Claude,
         model: None,
-        usage: TurnUsage { input_tokens: 100, output_tokens: 50, cache_read_tokens: 900, cache_creation_tokens: 0, cost_usd: Some(0.05) },
+        usage: TurnUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 900,
+            cache_creation_tokens: 0,
+            cost_usd: Some(0.05),
+        },
         created_at: String::new(),
     }];
     let totals = sum_usage(&rows);
@@ -5244,7 +5452,7 @@ fn scanner_file_discovery() {
 
 #[test]
 fn viewport_windowing() {
-    use baton::tui::viewport::{wrapped_rows, window_messages, ViewportItem};
+    use baton::tui::viewport::{window_messages, wrapped_rows, ViewportItem};
     assert_eq!(wrapped_rows("hello", 80), 1);
     assert_eq!(wrapped_rows(&"x".repeat(79), 80), 2);
     assert_eq!(wrapped_rows("a\nb\nc", 80), 3);
@@ -5286,16 +5494,28 @@ fn prompt_history_is_project_scoped_capped_and_deduped() {
     store.record_prompt("/proj-a", "first").unwrap(); // consecutive repeat skipped
     store.record_prompt("/proj-b", "other project").unwrap();
     store.record_prompt("/proj-a", "second").unwrap();
-    assert_eq!(store.list_prompt_history("/proj-a").unwrap(), vec!["first", "second"]);
-    assert_eq!(store.list_prompt_history("/proj-b").unwrap(), vec!["other project"]);
+    assert_eq!(
+        store.list_prompt_history("/proj-a").unwrap(),
+        vec!["first", "second"]
+    );
+    assert_eq!(
+        store.list_prompt_history("/proj-b").unwrap(),
+        vec!["other project"]
+    );
     assert!(store.list_prompt_history("/proj-c").unwrap().is_empty());
 
     for index in 0..150 {
-        store.record_prompt("/proj-a", &format!("prompt {index}")).unwrap();
+        store
+            .record_prompt("/proj-a", &format!("prompt {index}"))
+            .unwrap();
     }
     let history = store.list_prompt_history("/proj-a").unwrap();
     assert_eq!(history.len(), 100, "history caps at 100 entries");
-    assert_eq!(history.first().unwrap(), "prompt 50", "oldest entries fall off");
+    assert_eq!(
+        history.first().unwrap(),
+        "prompt 50",
+        "oldest entries fall off"
+    );
     assert_eq!(history.last().unwrap(), "prompt 149");
 }
 
@@ -5308,22 +5528,37 @@ fn memories_are_scoped_deduped_and_removable() {
         project,
         "an identical project memory is returned as-is"
     );
-    let global = store.add_memory("global", "/proj-a", "Answer briefly").unwrap();
-    let other = store.add_memory("project", "/proj-b", "Other project").unwrap();
+    let global = store
+        .add_memory("global", "/proj-a", "Answer briefly")
+        .unwrap();
+    let other = store
+        .add_memory("project", "/proj-b", "Other project")
+        .unwrap();
 
     let a = store.list_memories("/proj-a").unwrap();
-    assert_eq!(a.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), vec!["Use tabs", "Answer briefly"]);
+    assert_eq!(
+        a.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        vec!["Use tabs", "Answer briefly"]
+    );
     assert_eq!(a[0].scope, "project");
     let b = store.list_memories("/proj-b").unwrap();
-    assert_eq!(b.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), vec!["Other project", "Answer briefly"]);
+    assert_eq!(
+        b.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        vec!["Other project", "Answer briefly"]
+    );
 
-    assert!(!store.remove_memory("/proj-a", other).unwrap(), "another project's memory is protected");
+    assert!(
+        !store.remove_memory("/proj-a", other).unwrap(),
+        "another project's memory is protected"
+    );
     assert!(store.remove_memory("/proj-a", project).unwrap());
     assert_eq!(store.list_memories("/proj-a").unwrap().len(), 1);
     assert!(store.remove_memory("/proj-a", global).unwrap());
     assert!(store.list_memories("/proj-a").unwrap().is_empty());
 
-    assert!(store.add_memory("project", "/proj-a", &"x".repeat(2001)).is_err());
+    assert!(store
+        .add_memory("project", "/proj-a", &"x".repeat(2001))
+        .is_err());
     assert!(store.add_memory("nonsense", "/proj-a", "x").is_err());
 }
 
@@ -6140,16 +6375,13 @@ for line in sys.stdin:
     assert!(first.status.success(), "{stderr}");
     let first_json: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&first.stdout).trim()).unwrap();
-    let thread_id = first_json["thread_id"].as_str().expect("thread id").to_string();
+    let thread_id = first_json["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
 
     let second = run(&[
-        "exec",
-        "-t",
-        &thread_id,
-        "-p",
-        "my-agent",
-        "second",
-        "--json",
+        "exec", "-t", &thread_id, "-p", "my-agent", "second", "--json",
     ]);
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(second.status.success(), "{stderr}");
@@ -6182,7 +6414,6 @@ fn exec_refuses_a_provider_name_it_cannot_resolve() {
         stderr.contains("unknown provider nonsense"),
         "the refusal names the provider: {stderr}"
     );
-
 }
 
 #[cfg(unix)]

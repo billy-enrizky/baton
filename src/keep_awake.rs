@@ -8,8 +8,10 @@
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long a stopped inhibitor gets to exit before it is killed.
-const STOP_GRACE: Duration = Duration::from_millis(500);
+/// How long a stopped inhibitor gets to exit before it is killed. A saturated
+/// CI runner can deschedule the inhibitor's signal handler for longer than
+/// half a second, so the grace allows two.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub struct KeepAwake {
     child: Option<Child>,

@@ -152,8 +152,14 @@ fn opencode_command(
     port: u16,
     password: &str,
     auth_env: &[(String, String)],
+    command_override: Option<&(String, Vec<String>)>,
 ) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("opencode");
+    let (program, leading) = match command_override {
+        Some((program, leading)) => (program.as_str(), leading.as_slice()),
+        None => ("opencode", &[][..]),
+    };
+    let mut command = tokio::process::Command::new(program);
+    command.args(leading);
     command.args(["serve", "--hostname=127.0.0.1", "--port", &port.to_string()]);
     command.env("OPENCODE_PASSWORD", password);
     command.env("OPENCODE_SERVER_PASSWORD", password);
@@ -174,6 +180,19 @@ pub fn build_opencode_adapter_with_recorder(
     recorder: ProcessRecorder,
 ) -> SharedAdapter {
     let recorder_for_spawner = recorder.clone();
+    let command_override = crate::config::configured_command_override(ProviderId::OpenCode);
+    let spawn_override = command_override.clone();
+    let program_label = command_override
+        .as_ref()
+        .map(|(program, _)| program.clone())
+        .unwrap_or_else(|| "opencode".to_string());
+    let usage_argv = command_override
+        .map(|(program, leading)| {
+            std::iter::once(std::ffi::OsString::from(program))
+                .chain(leading.into_iter().map(std::ffi::OsString::from))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| vec![std::ffi::OsString::from("opencode")]);
     let spawner: OpenCodeSpawner = Arc::new(
         move |auth_env: &[(String, String)]| -> Result<OpenCodeChild> {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -184,12 +203,12 @@ pub fn build_opencode_adapter_with_recorder(
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            let mut command = opencode_command(port, &password, auth_env);
+            let mut command = opencode_command(port, &password, auth_env, spawn_override.as_ref());
             let mut child = command.spawn()?;
             let pid = child
                 .id()
                 .ok_or_else(|| anyhow::anyhow!("opencode did not expose a process id"))?;
-            let fallback = format!("opencode serve --hostname=127.0.0.1 --port {port}");
+            let fallback = format!("{program_label} serve --hostname=127.0.0.1 --port {port}");
             // Start the guard before the durable record, so every recorded
             // child has a watchdog even if this process dies after the write.
             let _ = process::spawn_parent_watchdog(pid);
@@ -210,7 +229,7 @@ pub fn build_opencode_adapter_with_recorder(
         Box::new(OpenCodeAdapter::with_usage(
             spawner,
             recorder,
-            crate::opencode_usage::OpenCodeUsageProbe::new("opencode".into()),
+            crate::opencode_usage::OpenCodeUsageProbe::new_with_argv(usage_argv),
         )) as Box<dyn BatonAdapter>,
     ))
 }
@@ -652,6 +671,7 @@ mod tests {
             1234,
             "pw",
             &[("OPENCODE_API_KEY".to_string(), "recipe-key".to_string())],
+            None,
         );
         let envs: Vec<_> = command.as_std().get_envs().collect();
         assert!(

@@ -24,14 +24,17 @@ Release sections below this point use these terms.
   `--version` prints the full hash. Tap commits are quoted as git prints
   them, which is seven characters here.
 - The slash sweep,
-  `.agents/skills/verify-baton/scripts/slash_sweep.py --fresh`, types each of
-  the 69 commands in its own list against a fresh store. The registry has 77
-  commands, and the unit test `help_shows_common_paths_before_the_full_list`
-  proves every registered command reaches the help text. The sweep fails on a
-  `missing` entry (a required screen value that never appeared, including a
-  command that never answered) or a `forbidden` entry (a screen value it must
-  never show, such as two picker cursors). "None forbidden" is not a command
-  deny-list. Evidence lands in a `slash-sweep-<epoch>-<pid>` directory.
+  `.agents/skills/verify-baton/scripts/slash_sweep.py --fresh`, types every
+  command in its list against a fresh store. The list has 83 entries for the 77
+  registry commands, and the sweep fails when a registry command is neither
+  listed nor in its `UNSWEPT` table; `/quit` is excluded because every fresh
+  run ends by typing it. The unit test
+  `help_shows_common_paths_before_the_full_list` proves every registered
+  command reaches the help text. The sweep fails on a `missing` entry (a
+  required screen value that never appeared, including a command that never
+  answered) or a `forbidden` entry (a screen value it must never show, such as
+  two picker cursors). "None forbidden" is not a command deny-list. Evidence
+  lands in a `slash-sweep-<epoch>-<pid>` directory.
 
 ## 2026-12-16 v0.4.344 release
 

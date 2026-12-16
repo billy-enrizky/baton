@@ -39,18 +39,14 @@ pub fn build_codex_adapter(store: &SharedStore, cwd: &std::path::Path) -> Shared
     build_codex_adapter_with_recorder(cwd, recorder)
 }
 
-/// The configured Codex command override, if any. Every Codex spawn path
-/// (engine, fork, resume, compact) reads it, so a wrapper cannot be bypassed.
-fn codex_override() -> Option<(String, Vec<String>)> {
-    crate::config::load_config_file(&crate::paths::baton_home())
-        .and_then(|file| crate::config::command_override(&file, ProviderId::Codex))
-}
-
 pub fn build_codex_adapter_with_recorder(
     cwd: &std::path::Path,
     recorder: ProcessRecorder,
 ) -> SharedAdapter {
-    let (program, leading) = codex_override().unwrap_or_else(|| ("codex".to_string(), Vec::new()));
+    // Every Codex spawn path (engine, fork, resume, compact) builds here, so a
+    // configured wrapper cannot be bypassed.
+    let (program, leading) = crate::config::configured_command_override(ProviderId::Codex)
+        .unwrap_or_else(|| ("codex".to_string(), Vec::new()));
     let cwd_for_codex = cwd.to_path_buf();
     let spawn_program = program.clone();
     let spawn_leading = leading.clone();

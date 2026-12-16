@@ -4,17 +4,21 @@ description: "From a fresh install to a first turn in under five minutes."
 icon: "rocket"
 ---
 
+Baton is a terminal app that runs coding agents for you and keeps every thread, diff, and review in one window. It is for people who work on a command line and want several agents moving across projects without losing track of any of them.
+
+A harness is the coding agent program that does the work, such as Codex, Claude Code, Cursor, Grok, OpenCode, or Antigravity. Baton does not include a harness or a model: you install the harness you already use, sign in the way you normally would, and Baton starts it and keeps the conversation around it. [What a harness is](/concepts/harness) explains the boundary in more detail.
+
 This page takes you from an installed binary to a first answer. You need git and one harness CLI.
 
 <Steps>
-  <Step title="Install a harness and sign in">
-    Install a harness such as Codex or Claude Code, then sign in with its own CLI or with `/login` inside Baton.
+  <Step title="Check your harness">
+    If you already run a coding agent such as Codex or Claude Code in your terminal, it is ready. Otherwise install one first, then sign in with its own CLI or with `/login` inside Baton.
 
     ```sh
     baton doctor
     ```
 
-    `baton doctor` prints one row per harness with the auth source it found. Fix anything it marks as missing before you continue.
+    `baton doctor` prints one row per harness with the version and auth source it found. Fix anything it marks as missing before you continue.
   </Step>
   <Step title="Open a repository">
     ```sh

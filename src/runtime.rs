@@ -137,14 +137,20 @@ impl TurnHookPhase {
 /// list comes from the same `baton.json` digest as worktree setup. An untrusted
 /// config is named once and skipped; a before failure refuses the turn and an
 /// after failure is reported without changing the completed turn.
+fn send_hook_notice(turn_event_sender: &ThreadTurnEventSender, thread_id: &str, text: String) {
+    // TurnEvent on the engine channel is ignored by the TUI; the thread
+    // channel is the one path the TUI, serve, and baton exec all read.
+    let _ = turn_event_sender.send((thread_id.to_string(), TurnEvent::Notice { text }));
+}
+
 async fn run_turn_hooks(
     store: &SharedStore,
-    home: &std::path::Path,
     cwd: &std::path::Path,
     project_root: Option<&str>,
+    thread_id: &str,
     phase: TurnHookPhase,
     cancel_receiver: &mut tokio::sync::watch::Receiver<bool>,
-    engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
+    turn_event_sender: &ThreadTurnEventSender,
 ) -> Result<()> {
     let hooks = match crate::project_config::read_turn_hooks(cwd)? {
         Some(hooks) => hooks,
@@ -162,12 +168,14 @@ async fn run_turn_hooks(
         .project_trust_digest(&trust_root_text)?;
     if trusted.as_deref() != Some(hooks.sha256.as_str()) {
         if phase == TurnHookPhase::Before {
-            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
-                text: format!(
+            send_hook_notice(
+                turn_event_sender,
+                thread_id,
+                format!(
                     "project turn hooks are not trusted; run `baton project trust {}`",
                     trust_root.display()
                 ),
-            }));
+            );
         }
         return Ok(());
     }
@@ -178,9 +186,17 @@ async fn run_turn_hooks(
     if commands.is_empty() {
         return Ok(());
     }
-    let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
-        text: format!("running {} from {}", phase.label(), hooks.path.display()),
-    }));
+    let count = commands.len();
+    let noun = if count == 1 { "command" } else { "commands" };
+    send_hook_notice(
+        turn_event_sender,
+        thread_id,
+        format!(
+            "running {} ({count} {noun}) from {}",
+            phase.label(),
+            hooks.path.display()
+        ),
+    );
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_for_watch = cancel.clone();
     let mut receiver = cancel_receiver.clone();
@@ -201,7 +217,7 @@ async fn run_turn_hooks(
         commands: commands.clone(),
         sha256: hooks.sha256.clone(),
     };
-    let report = tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         crate::project_setup::run_with_cancel(
             &shell,
             &run_dir,
@@ -209,16 +225,57 @@ async fn run_turn_hooks(
             Some(cancel.as_ref()),
             |_| {},
         )
-    })
+    });
+    let heartbeat = turn_event_sender.clone();
+    let heartbeat_thread = thread_id.to_string();
+    let report = await_hook(
+        task,
+        phase,
+        HOOK_FIRST_NOTICE,
+        HOOK_REPEAT_NOTICE,
+        |elapsed| {
+            send_hook_notice(
+                &heartbeat,
+                &heartbeat_thread,
+                format!("{} still running after {elapsed}s", phase.label()),
+            );
+        },
+    )
     .await;
     watcher.abort();
-    let report =
-        report.map_err(|error| anyhow::anyhow!("{} task failed: {error}", phase.label()))?;
+    let report = report?;
     if report.status != "completed" {
         anyhow::bail!("{} {} for {}", phase.label(), report.status, cwd.display());
     }
-    let _ = home;
     Ok(())
+}
+
+const HOOK_FIRST_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
+const HOOK_REPEAT_NOTICE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits for a hook task and reports elapsed seconds while it runs. A slow
+/// hook otherwise looks like a slow provider, because the start notice never
+/// changes.
+async fn await_hook<T>(
+    mut task: tokio::task::JoinHandle<T>,
+    phase: TurnHookPhase,
+    first: std::time::Duration,
+    repeat: std::time::Duration,
+    mut notify: impl FnMut(u64),
+) -> Result<T> {
+    let started = std::time::Instant::now();
+    let mut next = first;
+    loop {
+        tokio::select! {
+            joined = &mut task => {
+                return joined.map_err(|error| anyhow::anyhow!("{} task failed: {error}", phase.label()));
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(started + next)) => {
+                notify(started.elapsed().as_secs());
+                next += repeat;
+            }
+        }
+    }
 }
 
 pub enum EngineCommand {
@@ -2296,12 +2353,12 @@ async fn execute_turn(
     .await?;
     if let Err(error) = run_turn_hooks(
         store,
-        home,
         std::path::Path::new(&cwd_for_checkpoint),
         project_root.as_deref(),
+        thread_id,
         TurnHookPhase::Before,
         &mut cancel_receiver,
-        engine_event_sender,
+        turn_event_sender,
     )
     .await
     {
@@ -2571,12 +2628,12 @@ async fn execute_turn(
 
     if let Err(error) = run_turn_hooks(
         store,
-        home,
         std::path::Path::new(&cwd_for_checkpoint),
         project_root.as_deref(),
+        thread_id,
         TurnHookPhase::After,
         &mut cancel_receiver,
-        engine_event_sender,
+        turn_event_sender,
     )
     .await
     {
@@ -7529,15 +7586,16 @@ mod tests {
         trust_turn_hooks(&store, project.path());
         let store: SharedStore = Arc::new(Mutex::new(store));
         let (_sender, mut receiver) = tokio::sync::watch::channel(false);
-        let (events, event_receiver) = std::sync::mpsc::channel();
+        let (_events, _event_receiver) = std::sync::mpsc::channel::<EngineEvent>();
+        let (turn_events, turn_event_receiver) = std::sync::mpsc::channel();
         run_turn_hooks(
             &store,
-            home.path(),
             project.path(),
             None,
+            "thread",
             TurnHookPhase::Before,
             &mut receiver,
-            &events,
+            &turn_events,
         )
         .await
         .expect("before hook");
@@ -7545,14 +7603,22 @@ mod tests {
             std::fs::read_to_string(project.path().join("before.txt")).unwrap(),
             "before"
         );
+        let tui_sent: Vec<(String, TurnEvent)> = turn_event_receiver.try_iter().collect();
+        assert!(
+            tui_sent.iter().any(|(thread, event)| {
+                thread == "thread"
+                    && matches!(event, TurnEvent::Notice { text } if text.contains("running turn.before"))
+            }),
+            "{tui_sent:?}"
+        );
         run_turn_hooks(
             &store,
-            home.path(),
             project.path(),
             None,
+            "thread",
             TurnHookPhase::After,
             &mut receiver,
-            &events,
+            &turn_events,
         )
         .await
         .expect("after hook");
@@ -7560,11 +7626,30 @@ mod tests {
             std::fs::read_to_string(project.path().join("after.txt")).unwrap(),
             "after"
         );
-        let sent: Vec<EngineEvent> = event_receiver.try_iter().collect();
-        assert!(sent.iter().any(|event| matches!(
-            event,
-            EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("running turn.before")
-        )));
+    }
+
+    #[tokio::test]
+    async fn a_long_hook_reports_its_elapsed_time() {
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            7
+        });
+        let mut notices = Vec::new();
+        let value = await_hook(
+            task,
+            TurnHookPhase::Before,
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(15),
+            |elapsed| notices.push(elapsed),
+        )
+        .await
+        .expect("hook task");
+        assert_eq!(value, 7);
+        assert!(notices.len() >= 2, "{notices:?}");
+        assert!(
+            notices.windows(2).all(|pair| pair[1] >= pair[0]),
+            "{notices:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -7579,24 +7664,28 @@ mod tests {
         .unwrap();
         let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let (_sender, mut receiver) = tokio::sync::watch::channel(false);
-        let (events, event_receiver) = std::sync::mpsc::channel();
+        let (_events, _event_receiver) = std::sync::mpsc::channel::<EngineEvent>();
+        let (turn_events, turn_event_receiver) = std::sync::mpsc::channel();
         run_turn_hooks(
             &store,
-            home.path(),
             project.path(),
             None,
+            "thread",
             TurnHookPhase::Before,
             &mut receiver,
-            &events,
+            &turn_events,
         )
         .await
         .expect("untrusted hooks are skipped");
         assert!(!project.path().join("before.txt").exists());
-        let sent: Vec<EngineEvent> = event_receiver.try_iter().collect();
-        assert!(sent.iter().any(|event| matches!(
-            event,
-            EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("not trusted")
-        )));
+        let tui_sent: Vec<(String, TurnEvent)> = turn_event_receiver.try_iter().collect();
+        assert!(
+            tui_sent.iter().any(|(thread, event)| {
+                thread == "thread"
+                    && matches!(event, TurnEvent::Notice { text } if text.contains("not trusted"))
+            }),
+            "{tui_sent:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -7613,15 +7702,16 @@ mod tests {
         trust_turn_hooks(&store, project.path());
         let store: SharedStore = Arc::new(Mutex::new(store));
         let (_sender, mut receiver) = tokio::sync::watch::channel(false);
-        let (events, _event_receiver) = std::sync::mpsc::channel();
+        let (events, _event_receiver) = std::sync::mpsc::channel::<EngineEvent>();
+        let (turn_events, _turn_event_receiver) = std::sync::mpsc::channel();
         let error = run_turn_hooks(
             &store,
-            home.path(),
             project.path(),
             None,
+            "thread",
             TurnHookPhase::Before,
             &mut receiver,
-            &events,
+            &turn_events,
         )
         .await
         .expect_err("a failed before hook refuses the turn");

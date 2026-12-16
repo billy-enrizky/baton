@@ -32,9 +32,9 @@ COMMANDS = [
     ("/snooze", ["send a message before snoozing this thread"]),
     ("/changes", ["no diff recorded yet"]),
     ("/limits", ["no rate-limit data"]),
-    # The unit test `help_all_lists_every_command` proves every registered
-    # command is in the help text; this screen checks that a recently added
-    # command reaches the rendered surface, which clips on a short terminal.
+    # The unit test `help_shows_common_paths_before_the_full_list` proves every
+    # registered command is in the help text; this screen checks that a recently
+    # added command reaches the rendered surface, which clips on a short terminal.
     ("/help all", ["/term"]),
     ("/status", ["thread:", "permissions:", "adapters:"]),
     ("/usage", ["usage |", "This thread", "All threads"]),
@@ -58,6 +58,23 @@ COMMANDS = [
     ("/pane", ["open another thread to fill the second pane"]),
     ("/pin", ["no threads in this directory"]),
     ("/open", ["no threads"]),
+    # These open a surface that needs state (a profile, a worktree, a schedule,
+    # a worker run) or refuse without an argument, and the sweep closes each
+    # with the Esc it already sends after every command.
+    ("/file zzz", ["file attachments are supported on a Codex, Claude, or OpenCode 2 single-harness thread"]),
+    ("/image zzz", ["image attachments are supported on a Codex, Claude, Grok, Cursor, OpenCode, Antigravity, or configured ACP"]),
+    ("/logout", ["sign out |", "isolated profile | removes the isolated sign-in"]),
+    ("/move", ["use /move <path>"]),
+    ("/preview", ["select a file, then press ctrl+p to preview"]),
+    ("/profile", ["profiles |", "codex | default"]),
+    ("/remote", ["use /remote <pairing url>"]),
+    ("/role", ["use /role orchestrator|planner|implementor|reviewer|off"]),
+    ("/schedule", ["no schedules | add one with baton schedule add"]),
+    ("/sessions", ["sessions |", "esc close"]),
+    ("/snippets", ["snippets |", "no snippets yet", "esc close"]),
+    ("/tab", ["usage: /tab close|move left|right"]),
+    ("/workers", ["no orchestration workers; start /orchestrate first"]),
+    ("/worktrees", ["worktrees |", "project repo", "esc"]),
     ("/switch", ["a add", "s registry", "antigravity"]),
     ("/model", ["model | choose harness", "enter next", "esc cancel"]),
     ("/effort", ["reasoning effort", "xhigh", "max"]),
@@ -127,6 +144,31 @@ MODEL_HARNESSES = [
     ("opencode", "anthropic/claude-sonnet-4-5"),
     ("antigravity", "gemini-4-neon"),
 ]
+
+# Registered commands that a line item cannot exercise, with the reason. The
+# coverage check fails when a registry command is in neither this table nor
+# COMMANDS, so a new command cannot be added silently.
+UNSWEPT = {
+    "/quit": "every fresh run ends by typing /quit, and /exit covers the alias",
+}
+
+
+def registry_commands() -> list[str]:
+    source = Path(__file__).resolve().parents[4] / "src" / "tui" / "mod.rs"
+    text = source.read_text()
+    start = text.index("const SLASH_COMMANDS")
+    block = text[start : text.index("\n];", start)]
+    return re.findall(r'\(\s*"(/[a-z-]+)"', block)
+
+
+def sweep_tokens() -> set[str]:
+    return {command.split()[0] for command, _ in COMMANDS}
+
+
+def uncovered_registry_commands() -> list[str]:
+    covered = sweep_tokens() | set(UNSWEPT)
+    return [command for command in registry_commands() if command not in covered]
+
 
 FORBIDDEN = [
     "thread 'main' panicked",
@@ -421,6 +463,15 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    uncovered = uncovered_registry_commands()
+    if uncovered:
+        print(
+            "registered commands missing from the sweep or UNSWEPT: "
+            + ", ".join(uncovered),
+            file=sys.stderr,
+        )
+        return 2
+
     binary = Path(args.binary).resolve()
     if not binary.is_file():
         print(f"missing binary: {binary}", file=sys.stderr)
@@ -540,6 +591,8 @@ def main() -> int:
         "passed": not missing and not forbidden and exit_code == 0,
         "binary": binary_identity(binary),
         "commands": len(COMMANDS),
+        "registry_commands": len(registry_commands()),
+        "unswept": UNSWEPT,
         "selected": selected_count,
         "fresh": args.fresh,
         "missing": missing,

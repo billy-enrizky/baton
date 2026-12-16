@@ -7,7 +7,7 @@
 - A detached host keeps the schedule loop running after the terminal closes. A due schedule advances in the store with no TUI and no host terminal.
 - `baton host takeover --pid <pid>` remains the confirmed replacement path for a live host.
 
-## How to get to it
+## How to get to it (user POV)
 ```sh
 baton host start
 baton host status --json

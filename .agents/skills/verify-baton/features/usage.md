@@ -7,7 +7,7 @@
 - Days print newest first; model and provider keys print alphabetically.
 - An empty history says `no usage yet` instead of opening an empty table.
 
-## How to get to it
+## How to get to it (user POV)
 Type `/usage`, choose a scope and grouping, then Enter.
 
 ## Proof

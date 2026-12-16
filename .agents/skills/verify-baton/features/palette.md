@@ -7,7 +7,7 @@
 - Esc closes the palette. Ctrl+K is ignored while another picker is open, so it cannot replace work in progress.
 - The list windows at ten rows and paints one cursor.
 
-## How to get to it
+## How to get to it (user POV)
 Press Ctrl+K from the composer.
 
 ## Proof

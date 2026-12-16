@@ -15,7 +15,7 @@
 - A variation-selector emoji pair is compared across frames. When the glyph cell or its trailing cell changes, the viewport is cleared and rendered once more, so an overlay that moved onto or off the trailing cell lands at the new column instead of leaving a stale half-cell. A stable frame keeps one render pass.
 - At startup the TUI asks the terminal for its background color with an OSC 11 query and builds every frame for a light or dark background. A light background swaps each dark palette role for a dark-ink, tinted-fill equivalent at the color backend, so text, borders, selections, and diff tints keep their meaning and contrast. A terminal that does not answer within the short budget falls back to the dark palette and never blocks startup. The `theme` row in `/settings` overrides the detected background with `auto`, `light`, or `dark`, stores the choice as `theme` in `config.json`, and swaps the backend palette with a full repaint so caches cannot keep old colors. A focus gain or editor return re-checks the background after 250 ms of input silence; any key, mouse, or paste cancels the recheck, so the probe never reads an active keystroke.
 
-## How to get to it
+## How to get to it (user POV)
 Send any prompt. The reply renders in the transcript with the rules above. The PTY proof uses a fake Claude harness and a fixed Markdown reply.
 
 ## Proof

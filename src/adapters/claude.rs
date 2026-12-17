@@ -97,6 +97,9 @@ pub struct ClaudeAdapter {
     background_requests: Arc<AsyncMutex<HashMap<String, oneshot::Sender<bool>>>>,
     /// Tool ids with a background move already in flight, shared across steers.
     background_moves: Arc<Mutex<HashSet<String>>>,
+    /// The cwd of each thread, so a Write can tell a new file from an
+    /// overwrite before Claude runs the tool.
+    cwds: Arc<AsyncMutex<HashMap<String, PathBuf>>>,
     usage: crate::claude_usage::ClaudeUsageProbe,
 }
 
@@ -212,6 +215,7 @@ impl ClaudeAdapter {
             active_tools: Arc::new(AsyncMutex::new(HashMap::new())),
             background_requests: Arc::new(AsyncMutex::new(HashMap::new())),
             background_moves: Arc::new(Mutex::new(HashSet::new())),
+            cwds: Arc::new(AsyncMutex::new(HashMap::new())),
             usage: crate::claude_usage::ClaudeUsageProbe::from_env(),
         }
     }
@@ -552,6 +556,25 @@ fn parse_usage(usage: &Value) -> TurnUsage {
             .unwrap_or(0),
         cost_usd: usage.get("total_cost_usd").and_then(Value::as_f64),
     }
+}
+
+/// A Claude Write names a creation when the target file does not exist yet.
+/// Edit and MultiEdit always update an existing file.
+fn written_tool_label(tool: &str, detail: Option<&str>, cwd: Option<&Path>) -> String {
+    if tool == "Write" {
+        if let (Some(path), Some(cwd)) = (detail, cwd) {
+            let target = Path::new(path);
+            let target = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                cwd.join(target)
+            };
+            if !target.exists() {
+                return "created".to_string();
+            }
+        }
+    }
+    tool.to_string()
 }
 
 fn tool_input_summary(input: &Value) -> Option<String> {
@@ -996,6 +1019,10 @@ impl BatonAdapter for ClaudeAdapter {
         }
         let user_message = Self::user_message(&input.prompt, Path::new(&input.cwd))?;
         let thread_id = input.thread_id.clone();
+        self.cwds
+            .lock()
+            .await
+            .insert(thread_id.clone(), cwd.clone());
         let (mut reader, writer) = (self.spawner)(&input, session.as_ref())?;
         let writer_handle = self.writer.clone();
         *writer_handle.lock().await = Some(writer);
@@ -1143,12 +1170,18 @@ impl BatonAdapter for ClaudeAdapter {
                                         }
                                     }
                                 } else if block_type == "tool_use" {
-                                    let tool = block
+                                    let raw_tool = block
                                         .get("name")
                                         .and_then(Value::as_str)
                                         .unwrap_or("tool")
                                         .to_string();
                                     let detail = block.get("input").and_then(tool_input_summary);
+                                    let cwd = self.cwds.lock().await.get(&thread_id).cloned();
+                                    let tool = written_tool_label(
+                                        &raw_tool,
+                                        detail.as_deref(),
+                                        cwd.as_deref(),
+                                    );
                                     if let Some(input) = block.get("input") {
                                         if self.apply_background_wait(&thread_id, &tool, input) {
                                             self.emit_background_tasks(&thread_id, &emit);
@@ -1647,6 +1680,28 @@ mod tests {
                     .unwrap_or_default()
                     .contains("notes.txt")
         }));
+    }
+
+    #[test]
+    fn a_write_names_a_creation_only_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("existing.txt"), "x").unwrap();
+        assert_eq!(
+            written_tool_label("Write", Some("new.txt"), Some(dir.path())),
+            "created"
+        );
+        assert_eq!(
+            written_tool_label("Write", Some("existing.txt"), Some(dir.path())),
+            "Write"
+        );
+        assert_eq!(
+            written_tool_label("Edit", Some("new.txt"), Some(dir.path())),
+            "Edit"
+        );
+        assert_eq!(
+            written_tool_label("Write", Some("/definitely/not/here.txt"), Some(dir.path())),
+            "created"
+        );
     }
 
     #[test]

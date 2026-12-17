@@ -234,6 +234,58 @@ fn tool_call_path(tool_call: &Value) -> Option<String> {
     (rest.contains('.') || rest.contains('/') || rest.contains('\\')).then(|| rest.to_string())
 }
 
+/// ACP v1 marks a created file by omitting `oldText`. ACP v2 may carry a
+/// ready Git patch. Both become the turn diff, so an ACP agent's new file is
+/// reviewable even when the checkout is not a Git repository.
+fn acp_tool_call_diff(content: &Value) -> Option<String> {
+    let entries = content.as_array()?;
+    let mut sections = Vec::new();
+    for entry in entries {
+        if entry.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        if let Some(patch) = entry.get("patch") {
+            let format = patch.get("format").and_then(Value::as_str);
+            let text = patch.get("text").and_then(Value::as_str);
+            if format == Some("git_patch") {
+                if let Some(text) = text.map(str::trim_end).filter(|text| !text.is_empty()) {
+                    sections.push(format!("{text}\n"));
+                    continue;
+                }
+            }
+        }
+        let Some(path) = entry
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            continue;
+        };
+        let created = matches!(entry.get("oldText"), None | Some(Value::Null));
+        if !created {
+            continue;
+        }
+        let Some(new_text) = entry.get("newText").and_then(Value::as_str) else {
+            continue;
+        };
+        let lines: Vec<&str> = new_text.lines().collect();
+        let mut section = format!(
+            "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ {path}\n"
+        );
+        if !lines.is_empty() {
+            section.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+            for line in lines {
+                section.push('+');
+                section.push_str(line);
+                section.push('\n');
+            }
+        }
+        sections.push(section);
+    }
+    (!sections.is_empty()).then(|| sections.join("\n"))
+}
+
 /// A Write or Create title names a creation when the target file is missing.
 fn tool_call_label(title: &str, path: Option<&str>, cwd: Option<&Path>) -> String {
     let lower = title.to_ascii_lowercase();
@@ -2327,6 +2379,13 @@ fn handle_session_update(
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
             match status {
                 "completed" | "failed" => {
+                    if status == "completed" {
+                        if let Some(patch) =
+                            acp_tool_call_diff(update.get("content").unwrap_or(&Value::Null))
+                        {
+                            let _ = emit.send(TurnEvent::DiffPatch { text: patch });
+                        }
+                    }
                     let _ = emit.send(TurnEvent::ToolCompleted {
                         id: (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
                         tool,
@@ -3283,7 +3342,7 @@ mod tests {
     }
 
     use super::{
-        acp_background_roster, acp_reply_limit_notice, acp_usage_limit_reset,
+        acp_background_roster, acp_reply_limit_notice, acp_tool_call_diff, acp_usage_limit_reset,
         antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
         antigravity_question_prompts, antigravity_question_response,
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
@@ -4348,6 +4407,45 @@ mod tests {
             Some("src/b.rs")
         );
         assert_eq!(tool_call_path(&json!({"title": "Write file"})), None);
+    }
+
+    #[test]
+    fn a_created_file_diff_becomes_a_reviewable_patch() {
+        let content = json!([
+            {"type": "diff", "path": "/repo/new.txt", "newText": "hello\nworld\n"},
+            {"type": "diff", "path": "/repo/edited.txt", "oldText": "old\n", "newText": "new\n"},
+            {"type": "diff", "path": "/repo/empty.txt", "oldText": null, "newText": ""}
+        ]);
+        let patch = acp_tool_call_diff(&content).expect("a created file is a diff");
+        assert!(
+            patch.contains("diff --git a//repo/new.txt b//repo/new.txt"),
+            "{patch}"
+        );
+        assert!(patch.contains("new file mode 100644"), "{patch}");
+        assert!(patch.contains("+++ /repo/new.txt"), "{patch}");
+        assert!(
+            patch.contains("@@ -0,0 +1,2 @@\n+hello\n+world\n"),
+            "{patch}"
+        );
+        assert!(patch.contains("+++ /repo/empty.txt"), "{patch}");
+        assert!(!patch.contains("@@ -0,0 +1,0 @@"), "{patch}");
+        assert!(!patch.contains("edited.txt"), "{patch}");
+    }
+
+    #[test]
+    fn a_ready_git_patch_is_kept_as_is() {
+        let text = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let patch = acp_tool_call_diff(&json!([
+            {"type": "diff", "changes": [], "patch": {"format": "git_patch", "text": text}}
+        ]))
+        .expect("a git patch is a diff");
+        assert_eq!(patch, text);
+    }
+
+    #[test]
+    fn a_tool_call_without_a_diff_has_no_patch() {
+        assert_eq!(acp_tool_call_diff(&json!([{"type": "content"}])), None);
+        assert_eq!(acp_tool_call_diff(&json!(null)), None);
     }
 
     #[test]

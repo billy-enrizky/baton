@@ -311,6 +311,53 @@ impl<B> ColorBackend<B> {
     }
 }
 
+/// Some terminals advance two columns after `•`, while ratatui records one.
+/// Yield the padding space before the bullet, so the terminal paints the
+/// message from the cell ratatui expects instead of shifting it right.
+struct PaddingFirst<'a, I>
+where
+    I: Iterator<Item = (u16, u16, &'a Cell)>,
+{
+    iter: std::iter::Peekable<I>,
+    held: Option<(u16, u16, &'a Cell)>,
+}
+
+impl<'a, I> PaddingFirst<'a, I>
+where
+    I: Iterator<Item = (u16, u16, &'a Cell)>,
+{
+    fn new(iter: I) -> Self {
+        Self {
+            iter: iter.peekable(),
+            held: None,
+        }
+    }
+}
+
+impl<'a, I> Iterator for PaddingFirst<'a, I>
+where
+    I: Iterator<Item = (u16, u16, &'a Cell)>,
+{
+    type Item = (u16, u16, &'a Cell);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(held) = self.held.take() {
+            return Some(held);
+        }
+        let (x, y, cell) = self.iter.next()?;
+        let padding_follows = cell.symbol() == "•"
+            && self.iter.peek().is_some_and(|(next_x, next_y, next)| {
+                *next_x == x.saturating_add(1) && y == *next_y && next.symbol() == " "
+            });
+        if padding_follows {
+            let padding = self.iter.next().expect("the peeked padding");
+            self.held = Some((x, y, cell));
+            return Some(padding);
+        }
+        Some((x, y, cell))
+    }
+}
+
 impl<B: Backend> Backend for ColorBackend<B> {
     type Error = B::Error;
 
@@ -319,19 +366,18 @@ impl<B: Backend> Backend for ColorBackend<B> {
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
         if self.mode == ColorMode::TrueColor && self.background == Background::Dark {
-            return self.inner.draw(content);
+            return self.inner.draw(PaddingFirst::new(content));
         }
-        let mapped: Vec<(u16, u16, Cell)> = content
-            .map(|(x, y, cell)| {
-                let mut cell = cell.clone();
-                cell.fg = self.map(cell.fg);
-                cell.bg = self.map(cell.bg);
-                cell.underline_color = self.map(cell.underline_color);
-                (x, y, cell)
-            })
-            .collect();
-        self.inner
-            .draw(mapped.iter().map(|(x, y, cell)| (*x, *y, cell)))
+        let mut cells: Vec<(u16, u16, Cell)> =
+            content.map(|(x, y, cell)| (x, y, cell.clone())).collect();
+        for (_, _, cell) in &mut cells {
+            cell.fg = self.map(cell.fg);
+            cell.bg = self.map(cell.bg);
+            cell.underline_color = self.map(cell.underline_color);
+        }
+        self.inner.draw(PaddingFirst::new(
+            cells.iter().map(|(x, y, cell)| (*x, *y, cell)),
+        ))
     }
 
     fn hide_cursor(&mut self) -> std::result::Result<(), Self::Error> {
@@ -404,6 +450,38 @@ mod tests {
                     .map(|(index, cell)| ((index % 8) as u16, (index / 8) as u16, cell)),
             )
             .unwrap();
+    }
+
+    fn cell(symbol: &str) -> Cell {
+        let mut cell = Cell::default();
+        cell.set_symbol(symbol);
+        cell
+    }
+
+    fn painted(cells: Vec<(u16, u16, Cell)>) -> Vec<String> {
+        let refs: Vec<(u16, u16, &Cell)> =
+            cells.iter().map(|(x, y, cell)| (*x, *y, cell)).collect();
+        PaddingFirst::new(refs.into_iter())
+            .map(|(_, _, cell)| cell.symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_padding_space_paints_before_a_wide_bullet() {
+        let cells = vec![(0, 0, cell("•")), (1, 0, cell(" ")), (2, 0, cell("f"))];
+        assert_eq!(painted(cells), [" ", "•", "f"]);
+    }
+
+    #[test]
+    fn an_ordinary_space_keeps_its_paint_order() {
+        let cells = vec![(0, 0, cell("h")), (1, 0, cell(" ")), (2, 0, cell("i"))];
+        assert_eq!(painted(cells), ["h", " ", "i"]);
+    }
+
+    #[test]
+    fn a_bullet_does_not_reorder_across_rows_after_a_wrap() {
+        let cells = vec![(7, 0, cell("•")), (0, 1, cell(" "))];
+        assert_eq!(painted(cells), ["•", " "]);
     }
 
     #[test]

@@ -189,6 +189,18 @@ def main() -> int:
         compact = "".join(screen.split())
         checks.append(("line counts stay together", "updatedsrc/a.rs+3-2" in compact))
         checks.append(("turn text visible", "EDIT_DONE" in screen))
+        type_keys(master, "/review", transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "review shows the patch",
+                wait_for_screen(master, "src/a.rs:1 + b", args.timeout, transcript, args.width, args.height),
+            )
+        )
+        pump(master, 0.3, transcript)
+        review = screen_text(transcript, args.width, args.height)
+        (evidence / "review.txt").write_text(review + "\n")
+        checks.append(("review names the file", "src/a.rs" in review))
     finally:
         try:
             os.write(master, b"/quit\r")

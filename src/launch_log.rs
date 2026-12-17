@@ -71,9 +71,12 @@ fn rotate(log: &Path) -> std::io::Result<()> {
     for index in (1..KEEP).rev() {
         let from = rotated(log, index);
         if from.exists() {
-            fs::rename(&from, rotated(log, index + 1))?;
+            let to = rotated(log, index + 1);
+            let _ = fs::remove_file(&to);
+            fs::rename(&from, &to)?;
         }
     }
+    let _ = fs::remove_file(rotated(log, 1));
     fs::rename(log, rotated(log, 1))
 }
 
@@ -110,8 +113,12 @@ mod tests {
         assert!(rotated(&log, 1).exists());
         fs::write(&log, vec![b'y'; MAX_BYTES as usize + 1]).unwrap();
         rotate(&log).unwrap();
-        assert!(rotated(&log, 1).exists());
-        assert!(rotated(&log, 2).exists());
+        assert_eq!(fs::read(rotated(&log, 1)).unwrap()[0], b'y');
+        assert_eq!(fs::read(rotated(&log, 2)).unwrap()[0], b'x');
+        fs::write(&log, vec![b'z'; MAX_BYTES as usize + 1]).unwrap();
+        rotate(&log).unwrap();
+        assert_eq!(fs::read(rotated(&log, 1)).unwrap()[0], b'z');
+        assert_eq!(fs::read(rotated(&log, 2)).unwrap()[0], b'y');
         assert!(!rotated(&log, 3).exists());
     }
 }

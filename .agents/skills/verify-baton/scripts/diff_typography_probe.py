@@ -43,6 +43,7 @@ for _line in sys.stdin:
     Path("src/lib.rs").write_text("""__NEW__""")
     Path("notes.txt").unlink()
     Path("src/new.rs").write_text("pub fn added() {}\n")
+    Path("move-me.txt").rename("moved.txt")
     time.sleep(0.2)
     reply = "Edited src/lib.rs."
     print(json.dumps({
@@ -98,8 +99,13 @@ def main() -> int:
     (workdir / "src").mkdir()
     (workdir / "src/lib.rs").write_text(OLD)
     (workdir / "notes.txt").write_text("delete me\n")
+    (workdir / "move-me.txt").write_text("move me\n")
     subprocess.run(["git", "init", "-q"], cwd=workdir, check=True)
-    subprocess.run(["git", "add", "src/lib.rs", "notes.txt"], cwd=workdir, check=True)
+    subprocess.run(
+        ["git", "add", "src/lib.rs", "notes.txt", "move-me.txt"],
+        cwd=workdir,
+        check=True,
+    )
     subprocess.run(
         [
             "git",
@@ -158,7 +164,7 @@ def main() -> int:
         checks.append(
             (
                 "diff header",
-                wait_for_screen(master, "Edited 3 files", args.timeout, transcript, args.width, args.height),
+                wait_for_screen(master, "Edited 4 files", args.timeout, transcript, args.width, args.height),
             )
         )
         pump(master, 0.6, transcript)
@@ -200,6 +206,15 @@ def main() -> int:
             )
         )
         checks.append(("no dev null path", not any("/dev/null" in line for line in rows)))
+        checks.append(
+            (
+                "moved file row",
+                any(
+                    "Moved" in line and "move-me.txt" in line and "moved.txt" in line
+                    for line in rows
+                ),
+            )
+        )
         checks.append(("reply once", rendered.count("Edited src/lib.rs.") == 1))
 
         if added_row is not None:

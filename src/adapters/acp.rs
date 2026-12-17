@@ -1266,6 +1266,22 @@ fn collect_model_values(value: &Value, models: &mut Vec<String>) {
     }
 }
 
+/// Client capabilities for the ACP initialize handshake. A configured agent
+/// gets the plan capability so a registry agent that gates plan updates on it
+/// sends them; the built-in harnesses keep the strict shape their schemas
+/// accept.
+fn client_capabilities(builtin: Option<ProviderId>) -> serde_json::Value {
+    let mut capabilities = json!({
+        "fs": { "readTextFile": true, "writeTextFile": false },
+        "terminal": false,
+        "elicitation": { "form": {} }
+    });
+    if builtin.is_none() {
+        capabilities["plan"] = json!({});
+    }
+    capabilities
+}
+
 /// Antigravity uses hyphenated mode ids from its live config option. The
 /// other ACP harnesses use Baton's permission spelling directly.
 fn acp_mode_id(builtin: Option<ProviderId>, mode: PermissionMode) -> &'static str {
@@ -2447,11 +2463,7 @@ impl AcpAdapter {
         // fields and duplicate info/capabilities blocks with Invalid params.
         let params = json!({
             "protocolVersion": 2,
-            "clientCapabilities": {
-                "fs": { "readTextFile": true, "writeTextFile": false },
-                "terminal": false,
-                "elicitation": { "form": {} }
-            },
+            "clientCapabilities": client_capabilities(self.builtin),
             "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
         });
         self.request(runtime, "initialize", params).await?;
@@ -3201,20 +3213,29 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn configured_agents_advertise_plan_capability() {
+        let configured = client_capabilities(None);
+        assert_eq!(configured.get("plan"), Some(&json!({})));
+        let builtin = client_capabilities(Some(ProviderId::Cursor));
+        assert!(builtin.get("plan").is_none(), "{builtin}");
+    }
+
     use super::{
         acp_background_roster, acp_reply_limit_notice, acp_usage_limit_reset,
         antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
         antigravity_question_prompts, antigravity_question_response,
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
-        elicitation_form_response, handle_session_update, merged_tool_call, permission_choices,
-        pick_permission_option, prompt_content, question_answers_or_cancel,
+        client_capabilities, elicitation_form_response, handle_session_update, merged_tool_call,
+        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
         read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, update_acp_background,
         xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
         OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
-        ApprovalDecision, PermissionMode, QuestionAnswer, QuestionOption, QuestionPrompt,
+        ApprovalDecision, PermissionMode, ProviderId, QuestionAnswer, QuestionOption,
+        QuestionPrompt,
     };
     use serde_json::{json, Value};
     use std::collections::HashMap;

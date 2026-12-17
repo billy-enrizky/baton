@@ -7370,7 +7370,8 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         | TurnEvent::ProviderSession { .. }
         | TurnEvent::Usage { .. }
         | TurnEvent::ContextWindow { .. }
-        | TurnEvent::ContextUsed { .. } => {}
+        | TurnEvent::ContextUsed { .. }
+        | TurnEvent::DiffPatch { .. } => {}
         // Approval requests need their thread id, so the run loop routes them
         // through apply_turn_event_for_thread before calling this function.
         TurnEvent::ApprovalRequest { .. } => {}

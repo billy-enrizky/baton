@@ -390,6 +390,50 @@ fn edit_summary(tool: &str, data: &Value) -> Option<String> {
     })
 }
 
+/// The unified patches an OpenCode edit or patch tool reported, joined in
+/// file order with the Git headers the review renderer needs. A missing or
+/// non-edit shape returns None.
+fn patch_text(tool: &str, data: &Value) -> Option<String> {
+    if !matches!(tool, "edit" | "patch" | "apply_patch") {
+        return None;
+    }
+    let files = data.get("metadata")?.get("files")?.as_array()?;
+    let mut text = String::new();
+    for file in files {
+        let Some(patch) = file.get("patch").and_then(Value::as_str) else {
+            continue;
+        };
+        let path = file
+            .get("movePath")
+            .or_else(|| file.get("filePath"))
+            .or_else(|| file.get("file"))
+            .and_then(Value::as_str)
+            .unwrap_or("patch");
+        let old_path = file.get("filePath").and_then(Value::as_str);
+        text.push_str(&format!("diff --git a/{path} b/{path}\n"));
+        if let Some(old) = old_path.filter(|old| *old != path) {
+            text.push_str(&format!("rename from {old}\nrename to {path}\n"));
+        }
+        match file
+            .get("type")
+            .or_else(|| file.get("status"))
+            .and_then(Value::as_str)
+        {
+            Some("add" | "added") => text.push_str("new file mode 100644\n"),
+            Some("delete" | "deleted") => text.push_str("deleted file mode 100644\n"),
+            _ => {}
+        }
+        if !patch.starts_with("+++ ") && !patch.contains("\n+++ ") {
+            text.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+        }
+        text.push_str(patch);
+        if !patch.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// A one-line tail for a shell tool result. The live stream is unavailable on
 /// OpenCode 1.x, but a completed tool part carries its full output.
 fn shell_output_summary(tool: &str, data: &Value) -> Option<String> {
@@ -885,6 +929,9 @@ fn handle_event(
                     })
                 })
                 .or(started_detail);
+            if let Some(text) = patch_text(&name, data) {
+                let _ = emit.send(TurnEvent::DiffPatch { text });
+            }
             let _ = emit.send(TurnEvent::ToolCompleted {
                 id,
                 tool: name,
@@ -2085,6 +2132,91 @@ mod tests {
         assert_eq!(
             edit_summary("edit", &data).as_deref(),
             Some("2 files +2 -1")
+        );
+    }
+
+    #[test]
+    fn an_edit_result_reports_its_unified_patch() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sessions = TurnSessions::default();
+        let mut final_text = String::new();
+        let mut usage = None;
+        let success = json!({
+            "sessionID": "ses",
+            "callID": "call_1",
+            "name": "edit",
+            "metadata": {"files": [
+                {"filePath": "src/a.rs", "patch": "@@ -1 +1 @@\n-old\n+new"},
+                {"filePath": "src/b.rs", "patch": "@@ -0,0 +1 @@\n+x\n"}
+            ]}
+        });
+        handle_event(
+            "session.tool.success",
+            &success,
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        let patches: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::DiffPatch { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            patches,
+            vec![concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1 +1 @@\n",
+                "-old\n",
+                "+new\n",
+                "diff --git a/src/b.rs b/src/b.rs\n",
+                "--- a/src/b.rs\n",
+                "+++ b/src/b.rs\n",
+                "@@ -0,0 +1 @@\n",
+                "+x\n",
+            )
+            .to_string()]
+        );
+    }
+
+    #[test]
+    fn a_patch_with_a_real_git_header_is_not_given_a_second_one() {
+        let data = json!({"metadata": {"files": [{
+            "filePath": "src/a.rs",
+            "status": "added",
+            "patch": "Index: src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n+x\n"
+        }]}});
+        let text = patch_text("edit", &data).unwrap();
+        assert_eq!(text.matches("diff --git ").count(), 1, "{text}");
+        assert_eq!(text.matches("+++ ").count(), 1, "{text}");
+        assert!(
+            text.starts_with("diff --git a/src/a.rs b/src/a.rs\n"),
+            "{text}"
+        );
+        assert!(text.contains("new file mode 100644\n"), "{text}");
+    }
+
+    #[test]
+    fn a_move_patch_names_both_paths() {
+        let data = json!({"metadata": {"files": [{
+            "filePath": "src/old.rs",
+            "movePath": "src/new.rs",
+            "patch": "@@ -1 +1 @@\n-a\n+b\n"
+        }]}});
+        let text = patch_text("apply_patch", &data).unwrap();
+        assert!(
+            text.starts_with("diff --git a/src/new.rs b/src/new.rs\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rename from src/old.rs\nrename to src/new.rs\n"),
+            "{text}"
         );
     }
 

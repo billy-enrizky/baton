@@ -140,12 +140,19 @@ def first_reply_ns(
         if after_ns is not None and value < after_ns:
             continue
         message = event["message"]
-        if message.get("method") != "item/agentMessage/delta":
+        params = message.get("params", {})
+        if message.get("method") == "item/agentMessage/delta":
+            delta = params.get("delta")
+            if isinstance(delta, str):
+                accumulated += delta
+        elif message.get("method") == "item/completed":
+            item = params.get("item", {})
+            if item.get("type") == "agentMessage":
+                text = item.get("text")
+                if isinstance(text, str):
+                    accumulated += text
+        else:
             continue
-        delta = message.get("params", {}).get("delta")
-        if not isinstance(delta, str):
-            continue
-        accumulated += delta
         if target in accumulated.lower():
             return value
     return None
@@ -291,10 +298,21 @@ def main() -> int:
             )
 
         def reply_visible(current: str, needle: str) -> bool:
+            lines = current.splitlines()
+            tool_index = None
+            for index, line in enumerate(lines):
+                if (
+                    tool_needle in line.lower()
+                    and not line.lower().startswith((">_", "codex |"))
+                    and "ask anything" not in line.lower()
+                ):
+                    tool_index = index
+            if tool_index is None:
+                return False
             return any(
                 needle in line.lower()
                 and not line.lstrip().startswith(("✓", "✗"))
-                for line in current.splitlines()
+                for line in lines[tool_index + 1 :]
             )
 
         def wait_for(needle: str, timeout: float, key: str) -> bool:
@@ -373,7 +391,7 @@ def main() -> int:
         }
         for event in events
         if event["message"].get("method")
-        in ("item/started", "item/agentMessage/delta", "turn/completed")
+        in ("item/started", "item/agentMessage/delta", "item/completed", "turn/completed")
     ]
     (evidence / "events.json").write_text(
         redact(json.dumps(parsed_events, indent=2), secret) + "\n"

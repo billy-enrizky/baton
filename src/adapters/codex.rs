@@ -1072,28 +1072,28 @@ impl CodexAdapter {
                         }
                     }
                     "fileChange" => {
-                        let paths = item
+                        let changes = item
                             .get("changes")
                             .and_then(Value::as_array)
-                            .map(|changes| {
-                                changes
-                                    .iter()
-                                    .filter_map(|change| change.get("path").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            })
+                            .cloned()
                             .unwrap_or_default();
+                        let paths = changes
+                            .iter()
+                            .filter_map(|change| change.get("path").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let tool = file_change_tool(&changes);
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
                             let _ = emit.send(TurnEvent::ToolStarted {
                                 id: call_id,
-                                tool: "edit".into(),
+                                tool: tool.into(),
                                 detail: Some(paths),
                             });
                         } else {
                             let _ = emit.send(TurnEvent::ToolCompleted {
                                 id: call_id,
-                                tool: "edit".into(),
+                                tool: tool.into(),
                                 detail: Some(paths),
                                 exit_code: None,
                             });
@@ -1104,6 +1104,22 @@ impl CodexAdapter {
             }
             _ => {}
         }
+    }
+}
+
+/// A file change names a creation or a deletion when every changed file agrees,
+/// so the activity row can say created or deleted instead of an ambiguous edit.
+fn file_change_tool(changes: &[Value]) -> &'static str {
+    let mut kinds = changes.iter().filter_map(|change| {
+        let kind = change.get("kind")?;
+        kind.get("type")
+            .or_else(|| (kind.is_string()).then_some(kind))
+            .and_then(Value::as_str)
+    });
+    match kinds.next() {
+        Some("add") if kinds.all(|kind| kind == "add") => "created",
+        Some("delete") if kinds.all(|kind| kind == "delete") => "deleted",
+        _ => "edit",
     }
 }
 
@@ -2425,6 +2441,16 @@ mod tests {
             crate::adapters::detail_with_failure("cargo test", true, Some("   \n  ")),
             "cargo test"
         );
+    }
+
+    #[test]
+    fn a_file_change_names_a_creation_or_deletion() {
+        let change = |kind: &str| json!({"path": "a.rs", "kind": {"type": kind}});
+        assert_eq!(file_change_tool(&[change("add")]), "created");
+        assert_eq!(file_change_tool(&[change("delete")]), "deleted");
+        assert_eq!(file_change_tool(&[change("update")]), "edit");
+        assert_eq!(file_change_tool(&[change("add"), change("update")]), "edit");
+        assert_eq!(file_change_tool(&[]), "edit");
     }
 
     #[test]

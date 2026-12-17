@@ -72,9 +72,10 @@ def binary_identity(binary: Path) -> dict[str, str | bool | None]:
 
 
 class Screen:
-    def __init__(self, width: int, height: int) -> None:
+    def __init__(self, width: int, height: int, wide_bullets: bool = False) -> None:
         self.width = width
         self.height = height
+        self.wide_bullets = wide_bullets
         self.grid = [[" "] * width for _ in range(height)]
         self.fg_grid: list[list[tuple[int, ...] | None]] = [
             [None] * width for _ in range(height)
@@ -122,7 +123,13 @@ class Screen:
                 self.scroll()
         self.grid[self.row][self.col] = char
         self.fg_grid[self.row][self.col] = self.current_fg
-        self.col += 1
+        if self.wide_bullets and char == "•":
+            if self.col + 1 < self.width:
+                self.grid[self.row][self.col + 1] = ""
+                self.fg_grid[self.row][self.col + 1] = self.current_fg
+            self.col = min(self.width, self.col + 2)
+        else:
+            self.col += 1
 
     def sgr(self, params: str) -> None:
         parts = params.split(";") if params else ["0"]

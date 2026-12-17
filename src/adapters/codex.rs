@@ -1083,6 +1083,9 @@ impl CodexAdapter {
                             .collect::<Vec<_>>()
                             .join(", ");
                         let tool = file_change_tool(&changes);
+                        if let Some(text) = codex_file_patch(&changes) {
+                            let _ = emit.send(TurnEvent::DiffPatch { text });
+                        }
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
                             let _ = emit.send(TurnEvent::ToolStarted {
@@ -1105,6 +1108,83 @@ impl CodexAdapter {
             _ => {}
         }
     }
+}
+
+/// The unified patches a Codex file change reported, joined with the Git
+/// headers the review renderer needs. Added and deleted files arrive as raw
+/// contents, so they are wrapped in one hunk.
+fn codex_file_patch(changes: &[Value]) -> Option<String> {
+    let mut text = String::new();
+    for change in changes {
+        let Some(path) = change.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(kind) = change.get("kind") else {
+            continue;
+        };
+        let Some(kind_type) = kind.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let move_path = kind.get("move_path").and_then(Value::as_str);
+        let diff = change.get("diff").and_then(Value::as_str).unwrap_or("");
+        let new_path = if kind_type == "update" {
+            move_path.unwrap_or(path)
+        } else {
+            path
+        };
+        text.push_str(&format!("diff --git a/{path} b/{new_path}\n"));
+        if new_path != path {
+            let similarity = if diff.starts_with("@@") { 0 } else { 100 };
+            text.push_str(&format!(
+                "similarity index {similarity}%\nrename from {path}\nrename to {new_path}\n"
+            ));
+        }
+        match kind_type {
+            "update" => {
+                if !diff.starts_with("diff --git ") && !diff.starts_with("--- ") {
+                    text.push_str(&format!("--- a/{path}\n+++ b/{new_path}\n"));
+                }
+                text.push_str(diff);
+            }
+            "add" | "delete" => {
+                let added = kind_type == "add";
+                text.push_str(if added {
+                    "new file mode 100644\n"
+                } else {
+                    "deleted file mode 100644\n"
+                });
+                let before = if added {
+                    "/dev/null".to_string()
+                } else {
+                    format!("a/{path}")
+                };
+                let after = if added {
+                    format!("b/{path}")
+                } else {
+                    "/dev/null".to_string()
+                };
+                text.push_str(&format!("--- {before}\n+++ {after}\n"));
+                let lines: Vec<&str> = diff.lines().collect();
+                if !lines.is_empty() {
+                    let sign = if added { "+" } else { "-" };
+                    let range = format!("1,{}", lines.len());
+                    let old = if added { "0,0" } else { &range };
+                    let new = if added { &range } else { "0,0" };
+                    text.push_str(&format!("@@ -{old} +{new} @@\n"));
+                    for line in lines {
+                        text.push_str(sign);
+                        text.push_str(line);
+                        text.push('\n');
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// A file change names a creation or a deletion when every changed file agrees,
@@ -2440,6 +2520,35 @@ mod tests {
         assert_eq!(
             crate::adapters::detail_with_failure("cargo test", true, Some("   \n  ")),
             "cargo test"
+        );
+    }
+
+    #[test]
+    fn a_file_change_reports_a_reviewable_patch() {
+        let changes = vec![
+            json!({"path": "new.txt", "kind": {"type": "add"}, "diff": "one\ntwo\n"}),
+            json!({"path": "old.txt", "kind": {"type": "delete"}, "diff": "gone\n"}),
+            json!({"path": "edit.txt", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}),
+            json!({"path": "move.txt", "kind": {"type": "update", "move_path": "moved.txt"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"}),
+        ];
+        let text = codex_file_patch(&changes).unwrap();
+        assert!(
+            text.contains("diff --git a/new.txt b/new.txt\nnew file mode 100644\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n"),
+            "{text}"
+        );
+        assert!(text.contains("deleted file mode 100644\n"), "{text}");
+        assert!(text.contains("@@ -1,1 +0,0 @@\n-gone\n"), "{text}");
+        assert!(
+            text.contains("--- a/edit.txt\n+++ b/edit.txt\n@@ -1 +1 @@\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rename from move.txt\nrename to moved.txt\n"),
+            "{text}"
         );
     }
 

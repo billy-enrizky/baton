@@ -30,12 +30,12 @@ if "app-server" not in sys.argv:
 
 thread = "file-op-thread"
 
-def change(call_id, path, kind):
+def change(call_id, path, kind, diff):
     item = {
         "type": "fileChange",
         "id": call_id,
         "status": "inProgress",
-        "changes": [{"path": path, "kind": {"type": kind}, "diff": ""}],
+        "changes": [{"path": path, "kind": {"type": kind}, "diff": diff}],
     }
     send({"jsonrpc": "2.0", "method": "item/started", "params": {"threadId": thread, "item": item}})
     item["status"] = "completed"
@@ -55,9 +55,9 @@ for line in sys.stdin:
     elif method == "turn/start":
         turn = "file-op-turn"
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn, "status": "inProgress"}}})
-        change("call-add", "created.txt", "add")
-        change("call-update", "updated.txt", "update")
-        change("call-delete", "gone.txt", "delete")
+        change("call-add", "created.txt", "add", "one\ntwo\n")
+        change("call-update", "updated.txt", "update", "@@ -1 +1 @@\n-old\n+new\n")
+        change("call-delete", "gone.txt", "delete", "gone\n")
         send({
             "jsonrpc": "2.0",
             "method": "turn/completed",
@@ -160,6 +160,20 @@ def main() -> int:
         )
         activity = screen_text(transcript, args.width, args.height)
         checks.append(("activity names the deletion", "deleted gone.txt" in activity))
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+        os.write(master, b"/review\r")
+        checks.append(
+            (
+                "review shows the added file",
+                wait_for_screen(master, "created.txt:1 + one", 10, transcript, args.width, args.height),
+            )
+        )
+        review = screen_text(transcript, args.width, args.height)
+        (Path(args.evidence_dir) / f"codex-file-op-review-{int(time.time())}").mkdir(
+            parents=True, exist_ok=True
+        )
+        checks.append(("review shows the deleted file", "gone.txt:1 - gone" in review))
     finally:
         try:
             os.write(master, b"\x03")

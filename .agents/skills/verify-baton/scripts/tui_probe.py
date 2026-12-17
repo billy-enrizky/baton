@@ -237,8 +237,14 @@ class Screen:
         return None
 
 
-def set_size(fd: int, width: int, height: int) -> None:
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+def set_size(
+    fd: int, width: int, height: int, pixel_width: int = 0, pixel_height: int = 0
+) -> None:
+    fcntl.ioctl(
+        fd,
+        termios.TIOCSWINSZ,
+        struct.pack("HHHH", height, width, pixel_width, pixel_height),
+    )
 
 
 def read_available(fd: int) -> bytes:

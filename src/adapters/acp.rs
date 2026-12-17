@@ -203,6 +203,60 @@ async fn retire_runtime(runtime: &Arc<AcpRuntime>, message: &str) {
 /// A permission request often names only a tool-call id. The title alone can
 /// be generic, so add the command or path the tool call carries when it is
 /// available. The TUI wraps the result, so a long value stays readable.
+/// The file a tool call names, from its locations or raw input. A title such
+/// as "Write src/a.rs" is the last resort.
+fn tool_call_path(tool_call: &Value) -> Option<String> {
+    if let Some(path) = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .and_then(|locations| locations.first())
+        .and_then(|location| location.get("path"))
+        .and_then(Value::as_str)
+    {
+        return Some(path.to_string());
+    }
+    for key in ["filePath", "path", "file"] {
+        if let Some(path) = tool_call
+            .get("rawInput")
+            .and_then(|input| input.get(key))
+            .and_then(Value::as_str)
+        {
+            return Some(path.to_string());
+        }
+    }
+    let title = tool_call.get("title").and_then(Value::as_str)?;
+    let (verb, rest) = title.split_once(' ')?;
+    let lower = verb.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "write" | "create" | "edit" | "read") {
+        return None;
+    }
+    // "Write file" is a generic title, not a path.
+    (rest.contains('.') || rest.contains('/') || rest.contains('\\')).then(|| rest.to_string())
+}
+
+/// A Write or Create title names a creation when the target file is missing.
+fn tool_call_label(title: &str, path: Option<&str>, cwd: Option<&Path>) -> String {
+    let lower = title.to_ascii_lowercase();
+    let creates = lower == "write"
+        || lower.starts_with("write ")
+        || lower == "create"
+        || lower.starts_with("create ");
+    if creates {
+        if let (Some(path), Some(cwd)) = (path, cwd) {
+            let target = Path::new(path);
+            let target = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                cwd.join(target)
+            };
+            if !target.exists() {
+                return "created".to_string();
+            }
+        }
+    }
+    title.to_string()
+}
+
 fn approval_summary(tool_call: Option<&Value>) -> String {
     let title = tool_call
         .and_then(|tool_call| tool_call.get("title"))
@@ -2127,6 +2181,7 @@ fn handle_session_update(
     emit: &TurnEventSender,
     final_text: &mut String,
     message_id: &mut Option<String>,
+    cwd: Option<&Path>,
 ) {
     let variant = update
         .get("sessionUpdate")
@@ -2266,21 +2321,24 @@ fn handle_session_update(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let path = tool_call_path(update);
+            let tool = tool_call_label(&title, path.as_deref(), cwd);
+            let detail = path.unwrap_or_else(|| tool_call_id.clone());
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
             match status {
                 "completed" | "failed" => {
                     let _ = emit.send(TurnEvent::ToolCompleted {
                         id: (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
-                        tool: title,
-                        detail: Some(tool_call_id),
+                        tool,
+                        detail: Some(detail),
                         exit_code: if status == "failed" { Some(1) } else { Some(0) },
                     });
                 }
                 _ => {
                     let _ = emit.send(TurnEvent::ToolStarted {
                         id: (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
-                        tool: title,
-                        detail: Some(tool_call_id),
+                        tool,
+                        detail: Some(detail),
                     });
                 }
             }
@@ -2933,6 +2991,7 @@ impl BatonAdapter for AcpAdapter {
         let mut final_text = String::new();
         let mut message_id: Option<String> = None;
         let mut usage: Option<TurnUsage> = None;
+        let tool_cwd = runtime.session_cwd.lock().await.clone();
         // The ACP prompt reply and the idle state update both carry the stop
         // reason. A `cancelled` reason is an interrupted turn, not a completed
         // one, and must reach the UI as an interruption.
@@ -3013,6 +3072,7 @@ impl BatonAdapter for AcpAdapter {
                                 &emit,
                                 &mut final_text,
                                 &mut message_id,
+                                tool_cwd.as_deref(),
                             )
                         }
                     }
@@ -3094,6 +3154,7 @@ impl BatonAdapter for AcpAdapter {
                                         &emit,
                                         &mut final_text,
                                         &mut message_id,
+                                        tool_cwd.as_deref(),
                                     );
                                 }
                             }
@@ -3228,9 +3289,10 @@ mod tests {
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
         client_capabilities, elicitation_form_response, handle_session_update, merged_tool_call,
         permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, update_acp_background,
-        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
-        OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
+        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
+        AcpAdapter, BackgroundTask, HalvesSpawner, OpenPrompt, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -4228,6 +4290,7 @@ mod tests {
             &sender,
             &mut text,
             &mut message_id,
+            None,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -4249,6 +4312,7 @@ mod tests {
             &sender,
             &mut text,
             &mut message_id,
+            None,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -4257,6 +4321,33 @@ mod tests {
                 .any(|event| matches!(event, TurnEvent::ContextWindow { .. })),
             "a zero size is unknown: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_write_tool_call_names_a_creation_when_the_path_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("existing.txt"), "x").unwrap();
+        assert_eq!(
+            tool_call_label("Write", Some("new.txt"), Some(dir.path())),
+            "created"
+        );
+        assert_eq!(
+            tool_call_label("Write", Some("existing.txt"), Some(dir.path())),
+            "Write"
+        );
+        assert_eq!(
+            tool_call_label("Edit file", Some("new.txt"), Some(dir.path())),
+            "Edit file"
+        );
+        assert_eq!(
+            tool_call_path(&json!({"locations": [{"path": "src/a.rs"}]})).as_deref(),
+            Some("src/a.rs")
+        );
+        assert_eq!(
+            tool_call_path(&json!({"title": "Write src/b.rs"})).as_deref(),
+            Some("src/b.rs")
+        );
+        assert_eq!(tool_call_path(&json!({"title": "Write file"})), None);
     }
 
     #[test]
@@ -4276,6 +4367,7 @@ mod tests {
             &sender,
             &mut text,
             &mut message_id,
+            None,
         );
         handle_session_update(
             &json!({
@@ -4287,6 +4379,7 @@ mod tests {
             &sender,
             &mut text,
             &mut message_id,
+            None,
         );
         assert_eq!(text, "pre-tool reply");
         handle_session_update(
@@ -4299,6 +4392,7 @@ mod tests {
             &sender,
             &mut text,
             &mut message_id,
+            None,
         );
         assert_eq!(
             text, "final answer",

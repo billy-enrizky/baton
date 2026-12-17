@@ -389,6 +389,11 @@ pub enum TurnEvent {
         detail: Option<String>,
         exit_code: Option<i64>,
     },
+    /// A unified patch the harness reported for this turn. The engine stores
+    /// it as the turn diff only when the checkpoint has no diff of its own.
+    DiffPatch {
+        text: String,
+    },
     /// The current background command and monitor roster for a turn. The
     /// adapter sends a replacement level on every roster change.
     BackgroundTasks {

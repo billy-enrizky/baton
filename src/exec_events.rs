@@ -145,6 +145,10 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "detail": detail,
             "exit_code": exit_code,
         }),
+        TurnEvent::DiffPatch { text } => json!({
+            "type": "diff_patch",
+            "text": text,
+        }),
         TurnEvent::BackgroundTasks { tasks } => json!({
             "type": "background_tasks",
             "tasks": tasks

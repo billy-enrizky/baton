@@ -4,7 +4,7 @@ description: "Read the diff, attach notes to lines, and send the notes back to t
 icon: "magnifying-glass"
 ---
 
-A turn that changes files stores a diff and a checkpoint. `/review` opens that diff as a list of rows you can annotate.
+A turn that changes files stores a diff and a checkpoint. `/review` opens that diff as a list of rows you can annotate. An OpenCode edit or patch tool reports its own unified patch; when the checkout has no diff of its own, such as a project outside Git, Baton keeps that patch as the turn diff so `/review` still shows the change.
 
 ## Open the review
 

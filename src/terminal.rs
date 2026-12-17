@@ -25,6 +25,25 @@ pub struct CopyCursor {
     pub anchor: Option<(u16, u16)>,
 }
 
+/// The host terminal's cell size in pixels when it reports a pixel geometry.
+/// A zero pair means unknown, which leaves the child PTY at zero as before.
+fn host_cell_pixels() -> (u16, u16) {
+    let Ok(size) = crossterm::terminal::window_size() else {
+        return (0, 0);
+    };
+    if size.columns == 0 || size.rows == 0 {
+        return (0, 0);
+    }
+    (size.width / size.columns, size.height / size.rows)
+}
+
+fn pane_pixels(cols: u16, rows: u16, cell_pixels: (u16, u16)) -> (u16, u16) {
+    (
+        cols.saturating_mul(cell_pixels.0),
+        rows.saturating_mul(cell_pixels.1),
+    )
+}
+
 pub struct TerminalPane {
     session: PtySession,
     parser: vt100::Parser,
@@ -59,7 +78,16 @@ impl TerminalPane {
         let rows = rows.max(1);
         let mut environment = vec![("TERM".to_string(), "xterm-256color".to_string())];
         environment.extend(env.iter().cloned());
-        let session = PtySession::open(program, args, cwd, &environment, cols, rows)?;
+        let cell_pixels = host_cell_pixels();
+        let session = PtySession::open(
+            program,
+            args,
+            cwd,
+            &environment,
+            cols,
+            rows,
+            pane_pixels(cols, rows, cell_pixels),
+        )?;
         Ok(Self {
             session,
             parser: vt100::Parser::new(nonzero(rows), nonzero(cols), TERMINAL_SCROLLBACK_LINES),
@@ -336,7 +364,9 @@ impl TerminalPane {
         if cols == self.cols && rows == self.rows {
             return Ok(false);
         }
-        self.session.resize(cols, rows)?;
+        let cell_pixels = host_cell_pixels();
+        self.session
+            .resize(cols, rows, pane_pixels(cols, rows, cell_pixels))?;
         let (Some(rows), Some(cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
             return Ok(true);
         };
@@ -634,7 +664,9 @@ mod tests {
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
 
         let exit = pump_until_exit(&mut pane);
-        pump_until(&mut pane, |pane| rendered_text(pane).contains("after-reset"));
+        pump_until(&mut pane, |pane| {
+            rendered_text(pane).contains("after-reset")
+        });
 
         assert!(exit.success(), "{exit:?}");
         let text = rendered_text(&pane);
@@ -744,6 +776,16 @@ mod tests {
         }
         assert!(pane.exit().is_some(), "the killed child never exited");
         assert!(!pane.write_key(key(KeyCode::Char('y'))).unwrap());
+    }
+
+    #[test]
+    fn pane_pixels_scale_the_host_cell_to_the_pane() {
+        assert_eq!(pane_pixels(120, 38, (10, 20)), (1200, 760));
+        assert_eq!(pane_pixels(80, 24, (0, 0)), (0, 0));
+        assert_eq!(
+            pane_pixels(u16::MAX, u16::MAX, (u16::MAX, u16::MAX)),
+            (u16::MAX, u16::MAX)
+        );
     }
 
     #[test]

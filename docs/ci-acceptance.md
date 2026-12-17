@@ -261,22 +261,28 @@ seconds. That is a broad slowdown across all buckets, largest in short tests,
 not new test work. `ci/test-timings-lib.tsv` now holds the 2628-row map from
 this run. It plans 24.955, 24.955, 24.954, and 24.955 seconds per library
 shard, a 1
-millisecond spread. The same run's list phases were 44.022, 34.468, 34.911,
-and 36.057 seconds and its run phases 9.295, 6.614, 11.614, and 9.376 seconds,
-so the build stayed the floor and the run phase varied, consistent with
-runner load.
+millisecond spread. The same run's list phases were lib-3 44.022, lib-2
+34.468, lib-4 34.911, and lib-1 36.057 seconds and its run phases lib-3
+9.295, lib-2 6.614, lib-4 11.614, and lib-1 9.376 seconds, so the build
+stayed the floor and the run phase varied, consistent with runner load.
 
-Dispatch run 49930897388 re-recorded the map after the 10 tests from the
-hook status, terminal reset, OpenCode operation, and diff operation slices
-landed: 2638 tests, 10 more than the 2628-row map it replaces, summed to
-98.101 seconds. The 10 added tests total 0.162 seconds; the heaviest row
-remains `orchestrate::tests::a_silent_worker_gets_one_follow_up_and_recovers`
-at 3.098 seconds. `ci/test-timings-lib.tsv` now holds the 2638-row map from
-this run. It plans 24.527, 24.521, 24.527, and 24.526 seconds per library
-shard, a 6 millisecond spread. The same run's list phases were 36.503,
-27.465, 25.715, and 30.664 seconds and its run phases 9.146, 8.267, 5.657,
-and 6.666 seconds, so the build stayed the floor and the run phase stayed
-below the previous run.
+Dispatch run 49930897388 re-recorded the map after the 10 tests from PRs
+#1824, #1829, #1830, #1831, and #1833 landed: 2638 tests, 10 more than the
+2628-row map it replaces, summed to 98.101 seconds. The added rows are four
+from #1824 (settled shell output tail), one from #1829 (terminal reset), two
+from #1830 (OpenCode operation), two from #1831 (diff operation), and one
+from #1833 (hook status), totaling 0.162 seconds; the heaviest row remains
+`orchestrate::tests::a_silent_worker_gets_one_follow_up_and_recovers` at
+3.098 seconds. `ci/test-timings-lib.tsv` now holds the 2638-row map from this
+run. It plans 24.527, 24.521, 24.527, and 24.526 seconds per library shard,
+a 6 millisecond spread. The same run's list phases were lib-1 36.503, lib-2
+27.465, lib-3 25.715, and lib-4 30.664 seconds and its run phases lib-1
+9.146, lib-2 8.267, lib-3 5.657, and lib-4 6.666 seconds. Against the
+previous run the lib-3 list phase fell 44.022 to 25.715 and the lib-1 list
+phase rose 36.057 to 36.503, and the lib-2 run phase rose 6.614 to 8.267.
+The sum of the four run phases fell 36.9 to 29.7 seconds, which is not a
+wall-time result because the shards run in parallel; the build stayed the
+floor.
 
 The remaining floor is the build plus the fixed setup, and it is not
 reachable by rebalancing. On run 49768455374 the run phases were 6.798,

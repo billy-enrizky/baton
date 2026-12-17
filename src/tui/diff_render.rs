@@ -45,6 +45,7 @@ pub struct DiffRowRef {
 
 struct DiffFile {
     path: String,
+    old_path: Option<String>,
     verb: &'static str,
     hunks: Vec<DiffHunk>,
     added: usize,
@@ -132,6 +133,7 @@ fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
                 .unwrap_or_else(|| rest.to_string());
             files.push(DiffFile {
                 path,
+                old_path: None,
                 verb: "Edited",
                 hunks: Vec::new(),
                 added: 0,
@@ -149,6 +151,12 @@ fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
             file.verb = "Added";
         } else if line.starts_with("deleted file mode") {
             file.verb = "Deleted";
+        } else if let Some(rest) = line.strip_prefix("rename from ") {
+            file.verb = "Moved";
+            file.old_path = Some(strip_prefix_a(rest.trim_end()));
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            file.verb = "Moved";
+            file.path = strip_prefix_b(rest.trim_end());
         } else if let Some(rest) = line.strip_prefix("+++ ") {
             // A deleted file names /dev/null on the new side; the path from
             // the diff header is the one the user needs.
@@ -206,6 +214,10 @@ fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
 
 fn strip_prefix_b(path: &str) -> String {
     path.strip_prefix("b/").unwrap_or(path).to_string()
+}
+
+fn strip_prefix_a(path: &str) -> String {
+    path.strip_prefix("a/").unwrap_or(path).to_string()
 }
 
 fn counts_summary(added: usize, removed: usize) -> Vec<Span<'static>> {
@@ -323,6 +335,12 @@ fn header_line(files: &[DiffFile]) -> Line<'static> {
     if let [file] = files {
         header.push(Span::styled(file.verb, bold));
         header.push(Span::raw(" "));
+        if let Some(old) = &file.old_path {
+            header.push(Span::raw(
+                crate::sanitize::sanitize_terminal_text(old).into_owned(),
+            ));
+            header.push(Span::raw(" -> "));
+        }
         header.push(Span::raw(
             crate::sanitize::sanitize_terminal_text(&file.path).into_owned(),
         ));
@@ -345,6 +363,12 @@ fn file_header_line(file: &DiffFile) -> Line<'static> {
             Style::default().add_modifier(Modifier::BOLD),
         ));
         row.push(Span::raw(" "));
+    }
+    if let Some(old) = &file.old_path {
+        row.push(Span::raw(
+            crate::sanitize::sanitize_terminal_text(old).into_owned(),
+        ));
+        row.push(Span::raw(" -> "));
     }
     row.push(Span::raw(
         crate::sanitize::sanitize_terminal_text(&file.path).into_owned(),
@@ -614,6 +638,18 @@ mod tests {
         assert!(
             text.iter()
                 .any(|line| line.contains("Deleted") && line.contains("old.rs")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn a_moved_file_names_both_paths() {
+        let diff = "diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\nrename to new.rs\n";
+        let text: Vec<String> = render_diff_lines(diff, 80).iter().map(line_text).collect();
+        assert!(
+            text.iter().any(|line| {
+                line.contains("Moved") && line.contains("old.rs") && line.contains("new.rs")
+            }),
             "{text:?}"
         );
     }

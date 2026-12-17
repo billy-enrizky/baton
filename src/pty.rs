@@ -85,6 +85,7 @@ impl PtySession {
         env: &[(String, String)],
         cols: u16,
         rows: u16,
+        pixels: (u16, u16),
     ) -> Result<Self> {
         if program.trim().is_empty() {
             bail!("pty program cannot be empty");
@@ -96,8 +97,8 @@ impl PtySession {
         let size = PtySize {
             rows,
             cols,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width: pixels.0,
+            pixel_height: pixels.1,
         };
         // A parallel test suite or a burst of panes can exhaust the pty pool
         // for a moment; the kernel then answers ENXIO. Retry that open a few
@@ -184,7 +185,7 @@ impl PtySession {
         self.writer.flush().context("cannot flush the pty")
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+    pub fn resize(&self, cols: u16, rows: u16, pixels: (u16, u16)) -> Result<()> {
         if cols == 0 || rows == 0 {
             bail!("pty size must be at least 1x1");
         }
@@ -192,8 +193,8 @@ impl PtySession {
             .resize(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width: pixels.0,
+                pixel_height: pixels.1,
             })
             .map_err(|error| anyhow::anyhow!("cannot resize the pty: {error}"))
     }
@@ -272,6 +273,7 @@ mod tests {
             &[("TERM".to_string(), "xterm-256color".to_string())],
             80,
             24,
+            (0, 0),
         )
         .unwrap()
     }
@@ -366,7 +368,7 @@ mod tests {
     #[test]
     fn a_pty_resizes_and_keeps_working() {
         let mut session = open("/bin/cat", &[]);
-        session.resize(120, 40).unwrap();
+        session.resize(120, 40, (0, 0)).unwrap();
         session.write(b"after-resize\n").unwrap();
 
         assert!(
@@ -411,9 +413,9 @@ mod tests {
 
     #[test]
     fn a_pty_refuses_an_empty_program_and_a_zero_size() {
-        let empty = PtySession::open("", &[], Path::new("/tmp"), &[], 80, 24);
+        let empty = PtySession::open("", &[], Path::new("/tmp"), &[], 80, 24, (0, 0));
         assert!(empty.is_err());
-        let zero = PtySession::open("/bin/cat", &[], Path::new("/tmp"), &[], 0, 24);
+        let zero = PtySession::open("/bin/cat", &[], Path::new("/tmp"), &[], 0, 24, (0, 0));
         assert!(zero.is_err());
     }
 }

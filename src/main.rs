@@ -1,9 +1,9 @@
 use baton::{
     acp_registry, activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor,
-    exec_events, files, grants, grep, host, inbox, keychain, linear, mcp, mcp_secret, orchestrate,
-    paths, process, project_config, project_setup, provider_runtime, resume, roles, runtime,
-    sanitize, scanner, schedule, serve, shell, skills_registry, status, store, sync, tasks, tui,
-    types, usage, worktree,
+    exec_events, files, grants, grep, host, inbox, keychain, launch_log, linear, mcp, mcp_secret,
+    orchestrate, paths, process, project_config, project_setup, provider_runtime, resume, roles,
+    runtime, sanitize, scanner, schedule, serve, shell, skills_registry, status, store, sync,
+    tasks, tui, types, usage, worktree,
 };
 
 use anyhow::{Context, Result};
@@ -162,6 +162,12 @@ fn main_result(started: Instant) -> Result<()> {
         .command
         .clone()
         .unwrap_or(cli::Commands::Chat { ssh: None });
+    if matches!(
+        &command,
+        cli::Commands::Chat { ssh: None } | cli::Commands::Serve { .. }
+    ) {
+        launch_log::install(&paths::baton_home());
+    }
     if let cli::Commands::Exec {
         ssh: Some(host),
         prompt,

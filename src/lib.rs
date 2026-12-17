@@ -34,6 +34,7 @@ pub mod keep_awake;
 pub mod key_guard;
 pub mod keychain;
 pub mod keymap;
+pub mod launch_log;
 pub mod linear;
 pub mod mcp;
 pub mod mcp_oauth;

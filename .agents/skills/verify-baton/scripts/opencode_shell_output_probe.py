@@ -77,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {"data": [{"providerID": "myprovider", "id": "model-a"}]})
         elif self.path == "/api/session/ses_probe/message":
             self.json(200, {"data": [{"parts": [
-                {"type": "tool", "callID": "call_1", "state": {"status": "completed", "output": "line one\nSHELL_TAIL\n"}}
+                {"type": "tool", "callID": "call_1", "state": {"status": "completed", "output": "line one\n10%\r50%\rSHELL_TAIL"}}
             ]}]})
         elif self.path == "/api/event":
             note("GET /api/event")
@@ -192,6 +192,7 @@ def main() -> int:
         (evidence / "screen.txt").write_text(screen + "\n")
         compact = "".join(screen.split())
         checks.append(("output tail stays together", "2lines|SHELL_TAIL" in compact))
+        checks.append(("progress frames collapse", "10%" not in screen))
         checks.append(("turn text visible", "SHELL_DONE" in screen))
     finally:
         try:

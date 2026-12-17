@@ -434,6 +434,14 @@ fn patch_text(tool: &str, data: &Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// A progress line redraws with carriage returns; the visible state is the
+/// last non-empty frame.
+fn last_carriage_return_frame(line: &str) -> &str {
+    line.rsplit('\r')
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or(line)
+}
+
 /// A one-line tail for a shell tool result. The live stream is unavailable on
 /// OpenCode 1.x, but a completed tool part carries its full output.
 fn shell_output_summary(tool: &str, data: &Value) -> Option<String> {
@@ -446,12 +454,8 @@ fn shell_output_summary(tool: &str, data: &Value) -> Option<String> {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
-    let last = output
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())?
-        .trim()
-        .replace('\r', " ");
+    let last = output.lines().rev().find(|line| !line.trim().is_empty())?;
+    let last = last_carriage_return_frame(last).trim();
     if last.is_empty() {
         return None;
     }
@@ -2121,6 +2125,14 @@ mod tests {
             })
             .collect();
         assert_eq!(details, vec![Some("src/a.rs".into())]);
+    }
+
+    #[test]
+    fn a_carriage_return_frame_collapses_to_its_last_state() {
+        assert_eq!(last_carriage_return_frame("10%\r50%\r100%"), "100%");
+        assert_eq!(last_carriage_return_frame("done\r"), "done");
+        assert_eq!(last_carriage_return_frame("plain"), "plain");
+        assert_eq!(last_carriage_return_frame("\rok"), "ok");
     }
 
     #[test]

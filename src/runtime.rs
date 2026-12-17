@@ -897,6 +897,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
             scrub(tool, secrets);
             scrub_option(detail, secrets)
         }
+        TurnEvent::DiffPatch { text } => scrub(text, secrets),
         TurnEvent::ApprovalRequest {
             summary, choices, ..
         } => {
@@ -2413,6 +2414,7 @@ async fn execute_turn(
     let interrupted_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let tools_slot: Arc<Mutex<Vec<ToolRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let harness_diff_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let profile_for_forwarder = turn_profile.clone();
     let key_for_forwarder = key.clone();
     let outcome_for_thread = outcome_slot.clone();
@@ -2420,6 +2422,7 @@ async fn execute_turn(
     let interrupted_for_thread = interrupted_slot.clone();
     let tools_for_thread = tools_slot.clone();
     let subagents_for_thread = subagents_slot.clone();
+    let harness_diff_for_thread = harness_diff_slot.clone();
     let store_for_forwarder = store.clone();
     let model_for_forwarder = model.clone();
     let secrets_for_forwarder = secrets.clone();
@@ -2487,6 +2490,19 @@ async fn execute_turn(
                     pre_tool_text.push_str(text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
+                TurnEvent::DiffPatch { text } => {
+                    let mut slot = harness_diff_for_thread.lock().unwrap();
+                    match slot.as_mut() {
+                        Some(existing) => {
+                            existing.push_str(text);
+                            if !existing.ends_with('\n') {
+                                existing.push('\n');
+                            }
+                        }
+                        None => *slot = Some(text.clone()),
+                    }
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
                 TurnEvent::ToolStarted { .. } => {
                     if !pre_tool_text.is_empty() {
                         if let Ok(store) = store_for_forwarder.lock() {
@@ -2520,6 +2536,14 @@ async fn execute_turn(
         .start_turn(input, session_ref, event_sender)
         .await;
     let _ = forwarder.join();
+    let harness_diff = harness_diff_slot.lock().unwrap().clone();
+    let checkpoint = TurnCheckpoint {
+        cwd: &cwd_for_checkpoint,
+        start_clean,
+        start_head: start_head.as_deref(),
+        start_reference: start_reference.as_deref(),
+        harness_diff: harness_diff.as_deref(),
+    };
     // A provider that lost its saved conversation must not resume the same id
     // on the next turn. Clear it here, before any later branch settles the turn.
     if let Err(error) = &adapter_result {
@@ -2539,15 +2563,7 @@ async fn execute_turn(
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
-            let _ = record_turn_checkpoint(
-                store,
-                thread_id,
-                turn,
-                &cwd_for_checkpoint,
-                start_clean,
-                start_head.as_deref(),
-                start_reference.as_deref(),
-            );
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             return Err(error);
         }
     }
@@ -2560,30 +2576,14 @@ async fn execute_turn(
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
-            let _ = record_turn_checkpoint(
-                store,
-                thread_id,
-                turn,
-                &cwd_for_checkpoint,
-                start_clean,
-                start_head.as_deref(),
-                start_reference.as_deref(),
-            );
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             return Err(error);
         }
     }
 
     if let Some(reason) = interrupted_slot.lock().unwrap().take() {
         turn_ledger.settle(TurnPhase::Interrupted, Some(&reason));
-        let _ = record_turn_checkpoint(
-            store,
-            thread_id,
-            turn,
-            &cwd_for_checkpoint,
-            start_clean,
-            start_head.as_deref(),
-            start_reference.as_deref(),
-        );
+        let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
         return Err(anyhow::anyhow!(reason));
     }
 
@@ -2592,15 +2592,7 @@ async fn execute_turn(
             record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &error);
         }
         turn_ledger.settle(phase_for_error(&error), Some(&error));
-        let _ = record_turn_checkpoint(
-            store,
-            thread_id,
-            turn,
-            &cwd_for_checkpoint,
-            start_clean,
-            start_head.as_deref(),
-            start_reference.as_deref(),
-        );
+        let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
         return Err(anyhow::anyhow!("{error}"));
     }
 
@@ -2621,15 +2613,7 @@ async fn execute_turn(
                 record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &message);
             }
             turn_ledger.settle(phase, Some(&message));
-            let _ = record_turn_checkpoint(
-                store,
-                thread_id,
-                turn,
-                &cwd_for_checkpoint,
-                start_clean,
-                start_head.as_deref(),
-                start_reference.as_deref(),
-            );
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             return Err(anyhow::anyhow!(message));
         }
     };
@@ -2676,15 +2660,7 @@ async fn execute_turn(
                 store.mark_provider_session_covered(thread_id, &key, turn)?;
             }
         }
-        record_turn_checkpoint(
-            store,
-            thread_id,
-            turn,
-            &cwd_for_checkpoint,
-            start_clean,
-            start_head.as_deref(),
-            start_reference.as_deref(),
-        )?;
+        record_turn_checkpoint(store, thread_id, turn, &checkpoint)?;
     }
     if let Some(provider) = builtin {
         clear_turn_profile_sign_out(store, provider, turn_profile.as_deref());
@@ -2703,50 +2679,71 @@ async fn execute_turn(
 
 /// Capture the turn's own changes, including a failed or interrupted turn.
 /// A checkpoint is the only way back to the files a failed turn left behind.
+struct TurnCheckpoint<'a> {
+    cwd: &'a str,
+    start_clean: bool,
+    start_head: Option<&'a str>,
+    start_reference: Option<&'a str>,
+    harness_diff: Option<&'a str>,
+}
+
 fn record_turn_checkpoint(
     store: &SharedStore,
     thread_id: &str,
     turn: i64,
-    cwd: &str,
-    start_clean: bool,
-    start_head: Option<&str>,
-    start_reference: Option<&str>,
+    checkpoint: &TurnCheckpoint<'_>,
 ) -> Result<()> {
-    let cwd_path = std::path::PathBuf::from(cwd);
-    if !cwd_path.exists() || !crate::worktree::has_git_marker(&cwd_path) {
-        return Ok(());
-    }
-    let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path)
-        .ok()
-        .or_else(|| crate::checkpoints::full_scan_snapshot(&cwd_path).ok());
-    let end_state = end_snapshot.as_ref().map(|snapshot| &snapshot.state);
-    if turn_unchanged(start_clean, start_head, end_state) {
-        return Ok(());
-    }
-    let Some(snapshot) = end_snapshot.as_ref() else {
-        return Ok(());
-    };
-    let reference = crate::checkpoints::checkpoint_ref(thread_id, turn);
-    capture_checkpoint_from_snapshot(
-        &cwd_path,
-        &reference,
-        &format!("baton checkpoint {thread_id} turn {turn}"),
-        snapshot,
-    )?;
-    store
-        .lock()
-        .unwrap()
-        .add_checkpoint(thread_id, turn, &reference)?;
-    // The turn's own changes, kept in the conversation as a diff.
-    if let Some(start) = start_reference {
-        if let Ok(diff) = crate::checkpoints::diff_checkpoints(&cwd_path, start, &reference) {
-            if !diff.trim().is_empty() {
-                let capped = cap_diff(&diff);
-                let _ = store
+    let cwd_path = std::path::PathBuf::from(checkpoint.cwd);
+    let start_clean = checkpoint.start_clean;
+    let start_head = checkpoint.start_head;
+    let start_reference = checkpoint.start_reference;
+    let harness_diff = checkpoint.harness_diff;
+    let mut recorded = false;
+    if cwd_path.exists() && crate::worktree::has_git_marker(&cwd_path) {
+        let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path)
+            .ok()
+            .or_else(|| crate::checkpoints::full_scan_snapshot(&cwd_path).ok());
+        let end_state = end_snapshot.as_ref().map(|snapshot| &snapshot.state);
+        if !turn_unchanged(start_clean, start_head, end_state) {
+            if let Some(snapshot) = end_snapshot.as_ref() {
+                let reference = crate::checkpoints::checkpoint_ref(thread_id, turn);
+                capture_checkpoint_from_snapshot(
+                    &cwd_path,
+                    &reference,
+                    &format!("baton checkpoint {thread_id} turn {turn}"),
+                    snapshot,
+                )?;
+                store
                     .lock()
                     .unwrap()
-                    .add_message(thread_id, turn, "diff", None, None, &capped);
+                    .add_checkpoint(thread_id, turn, &reference)?;
+                // The turn's own changes, kept in the conversation as a diff.
+                if let Some(start) = start_reference {
+                    if let Ok(diff) =
+                        crate::checkpoints::diff_checkpoints(&cwd_path, start, &reference)
+                    {
+                        if !diff.trim().is_empty() {
+                            let capped = cap_diff(&diff);
+                            store
+                                .lock()
+                                .unwrap()
+                                .add_message(thread_id, turn, "diff", None, None, &capped)?;
+                            recorded = true;
+                        }
+                    }
+                }
             }
+        }
+    }
+    // A harness patch is the fallback when the checkout has no diff of its
+    // own, such as a turn that reported a patch outside a git worktree.
+    if !recorded {
+        if let Some(text) = harness_diff.map(str::trim).filter(|text| !text.is_empty()) {
+            let capped = cap_diff(text);
+            store
+                .lock()
+                .unwrap()
+                .add_message(thread_id, turn, "diff", None, None, &capped)?;
         }
     }
     Ok(())
@@ -7075,6 +7072,86 @@ mod tests {
             .map(|message| message.text)
             .unwrap_or_default();
         assert!(diff.contains("partial.txt"), "{diff}");
+    }
+
+    #[test]
+    fn a_harness_patch_is_the_diff_when_the_checkout_has_none() {
+        let store: SharedStore =
+            std::sync::Arc::new(std::sync::Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "patch".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        record_turn_checkpoint(
+            &store,
+            &thread.id,
+            1,
+            &TurnCheckpoint {
+                cwd: outside.path().to_str().unwrap(),
+                start_clean: false,
+                start_head: None,
+                start_reference: None,
+                harness_diff: Some("diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+new\n"),
+            },
+        )
+        .unwrap();
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "diff");
+        assert!(
+            messages[0].text.contains("@@ -1 +1 @@"),
+            "{}",
+            messages[0].text
+        );
+    }
+
+    #[test]
+    fn a_refused_harness_diff_fails_the_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("baton.sqlite");
+        let store: SharedStore =
+            std::sync::Arc::new(std::sync::Mutex::new(BatonStore::open(&db).unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "refused".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        {
+            let db = rusqlite::Connection::open(&db).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER refuse_diff BEFORE INSERT ON messages WHEN NEW.role = 'diff' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        }
+        let outside = tempfile::tempdir().unwrap();
+        let error = record_turn_checkpoint(
+            &store,
+            &thread.id,
+            1,
+            &TurnCheckpoint {
+                cwd: outside.path().to_str().unwrap(),
+                start_clean: false,
+                start_head: None,
+                start_reference: None,
+                harness_diff: Some("diff --git a/a.rs b/a.rs\n"),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error}");
     }
 
     #[tokio::test]

@@ -151,6 +151,14 @@ def first_reply_ns(
                 text = item.get("text")
                 if isinstance(text, str):
                     accumulated += text
+        elif message.get("method") == "turn/completed":
+            # Some model turns send the only agent message in the final turn
+            # payload instead of a delta or item/completed frame.
+            for item in params.get("turn", {}).get("items", []):
+                if item.get("type") == "agentMessage":
+                    text = item.get("text")
+                    if isinstance(text, str):
+                        accumulated += text
         else:
             continue
         if target in accumulated.lower():

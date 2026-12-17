@@ -2537,6 +2537,13 @@ async fn execute_turn(
         .await;
     let _ = forwarder.join();
     let harness_diff = harness_diff_slot.lock().unwrap().clone();
+    let checkpoint = TurnCheckpoint {
+        cwd: &cwd_for_checkpoint,
+        start_clean,
+        start_head: start_head.as_deref(),
+        start_reference: start_reference.as_deref(),
+        harness_diff: harness_diff.as_deref(),
+    };
     // A provider that lost its saved conversation must not resume the same id
     // on the next turn. Clear it here, before any later branch settles the turn.
     if let Err(error) = &adapter_result {
@@ -2556,16 +2563,7 @@ async fn execute_turn(
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
-            let _ = record_turn_checkpoint(
-                store,
-                thread_id,
-                turn,
-                &cwd_for_checkpoint,
-                start_clean,
-                start_head.as_deref(),
-                start_reference.as_deref(),
-                harness_diff.as_deref(),
-            );
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             return Err(error);
         }
     }
@@ -2578,32 +2576,14 @@ async fn execute_turn(
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
-            let _ = record_turn_checkpoint(
-                store,
-                thread_id,
-                turn,
-                &cwd_for_checkpoint,
-                start_clean,
-                start_head.as_deref(),
-                start_reference.as_deref(),
-                harness_diff.as_deref(),
-            );
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             return Err(error);
         }
     }
 
     if let Some(reason) = interrupted_slot.lock().unwrap().take() {
         turn_ledger.settle(TurnPhase::Interrupted, Some(&reason));
-        let _ = record_turn_checkpoint(
-            store,
-            thread_id,
-            turn,
-            &cwd_for_checkpoint,
-            start_clean,
-            start_head.as_deref(),
-            start_reference.as_deref(),
-            harness_diff.as_deref(),
-        );
+        let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
         return Err(anyhow::anyhow!(reason));
     }
 
@@ -2612,16 +2592,7 @@ async fn execute_turn(
             record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &error);
         }
         turn_ledger.settle(phase_for_error(&error), Some(&error));
-        let _ = record_turn_checkpoint(
-            store,
-            thread_id,
-            turn,
-            &cwd_for_checkpoint,
-            start_clean,
-            start_head.as_deref(),
-            start_reference.as_deref(),
-            harness_diff.as_deref(),
-        );
+        let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
         return Err(anyhow::anyhow!("{error}"));
     }
 
@@ -2642,16 +2613,7 @@ async fn execute_turn(
                 record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &message);
             }
             turn_ledger.settle(phase, Some(&message));
-            let _ = record_turn_checkpoint(
-                store,
-                thread_id,
-                turn,
-                &cwd_for_checkpoint,
-                start_clean,
-                start_head.as_deref(),
-                start_reference.as_deref(),
-                harness_diff.as_deref(),
-            );
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             return Err(anyhow::anyhow!(message));
         }
     };
@@ -2698,16 +2660,7 @@ async fn execute_turn(
                 store.mark_provider_session_covered(thread_id, &key, turn)?;
             }
         }
-        record_turn_checkpoint(
-            store,
-            thread_id,
-            turn,
-            &cwd_for_checkpoint,
-            start_clean,
-            start_head.as_deref(),
-            start_reference.as_deref(),
-            harness_diff.as_deref(),
-        )?;
+        record_turn_checkpoint(store, thread_id, turn, &checkpoint)?;
     }
     if let Some(provider) = builtin {
         clear_turn_profile_sign_out(store, provider, turn_profile.as_deref());
@@ -2726,17 +2679,25 @@ async fn execute_turn(
 
 /// Capture the turn's own changes, including a failed or interrupted turn.
 /// A checkpoint is the only way back to the files a failed turn left behind.
+struct TurnCheckpoint<'a> {
+    cwd: &'a str,
+    start_clean: bool,
+    start_head: Option<&'a str>,
+    start_reference: Option<&'a str>,
+    harness_diff: Option<&'a str>,
+}
+
 fn record_turn_checkpoint(
     store: &SharedStore,
     thread_id: &str,
     turn: i64,
-    cwd: &str,
-    start_clean: bool,
-    start_head: Option<&str>,
-    start_reference: Option<&str>,
-    harness_diff: Option<&str>,
+    checkpoint: &TurnCheckpoint<'_>,
 ) -> Result<()> {
-    let cwd_path = std::path::PathBuf::from(cwd);
+    let cwd_path = std::path::PathBuf::from(checkpoint.cwd);
+    let start_clean = checkpoint.start_clean;
+    let start_head = checkpoint.start_head;
+    let start_reference = checkpoint.start_reference;
+    let harness_diff = checkpoint.harness_diff;
     let mut recorded = false;
     if cwd_path.exists() && crate::worktree::has_git_marker(&cwd_path) {
         let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path)
@@ -7133,11 +7094,13 @@ mod tests {
             &store,
             &thread.id,
             1,
-            outside.path().to_str().unwrap(),
-            false,
-            None,
-            None,
-            Some("diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+new\n"),
+            &TurnCheckpoint {
+                cwd: outside.path().to_str().unwrap(),
+                start_clean: false,
+                start_head: None,
+                start_reference: None,
+                harness_diff: Some("diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+new\n"),
+            },
         )
         .unwrap();
         let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
@@ -7179,11 +7142,13 @@ mod tests {
             &store,
             &thread.id,
             1,
-            outside.path().to_str().unwrap(),
-            false,
-            None,
-            None,
-            Some("diff --git a/a.rs b/a.rs\n"),
+            &TurnCheckpoint {
+                cwd: outside.path().to_str().unwrap(),
+                start_clean: false,
+                start_head: None,
+                start_reference: None,
+                harness_diff: Some("diff --git a/a.rs b/a.rs\n"),
+            },
         )
         .unwrap_err();
         assert!(error.to_string().contains("refused"), "{error}");

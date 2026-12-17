@@ -6,6 +6,10 @@ icon: "rotate-left"
 
 A turn can fail, a harness can crash, or you can want an earlier state back. Baton keeps enough state to recover without starting over.
 
+## Report a crash
+
+Every TUI and `baton serve` launch appends a start line to `BATON_HOME/logs/baton.log`, and a panic appends its message and location. The file rotates at 4 MiB and keeps two older files. `/status` names the path, so you can attach the log to a bug report. The log never contains your prompt or arguments.
+
 ## Retry a failed turn
 
 ```text
@@ -83,7 +87,7 @@ The queue lists messages that were sent during a turn on a harness that cannot s
 
 | Command | What it shows |
 |---|---|
-| `/status` | The current thread, effective permissions with the selected mode and provider default, phase, goal, queue, adapter state, background task roster, and the description of each wait that needs you |
+| `/status` | The current thread, effective permissions with the selected mode and provider default, phase, goal, queue, adapter state, background task roster, the description of each wait that needs you, and the launch log path |
 | `/turns` | Every turn with its durable phase |
 | `/activity` | Every turn with tool calls, diff, and usage |
 | `/commands` | Every command this thread ran |

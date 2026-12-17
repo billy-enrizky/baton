@@ -105,6 +105,14 @@ seconds between the windows (77.0 to 92.0). That is not a controlled
 comparison: the period contains the RSA dependency rebuild and a timing-map
 refresh, and queue time is included in the definition.
 
+The 2026-12-17 sample of the last 100 successful CI pull-request runs has 63
+code runs. Their p50 is 87.0 seconds, p95 is 106.0 seconds, the minimum is 75,
+and the maximum is 146, with none under 60. The code p50 moved from 92.0 to
+87.0 seconds against the previous sample. This is not a controlled comparison:
+the period includes several product changes and queue time is included in the
+definition. The 22 non-code runs in the same sample finished between 26 and 42
+seconds.
+
 The medians are the mean of the two middle values for an even count and the
 middle value for an odd count; p95 is the nearest-rank value. The code subsets
 are 65 and 68 runs, which is under the plan's 100-run threshold and less than
@@ -117,8 +125,8 @@ all PRs and on the code subsets in both windows, though two latest code runs
 exceeded 120 seconds (127 and 145). The code p95 result is provisional for the
 same reason as the code p50; the acceptance-bearing all-PR p95 is not the
 target metric. The code p50 target under 60 seconds is missed by 17 seconds in
-the current-design window and 32 seconds in the latest, on a provisional
-sample. The remaining lever is the build floor described in the timing-map
+the current-design window, 32 seconds in the 2026-12-16 sample, and 27 seconds
+in the 2026-12-17 sample, on a provisional sample. The remaining lever is the build floor described in the timing-map
 section below, and the larger runner is the spend item whose effect is still
 unmeasured.
 

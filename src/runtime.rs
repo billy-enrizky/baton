@@ -2494,7 +2494,7 @@ async fn execute_turn(
                     let mut slot = harness_diff_for_thread.lock().unwrap();
                     match slot.as_mut() {
                         Some(existing) => {
-                            existing.push_str(&text);
+                            existing.push_str(text);
                             if !existing.ends_with('\n') {
                                 existing.push('\n');
                             }

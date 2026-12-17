@@ -24660,6 +24660,12 @@ fn handle_command(
                 text.push_str(&format!("\nrole: {role}"));
             }
             text.push_str(&format!("\n{}", crate::resources::status_line(&state.home)));
+            text.push_str(&format!(
+                "\nlaunch log: {}",
+                crate::sanitize::sanitize_terminal_text(
+                    &crate::launch_log::path(&state.home).display().to_string()
+                )
+            ));
             let tracked = state
                 .store
                 .lock()
@@ -58587,6 +58593,13 @@ JSON
         assert!(
             notice.contains("resources: "),
             "resources missing from status: {notice}"
+        );
+        assert!(
+            notice.contains(&format!(
+                "launch log: {}",
+                crate::launch_log::path(&state.home).display()
+            )),
+            "launch log missing from status: {notice}"
         );
 
         state

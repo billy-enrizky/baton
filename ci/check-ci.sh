@@ -55,7 +55,7 @@ def canonical_steps(job)
       "shell" => step["shell"],
       "working-directory" => step["working-directory"],
     }
-  end
+  end.uniq
 end
 
 def canonical_job_shell(job)
@@ -290,6 +290,28 @@ def without_trusted_base_steps(steps)
   end
 end
 
+# A cache save step that runs only from the main branch publishes a cache a
+# later run restores; it proves no gate. Its condition may name a shard once a
+# job splits, so that condition is taken out of the comparison while the action,
+# inputs, and every other key stay frozen. Both sides must still name the main
+# branch, so a head cannot widen a save onto a pull request or a merge group.
+CACHE_SAVE_PREFIX = "actions/cache/save@".freeze
+
+def main_branch_cache_save?(step)
+  step["uses"].to_s.start_with?(CACHE_SAVE_PREFIX) &&
+    step["if"].to_s.include?("refs/heads/main")
+end
+
+def without_main_branch_cache_condition(steps)
+  Array(steps).map do |step|
+    if main_branch_cache_save?(step)
+      step.merge("if" => "<main-branch-cache-save-condition>")
+    else
+      step
+    end
+  end
+end
+
 def validate_fetch_step(name, step)
   return unless step["name"].to_s.start_with?("Fetch trusted base tools")
   run = step["run"].to_s
@@ -491,6 +513,12 @@ elsif File.file?(base_path)
     head_trusted.each { |step| validate_fetch_step(name, step) }
     head_job = head_job.merge("steps" => without_trusted_base_steps(head_job["steps"]))
     base_job = base_job.merge("steps" => without_trusted_base_steps(base_job["steps"]))
+    head_job = head_job.merge(
+      "steps" => without_main_branch_cache_condition(head_job["steps"]),
+    )
+    base_job = base_job.merge(
+      "steps" => without_main_branch_cache_condition(base_job["steps"]),
+    )
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)
     if name == "test"

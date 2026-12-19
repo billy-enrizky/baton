@@ -102,10 +102,10 @@ pub struct AcpAdapter {
     /// The last mode Baton knows for each session. This survives an ACP
     /// runtime restart, so a new process cannot forget a permissive mode.
     session_modes: Mutex<HashMap<String, String>>,
-    /// The thinking-level config option id each session advertises. The id
+    /// The thinking-level config option each session advertises. The id
     /// differs by agent version (thinking_level today), so it is read from the
     /// session/new response instead of being assumed.
-    session_effort_options: Mutex<HashMap<String, String>>,
+    session_effort_options: Mutex<HashMap<String, EffortOption>>,
     /// Antigravity reads account quota through a separate CLI subcommand.
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
     /// Antigravity writes each turn to a native SQLite trajectory under this profile.
@@ -1719,7 +1719,17 @@ fn antigravity_model_level(model: &str) -> Option<&str> {
 
 /// Antigravity advertises its thinking level as a select config option in the
 /// thought_level category. The option id is agent-version specific.
-fn effort_option_id(setup: &Value) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EffortOption {
+    /// The agent's own id for the thinking level select.
+    id: String,
+    /// The value the session opened with, so a plain family can restore it.
+    default: Option<String>,
+    /// Every value the select advertises, in the agent's order.
+    values: Vec<String>,
+}
+
+fn effort_option(setup: &Value) -> Option<EffortOption> {
     let options = setup.get("configOptions").and_then(Value::as_array)?;
     options.iter().find_map(|option| {
         let is_effort = option.get("category").and_then(Value::as_str) == Some("thought_level")
@@ -1727,32 +1737,59 @@ fn effort_option_id(setup: &Value) -> Option<String> {
         if !is_effort {
             return None;
         }
-        option.get("id").and_then(Value::as_str).map(str::to_string)
+        let id = option.get("id").and_then(Value::as_str)?.to_string();
+        let default = option
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let values = option
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.get("value").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(EffortOption {
+            id,
+            default,
+            values,
+        })
     })
 }
 
 fn remember_effort_option(
-    session_effort_options: &Mutex<HashMap<String, String>>,
+    session_effort_options: &Mutex<HashMap<String, EffortOption>>,
     session_id: &str,
     setup: &Value,
 ) {
-    if let Some(option_id) = effort_option_id(setup) {
+    if let Some(option) = effort_option(setup) {
         session_effort_options
             .lock()
             .unwrap()
-            .insert(session_id.to_string(), option_id);
+            .insert(session_id.to_string(), option);
     }
 }
 
 fn remembered_effort_option(
-    session_effort_options: &Mutex<HashMap<String, String>>,
+    session_effort_options: &Mutex<HashMap<String, EffortOption>>,
     session_id: &str,
-) -> Option<String> {
+) -> Option<EffortOption> {
     session_effort_options
         .lock()
         .unwrap()
         .get(session_id)
         .cloned()
+}
+
+fn forget_effort_option(
+    session_effort_options: &Mutex<HashMap<String, EffortOption>>,
+    session_id: &str,
+) {
+    session_effort_options.lock().unwrap().remove(session_id);
 }
 
 fn model_options(setup: &Value) -> Vec<String> {
@@ -3110,6 +3147,7 @@ impl AcpAdapter {
         runtime: &Arc<AcpRuntime>,
         session_id: &str,
         model: &str,
+        emit: &TurnEventSender,
     ) -> Result<()> {
         if self.builtin == Some(ProviderId::Antigravity) {
             // Antigravity models are config families (`gemini-4-neon`), and
@@ -3123,18 +3161,58 @@ impl AcpAdapter {
             self.request(runtime, "session/set_config_option", set_option)
                 .await?;
             // The level suffix the catalog advertised is a separate config
-            // option; dropping it would run the family at the agent's default.
-            if let Some(level) = antigravity_model_level(model) {
-                if let Some(option_id) =
-                    remembered_effort_option(&self.session_effort_options, session_id)
-                {
-                    let set_level = json!({
-                        "sessionId": session_id,
-                        "configId": option_id,
-                        "value": level,
-                    });
-                    self.request(runtime, "session/set_config_option", set_level)
-                        .await?;
+            // option. A family picked without a level restores the value the
+            // session opened with, so an earlier pick cannot linger.
+            let picked = antigravity_model_level(model);
+            match remembered_effort_option(&self.session_effort_options, session_id) {
+                Some(option) => {
+                    let desired = match picked {
+                        Some(level)
+                            if option.values.is_empty()
+                                || option.values.iter().any(|value| value == level) =>
+                        {
+                            Some(level.to_string())
+                        }
+                        Some(level) => {
+                            let _ = emit.send(TurnEvent::Notice {
+                                text: format!(
+                                    "{} does not offer a {} thinking level; this turn runs at the agent's default",
+                                    self.key, level
+                                ),
+                            });
+                            option.default.clone()
+                        }
+                        None => option.default.clone(),
+                    };
+                    if let Some(desired) = desired {
+                        let set_level = json!({
+                            "sessionId": session_id,
+                            "configId": option.id,
+                            "value": desired,
+                        });
+                        if self
+                            .request(runtime, "session/set_config_option", set_level)
+                            .await
+                            .is_err()
+                        {
+                            let _ = emit.send(TurnEvent::Notice {
+                                text: format!(
+                                    "{} refused the {} thinking level; this turn runs at the agent's current level",
+                                    self.key, desired
+                                ),
+                            });
+                        }
+                    }
+                }
+                None => {
+                    if let Some(level) = picked {
+                        let _ = emit.send(TurnEvent::Notice {
+                            text: format!(
+                                "{} did not advertise a thinking level; this turn runs at the agent's default instead of {}",
+                                self.key, level
+                            ),
+                        });
+                    }
                 }
             }
             return Ok(());
@@ -3234,10 +3312,15 @@ impl BatonAdapter for AcpAdapter {
         if let Some(session_id) = created.get("sessionId").and_then(Value::as_str) {
             remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
             remember_effort_option(&self.session_effort_options, session_id, &created);
-            *runtime.warm_session.lock().await = Some(WarmSession {
+            let previous = runtime.warm_session.lock().await.replace(WarmSession {
                 cwd: input.cwd.clone(),
                 session_id: session_id.to_string(),
             });
+            // A picker refresh replaces the warm session; its option entry is
+            // dead once the session is no longer reachable.
+            if let Some(previous) = previous.filter(|previous| previous.session_id != session_id) {
+                forget_effort_option(&self.session_effort_options, &previous.session_id);
+            }
         }
         Ok(model_options(&created))
     }
@@ -3258,10 +3341,13 @@ impl BatonAdapter for AcpAdapter {
         };
         remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
         remember_effort_option(&self.session_effort_options, session_id, &created);
-        *runtime.warm_session.lock().await = Some(WarmSession {
+        let previous = runtime.warm_session.lock().await.replace(WarmSession {
             cwd: input.cwd,
             session_id: session_id.to_string(),
         });
+        if let Some(previous) = previous.filter(|previous| previous.session_id != session_id) {
+            forget_effort_option(&self.session_effort_options, &previous.session_id);
+        }
         Ok(())
     }
 
@@ -3370,7 +3456,7 @@ impl BatonAdapter for AcpAdapter {
             native_session_id: session_id.clone(),
             rollout_path: None,
         });
-        self.select_model(&runtime, &session_id, &input.model)
+        self.select_model(&runtime, &session_id, &input.model, &emit)
             .await?;
         if let Some(_fallback) = self
             .select_mode(&runtime, &session_id, input.permission_mode)
@@ -3724,12 +3810,12 @@ mod tests {
         antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
         antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
-        client_capabilities, effort_option_id, elicitation_form_response, handle_session_update,
+        client_capabilities, effort_option, elicitation_form_response, handle_session_update,
         merged_tool_call, merged_tool_update, permission_choices, pick_permission_option,
         prompt_content, question_answers_or_cancel, read_acp_client_text_file,
         remember_effort_option, remember_tool_call, retained_prompt_cwd, tool_call_label,
         tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
-        AcpAdapter, BackgroundTask, HalvesSpawner, OpenPrompt, TurnEvent,
+        AcpAdapter, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
         ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
@@ -5669,23 +5755,67 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_effort_option_ids_come_from_the_thought_level_category() {
+    fn antigravity_effort_options_come_from_the_thought_level_category() {
         let setup = json!({
             "configOptions": [
                 { "id": "model", "category": "model", "type": "select", "options": [] },
-                { "id": "thinking_level", "category": "thought_level", "type": "select", "options": [] },
+                {
+                    "id": "thinking_level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "XHigh" }
+                    ]
+                },
                 { "id": "mode", "category": "mode", "type": "select", "options": [] }
             ]
         });
-        assert_eq!(effort_option_id(&setup), Some("thinking_level".to_string()));
-        assert_eq!(effort_option_id(&json!({ "configOptions": [] })), None);
-        assert_eq!(effort_option_id(&json!({})), None);
+        assert_eq!(
+            effort_option(&setup),
+            Some(EffortOption {
+                id: "thinking_level".to_string(),
+                default: Some("high".to_string()),
+                values: vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],
+            })
+        );
+        // A thought_level entry without an id is not usable; a later select
+        // that names its id is.
+        let fallback = json!({
+            "configOptions": [
+                { "category": "thought_level", "type": "select", "options": [] },
+                {
+                    "id": "effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "medium",
+                    "options": [{ "value": "medium" }]
+                }
+            ]
+        });
+        assert_eq!(
+            effort_option(&fallback).map(|option| option.id),
+            Some("effort".to_string())
+        );
+        // A non-select or a category without a select is not an effort menu.
+        let wrong_type = json!({
+            "configOptions": [
+                { "id": "thinking_level", "category": "thought_level", "type": "text" }
+            ]
+        });
+        assert_eq!(effort_option(&wrong_type), None);
+        assert_eq!(effort_option(&json!({ "configOptions": [] })), None);
+        assert_eq!(effort_option(&json!({})), None);
     }
 
-    async fn fake_antigravity_optioned_agent(
+    async fn fake_antigravity_level_agent(
         read: tokio::io::DuplexStream,
         mut write: tokio::io::DuplexStream,
         frames: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        advertise_level: bool,
+        refuse_level: bool,
     ) {
         use tokio::io::{AsyncBufReadExt, BufReader};
         let mut lines = BufReader::new(read);
@@ -5714,6 +5844,30 @@ mod tests {
                     .await;
                 }
                 "session/new" => {
+                    let mut config_options = vec![json!({
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "gemini-4-neon",
+                        "options": [
+                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                        ]
+                    })];
+                    if advertise_level {
+                        config_options.push(json!({
+                            "id": "thinking_level",
+                            "name": "Thinking Level",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": "high",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "value": "high", "name": "High" },
+                                { "value": "xhigh", "name": "XHigh" }
+                            ]
+                        }));
+                    }
                     send_fake(
                         &mut write,
                         json!({
@@ -5721,47 +5875,72 @@ mod tests {
                             "id": id,
                             "result": {
                                 "sessionId": "level-session",
-                                "configOptions": [
-                                    {
-                                        "id": "model",
-                                        "name": "Model",
-                                        "category": "model",
-                                        "type": "select",
-                                        "currentValue": "gemini-4-neon",
-                                        "options": [
-                                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
-                                        ]
-                                    },
-                                    {
-                                        "id": "thinking_level",
-                                        "name": "Thinking Level",
-                                        "category": "thought_level",
-                                        "type": "select",
-                                        "currentValue": "high",
-                                        "options": [
-                                            { "value": "low", "name": "Low" },
-                                            { "value": "high", "name": "High" },
-                                            { "value": "xhigh", "name": "XHigh" }
-                                        ]
-                                    }
-                                ]
+                                "configOptions": config_options
                             }
                         }),
                     )
                     .await;
                 }
-                "session/set_config_option"
-                | "session/set_mode"
-                | "session/set_model"
-                | "session/resume"
-                | "session/load" => {
-                    frames
-                        .lock()
-                        .unwrap()
-                        .push(frame.get("params").cloned().unwrap_or(Value::Null));
+                "session/set_config_option" => {
+                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                    let is_level = params.get("configId") == Some(&json!("thinking_level"));
+                    frames.lock().unwrap().push(params);
+                    if is_level && refuse_level {
+                        send_fake(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "unsupported level" }
+                            }),
+                        )
+                        .await;
+                    } else {
+                        send_fake(
+                            &mut write,
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        )
+                        .await;
+                    }
+                }
+                "session/set_mode" | "session/set_model" | "session/resume" | "session/load" => {
                     send_fake(
                         &mut write,
                         json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "level-session",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "LEVEL_DONE" }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "level-session",
+                                "update": { "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn" }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
                     )
                     .await;
                 }
@@ -5770,18 +5949,24 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_antigravity_leveled_model_applies_the_family_and_the_level() {
+    async fn run_level_turn(
+        model: &str,
+        advertise_level: bool,
+        refuse_level: bool,
+    ) -> (Vec<Value>, Vec<String>) {
         use std::sync::Arc;
 
         let frames: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let frames_for = frames.clone();
+        let model = model.to_string();
         let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
             let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
-            tokio::spawn(fake_antigravity_optioned_agent(
+            tokio::spawn(fake_antigravity_level_agent(
                 server_read,
                 server_write,
                 frames_for.clone(),
+                advertise_level,
+                refuse_level,
             ));
             Ok(halves)
         });
@@ -5789,42 +5974,103 @@ mod tests {
         let profile = root.path().join("gemini");
         std::fs::create_dir_all(&profile).unwrap();
         let mut adapter = AcpAdapter::new_antigravity(spawner, PathBuf::from("agy"), profile);
-        let runtime = adapter.ensure_runtime(&[]).await.unwrap();
-        adapter.ensure_initialized(&runtime, &[]).await.unwrap();
-        let created = adapter
-            .request(
-                &runtime,
-                "session/new",
-                json!({ "cwd": "/work", "mcpServers": [] }),
-            )
-            .await
-            .unwrap();
-        let session_id = created
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .unwrap()
-            .to_string();
-        remember_effort_option(&adapter.session_effort_options, &session_id, &created);
-        adapter
-            .select_model(&runtime, &session_id, "gemini-4-neon-xhigh")
-            .await
-            .unwrap();
-        let frames = frames.lock().unwrap();
-        assert!(
-            frames.iter().any(|params| {
-                params.get("configId") == Some(&json!("model"))
-                    && params.get("value") == Some(&json!("gemini-4-neon"))
-            }),
-            "{frames:?}"
-        );
-        assert!(
-            frames.iter().any(|params| {
-                params.get("configId") == Some(&json!("thinking_level"))
-                    && params.get("value") == Some(&json!("xhigh"))
-            }),
-            "{frames:?}"
-        );
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model,
+                    effort: None,
+                    prompt: "hi".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await
+        .expect("level turn timed out")
+        .expect("level turn failed");
+        let notices = event_receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::Notice { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        let frames = frames.lock().unwrap().clone();
         adapter.dispose().await.unwrap();
+        (frames, notices)
+    }
+
+    fn level_frames(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|params| {
+                matches!(
+                    params.get("configId").and_then(Value::as_str),
+                    Some("model") | Some("thinking_level")
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_antigravity_leveled_model_applies_the_family_then_the_level() {
+        let (frames, notices) = run_level_turn("gemini-4-neon-xhigh", true, false).await;
+        let selected = level_frames(&frames);
+        assert_eq!(selected.len(), 2, "{frames:?}");
+        assert_eq!(selected[0].get("configId"), Some(&json!("model")));
+        assert_eq!(selected[0].get("value"), Some(&json!("gemini-4-neon")));
+        assert_eq!(selected[1].get("configId"), Some(&json!("thinking_level")));
+        assert_eq!(selected[1].get("value"), Some(&json!("xhigh")));
+        for params in selected {
+            assert_eq!(params.get("sessionId"), Some(&json!("level-session")));
+        }
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_antigravity_family_restores_the_advertised_level() {
+        let (frames, notices) = run_level_turn("gemini-4-neon", true, false).await;
+        let selected = level_frames(&frames);
+        assert_eq!(selected.len(), 2, "{frames:?}");
+        assert_eq!(selected[1].get("configId"), Some(&json!("thinking_level")));
+        assert_eq!(selected[1].get("value"), Some(&json!("high")));
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_level_pick_without_an_advertised_option_reports_a_notice() {
+        let (frames, notices) = run_level_turn("gemini-4-neon-xhigh", false, false).await;
+        let selected = level_frames(&frames);
+        assert_eq!(selected.len(), 1, "{frames:?}");
+        assert_eq!(selected[0].get("configId"), Some(&json!("model")));
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("did not advertise a thinking level")),
+            "{notices:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_level_reports_a_notice_and_the_turn_continues() {
+        let (frames, notices) = run_level_turn("gemini-4-neon-xhigh", true, true).await;
+        let selected = level_frames(&frames);
+        assert_eq!(selected.len(), 2, "{frames:?}");
+        assert_eq!(selected[0].get("configId"), Some(&json!("model")));
+        assert_eq!(selected[1].get("configId"), Some(&json!("thinking_level")));
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("refused the xhigh thinking level")),
+            "{notices:?}"
+        );
     }
 
     #[test]

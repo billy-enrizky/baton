@@ -4,7 +4,7 @@
 - The CLI is `agy`; baton spawns `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`
 - The ACP server requires an explicit `authenticate` with `gemini-api-key` on a fresh profile
 - The model is a config family selected with `session/set_config_option` (`configId: "model"`), not `session/set_model`
-- The catalog advertises leveled ids such as `gemini-4-neon-xhigh`. A picked level is written to the session's own `thought_level` select, whose id is read from the `session/new` response (`thinking_level` today). A family picked without a level keeps the agent's default
+- The catalog advertises leveled ids such as `gemini-4-neon-xhigh`. A picked level is written to the session's own `thought_level` select, whose id, opening value, and advertised values are read from the `session/new` or resume response (`thinking_level` today). A family picked without a level restores the value the session opened with. A missing option or a refused value produces a notice and the turn continues
 - The catalog depends on the auth mode. A subscription profile reports `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, the orchestrator families, and `claude-opus-5-5`/`claude-sonnet-5-5`. An API profile reports the Gemini API names, including `gemini-3.7-flash`
 - `session/new` returns the model `currentValue` and the live option list. `/model` reads that list, so it never offers a family the server rejects
 - `apiKeyEnv` names the variable baton reads; the child receives `GEMINI_API_KEY`

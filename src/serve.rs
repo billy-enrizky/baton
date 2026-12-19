@@ -3609,7 +3609,7 @@ mod tests {
     use super::*;
     use crate::claim::{acquire, ClaimOutcome, SystemProbe};
     use crate::grants::{mint, GrantRequest, Scope};
-    use crate::store::NewThread;
+    use crate::store::{NewOrchestrationRun, NewThread};
     use crate::types::ProviderId;
 
     fn scheduled_thread(store: &BatonStore, work: &std::path::Path) -> crate::store::ThreadRow {
@@ -6151,13 +6151,15 @@ mod tests {
         let thread_id = store.list_threads(None).unwrap().remove(0).id;
         store
             .create_orchestration_run_owned(
-                "run-host",
-                "host goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-host",
+                    "host goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(claim.pid),
                 Some(&claim.process_start),
             )

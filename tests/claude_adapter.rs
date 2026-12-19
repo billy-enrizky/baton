@@ -725,6 +725,108 @@ async fn a_failed_claude_tool_names_its_last_output_line() {
     );
 }
 
+async fn fake_claude_webfetch_result(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    line.clear();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    send(
+        &mut write,
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "tool-fetch", "name": "WebFetch",
+                      "input": { "url": "https://example.com", "prompt": "summarize" } }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 2 }
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tool-fetch", "is_error": false,
+                      "content": "Example page summary\nwith a second line" }
+                ]
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "result": "fetched",
+            "session_id": "claude-session-fetch",
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_webfetch_row_shows_the_fetched_summary() {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_webfetch_result(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let completed = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolCompleted {
+            tool,
+            detail,
+            exit_code,
+            ..
+        } => Some((tool.clone(), detail.clone(), *exit_code)),
+        _ => None,
+    });
+    assert_eq!(
+        completed,
+        Some((
+            "WebFetch".to_string(),
+            Some("Example page summary with a second line".to_string()),
+            Some(0)
+        ))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_adapter_pairs_tool_use_with_tool_result() {
     let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(

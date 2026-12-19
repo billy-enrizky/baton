@@ -141,6 +141,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Managed worktree clean (`/worktrees` then `c`) | `scripts/worktrees_clean_probe.py` | zero, creates a real task folder and removes it in the real TUI |
 | Managed worktree clean with an initialized submodule (`/worktrees` then `c`) | `scripts/worktree_cleanup_tui_probe.py --submodule` | zero, fake Codex app server, real orchestration worktree, and the real TUI |
 | Managed worktree switch (`/worktrees` then `s`) | `scripts/worktrees_switch_probe.py` | zero, creates a real task folder and switches an empty thread into it |
+| Schedule prompt preview (`/schedule`) | `scripts/schedule_preview_probe.py` | zero, creates a thread through the CLI, drives the real TUI add form, and checks the selected row shows the full prompt under the scheduled-task label |
 | Remote TUI over SSH | `scripts/ssh_chat_probe.py` | zero, local sshd and the real TUI on both ends |
 | Configured agent add | `scripts/provider_add_probe.py` | zero, fake ACP server and two TUI starts |
 | Interactive API credential recipes | `scripts/auth_api_probe.py` | zero, drives the real picker and checks `config.json` |

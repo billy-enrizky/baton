@@ -292,13 +292,10 @@ pub struct BackgroundTask {
     pub needs_user_action: bool,
 }
 
-/// Appends the last non-empty output line to a failed tool's detail, so the
-/// row explains itself. ANSI sequences are stripped, the text is sanitized,
-/// and the line is capped at 160 characters. A passing tool keeps its detail.
-pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> String {
-    if !failed {
-        return detail.to_string();
-    }
+/// Appends the last non-empty output line to a tool's detail. ANSI sequences
+/// are stripped, the text is sanitized, and the line is capped at 160
+/// characters so one noisy command cannot dominate the transcript.
+pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
     let Some(line) = output
         .map(str::lines)
         .into_iter()
@@ -320,6 +317,15 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
     } else {
         format!("{detail} | {capped}")
     }
+}
+
+/// A failed tool row includes its output tail so the row explains itself. A
+/// passing tool keeps its detail and does not turn command output into chrome.
+pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> String {
+    if !failed {
+        return detail.to_string();
+    }
+    detail_with_output(detail, output)
 }
 
 /// Drops ESC and any CSI sequence that follows it, so a colored compiler line

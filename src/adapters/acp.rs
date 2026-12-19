@@ -153,10 +153,21 @@ fn spawn_reader(runtime: Arc<AcpRuntime>) {
                     .await;
                 }
                 (Some(method), None) => {
-                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                    let mut params = frame.get("params").cloned().unwrap_or(Value::Null);
                     if method == "session/update" {
                         if let Some(update) = params.get("update") {
-                            remember_tool_call(&mut runtime.tool_calls.lock().unwrap(), update);
+                            let mut calls = runtime.tool_calls.lock().unwrap();
+                            remember_tool_call(&mut calls, update);
+                            let remembered = update
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .and_then(|id| calls.get(id))
+                                .cloned();
+                            drop(calls);
+                            let merged = merged_tool_update(update, remembered.as_ref());
+                            if let Some(params) = params.as_object_mut() {
+                                params.insert("update".into(), merged);
+                            }
                         }
                     }
                     let _ = runtime.notifications.send((method, params));
@@ -286,8 +297,225 @@ fn acp_tool_call_diff(content: &Value) -> Option<String> {
     (!sections.is_empty()).then(|| sections.join("\n"))
 }
 
+/// ACP agents report command and search output in several shapes. Mirror the
+/// provider projection: strings, byte arrays, nested content blocks, and the
+/// named output fields all resolve to one text value.
+fn acp_decode_byte_text(value: &Value) -> Option<String> {
+    let bytes = value.as_array()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
+    for byte in bytes {
+        decoded.push(u8::try_from(byte.as_u64()?).ok()?);
+    }
+    String::from_utf8(decoded)
+        .ok()
+        .filter(|text| !text.is_empty())
+}
+
+fn acp_join_stderr(text: String, record: &serde_json::Map<String, Value>) -> String {
+    let Some(stderr) = record
+        .get("stderr")
+        .and_then(acp_text_from_unknown)
+        .filter(|stderr| !stderr.is_empty())
+    else {
+        return text;
+    };
+    let separator = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{text}{separator}{stderr}")
+}
+
+fn acp_text_from_unknown(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    if let Some(text) = acp_decode_byte_text(value) {
+        return Some(text);
+    }
+    if let Some(entries) = value.as_array() {
+        let parts: Vec<String> = entries
+            .iter()
+            .filter_map(acp_text_from_unknown)
+            .filter(|text| !text.is_empty())
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join("\n"));
+    }
+    let record = value.as_object()?;
+    for key in [
+        "output_for_prompt",
+        "stdout",
+        "stderr",
+        "output",
+        "combinedOutput",
+        "combined_output",
+        "content",
+        "text",
+        "message",
+    ] {
+        let Some(direct) = record.get(key) else {
+            continue;
+        };
+        if let Some(text) = direct.as_str().filter(|text| !text.is_empty()) {
+            return Some(if key == "stdout" {
+                acp_join_stderr(text.to_string(), record)
+            } else {
+                text.to_string()
+            });
+        }
+        if let Some(text) = acp_decode_byte_text(direct) {
+            return Some(if key == "stdout" {
+                acp_join_stderr(text, record)
+            } else {
+                text
+            });
+        }
+        if let Some(text) = acp_text_from_unknown(direct).filter(|text| !text.is_empty()) {
+            return Some(if key == "stdout" {
+                acp_join_stderr(text, record)
+            } else {
+                text
+            });
+        }
+    }
+    for key in ["Result", "result"] {
+        if let Some(result) = record.get(key) {
+            if let Some(text) = acp_text_from_unknown(result).filter(|text| !text.is_empty()) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+const ACP_TOOL_TITLE_MAX_CHARS: usize = 200;
+const ACP_TOOL_COMMAND_MAX_CHARS: usize = 200;
+
+fn acp_sanitized_line(text: &str, limit: usize) -> String {
+    let stripped = crate::sanitize::strip_terminal_sequences(text);
+    let single = crate::sanitize::sanitize_single_line(&stripped);
+    let mut capped: String = single.chars().take(limit).collect();
+    if single.chars().count() > limit {
+        capped.push('…');
+    }
+    capped
+}
+
+fn acp_tool_command(tool_call: &Value) -> Option<String> {
+    let raw = tool_call.get("rawInput")?;
+    let command = raw
+        .as_str()
+        .or_else(|| {
+            ["command", "CommandLine", "cmd"]
+                .into_iter()
+                .find_map(|key| raw.get(key).and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty())?;
+    Some(acp_sanitized_line(command, ACP_TOOL_COMMAND_MAX_CHARS))
+}
+
+fn acp_output_tail(value: &Value) -> Option<String> {
+    let text = acp_text_from_unknown(value)?;
+    let tail = crate::adapters::detail_with_output("", Some(&text));
+    (!tail.is_empty()).then_some(tail)
+}
+
+fn acp_combine_split_tails(stdout: Option<String>, stderr: Option<String>) -> Option<String> {
+    match (stdout, stderr) {
+        (Some(stdout), Some(stderr)) if stdout != stderr => Some(format!("{stdout} | {stderr}")),
+        (Some(stdout), _) => Some(stdout),
+        (None, Some(stderr)) => Some(stderr),
+        (None, None) => None,
+    }
+}
+
+fn acp_split_output_tail(value: &Value) -> Option<String> {
+    if let Some(entries) = value.as_array() {
+        let mut stdout = None;
+        let mut stderr = None;
+        let mut fallback = None;
+        for entry in entries {
+            if let Some(record) = entry.as_object() {
+                if stdout.is_none() {
+                    stdout = record.get("stdout").and_then(acp_output_tail);
+                }
+                if stderr.is_none() {
+                    stderr = record.get("stderr").and_then(acp_output_tail);
+                }
+            }
+            if fallback.is_none() {
+                fallback = acp_split_output_tail(entry);
+            }
+        }
+        if let Some(output) = acp_combine_split_tails(stdout, stderr) {
+            return Some(output);
+        }
+        return fallback;
+    }
+    let record = value.as_object()?;
+    let stdout = record.get("stdout").and_then(acp_output_tail);
+    let stderr = record.get("stderr").and_then(acp_output_tail);
+    let prompt = record.get("output_for_prompt").and_then(acp_output_tail);
+    if let (Some(stdout), Some(stderr)) = (stdout.as_ref(), stderr.as_ref()) {
+        return acp_combine_split_tails(Some(stdout.clone()), Some(stderr.clone()));
+    }
+    if let Some(stdout) = stdout {
+        return Some(prompt.unwrap_or(stdout));
+    }
+    if let Some(stderr) = stderr {
+        return match prompt {
+            Some(prompt) => acp_combine_split_tails(Some(prompt), Some(stderr)),
+            None => Some(stderr),
+        };
+    }
+    if let Some(prompt) = prompt {
+        return Some(prompt);
+    }
+    for key in ["Result", "result", "content"] {
+        if let Some(nested) = record.get(key) {
+            if let Some(output) = acp_split_output_tail(nested) {
+                return Some(output);
+            }
+        }
+    }
+    None
+}
+
+/// Command, search, and fetch rows carry output. A split stdout and stderr
+/// pair keeps both tails so a failure reason does not hide the command's
+/// normal output. Other ACP tools keep their path or call id.
+fn acp_tool_output(update: &Value) -> Option<String> {
+    let kind = update.get("kind").and_then(Value::as_str)?;
+    if !matches!(kind, "execute" | "search" | "fetch") {
+        return None;
+    }
+    let raw = update.get("rawOutput").unwrap_or(&Value::Null);
+    if let Some(output) = acp_split_output_tail(raw) {
+        return Some(output);
+    }
+    acp_output_tail(raw).or_else(|| acp_output_tail(update.get("content").unwrap_or(&Value::Null)))
+}
+
+/// A running or completed command shows its output tail, its command when the
+/// title does not already name it, or the existing row detail when neither is
+/// present.
+fn acp_tool_detail(update: &Value, title: &str, fallback: &str) -> String {
+    let output = acp_tool_output(update);
+    let command = acp_tool_command(update);
+    match (output, command) {
+        (Some(output), Some(command)) if !title.contains(&command) => {
+            crate::adapters::detail_with_output(&command, Some(&output))
+        }
+        (Some(output), _) => crate::adapters::detail_with_output("", Some(&output)),
+        (None, Some(command)) if !title.contains(&command) => command,
+        (None, _) => fallback.to_string(),
+    }
+}
+
 /// A Write or Create title names a creation when the target file is missing.
 fn tool_call_label(title: &str, path: Option<&str>, cwd: Option<&Path>) -> String {
+    let title = acp_sanitized_line(title, ACP_TOOL_TITLE_MAX_CHARS);
     let lower = title.to_ascii_lowercase();
     let creates = lower == "write"
         || lower.starts_with("write ")
@@ -401,6 +629,28 @@ fn merged_tool_call(request: Option<&Value>, remembered: Option<&Value>) -> Opti
     (!merged.is_empty()).then_some(Value::Object(merged))
 }
 
+/// Fills a partial `tool_call_update` from the call the agent announced
+/// earlier. ACP permits an update that carries only the call id, status, and
+/// output, so the title and kind must survive the frame boundary.
+fn merged_tool_update(update: &Value, remembered: Option<&Value>) -> Value {
+    let mut merged = update.clone();
+    let Some(record) = merged.as_object_mut() else {
+        return merged;
+    };
+    for key in ["title", "kind", "rawInput", "locations"] {
+        if record.get(key).is_some_and(meaningful_tool_field) {
+            continue;
+        }
+        if let Some(value) = remembered
+            .and_then(|call| call.get(key))
+            .filter(|value| meaningful_tool_field(value))
+        {
+            record.insert(key.to_string(), value.clone());
+        }
+    }
+    merged
+}
+
 /// Remembers the fields a permission card can show, capped so a tool-heavy
 /// turn cannot grow the map or a value without bound.
 fn remember_tool_call(calls: &mut HashMap<String, Value>, update: &Value) {
@@ -426,6 +676,17 @@ fn remember_tool_call(calls: &mut HashMap<String, Value>, update: &Value) {
         return;
     };
     entry.insert("toolCallId".into(), json!(id));
+    if let Some(kind) = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+    {
+        entry.insert(
+            "kind".into(),
+            json!(kind.chars().take(80).collect::<String>()),
+        );
+    }
     if let Some(title) = update
         .get("title")
         .and_then(Value::as_str)
@@ -2377,6 +2638,7 @@ fn handle_session_update(
             let tool = tool_call_label(&title, path.as_deref(), cwd);
             let detail = path.unwrap_or_else(|| tool_call_id.clone());
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            let detail = acp_tool_detail(update, &tool, &detail);
             match status {
                 "completed" | "failed" => {
                     if status == "completed" {
@@ -3342,16 +3604,17 @@ mod tests {
     }
 
     use super::{
-        acp_background_roster, acp_reply_limit_notice, acp_tool_call_diff, acp_usage_limit_reset,
+        acp_background_roster, acp_reply_limit_notice, acp_text_from_unknown, acp_tool_call_diff,
+        acp_tool_command, acp_tool_detail, acp_tool_output, acp_usage_limit_reset,
         antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
         antigravity_question_prompts, antigravity_question_response,
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
         client_capabilities, elicitation_form_response, handle_session_update, merged_tool_call,
-        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
-        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
-        AcpAdapter, BackgroundTask, HalvesSpawner, OpenPrompt, TurnEvent,
-        ACP_CLIENT_FILE_MAX_BYTES,
+        merged_tool_update, permission_choices, pick_permission_option, prompt_content,
+        question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
+        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
+        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
+        OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -4407,6 +4670,323 @@ mod tests {
             Some("src/b.rs")
         );
         assert_eq!(tool_call_path(&json!({"title": "Write file"})), None);
+    }
+
+    #[test]
+    fn acp_command_output_combines_stdout_and_stderr() {
+        let output = acp_text_from_unknown(&json!({
+            "stdout": "compiled 3 files\n",
+            "stderr": "error TS2304: Cannot find name 'x'\n"
+        }));
+        assert_eq!(
+            output.as_deref(),
+            Some("compiled 3 files\nerror TS2304: Cannot find name 'x'\n")
+        );
+    }
+
+    #[test]
+    fn acp_command_output_keeps_stdout_and_stderr_tails() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "stdout": "compiled 3 files\n",
+                "stderr": "error TS2304: Cannot find name 'x'\n"
+            }
+        }));
+        assert_eq!(
+            output.as_deref(),
+            Some("compiled 3 files | error TS2304: Cannot find name 'x'")
+        );
+    }
+
+    #[test]
+    fn acp_command_output_merges_byte_stdout_with_stderr() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "stdout": [99, 111, 109, 112, 105, 108, 101, 100, 10],
+                "stderr": "error\n"
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("compiled | error"));
+    }
+
+    #[test]
+    fn acp_command_output_keeps_split_tails_when_output_for_prompt_is_empty() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "output_for_prompt": null,
+                "stdout": "out\n",
+                "stderr": "err\n"
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("out | err"));
+    }
+
+    #[test]
+    fn acp_command_output_keeps_split_tails_in_separate_content_blocks() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "content": [
+                    { "stdout": [111, 117, 116, 10] },
+                    { "stderr": "err\n" }
+                ]
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("out | err"));
+    }
+
+    #[test]
+    fn acp_command_output_keeps_stderr_with_output_for_prompt() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "output_for_prompt": "prompt\n",
+                "stderr": "err\n"
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("prompt | err"));
+    }
+
+    #[test]
+    fn acp_command_output_keeps_wrapped_byte_split_tails() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "content": {
+                    "stdout": [111, 117, 116],
+                    "stderr": "err\n"
+                }
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("out | err"));
+    }
+
+    #[test]
+    fn acp_wrapped_byte_stdout_keeps_stderr() {
+        let output = acp_text_from_unknown(&json!({
+            "content": {
+                "stdout": [111, 117, 116],
+                "stderr": "err\n"
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("out\nerr\n"));
+    }
+
+    #[test]
+    fn acp_command_output_keeps_split_tails_inside_a_result() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "result": {
+                    "stdout": "out\n",
+                    "stderr": "err\n"
+                }
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("out | err"));
+    }
+
+    #[test]
+    fn a_long_command_title_is_sanitized_capped_and_not_repeated() {
+        let raw = format!("\u{1b}[31m{}\u{1b}[0m", "x".repeat(400));
+        let title = tool_call_label(&raw, None, None);
+        assert!(!title.contains('\u{1b}'), "{title}");
+        assert_eq!(title.chars().count(), ACP_TOOL_COMMAND_MAX_CHARS + 1);
+        assert!(title.ends_with('…'), "{title}");
+        let detail = acp_tool_detail(&json!({ "rawInput": { "command": raw } }), &title, "call-1");
+        assert_eq!(detail, "call-1");
+        assert_eq!(
+            tool_call_label("\u{1b}[31mEdit file\u{1b}[0m", None, None),
+            "Edit file"
+        );
+    }
+
+    #[test]
+    fn a_partial_tool_update_uses_the_remembered_title_and_kind() {
+        let mut calls = HashMap::new();
+        remember_tool_call(
+            &mut calls,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "fetch-1",
+                "title": "Fetch: https://t3.codes",
+                "kind": "fetch",
+                "rawInput": { "url": "https://t3.codes" }
+            }),
+        );
+        let partial = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "fetch-1",
+            "status": "completed",
+            "rawOutput": { "content": "T3 Code page" }
+        });
+        let merged = merged_tool_update(&partial, calls.get("fetch-1"));
+        assert_eq!(
+            merged.get("title").and_then(Value::as_str),
+            Some("Fetch: https://t3.codes")
+        );
+        assert_eq!(merged.get("kind").and_then(Value::as_str), Some("fetch"));
+        assert_eq!(
+            merged
+                .get("rawOutput")
+                .and_then(|output| output.get("content"))
+                .and_then(Value::as_str),
+            Some("T3 Code page")
+        );
+    }
+
+    #[test]
+    fn a_command_detail_sanitizes_and_caps_the_command() {
+        let long = "x".repeat(400);
+        let command = format!("\u{1b}[31mecho\u{1b}[0m\n{long}");
+        let detail = acp_tool_command(&json!({ "rawInput": { "command": command } }))
+            .expect("a command detail");
+        assert!(!detail.contains('\u{1b}'), "{detail}");
+        assert!(detail.starts_with("echo "), "{detail}");
+        assert_eq!(detail.chars().count(), ACP_TOOL_COMMAND_MAX_CHARS + 1);
+        assert!(detail.ends_with('…'), "{detail}");
+    }
+
+    #[test]
+    fn a_pending_command_already_named_in_the_title_keeps_the_fallback() {
+        let detail = acp_tool_detail(
+            &json!({ "rawInput": { "command": "false" } }),
+            "Run false",
+            "call-1",
+        );
+        assert_eq!(detail, "call-1");
+    }
+
+    #[test]
+    fn a_running_command_shows_output_and_reads_content_when_only_an_exit_code_remains() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "content-shell",
+                "title": "Run false",
+                "kind": "execute",
+                "status": "running",
+                "rawInput": { "command": "false" },
+                "rawOutput": { "stdout": "working..." }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolStarted {
+                    id: Some(id),
+                    tool,
+                    detail: Some(detail),
+                } if id == "content-shell" && tool == "Run false" && detail == "working..."
+            )),
+            "{events:?}"
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "content-shell",
+                "title": "Run false",
+                "kind": "execute",
+                "status": "failed",
+                "rawInput": { "command": "false" },
+                "rawOutput": { "exit_code": 1 },
+                "content": [
+                    { "type": "content", "content": { "type": "text", "text": "boom: permission denied" } }
+                ]
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolCompleted {
+                    tool,
+                    detail: Some(detail),
+                    exit_code: Some(1),
+                    ..
+                } if tool == "Run false" && detail == "boom: permission denied"
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_search_names_its_output_and_a_fetch_keeps_the_agent_title() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "search-1",
+                "title": "Search for marker",
+                "kind": "search",
+                "status": "completed",
+                "rawOutput": { "content": "found SYNC_MARKER" }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "fetch-1",
+                "title": "Fetch: https://t3.codes",
+                "kind": "fetch",
+                "status": "completed",
+                "rawOutput": { "content": "T3 Code page" }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolCompleted {
+                    tool,
+                    detail: Some(detail),
+                    ..
+                } if tool == "Search for marker" && detail == "found SYNC_MARKER"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolCompleted {
+                    tool,
+                    detail: Some(detail),
+                    ..
+                } if tool == "Fetch: https://t3.codes" && detail == "T3 Code page"
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]

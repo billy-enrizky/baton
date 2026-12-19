@@ -892,11 +892,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
         | TurnEvent::ReasoningDelta { text }
         | TurnEvent::AssistantText { text } => scrub(text, secrets),
         TurnEvent::Notice { text } => scrub(text, secrets),
-        TurnEvent::ThreadGoal { goal, .. } => {
-            if let Some(goal) = goal {
-                scrub(goal, secrets);
-            }
-        }
+        TurnEvent::ThreadGoal { goal: Some(goal), .. } => scrub(goal, secrets),
         TurnEvent::ToolStarted { tool, detail, .. }
         | TurnEvent::ToolCompleted { tool, detail, .. } => {
             scrub(tool, secrets);
@@ -1769,7 +1765,7 @@ async fn run_turn(
 /// should keep its static fallback rather than stall behind a turn.
 async fn load_provider_models(
     store: &SharedStore,
-    home: &std::path::PathBuf,
+    home: &std::path::Path,
     adapters: &[SharedAdapter],
     thread_id: &str,
     provider: ProviderId,
@@ -2016,7 +2012,7 @@ fn clear_turn_profile_sign_out(
 
 async fn execute_turn(
     store: &SharedStore,
-    home: &std::path::PathBuf,
+    home: &std::path::Path,
     adapters: &[SharedAdapter],
     adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
     provider_claims: &ProviderClaims,

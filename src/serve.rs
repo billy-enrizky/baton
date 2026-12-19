@@ -19,6 +19,10 @@ use crate::store::{BatonStore, HostClaimRow};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
+/// Coalesced live text per thread: text, last update instant, generation.
+type PendingLiveText =
+    Arc<Mutex<std::collections::HashMap<String, (String, std::time::Instant, u64)>>>;
+
 /// Stops this host generation's provider children, settles work whose owner
 /// stopped, and releases the claim. The server loop result is returned after
 /// cleanup, so a loop error cannot leave the store claimed by an exiting
@@ -847,9 +851,7 @@ fn start_engine(
     let live_sink = live.clone();
     let live_store = store.clone();
     let sink_generation = live_generation.clone();
-    let live_pending: Arc<
-        Mutex<std::collections::HashMap<String, (String, std::time::Instant, u64)>>,
-    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let live_pending: PendingLiveText = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let flush_pending = live_pending.clone();
     let flush_store = store.clone();
     let flush_generation = live_generation.clone();

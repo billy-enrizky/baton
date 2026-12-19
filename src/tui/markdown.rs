@@ -1261,14 +1261,11 @@ fn render_table(
         }
     }
     while widths.iter().sum::<usize>() > available {
-        let Some((index, _)) = widths
+        let (index, _) = widths
             .iter()
             .enumerate()
             .filter(|(_, width)| **width > 3)
-            .max_by_key(|(_, width)| **width)
-        else {
-            return None;
-        };
+            .max_by_key(|(_, width)| **width)?;
         widths[index] -= 1;
     }
     let mut lines = table_row(

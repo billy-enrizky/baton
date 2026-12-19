@@ -79,7 +79,9 @@ fn claude_permission_mode_map(value: &str) -> Option<PermissionMode> {
         "default" => Some(PermissionMode::Default),
         "acceptEdits" => Some(PermissionMode::AcceptEdits),
         "plan" => Some(PermissionMode::Plan),
-        "bypassPermissions" | "dangerously-skip-permissions" => Some(PermissionMode::BypassPermissions),
+        "bypassPermissions" | "dangerously-skip-permissions" => {
+            Some(PermissionMode::BypassPermissions)
+        }
         "dontAsk" => Some(PermissionMode::AcceptEdits),
         _ => None,
     }
@@ -94,7 +96,10 @@ fn codex_approval_policy_map(value: &str) -> Option<PermissionMode> {
     }
 }
 
-pub fn read_claude_harness_config(global_dir: &Path, project_root: Option<&Path>) -> HarnessProviderConfig {
+pub fn read_claude_harness_config(
+    global_dir: &Path,
+    project_root: Option<&Path>,
+) -> HarnessProviderConfig {
     let layers = claude_settings_layers(global_dir, project_root);
     if layers.is_empty() {
         return HarnessProviderConfig::default();
@@ -144,7 +149,11 @@ pub fn read_claude_harness_config(global_dir: &Path, project_root: Option<&Path>
 
     HarnessProviderConfig {
         model: env_model.or(settings_model),
-        auth_mode: if api_key.is_some() { Some(AuthMode::Api) } else { None },
+        auth_mode: if api_key.is_some() {
+            Some(AuthMode::Api)
+        } else {
+            None
+        },
         api_key,
         api_key_env_name: None,
         permission_mode: default_mode.as_deref().and_then(claude_permission_mode_map),
@@ -161,7 +170,8 @@ fn claude_settings_layers(global_dir: &Path, project_root: Option<&Path>) -> Vec
         if let Some(value) = read_json_if_exists(&root.join(".claude").join("settings.json")) {
             layers.push(value);
         }
-        if let Some(value) = read_json_if_exists(&root.join(".claude").join("settings.local.json")) {
+        if let Some(value) = read_json_if_exists(&root.join(".claude").join("settings.local.json"))
+        {
             layers.push(value);
         }
     }
@@ -284,7 +294,9 @@ fn published_catalog_models(value: &Value) -> Option<(i64, Vec<String>)> {
         value.get("document")?
     } else {
         let encoded = value.get("documentBytes")?.as_str()?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()?;
         decoded = serde_json::from_slice::<Value>(&bytes).ok()?;
         &decoded
     };
@@ -343,26 +355,31 @@ pub fn read_claude_model_catalog(claude_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn read_codex_harness_config(global_home: &Path, project_root: Option<&Path>) -> HarnessProviderConfig {    let global = read_toml_if_exists(&global_home.join("config.toml"));
-    let project = project_root.and_then(|root| read_toml_if_exists(&root.join(".codex").join("config.toml")));
+pub fn read_codex_harness_config(
+    global_home: &Path,
+    project_root: Option<&Path>,
+) -> HarnessProviderConfig {
+    let global = read_toml_if_exists(&global_home.join("config.toml"));
+    let project =
+        project_root.and_then(|root| read_toml_if_exists(&root.join(".codex").join("config.toml")));
     if global.is_none() && project.is_none() {
         return HarnessProviderConfig::default();
     }
 
-    let mut merged = global.clone().unwrap_or(toml::Value::Table(Default::default()));
-    if let Some(project) = project {
-        if let toml::Value::Table(project_table) = project {
-            if let toml::Value::Table(merged_table) = &mut merged {
-                for (key, value) in project_table {
-                    match (merged_table.get_mut(&key), &value) {
-                        (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
-                            for (sub_key, sub_value) in incoming {
-                                existing.insert(sub_key.clone(), sub_value.clone());
-                            }
+    let mut merged = global
+        .clone()
+        .unwrap_or(toml::Value::Table(Default::default()));
+    if let Some(toml::Value::Table(project_table)) = project {
+        if let toml::Value::Table(merged_table) = &mut merged {
+            for (key, value) in project_table {
+                match (merged_table.get_mut(&key), &value) {
+                    (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
+                        for (sub_key, sub_value) in incoming {
+                            existing.insert(sub_key.clone(), sub_value.clone());
                         }
-                        _ => {
-                            merged_table.insert(key, value);
-                        }
+                    }
+                    _ => {
+                        merged_table.insert(key, value);
                     }
                 }
             }
@@ -388,7 +405,9 @@ pub fn read_codex_harness_config(global_home: &Path, project_root: Option<&Path>
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let preferred_auth = merged.get("preferred_auth_method").and_then(toml::Value::as_str);
+    let preferred_auth = merged
+        .get("preferred_auth_method")
+        .and_then(toml::Value::as_str);
 
     let auth_mode = match preferred_auth {
         Some("apikey") => Some(AuthMode::Api),
@@ -530,7 +549,10 @@ fn read_opencode_config_file(path: &Path) -> Option<Value> {
 /// project) for the default `model` slug, e.g. `myprovider/rits/zai-org/glm-5-3`.
 /// Auth stays opencode's own concern: provider API keys live inside its config,
 /// so baton neither injects keys nor overrides the billing mode.
-pub fn read_opencode_harness_config(global_dir: &Path, project_root: Option<&Path>) -> HarnessProviderConfig {
+pub fn read_opencode_harness_config(
+    global_dir: &Path,
+    project_root: Option<&Path>,
+) -> HarnessProviderConfig {
     let global = read_opencode_config_file(&global_dir.join("opencode.json"))
         .or_else(|| read_opencode_config_file(&global_dir.join("opencode.jsonc")));
     let project = project_root.and_then(|root| {
@@ -540,7 +562,11 @@ pub fn read_opencode_harness_config(global_dir: &Path, project_root: Option<&Pat
     let model = project
         .as_ref()
         .and_then(|layer| layer.get("model").and_then(Value::as_str))
-        .or_else(|| global.as_ref().and_then(|layer| layer.get("model").and_then(Value::as_str)))
+        .or_else(|| {
+            global
+                .as_ref()
+                .and_then(|layer| layer.get("model").and_then(Value::as_str))
+        })
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
@@ -581,7 +607,10 @@ pub fn read_harness_config(
 }
 
 pub fn default_config_dirs() -> (PathBuf, PathBuf) {
-    (crate::paths::claude_global_settings_dir(), crate::paths::codex_global_home())
+    (
+        crate::paths::claude_global_settings_dir(),
+        crate::paths::codex_global_home(),
+    )
 }
 
 #[cfg(test)]

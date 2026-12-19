@@ -97,7 +97,7 @@ fn platform_inhibitor() -> Option<Command> {
             "sleep",
             "infinity",
         ]);
-        return Some(command);
+        Some(command)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

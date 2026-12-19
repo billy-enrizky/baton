@@ -36,6 +36,48 @@ Release sections below this point use these terms.
   two picker cursors). "None forbidden" is not a command deny-list. Evidence
   lands in a `slash-sweep-<epoch>-<pid>` directory.
 
+## 2026-12-19 v0.4.356 release and the measured test-compile floor
+
+v0.4.356 is released at `e1cc950b`, tag `v0.4.356`, release run
+[50445961277](https://github.com/billy-enrizky/baton/actions/runs/50445961277),
+every target green. The tap commit is `87a7dfc`; curl and Homebrew both report
+0.4.356 at `e1cc950b` with binary SHA-256
+`8adc90266a6c34e9e4ca279be721b26c8fab15c9dc5fde35f01339684c9ee1b9`, and
+`brew test` passed. The release gate passes 12 of 12 checks. Archive digest
+prefixes: `5080c7b5` (arm mac), `aea9f2bc` (intel mac), `c0aef088` (arm linux),
+`ad894c9d` (intel linux), and `af681eca` (Windows). Installed 0.4.356 passes the
+ACP command output probe 19 of 19 at `acp-command-output-1797656733`, the CRLF
+paste probe 5 of 5 at `terminal-crlf-1797656725`, and a fresh 83-command slash
+sweep at `slash-sweep-1797656999-64826` with no missing and no forbidden
+entries.
+
+The critical path of a code pull request was measured on 2026-12-19. Run
+[50445787276](https://github.com/billy-enrizky/baton/actions/runs/50445787276)
+finished in 83 seconds. Its lib-1 job spent 2 seconds on setup, 4 on checkout,
+about 11 restoring the 191 MiB Rust toolchain cache and the 245 MiB Cargo
+cache, and 38 in the Test step. Inside the Test step the shard listing compile
+took 30.5 seconds, the shard split 0.5, and the run 6.7. The counterpart job in
+run [50447503218](https://github.com/billy-enrizky/baton/actions/runs/50447503218)
+measured 41.5 seconds for the same compile and 9.4 for the run, so the compile
+varies between 30 and 41 seconds with runner speed. The compile is one crate in
+one rustc invocation, so a shard split cannot shorten it, and a shared prebuilt
+test binary would move the same compile into a new job and add an artifact
+upload and download. The floor for the current design on a 4-core standard
+runner is about 67 to 87 seconds. The code p50 target under 60 seconds
+therefore remains missed, and a larger hosted runner stays an unmeasured spend
+item. The docs-only path still finished between 26 and 42 seconds in the
+2026-12-17 sample.
+
+Two workflow defects were fixed through the two-step guard change. The
+acceptance in `9175b080` lets the guard compare canonical steps without exact
+duplicates, so dropping one copy of an identical step passes while dropping
+every copy still fails with CI013; it also lets a cache save whose condition
+names `refs/heads/main` on both sides name a shard. The workflow change in
+`5b1c1b09` removes the second identical trusted-tools verification from Check
+and moves the Test toolchain cache save from the never-matching `lib` shard
+name to `lib-1`, keeping it off pull requests. Six selftest fixtures cover both
+shapes and both negative cases.
+
 ## 2026-12-16 v0.4.345 release
 
 v0.4.345 is released at `efa18f86`, tag `v0.4.345`, release run

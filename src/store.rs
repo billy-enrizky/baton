@@ -634,6 +634,40 @@ pub struct ProviderProcess<'a> {
     pub host_id: Option<&'a str>,
 }
 
+/// One orchestration run to create: its goal, coordinator, and stored plan.
+#[derive(Debug, Clone, Copy)]
+pub struct NewOrchestrationRun<'a> {
+    pub id: &'a str,
+    pub goal: &'a str,
+    pub coordinator_provider: ProviderId,
+    pub coordinator_model: &'a str,
+    pub summary: Option<&'a str>,
+    pub plan_json: &'a str,
+    pub dirty_source: bool,
+}
+
+impl<'a> NewOrchestrationRun<'a> {
+    pub fn new(
+        id: &'a str,
+        goal: &'a str,
+        coordinator_provider: ProviderId,
+        coordinator_model: &'a str,
+        summary: Option<&'a str>,
+        plan_json: &'a str,
+        dirty_source: bool,
+    ) -> Self {
+        Self {
+            id,
+            goal,
+            coordinator_provider,
+            coordinator_model,
+            summary,
+            plan_json,
+            dirty_source,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderProcessRow {
     pub pid: u32,
@@ -6507,78 +6541,46 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn create_orchestration_run(
-        &self,
-        id: &str,
-        goal: &str,
-        coordinator_provider: ProviderId,
-        coordinator_model: &str,
-        summary: Option<&str>,
-        plan_json: &str,
-        dirty_source: bool,
-    ) -> Result<()> {
-        self.create_orchestration_run_owned(
-            id,
-            goal,
-            coordinator_provider,
-            coordinator_model,
-            summary,
-            plan_json,
-            dirty_source,
-            None,
-            None,
-        )
+    pub fn create_orchestration_run(&self, run: &NewOrchestrationRun<'_>) -> Result<()> {
+        self.create_orchestration_run_owned(run, None, None)
     }
 
     pub fn create_orchestration_run_owned(
         &self,
-        id: &str,
-        goal: &str,
-        coordinator_provider: ProviderId,
-        coordinator_model: &str,
-        summary: Option<&str>,
-        plan_json: &str,
-        dirty_source: bool,
+        run: &NewOrchestrationRun<'_>,
         owner_pid: Option<u32>,
         owner_start: Option<&str>,
     ) -> Result<()> {
         let tx = self.write()?;
-        Self::insert_orchestration_run(
-            &tx,
-            id,
-            goal,
-            coordinator_provider,
-            coordinator_model,
-            summary,
-            plan_json,
-            dirty_source,
-            owner_pid,
-            owner_start,
-        )?;
+        Self::insert_orchestration_run(&tx, run, owner_pid, owner_start)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Creates a run and its audit event in one transaction, so a run cannot
     /// exist without the row that names it.
-    #[allow(clippy::too_many_arguments)]
     pub fn create_orchestration_run_owned_with_audit(
         &self,
-        id: &str,
-        goal: &str,
-        coordinator_provider: ProviderId,
-        coordinator_model: &str,
-        summary: Option<&str>,
-        plan_json: &str,
-        dirty_source: bool,
+        run: &NewOrchestrationRun<'_>,
         owner_pid: Option<u32>,
         owner_start: Option<&str>,
         event: &NewAuditEvent,
     ) -> Result<AuditEventRow> {
         let created_at = now_iso();
         let tx = self.write()?;
-        Self::insert_orchestration_run(
-            &tx,
+        Self::insert_orchestration_run(&tx, run, owner_pid, owner_start)?;
+        let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(Self::audit_event_row(event_id, created_at, event))
+    }
+
+    fn insert_orchestration_run(
+        tx: &Connection,
+        run: &NewOrchestrationRun<'_>,
+        owner_pid: Option<u32>,
+        owner_start: Option<&str>,
+    ) -> Result<()> {
+        let NewOrchestrationRun {
             id,
             goal,
             coordinator_provider,
@@ -6586,27 +6588,7 @@ impl BatonStore {
             summary,
             plan_json,
             dirty_source,
-            owner_pid,
-            owner_start,
-        )?;
-        let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
-        tx.commit()?;
-        Ok(Self::audit_event_row(event_id, created_at, event))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_orchestration_run(
-        tx: &Connection,
-        id: &str,
-        goal: &str,
-        coordinator_provider: ProviderId,
-        coordinator_model: &str,
-        summary: Option<&str>,
-        plan_json: &str,
-        dirty_source: bool,
-        owner_pid: Option<u32>,
-        owner_start: Option<&str>,
-    ) -> Result<()> {
+        } = *run;
         tx.execute(
             "INSERT INTO orchestration_runs (id, goal, coordinator_provider, coordinator_model, summary, plan_json, status, dirty_source, created_at, owner_pid, owner_start) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)",
             params![
@@ -9385,13 +9367,15 @@ mod tests {
         let owner_start = crate::process::process_start(owner_pid);
         store
             .create_orchestration_run_owned(
-                "run",
-                "goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run",
+                    "goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(owner_pid),
                 owner_start.as_deref(),
             )
@@ -9419,13 +9403,15 @@ mod tests {
         let owner_start = owner.and_then(crate::process::process_start);
         store
             .create_orchestration_run_owned(
-                id,
-                "goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    id,
+                    "goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 owner,
                 owner_start.as_deref(),
             )
@@ -9481,13 +9467,15 @@ mod tests {
         invalid.payload_digest = "short".into();
         assert!(store
             .create_orchestration_run_owned_with_audit(
-                "run-audit",
-                "goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-audit",
+                    "goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 None,
                 None,
                 &invalid,
@@ -9503,13 +9491,15 @@ mod tests {
         event.target = Some("run-audit".into());
         let wrote = store
             .create_orchestration_run_owned_with_audit(
-                "run-audit",
-                "goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-audit",
+                    "goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 None,
                 None,
                 &event,
@@ -9822,7 +9812,7 @@ mod tests {
     fn settle_completed_allows_a_reply_only_run() {
         let store = BatonStore::memory().unwrap();
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-reply",
                 "goal",
                 ProviderId::Codex,
@@ -9830,7 +9820,7 @@ mod tests {
                 Some("4"),
                 r#"{"reply":"4"}"#,
                 false,
-            )
+            ))
             .unwrap();
         let settlement = store
             .settle_orchestration_run("run-reply", RunVerdict::Completed, false)
@@ -9941,13 +9931,15 @@ mod tests {
             .unwrap();
         store
             .create_orchestration_run_owned(
-                "run-host",
-                "host goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-host",
+                    "host goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(host_pid),
                 Some(host_start),
             )
@@ -9977,13 +9969,15 @@ mod tests {
             .unwrap();
         store
             .create_orchestration_run_owned(
-                "run-other",
-                "other goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-other",
+                    "other goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(other_pid),
                 None,
             )

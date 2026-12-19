@@ -1,4 +1,4 @@
-use baton::store::BatonStore;
+use baton::store::{BatonStore, NewOrchestrationRun};
 use baton::types::ProviderId;
 
 #[cfg(unix)]
@@ -11,13 +11,15 @@ fn seed_run(home: &std::path::Path, run_id: &str, owner_pid: Option<u32>, task_s
     let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
     store
         .create_orchestration_run_owned(
-            run_id,
-            "goal",
-            ProviderId::Codex,
-            "model",
-            None,
-            "{}",
-            false,
+            &NewOrchestrationRun::new(
+                run_id,
+                "goal",
+                ProviderId::Codex,
+                "model",
+                None,
+                "{}",
+                false,
+            ),
             owner_pid,
             None,
         )
@@ -126,13 +128,15 @@ fn runs_settle_is_fenced_while_a_host_holds_the_claim() {
     }
     store
         .create_orchestration_run_owned(
-            "run-cccccccc",
-            "goal",
-            ProviderId::Codex,
-            "model",
-            None,
-            "{}",
-            false,
+            &NewOrchestrationRun::new(
+                "run-cccccccc",
+                "goal",
+                ProviderId::Codex,
+                "model",
+                None,
+                "{}",
+                false,
+            ),
             None,
             None,
         )

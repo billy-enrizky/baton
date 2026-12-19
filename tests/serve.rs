@@ -284,7 +284,7 @@ fn serve_shutdown_stops_owned_provider_children() {
 #[cfg(unix)]
 #[test]
 fn serve_shutdown_settles_work_from_stopped_owners() {
-    use baton::store::{BatonStore, NewThread};
+    use baton::store::{BatonStore, NewOrchestrationRun, NewThread};
     use baton::types::{ProviderId, TurnPhase};
 
     let home = tempfile::tempdir().unwrap();
@@ -378,13 +378,15 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             .unwrap();
         store
             .create_orchestration_run_owned(
-                "run-child",
-                "goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-child",
+                    "goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(owner_pid),
                 owner_start.as_deref(),
             )
@@ -433,13 +435,15 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             .unwrap();
         store
             .create_orchestration_run_owned(
-                "run-host",
-                "host goal",
-                ProviderId::Codex,
-                "model",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "run-host",
+                    "host goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(host_pid),
                 Some(&host_start),
             )

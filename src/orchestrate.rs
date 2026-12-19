@@ -16,7 +16,9 @@ use std::time::Duration;
 use crate::config::resolve_config;
 use crate::git_workflow::{self, Forge};
 use crate::roles::{RoleId, RoleRegistry, RoleSpec};
-use crate::store::{BatonStore, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict};
+use crate::store::{
+    BatonStore, NewOrchestrationRun, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict,
+};
 
 #[cfg(test)]
 type PlannerOverride = std::sync::Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
@@ -4852,13 +4854,15 @@ fn run_with_worker_bin_and_progress(
             }),
         )?;
         store.create_orchestration_run_owned_with_audit(
-            &run_id,
-            goal,
-            coordinator_provider,
-            coordinator_model,
-            Some(&reply),
-            &serde_json::to_string(&plan)?,
-            false,
+            &NewOrchestrationRun::new(
+                &run_id,
+                goal,
+                coordinator_provider,
+                coordinator_model,
+                Some(&reply),
+                &serde_json::to_string(&plan)?,
+                false,
+            ),
             Some(std::process::id()),
             crate::process::current_process_start().as_deref(),
             &start_audit,
@@ -4935,13 +4939,15 @@ fn run_with_worker_bin_and_progress(
         }),
     )?;
     store.create_orchestration_run_owned_with_audit(
-        &run_id,
-        goal,
-        coordinator_provider,
-        coordinator_model,
-        summary.as_deref(),
-        &serde_json::to_string(&plan)?,
-        dirty_source,
+        &NewOrchestrationRun::new(
+            &run_id,
+            goal,
+            coordinator_provider,
+            coordinator_model,
+            summary.as_deref(),
+            &serde_json::to_string(&plan)?,
+            dirty_source,
+        ),
         Some(owner_pid),
         owner_start.as_deref(),
         &audit,
@@ -7043,7 +7049,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         let store = crate::store::BatonStore::memory().unwrap();
         let longer = "0f7c2f5e-1d2a-4c3b-8e9f-0123456789abx";
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 longer,
                 "longer",
                 ProviderId::Codex,
@@ -7051,7 +7057,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         assert_eq!(
             resolve_run_id_opt(&store, "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab").unwrap(),
@@ -7958,7 +7964,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             })
             .unwrap();
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 run_id,
                 "goal",
                 ProviderId::Codex,
@@ -7966,7 +7972,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         store
             .add_orchestration_task(
@@ -9126,7 +9132,7 @@ printf 'worker\n' > worker.txt",
     fn archives_a_finished_run_idempotently_and_refuses_a_running_run() {
         let store = BatonStore::memory().unwrap();
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "abcdef1234567890",
                 "goal",
                 ProviderId::Codex,
@@ -9134,7 +9140,7 @@ printf 'worker\n' > worker.txt",
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         store
             .finish_orchestration_run("abcdef1234567890", "completed")
@@ -9152,7 +9158,7 @@ printf 'worker\n' > worker.txt",
         );
 
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-running",
                 "goal",
                 ProviderId::Codex,
@@ -9160,7 +9166,7 @@ printf 'worker\n' > worker.txt",
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         let error = archive(&store, "run-running").unwrap_err();
         assert!(error.to_string().contains("still running"), "{error}");
@@ -10652,7 +10658,7 @@ printf 'worker\n' > worker.txt",
     fn apply_orchestrator_answer_stores_the_answer_and_falls_back_on_failure() {
         let store = BatonStore::memory().unwrap();
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-answer",
                 "goal",
                 ProviderId::Codex,
@@ -10660,7 +10666,7 @@ printf 'worker\n' > worker.txt",
                 Some("plan summary"),
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         let tasks = vec![answer_task("api", "completed")];
         let answer = apply_orchestrator_answer(

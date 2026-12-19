@@ -1,7 +1,8 @@
 use baton::handoff::{build_handoff, handoff_prompt, wrap_prompt_with_handoff, HandoffMessage};
 use baton::scanner::{parse_claude_transcript, parse_codex_transcript};
 use baton::store::{
-    BatonStore, ImportedMessage, NativeForkCutoff, NewReviewNote, NewThread, PinMoveOutcome,
+    BatonStore, ImportedMessage, NativeForkCutoff, NewOrchestrationRun, NewReviewNote, NewThread,
+    PinMoveOutcome,
 };
 use baton::types::{PermissionMode, ProviderId, SessionMode, TurnPhase, TurnUsage};
 use baton::usage::{cache_hit_rate, format_token_count, format_usage_line, sum_usage};
@@ -211,7 +212,7 @@ for line in sys.stdin:
         .unwrap();
     let worktree_text = worktree.to_string_lossy().to_string();
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-12345678",
             "goal",
             ProviderId::Codex,
@@ -219,7 +220,7 @@ for line in sys.stdin:
             None,
             r#"{"tasks":[]}"#,
             false,
-        )
+        ))
         .unwrap();
     store
         .add_orchestration_task(
@@ -598,7 +599,7 @@ fn orchestration_uses_a_newer_baton_from_path() {
 fn shipped_worktree_branches_are_only_the_ones_with_pr_urls() {
     let store = BatonStore::memory().unwrap();
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-1",
             "goal",
             ProviderId::Codex,
@@ -606,7 +607,7 @@ fn shipped_worktree_branches_are_only_the_ones_with_pr_urls() {
             None,
             "{}",
             false,
-        )
+        ))
         .unwrap();
     for (id, branch, pr) in [
         (
@@ -653,7 +654,7 @@ fn shipped_worktree_branches_are_only_the_ones_with_pr_urls() {
 fn worker_followup_updates_task_and_clears_merge_and_pr_markers() {
     let store = BatonStore::memory().unwrap();
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-followup",
             "goal",
             ProviderId::Codex,
@@ -661,7 +662,7 @@ fn worker_followup_updates_task_and_clears_merge_and_pr_markers() {
             None,
             "{}",
             false,
-        )
+        ))
         .unwrap();
     store
         .add_orchestration_task(
@@ -757,7 +758,7 @@ fn worker_followup_updates_task_and_clears_merge_and_pr_markers() {
 fn worker_failure_without_a_commit_updates_task_and_run_status() {
     let store = BatonStore::memory().unwrap();
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-failure",
             "goal",
             ProviderId::Codex,
@@ -765,7 +766,7 @@ fn worker_failure_without_a_commit_updates_task_and_run_status() {
             None,
             "{}",
             false,
-        )
+        ))
         .unwrap();
     store
         .add_orchestration_task(
@@ -6116,13 +6117,15 @@ fn abandoned_orchestration_is_reconciled_without_losing_completed_tasks() {
     let store = BatonStore::memory().unwrap();
     store
         .create_orchestration_run_owned(
-            "run-abandoned",
-            "finish the work",
-            ProviderId::Codex,
-            "model",
-            None,
-            "{}",
-            false,
+            &NewOrchestrationRun::new(
+                "run-abandoned",
+                "finish the work",
+                ProviderId::Codex,
+                "model",
+                None,
+                "{}",
+                false,
+            ),
             Some(0),
             None,
         )
@@ -6257,13 +6260,15 @@ fn live_orchestration_owner_is_not_reconciled() {
     let owner_start = baton::process::process_start(owner_pid);
     store
         .create_orchestration_run_owned(
-            "run-live",
-            "keep working",
-            ProviderId::Codex,
-            "model",
-            None,
-            "{}",
-            false,
+            &NewOrchestrationRun::new(
+                "run-live",
+                "keep working",
+                ProviderId::Codex,
+                "model",
+                None,
+                "{}",
+                false,
+            ),
             Some(owner_pid),
             owner_start.as_deref(),
         )
@@ -6278,13 +6283,15 @@ fn live_orchestration_owner_is_not_reconciled() {
 
     store
         .create_orchestration_run_owned(
-            "run-reused-pid",
-            "reused pid",
-            ProviderId::Codex,
-            "model",
-            None,
-            "{}",
-            false,
+            &NewOrchestrationRun::new(
+                "run-reused-pid",
+                "reused pid",
+                ProviderId::Codex,
+                "model",
+                None,
+                "{}",
+                false,
+            ),
             Some(owner_pid),
             Some("different process start"),
         )
@@ -6294,7 +6301,7 @@ fn live_orchestration_owner_is_not_reconciled() {
     assert_eq!(reconciled[0].run_id, "run-reused-pid");
 
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-legacy",
             "ownerless legacy row",
             ProviderId::Codex,
@@ -6302,7 +6309,7 @@ fn live_orchestration_owner_is_not_reconciled() {
             None,
             "{}",
             false,
-        )
+        ))
         .unwrap();
     assert!(
         baton::orchestrate::reconcile_abandoned_runs(&store)
@@ -6955,7 +6962,7 @@ fn exec_sigint_terminates_the_process_by_signal() {
 fn seed_wait_run(home: &Path) {
     let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-wait-1",
             "wait me",
             ProviderId::Codex,
@@ -6963,7 +6970,7 @@ fn seed_wait_run(home: &Path) {
             Some("one worker"),
             r#"{"summary":"one worker","tasks":[{"title":"worker","provider":"codex","prompt":"do it"}]}"#,
             false,
-        )
+        ))
         .unwrap();
     store
         .add_orchestration_task(
@@ -7081,7 +7088,7 @@ fn runs_wait_returns_when_a_pending_run_appears() {
     assert!(waiting.contains("waiting for run"), "{waiting}");
     let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
     store
-        .create_orchestration_run(
+        .create_orchestration_run(&NewOrchestrationRun::new(
             "run-pending-2",
             "pending me",
             ProviderId::Codex,
@@ -7089,7 +7096,7 @@ fn runs_wait_returns_when_a_pending_run_appears() {
             Some("one worker"),
             r#"{"summary":"one worker","tasks":[{"title":"worker","provider":"codex","prompt":"do it"}]}"#,
             false,
-        )
+        ))
         .unwrap();
     store
         .add_orchestration_task(

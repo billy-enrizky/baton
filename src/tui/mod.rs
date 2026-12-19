@@ -28,8 +28,8 @@ use crate::mcp_secret;
 use crate::orchestrate::{self, IntegrateReport, OrchestrationProgress, RunReport, ShipReport};
 use crate::runtime::{ensure_persisted, EngineCommand, EngineEvent};
 use crate::store::{
-    ArchiveOutcome, BatonStore, MessageRow, NewReviewNote, NewThread, PinMoveOutcome, RunVerdict,
-    ThreadOpenWork, ThreadRow,
+    ArchiveOutcome, BatonStore, MessageRow, NewOrchestrationRun, NewReviewNote, NewThread,
+    PinMoveOutcome, RunVerdict, ThreadOpenWork, ThreadRow,
 };
 use crate::sync;
 use crate::types::{
@@ -12698,13 +12698,15 @@ fn finish_worktree_fork(
             .map_err(anyhow::Error::from)
             .and_then(|plan_json| {
                 guard.create_orchestration_run_owned_with_audit(
-                    &run_id,
-                    &title,
-                    source_provider.builtin().unwrap_or(ProviderId::Codex),
-                    &model,
-                    Some(job_label),
-                    &plan_json,
-                    false,
+                    &NewOrchestrationRun::new(
+                        &run_id,
+                        &title,
+                        source_provider.builtin().unwrap_or(ProviderId::Codex),
+                        &model,
+                        Some(job_label),
+                        &plan_json,
+                        false,
+                    ),
                     None,
                     None,
                     &audit,
@@ -44992,13 +44994,15 @@ mod tests {
         let guard = store.lock().unwrap();
         guard
             .create_orchestration_run_owned(
-                run_id,
-                "goal",
-                ProviderId::Claude,
-                "m",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    run_id,
+                    "goal",
+                    ProviderId::Claude,
+                    "m",
+                    None,
+                    "{}",
+                    false,
+                ),
                 owner_pid,
                 None,
             )
@@ -50045,7 +50049,7 @@ mod tests {
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-aaaaaaaa",
                     "first goal",
                     ProviderId::Codex,
@@ -50053,10 +50057,10 @@ mod tests {
                     Some("first summary"),
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-bbbbbbbb",
                     "second goal",
                     ProviderId::Codex,
@@ -50064,7 +50068,7 @@ mod tests {
                     Some("second summary"),
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
         }
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -53016,7 +53020,7 @@ mod tests {
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-failure",
                     "goal",
                     ProviderId::Codex,
@@ -53024,7 +53028,7 @@ mod tests {
                     None,
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .add_orchestration_task(
@@ -53092,7 +53096,7 @@ mod tests {
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-success",
                     "goal",
                     ProviderId::Codex,
@@ -53100,7 +53104,7 @@ mod tests {
                     None,
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .add_orchestration_task(
@@ -53199,7 +53203,7 @@ mod tests {
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-followup",
                     "goal",
                     ProviderId::Codex,
@@ -53207,7 +53211,7 @@ mod tests {
                     None,
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .add_orchestration_task(
@@ -77779,7 +77783,7 @@ exit 1
                 ("run-archived", "archived goal"),
             ] {
                 guard
-                    .create_orchestration_run(
+                    .create_orchestration_run(&NewOrchestrationRun::new(
                         id,
                         goal,
                         ProviderId::Codex,
@@ -77787,7 +77791,7 @@ exit 1
                         None,
                         "{}",
                         false,
-                    )
+                    ))
                     .unwrap();
                 guard.finish_orchestration_run(id, "completed").unwrap();
             }
@@ -78679,7 +78683,7 @@ exit 1
                 })
                 .unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-questions-1234",
                     "goal",
                     ProviderId::Codex,
@@ -78687,7 +78691,7 @@ exit 1
                     None,
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .add_orchestration_task(
@@ -81319,7 +81323,7 @@ exit 1
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-12345678",
                     "goal",
                     ProviderId::Codex,
@@ -81327,7 +81331,7 @@ exit 1
                     None,
                     r#"{"tasks":[]}"#,
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .add_orchestration_task(
@@ -82601,7 +82605,7 @@ exit 1
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "abcdef1234567890",
                     "goal",
                     ProviderId::Codex,
@@ -82609,7 +82613,7 @@ exit 1
                     None,
                     "{}",
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .finish_orchestration_run("abcdef1234567890", "completed")
@@ -82653,7 +82657,7 @@ exit 1
         {
             let guard = store.lock().unwrap();
             guard
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "run-12345678",
                     "fix the bug",
                     ProviderId::Codex,
@@ -82661,7 +82665,7 @@ exit 1
                     Some("one worker"),
                     r#"{"tasks":[]}"#,
                     false,
-                )
+                ))
                 .unwrap();
             guard
                 .add_orchestration_task(
@@ -86075,13 +86079,15 @@ exit 1
         let guard = store.lock().unwrap();
         guard
             .create_orchestration_run_owned(
-                "abcdef1234567890",
-                "split the work",
-                ProviderId::Codex,
-                "gpt-test",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    "abcdef1234567890",
+                    "split the work",
+                    ProviderId::Codex,
+                    "gpt-test",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(999_999),
                 None,
             )
@@ -86657,7 +86663,7 @@ exit 1
     fn orchestration_task_position_matches_the_followup_task() {
         let store = BatonStore::memory().unwrap();
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-pos",
                 "goal",
                 ProviderId::Codex,
@@ -86665,7 +86671,7 @@ exit 1
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         for (position, id) in [(1, "task-a"), (2, "task-b")] {
             store

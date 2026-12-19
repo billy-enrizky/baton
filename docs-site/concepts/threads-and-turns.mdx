@@ -47,7 +47,7 @@ Each harness keeps its own native session for a Baton thread. Later turns send o
 
 When you switch to a harness that has no native session for this thread, Baton builds a handoff from the prior messages and the working tree. The handoff has a 24,000-character budget. A preview shows the exact payload before it leaves the thread, and you can send it, skip the handoff, or cancel. A profile switch on the same harness also previews the handoff, because a different account is a new egress target. If the same harness and profile lost its native session, for example after a move or sign-out, the next turn sends at once and Baton builds the same redacted handoff without a preview.
 
-`/fork --native` forks the harness's own session when the harness supports it. Codex and OpenCode support this.
+`/fork --native` forks the harness's own session when the harness supports it. Codex and OpenCode support this. A plain `/fork` stops at the latest turn that has an assistant reply and leaves a later failed or interrupted tail out; terminal output recorded after the cutoff stays out too. A native Codex fork checks the same cutoff again before it copies the transcript.
 
 ## Rewind and retry
 

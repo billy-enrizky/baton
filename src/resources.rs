@@ -755,10 +755,11 @@ fn read_disk(home: &Path) -> (Option<u64>, Option<u64>) {
     } else {
         stats.f_bsize
     };
-    (
-        Some(stats.f_blocks as u64 * block),
-        Some(stats.f_bavail as u64 * block),
-    )
+    #[cfg(target_os = "linux")]
+    let (blocks, available) = (stats.f_blocks, stats.f_bavail);
+    #[cfg(not(target_os = "linux"))]
+    let (blocks, available) = (stats.f_blocks as u64, stats.f_bavail as u64);
+    (Some(blocks * block), Some(available * block))
 }
 
 #[cfg(not(unix))]

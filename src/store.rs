@@ -620,6 +620,20 @@ pub struct ProfileSignOutRow {
     pub signed_out_at: String,
 }
 
+/// One provider child to record: its identity, its owner, and where it runs.
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderProcess<'a> {
+    pub pid: u32,
+    pub provider: ProviderId,
+    pub port: Option<u16>,
+    pub command: &'a str,
+    pub process_start: Option<&'a str>,
+    pub cwd: &'a str,
+    pub owner_pid: u32,
+    pub owner_start: Option<&'a str>,
+    pub host_id: Option<&'a str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderProcessRow {
     pub pid: u32,
@@ -5608,18 +5622,18 @@ impl BatonStore {
     /// it if this process exits without disposing it. The command line is the
     /// identity check: a reused PID with a different command must never be
     /// killed.
-    pub fn record_provider_process(
-        &self,
-        pid: u32,
-        provider: ProviderId,
-        port: Option<u16>,
-        command: &str,
-        process_start: Option<&str>,
-        cwd: &str,
-        owner_pid: u32,
-        owner_start: Option<&str>,
-        host_id: Option<&str>,
-    ) -> Result<()> {
+    pub fn record_provider_process(&self, process: &ProviderProcess<'_>) -> Result<()> {
+        let ProviderProcess {
+            pid,
+            provider,
+            port,
+            command,
+            process_start,
+            cwd,
+            owner_pid,
+            owner_start,
+            host_id,
+        } = *process;
         self.write_execute(
             r#"INSERT INTO provider_processes (pid, provider, port, command, process_start, cwd, owner_pid, owner_start, host_id, started_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -8639,17 +8653,17 @@ mod tests {
 
         let store = BatonStore::open(&path).unwrap();
         store
-            .record_provider_process(
-                42,
-                ProviderId::Codex,
-                None,
-                "codex app-server",
-                Some("start"),
-                "/work",
-                7,
-                Some("owner-start"),
-                Some("host-one"),
-            )
+            .record_provider_process(&ProviderProcess {
+                pid: 42,
+                provider: ProviderId::Codex,
+                port: None,
+                command: "codex app-server",
+                process_start: Some("start"),
+                cwd: "/work",
+                owner_pid: 7,
+                owner_start: Some("owner-start"),
+                host_id: Some("host-one"),
+            })
             .unwrap();
         let row = store.list_provider_processes().unwrap().remove(0);
         assert_eq!(row.owner_start.as_deref(), Some("owner-start"));

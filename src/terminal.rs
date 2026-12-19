@@ -6,6 +6,7 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::borrow::Cow;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
@@ -393,13 +394,19 @@ impl TerminalPane {
         Ok(true)
     }
 
-    /// Writes pasted text verbatim. Returns `false` once the child exited.
+    /// Writes pasted text with CRLF and bare CR normalized to LF. Returns
+    /// `false` once the child exited.
     pub fn write_text(&mut self, text: &str) -> Result<bool> {
         if self.exit.is_some() {
             return Ok(false);
         }
         self.scroll_to_live();
-        self.session.write(text.as_bytes())?;
+        let normalized = if text.contains('\r') {
+            Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
+        self.session.write(normalized.as_bytes())?;
         Ok(true)
     }
 
@@ -672,6 +679,21 @@ mod tests {
         let text = rendered_text(&pane);
         assert!(text.contains("after-reset"), "{text}");
         assert!(!text.contains("before-reset"), "{text}");
+    }
+
+    #[test]
+    fn pasted_crlf_arrives_as_lf_in_the_child() {
+        let (program, args) = sh("stty raw -echo; printf READY; head -c 4 | od -An -t x1");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("READY"));
+        pane.write_text("a\r\nb\r\n").unwrap();
+        let exit = pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("61"));
+        assert!(exit.success(), "{exit:?}");
+        let text = rendered_text(&pane);
+        let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(compact.contains("61 0a 62 0a"), "{text}");
+        assert!(!compact.contains("0d"), "{text}");
     }
 
     #[test]

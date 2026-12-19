@@ -353,6 +353,10 @@ pub enum EngineEvent {
         thread_id: String,
     },
     Turn(TurnEvent),
+    SteerDelivered {
+        thread_id: String,
+        text: String,
+    },
     SteerRejected {
         thread_id: String,
         text: String,
@@ -1291,6 +1295,10 @@ pub async fn run_engine(
                                 &text,
                             );
                         }
+                        let _ = sender.send(EngineEvent::SteerDelivered {
+                            thread_id: thread_id.clone(),
+                            text: text.clone(),
+                        });
                         let _ = sender.send(EngineEvent::UserEcho {
                             thread_id,
                             turn,
@@ -5308,6 +5316,11 @@ mod tests {
                 text: "try this".into(),
             })
             .unwrap();
+        wait_engine_event(
+            &event_receiver,
+            |event| matches!(event, EngineEvent::SteerDelivered { text, .. } if text == "try this"),
+        )
+        .await;
         wait_engine_event(
             &event_receiver,
             |event| matches!(event, EngineEvent::UserEcho { text, .. } if text == "try this"),

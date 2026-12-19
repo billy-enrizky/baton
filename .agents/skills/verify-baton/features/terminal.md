@@ -28,7 +28,7 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 - The search walks history offsets from the current view toward the oldest row and locates the match by cell, so a wide glyph does not shift the highlight. A miss leaves the view exactly where it was.
 - The pane draws full screen, so it covers the composer's notice area. The footer carries the latest notice, which is how a copy confirmation is visible at all.
 - Ctrl+Y carries the visible screen into the composer as a fenced block and closes the pane, so a failing command's output becomes the next prompt without copying through the terminal. Trailing blank rows are dropped, and an empty screen keeps the pane open with a notice.
-- Pasted text goes to the child verbatim. Mouse events stay with Baton.
+- Pasted text goes to the child with CRLF and bare CR normalized to LF; other bytes stay unchanged. Mouse events stay with Baton.
 - The child's exit is reported in the header (`terminal | exited 0`) and the
   pane stays open so its last output is readable until Ctrl+G.
 - The event loop resizes the pty and the parser from the real terminal size
@@ -90,6 +90,8 @@ is reported instead of silently falling back, because a repository that asked
 for a terminal should not appear to have no request.
 
 ### Verification
+
+`TerminalPane::write_text` normalizes CRLF and bare CR to LF. `terminal::tests::pasted_crlf_arrives_as_lf_in_the_child` drives `stty raw` and `head` and checks the child receives `61 0a 62 0a`, not `0d`. `scripts/terminal_crlf_paste_probe.py` opens `/term` in the real TUI, enters raw mode, pastes `a\r\nb\r\n` through bracketed paste, and passes only when the child prints `61 0a 62 0a` with no `0d`.
 
 ```sh
 cargo test --locked --lib reads_a_terminal_command_and_rejects_bad_shapes

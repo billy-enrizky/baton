@@ -1280,6 +1280,89 @@ async fn fake_acp_models(read: tokio::io::DuplexStream, mut write: tokio::io::Du
     }
 }
 
+async fn fake_acp_refuses_model(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "refuse-session",
+                            "modes": { "currentModeId": "default" },
+                            "configOptions": []
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/set_mode" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/set_model" | "session/set_config_option" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "model not available" }
+                    }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "refuse-session",
+                            "update": {
+                                "sessionUpdate": "state_update",
+                                "state": "idle",
+                                "stopReason": "end_turn"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_adapter_lists_session_model_options() {
     let spawner = Arc::new(
@@ -1301,6 +1384,56 @@ async fn acp_adapter_lists_session_model_options() {
     .expect("model list completes")
     .expect("model list succeeds");
     assert_eq!(models, vec!["grok-4.7", "grok-4.5"]);
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_model_names_the_kept_model() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_refuses_model(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "refused-model".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should start");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::Notice { text }
+                if text.contains("refused the model refused-model")
+                    && text.contains("keeps the current model")
+        )),
+        "a refused model names the kept model: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, baton::adapters::TurnEvent::TurnCompleted { .. })),
+        "the turn still completes: {events:?}"
+    );
     adapter.dispose().await.unwrap();
 }
 

@@ -420,15 +420,15 @@ mod tests {
         std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
         assert!(is_wsl());
         std::env::remove_var("WSL_DISTRO_NAME");
-        if previous.is_none() {
+        if let Some(previous) = previous {
+            std::env::set_var("WSL_DISTRO_NAME", previous);
+        } else {
             assert!(
                 !is_wsl()
                     || std::fs::read_to_string("/proc/version")
                         .map(|version| version.to_ascii_lowercase().contains("microsoft"))
                         .unwrap_or(false)
             );
-        } else {
-            std::env::set_var("WSL_DISTRO_NAME", previous.unwrap());
         }
     }
 

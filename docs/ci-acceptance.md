@@ -42,6 +42,8 @@ The ratchet ran `cargo clippy --all-targets -- -D warnings`. A `-D` diagnostic s
 
 `ci/clippy-debt.sh` now runs `cargo clippy --locked --all-targets -j 1` without `-D warnings`, and `ci/clippy-count.sh` counts distinct `warning:` and `error:` diagnostics with a Rust source location. Every target builds, so the counted set no longer depends on which units were scheduled or cached. The macOS maintainer host measures 49 after PR 1901. The Linux Check job on dispatch run 50521549641 measures 52 diagnostics, which is the value in `ci/clippy-baseline.txt`. No diagnostic left the gate: every diagnostic the old method counted is still counted, and the diagnostics the old method never reached are now in the ratchet.
 
+The first burn-down change removes 22 diagnostics: 15 unnecessary `to_path_buf` conversions in runtime tests, three unused test `home` bindings, one unused event binding, one unused import, one `unwrap` after an `is_none` check, and one nested `if let`. The macOS count falls from 49 to 27, and the baseline tightens from 52 to the measured Linux count of 30.
+
 The Check job now passes the head baseline files to the trusted counting scripts, so a pull request that tightens a baseline proves the tightening in its own run instead of turning main red after the merge. `ci/baseline-guard.sh` admits this one method change because the counting scripts and this record change in the same commit. Every later growth still fails.
 
 Cost: on the Linux Check job the debt step took 38 seconds, against 11 seconds for the cached subset on run 50520969177. The step stays inside its 300 second budget and the job inside its 10 minute timeout. The no-op replay on the maintainer host takes 32 seconds with a warm dependency cache.

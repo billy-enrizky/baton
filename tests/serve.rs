@@ -284,7 +284,7 @@ fn serve_shutdown_stops_owned_provider_children() {
 #[cfg(unix)]
 #[test]
 fn serve_shutdown_settles_work_from_stopped_owners() {
-    use baton::store::{BatonStore, NewOrchestrationRun, NewThread};
+    use baton::store::{BatonStore, NewOrchestrationRun, NewOrchestrationTask, NewThread};
     use baton::types::{ProviderId, TurnPhase};
 
     let home = tempfile::tempdir().unwrap();
@@ -392,27 +392,27 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             )
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-1",
-                "run-child",
-                1,
-                "task",
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                None,
-                None,
-                None,
-                None,
-                "queued",
-                None,
-                None,
-                "2026-11-26T00:00:00.000Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-1",
+                run_id: "run-child",
+                position: 1,
+                title: "task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                thread_id: None,
+                status: "queued",
+                text: None,
+                error: None,
+                created_at: "2026-11-26T00:00:00.000Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         let host_thread = store
             .create_thread(NewThread {
@@ -449,27 +449,27 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             )
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-host",
-                "run-host",
-                1,
-                "host task",
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                Some("/tmp/host-worktree"),
-                None,
-                None,
-                Some(&host_thread.id),
-                "queued",
-                None,
-                None,
-                "2026-11-26T00:00:00.000Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-host",
+                run_id: "run-host",
+                position: 1,
+                title: "host task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: Some("/tmp/host-worktree"),
+                branch: None,
+                commit_sha: None,
+                thread_id: Some(&host_thread.id),
+                status: "queued",
+                text: None,
+                error: None,
+                created_at: "2026-11-26T00:00:00.000Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         (thread.id, host_thread.id)
     };

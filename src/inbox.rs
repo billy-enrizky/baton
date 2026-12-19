@@ -144,7 +144,7 @@ fn attention_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{BatonStore, NewOrchestrationRun, NewThread};
+    use crate::store::{BatonStore, NewOrchestrationRun, NewOrchestrationTask, NewThread};
     use crate::types::ProviderId;
 
     fn thread(store: &BatonStore, title: &str) -> crate::store::ThreadRow {
@@ -348,50 +348,50 @@ mod tests {
             ))
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-inbox",
-                "run-inbox",
-                1,
-                "waiting task",
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                None,
-                None,
-                None,
-                Some(&waiting.id),
-                "needs_input",
-                Some("BATON_QUESTION: choose"),
-                None,
-                "2026-11-22T00:00:00Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-inbox",
+                run_id: "run-inbox",
+                position: 1,
+                title: "waiting task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                thread_id: Some(&waiting.id),
+                status: "needs_input",
+                text: Some("BATON_QUESTION: choose"),
+                error: None,
+                created_at: "2026-11-22T00:00:00Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-done",
-                "run-inbox",
-                2,
-                "completed task",
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                None,
-                None,
-                Some("0123456789abcdef"),
-                Some(&completed.id),
-                "completed",
-                Some("done"),
-                None,
-                "2026-11-22T00:00:01Z",
-                Some("2026-11-22T00:00:02Z"),
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-done",
+                run_id: "run-inbox",
+                position: 2,
+                title: "completed task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: None,
+                branch: None,
+                commit_sha: Some("0123456789abcdef"),
+                thread_id: Some(&completed.id),
+                status: "completed",
+                text: Some("done"),
+                error: None,
+                created_at: "2026-11-22T00:00:01Z",
+                finished_at: Some("2026-11-22T00:00:02Z"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
 
         let listed = items(&store).unwrap();
@@ -435,27 +435,27 @@ mod tests {
             text: Option<&str>,
         ) {
             store
-                .add_orchestration_task(
+                .add_orchestration_task(&NewOrchestrationTask {
                     id,
-                    "run-questions",
+                    run_id: "run-questions",
                     position,
-                    "task",
-                    &ProviderId::Codex.into(),
-                    "model",
-                    "prompt",
-                    None,
-                    None,
-                    None,
+                    title: "task",
+                    provider: &ProviderId::Codex.into(),
+                    model: "model",
+                    prompt: "prompt",
+                    worktree_path: None,
+                    branch: None,
+                    commit_sha: None,
                     thread_id,
                     status,
                     text,
-                    None,
-                    "2026-11-22T00:00:00Z",
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+                    error: None,
+                    created_at: "2026-11-22T00:00:00Z",
+                    finished_at: None,
+                    snapshot_base: None,
+                    snapshot_tree: None,
+                    reasoning_effort: None,
+                })
                 .unwrap();
         }
         add(

@@ -4,6 +4,7 @@
 - The CLI is `agy`; baton spawns `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`
 - The ACP server requires an explicit `authenticate` with `gemini-api-key` on a fresh profile
 - The model is a config family selected with `session/set_config_option` (`configId: "model"`), not `session/set_model`
+- The catalog advertises leveled ids such as `gemini-4-neon-xhigh`. A picked level is written to the session's own `thought_level` select, whose id and opening value are read from the `session/new` response (`thinking_level` today). The first captured opening value wins, because a resume response reports the current state, which can be the level Baton itself applied. A family picked without a level restores the opening value only when a level was applied. A missing option, a refused value, or an unreported opening value produces a notice and the turn continues
 - The catalog depends on the auth mode. A subscription profile reports `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, the orchestrator families, and `claude-opus-5-5`/`claude-sonnet-5-5`. An API profile reports the Gemini API names, including `gemini-3.7-flash`
 - `session/new` returns the model `currentValue` and the live option list. `/model` reads that list, so it never offers a family the server rejects
 - `apiKeyEnv` names the variable baton reads; the child receives `GEMINI_API_KEY`
@@ -55,6 +56,7 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_CUSTO
 - `adapters::acp::tests::a_search_names_its_output_and_a_fetch_keeps_the_agent_title`
 - `adapters::tests::output_tail_strips_osc_and_dcs_sequences`
 - `scripts/acp_command_output_probe.py`, 19/19 at `48bf4c2f` in `acp-command-output-1797652931` with the 55-line viewport and the release 0.4.354 negative control
+- `scripts/antigravity_model_level_probe.py` drives `/model` to `gemini-4-neon-xhigh`, sends one turn, and asserts the `model` family frame and the `thinking_level=xhigh` frame; 9/9 on the fixed build at `antigravity-model-level-1797658491`, and installed 0.4.356 fails only the thinking level frame at `antigravity-model-level-1797658510`
 - `adapters::acp::tests::acp_usage_updates_report_used_and_context_size`
 - `tui::tests::an_acp_context_used_event_updates_the_cached_usage`
 - `tests/acp_adapter.rs::an_acp_agent_exit_fails_the_turn_and_restarts_cleanly`

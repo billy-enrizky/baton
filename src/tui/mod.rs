@@ -28408,7 +28408,16 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::FindPicker { matches, .. } => matches.len().min(8) + 2,
             Overlay::EffortPicker { .. } => 10,
             Overlay::SnoozePicker { .. } => 9,
-            Overlay::SchedulePicker { rows, .. } => rows.len().min(8) + 6,
+            Overlay::SchedulePicker { rows, selected, .. } => {
+                let preview = rows
+                    .get(*selected)
+                    .map(|row| {
+                        let width = area.width.saturating_sub(4).max(1) as usize;
+                        wrap_text_rows(&row.prompt, width).len()
+                    })
+                    .unwrap_or(0);
+                (rows.len().min(8) + 6 + preview).min(area.height.saturating_sub(10) as usize)
+            }
             Overlay::ScheduleAdd { .. } => 9,
             Overlay::OrchestrationPreview { preview } => {
                 if preview.plan.reply.is_some() {
@@ -33217,6 +33226,22 @@ fn draw_schedule_picker(
             ),
             style,
         ));
+    }
+    if let Some(row) = rows.get(selected) {
+        lines.push(Line::from(""));
+        lines.push(Line::styled(
+            "sent by scheduled task",
+            Style::default().fg(COLORS.muted),
+        ));
+        let prompt = if row.prompt.trim().is_empty() {
+            "(empty prompt)"
+        } else {
+            row.prompt.as_str()
+        };
+        let width = area.width.saturating_sub(2).max(1) as usize;
+        for part in wrap_text_rows(prompt, width) {
+            lines.push(Line::styled(part, Style::default().fg(COLORS.text)));
+        }
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -62618,6 +62643,47 @@ exit 1
         assert!(tui_rows
             .iter()
             .any(|event| event.action == "schedule.resume"));
+    }
+
+    #[test]
+    fn schedule_picker_shows_the_full_selected_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let first =
+            "check the full test suite and then write a summary into the release notes file today";
+        let second = "refresh the dependency lockfile and report the changed packages tomorrow";
+        store
+            .lock()
+            .unwrap()
+            .add_schedule(&thread_id, first, "0 9 * * 1-5", "2026-11-30T09:00:00.000Z")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .add_schedule(
+                &thread_id,
+                second,
+                "0 10 * * 1-5",
+                "2026-11-30T10:00:00.000Z",
+            )
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/schedule");
+        let screen = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(screen.contains("sent by scheduled task"), "{screen}");
+        assert!(screen.contains("today"), "{screen}");
+        assert!(!screen.contains("tomorrow"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        let screen = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(screen.contains("tomorrow"), "{screen}");
+        assert!(!screen.contains("today"), "{screen}");
     }
 
     #[test]

@@ -1738,23 +1738,23 @@ async fn run_turn(run: TurnRun) {
         thread_id.clone(),
         expected_turn,
     );
-    let result = execute_turn(
-        &store,
-        &home,
-        &adapters,
-        &adapter_indices,
-        &provider_claims,
+    let result = execute_turn(ExecuteTurn {
+        store: &store,
+        home: &home,
+        adapters: &adapters,
+        adapter_indices: &adapter_indices,
+        provider_claims: &provider_claims,
         cancel_receiver,
-        &thread_id,
-        &text,
-        display_text.as_deref(),
+        thread_id: &thread_id,
+        text: &text,
+        display_text: display_text.as_deref(),
         permission_mode,
         skip_handoff,
         expected_provider,
         drain_queued,
-        &engine_event_sender,
-        &turn_event_sender,
-    )
+        engine_event_sender: &engine_event_sender,
+        turn_event_sender: &turn_event_sender,
+    })
     .await;
     if let Err(error) = &result {
         if let Some(refused) = error.downcast_ref::<SubmitRefused>() {
@@ -2052,23 +2052,43 @@ fn clear_turn_profile_sign_out(
     }
 }
 
-async fn execute_turn(
-    store: &SharedStore,
-    home: &std::path::Path,
-    adapters: &[SharedAdapter],
-    adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
-    provider_claims: &ProviderClaims,
-    mut cancel_receiver: tokio::sync::watch::Receiver<bool>,
-    thread_id: &str,
-    text: &str,
-    display_text: Option<&str>,
+/// Everything `execute_turn` needs to run one turn.
+struct ExecuteTurn<'a> {
+    store: &'a SharedStore,
+    home: &'a std::path::Path,
+    adapters: &'a [SharedAdapter],
+    adapter_indices: &'a HashMap<crate::types::ProviderKey, usize>,
+    provider_claims: &'a ProviderClaims,
+    cancel_receiver: tokio::sync::watch::Receiver<bool>,
+    thread_id: &'a str,
+    text: &'a str,
+    display_text: Option<&'a str>,
     permission_mode: PermissionMode,
     skip_handoff: bool,
     expected_provider: Option<crate::types::ProviderKey>,
     drain_queued: bool,
-    engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
-    turn_event_sender: &ThreadTurnEventSender,
-) -> Result<()> {
+    engine_event_sender: &'a std::sync::mpsc::Sender<EngineEvent>,
+    turn_event_sender: &'a ThreadTurnEventSender,
+}
+
+async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
+    let ExecuteTurn {
+        store,
+        home,
+        adapters,
+        adapter_indices,
+        provider_claims,
+        mut cancel_receiver,
+        thread_id,
+        text,
+        display_text,
+        permission_mode,
+        skip_handoff,
+        expected_provider,
+        drain_queued,
+        engine_event_sender,
+        turn_event_sender,
+    } = input;
     // A machine that sleeps mid-turn kills the work; hold the platform
     // inhibitor for the whole attempt, including setup and cleanup.
     let _keep_awake = crate::keep_awake::KeepAwake::acquire();
@@ -3684,23 +3704,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        let result = execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        let result = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "hello",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "hello",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await;
         (store, thread.id, result)
     }
@@ -3760,23 +3780,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
+        execute_turn(ExecuteTurn {
             store,
-            &home_path,
+            home: &home_path,
             adapters,
             adapter_indices,
-            &provider_claims,
+            provider_claims: &provider_claims,
             cancel_receiver,
             thread_id,
             text,
             display_text,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
     }
 
@@ -3822,23 +3842,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        let result = execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        let result = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "hello $memories",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "hello $memories",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await;
         assert!(result.is_ok());
         let prompt = captured.lock().unwrap().clone().expect("prompt captured");
@@ -3886,23 +3906,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        let result = execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        let result = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "token hunter2",
-            Some("token ***"),
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "token hunter2",
+            display_text: Some("token ***"),
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await;
         assert!(result.is_ok());
         assert_eq!(
@@ -3975,23 +3995,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        let result = execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        let result = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "$review this change",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "$review this change",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await;
         assert!(result.is_ok());
         assert_eq!(
@@ -4091,23 +4111,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -4170,23 +4190,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
         let turn = store
@@ -4274,23 +4294,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -4529,23 +4549,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -4662,23 +4682,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            true,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: true,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -4723,23 +4743,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            true,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: true,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -4854,23 +4874,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        let error = execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        let error = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            true,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: true,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect_err("a broken role config stops the turn");
 
@@ -4930,23 +4950,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            true,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: true,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -5016,23 +5036,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 
@@ -5111,23 +5131,23 @@ mod tests {
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
-        execute_turn(
-            &store,
-            home.path(),
-            &adapters,
-            &adapter_indices,
-            &provider_claims,
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
             cancel_receiver,
-            &thread.id,
-            "next",
-            None,
-            PermissionMode::Default,
-            false,
-            None,
-            false,
-            &engine_sender,
-            &turn_sender,
-        )
+            thread_id: &thread.id,
+            text: "next",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
         .await
         .expect("turn completes");
 

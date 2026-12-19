@@ -3247,6 +3247,11 @@ pub async fn schedule_loop(
     pool: EnginePool,
     policy: Option<crate::policy::LoadedPolicy>,
 ) {
+    match store.lock().unwrap().reclaim_orphaned_schedule_claims() {
+        Ok(0) => {}
+        Ok(count) => eprintln!("baton: reclaimed {count} orphaned schedule claim(s)"),
+        Err(error) => eprintln!("baton: schedule reclaim failed: {error}"),
+    }
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         interval.tick().await;
@@ -3482,7 +3487,7 @@ fn fire_due_schedules_at(
         if !store
             .lock()
             .unwrap()
-            .claim_schedule(&row.id, &row.next_run_at, &next)?
+            .claim_schedule(&row.id, &row.next_run_at, &next, &now_text)?
         {
             continue;
         }
@@ -3540,12 +3545,15 @@ fn fire_due_schedules_at(
                 "baton: schedule {short} could not start a turn for {}; the tick is restored",
                 &thread.id[..8.min(thread.id.len())]
             );
-        } else if let Err(error) = store.lock().unwrap().add_notification(
-            &thread.id,
-            "schedule",
-            &format!("scheduled run due: {}", row.expression),
-        ) {
-            eprintln!("baton: schedule {short} notification failed: {error}");
+        } else {
+            let _ = store.lock().unwrap().accept_schedule_claim(&row.id, &next);
+            if let Err(error) = store.lock().unwrap().add_notification(
+                &thread.id,
+                "schedule",
+                &format!("scheduled run due: {}", row.expression),
+            ) {
+                eprintln!("baton: schedule {short} notification failed: {error}");
+            }
         }
     }
     Ok(())
@@ -3694,6 +3702,7 @@ mod tests {
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].last_run_at.as_deref(), Some(due.as_str()));
         assert_ne!(rows[0].next_run_at, due);
+        assert_eq!(rows[0].claimed_at, None, "an accepted claim is cleared");
         let audit = store.lock().unwrap().list_audit_events(10).unwrap();
         assert!(audit
             .iter()
@@ -3721,6 +3730,10 @@ mod tests {
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].next_run_at, due, "the refused tick is due again");
         assert_eq!(rows[0].last_run_at, None, "no run is recorded");
+        assert_eq!(
+            rows[0].claimed_at, None,
+            "the refused claim clears its lease"
+        );
     }
 
     #[test]

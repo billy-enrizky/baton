@@ -312,6 +312,41 @@ def without_main_branch_cache_condition(steps)
   end
 end
 
+
+# A debt ratchet may read the head baseline file while the counting logic
+# stays trusted. The base and head forms of that path normalize to one token, so
+# the path swap is the only change CI013 admits inside a debt command.
+DEBT_BASELINE = %r{(?:\$RUNNER_TEMP/trusted-ci/|base/ci/|(?<![\w./-])ci/)(clippy|fmt)-baseline\.txt}.freeze
+
+def without_debt_baseline_paths(steps)
+  Array(steps).map do |step|
+    run = step["run"].to_s
+    next step unless run.include?("clippy-debt.sh") || run.include?("fmt-debt.sh")
+    step.merge("run" => run.gsub(DEBT_BASELINE) { "<head-#{Regexp.last_match(1)}-baseline>" })
+  end
+end
+
+# The baseline guard may move from an inline shell block into the trusted
+# ci/baseline-guard.sh. That one call, under budget.sh, is the only body that
+# normalizes the base and head step; any other replacement stays visible to
+# CI013 and fails.
+BASELINE_GUARD_RUN = %r{\A\s*set -euo pipefail\s*\n\s*"\$RUNNER_TEMP/trusted-ci/budget\.sh" 30 "\$RUNNER_TEMP/trusted-ci/baseline-guard\.sh" \. base\s*\z}.freeze
+BASELINE_GUARD_STEP = "Baselines may only tighten".freeze
+
+def baseline_guard_step(steps)
+  Array(steps).find { |step| step["name"].to_s == BASELINE_GUARD_STEP }
+end
+
+def without_baseline_guard_body(steps)
+  Array(steps).map do |step|
+    if step["name"].to_s == BASELINE_GUARD_STEP
+      step.merge("run" => "<baseline-guard>")
+    else
+      step
+    end
+  end
+end
+
 def validate_fetch_step(name, step)
   return unless step["name"].to_s.start_with?("Fetch trusted base tools")
   run = step["run"].to_s
@@ -355,6 +390,9 @@ known_commands = {
 if changes_text.include?(SELECT_TESTS)
   known_commands["changes"] << SELECT_TESTS
   known_commands["selection"] << SELECT_TESTS
+end
+if Array(jobs["selection"]["steps"]).any? { |step| step["run"].to_s.include?("baseline-guard.sh") }
+  known_commands["selection"] << "baseline-guard.sh"
 end
 required_commands = known_commands.dup
 required_commands["check"] = required_commands["check"] + DEBT_COMMANDS unless jobs["debt"].is_a?(Hash)
@@ -519,6 +557,17 @@ elsif File.file?(base_path)
     base_job = base_job.merge(
       "steps" => without_main_branch_cache_condition(base_job["steps"]),
     )
+    if %w[check debt].include?(name)
+      head_job = head_job.merge("steps" => without_debt_baseline_paths(head_job["steps"]))
+      base_job = base_job.merge("steps" => without_debt_baseline_paths(base_job["steps"]))
+    end
+    if name == "selection"
+      head_guard = baseline_guard_step(head_job["steps"])
+      if head_guard && head_guard["run"].to_s.match?(BASELINE_GUARD_RUN)
+        head_job = head_job.merge("steps" => without_baseline_guard_body(head_job["steps"]))
+        base_job = base_job.merge("steps" => without_baseline_guard_body(base_job["steps"]))
+      end
+    end
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)
     if name == "test"

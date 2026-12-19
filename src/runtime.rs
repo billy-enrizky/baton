@@ -3375,7 +3375,7 @@ mod tests {
             as Box<dyn BatonAdapter>))];
         let catalog = load_provider_models(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &thread.id,
             ProviderId::Codex,
@@ -3642,7 +3642,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let result = execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -3780,7 +3780,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let result = execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -3844,7 +3844,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let result = execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -3933,7 +3933,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let result = execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4049,7 +4049,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4128,7 +4128,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4232,7 +4232,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4487,7 +4487,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4620,7 +4620,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4681,7 +4681,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4812,7 +4812,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let error = execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4888,7 +4888,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -4974,7 +4974,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -5069,7 +5069,7 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         execute_turn(
             &store,
-            &home.path().to_path_buf(),
+            home.path(),
             &adapters,
             &adapter_indices,
             &provider_claims,
@@ -6340,20 +6340,18 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let mut loaded = None;
         while std::time::Instant::now() < deadline {
-            if let Ok(event) = event_receiver.try_recv() {
-                if let EngineEvent::HandoffLoaded {
-                    thread_id,
-                    request_id,
-                    preview,
-                    error,
-                } = event
-                {
-                    assert_eq!(thread_id, thread.id);
-                    assert_eq!(request_id, 7);
-                    assert!(error.is_none(), "{error:?}");
-                    loaded = preview;
-                    break;
-                }
+            if let Ok(EngineEvent::HandoffLoaded {
+                thread_id,
+                request_id,
+                preview,
+                error,
+            }) = event_receiver.try_recv()
+            {
+                assert_eq!(thread_id, thread.id);
+                assert_eq!(request_id, 7);
+                assert!(error.is_none(), "{error:?}");
+                loaded = preview;
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -7784,7 +7782,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn turn_hooks_run_before_and_after_in_the_checkout() {
-        let home = tempfile::tempdir().unwrap();
+        let _home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(crate::project_config::CONFIG_FILE),
@@ -7864,7 +7862,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_untrusted_turn_hook_is_skipped_and_named() {
-        let home = tempfile::tempdir().unwrap();
+        let _home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(crate::project_config::CONFIG_FILE),
@@ -7900,7 +7898,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_before_hook_refuses_the_turn() {
-        let home = tempfile::tempdir().unwrap();
+        let _home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(crate::project_config::CONFIG_FILE),
@@ -7911,7 +7909,7 @@ mod tests {
         trust_turn_hooks(&store, project.path());
         let store: SharedStore = Arc::new(Mutex::new(store));
         let (_sender, mut receiver) = tokio::sync::watch::channel(false);
-        let (events, _event_receiver) = std::sync::mpsc::channel::<EngineEvent>();
+        let (_events, _event_receiver) = std::sync::mpsc::channel::<EngineEvent>();
         let (turn_events, _turn_event_receiver) = std::sync::mpsc::channel();
         let error = run_turn_hooks(
             &store,

@@ -3142,7 +3142,7 @@ pub fn run_stdio(server: McpServer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{NewThread, ProviderProcess};
+    use crate::store::{NewOrchestrationTask, NewThread, ProviderProcess};
     use crate::types::{PermissionMode, ProviderId};
 
     fn server() -> McpServer {
@@ -3530,27 +3530,27 @@ mod tests {
             )
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-own-1",
-                id,
-                1,
-                "worker",
-                &ProviderId::Codex.into(),
-                "model-1",
-                "do it",
-                None,
-                None,
-                None,
-                None,
-                "running",
-                None,
-                None,
-                "2026-12-02T00:00:00Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-own-1",
+                run_id: id,
+                position: 1,
+                title: "worker",
+                provider: &ProviderId::Codex.into(),
+                model: "model-1",
+                prompt: "do it",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                thread_id: None,
+                status: "running",
+                text: None,
+                error: None,
+                created_at: "2026-12-02T00:00:00Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         let status = std::process::Command::new("false").status().unwrap();
         record_failed_async_run(
@@ -6060,27 +6060,27 @@ mod tests {
             .unwrap();
         server
             .store
-            .add_orchestration_task(
-                "task-settle-1",
-                "run-settle-1",
-                1,
-                "worker",
-                &ProviderId::Codex.into(),
-                "model-1",
-                "do it",
-                None,
-                None,
-                None,
-                None,
-                "running",
-                None,
-                None,
-                "2026-12-02T00:00:00Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-settle-1",
+                run_id: "run-settle-1",
+                position: 1,
+                title: "worker",
+                provider: &ProviderId::Codex.into(),
+                model: "model-1",
+                prompt: "do it",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                thread_id: None,
+                status: "running",
+                text: None,
+                error: None,
+                created_at: "2026-12-02T00:00:00Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
     }
 
@@ -6145,27 +6145,27 @@ mod tests {
             .unwrap();
         server
             .store
-            .add_orchestration_task(
-                "task-mcp-1",
-                "run-mcp-1234",
-                1,
-                "worker",
-                &ProviderId::Codex.into(),
-                "model-1",
-                "do it",
-                Some("/tmp/worktree"),
-                Some("baton/run-mcp/worker"),
-                Some("abc123"),
-                Some("thread-mcp"),
-                "completed",
-                Some("done"),
-                None,
-                "2026-11-13T00:00:00Z",
-                Some("2026-11-13T00:00:01Z"),
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-mcp-1",
+                run_id: "run-mcp-1234",
+                position: 1,
+                title: "worker",
+                provider: &ProviderId::Codex.into(),
+                model: "model-1",
+                prompt: "do it",
+                worktree_path: Some("/tmp/worktree"),
+                branch: Some("baton/run-mcp/worker"),
+                commit_sha: Some("abc123"),
+                thread_id: Some("thread-mcp"),
+                status: "completed",
+                text: Some("done"),
+                error: None,
+                created_at: "2026-11-13T00:00:00Z",
+                finished_at: Some("2026-11-13T00:00:01Z"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         server
             .store

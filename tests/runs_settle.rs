@@ -1,4 +1,4 @@
-use baton::store::{BatonStore, NewOrchestrationRun};
+use baton::store::{BatonStore, NewOrchestrationRun, NewOrchestrationTask};
 use baton::types::ProviderId;
 
 #[cfg(unix)]
@@ -25,27 +25,27 @@ fn seed_run(home: &std::path::Path, run_id: &str, owner_pid: Option<u32>, task_s
         )
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-1",
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-1",
             run_id,
-            1,
-            "task",
-            &ProviderId::Codex.into(),
-            "model",
-            "prompt",
-            None,
-            None,
-            None,
-            None,
-            task_status,
-            None,
-            None,
-            "2026-01-01T00:00:00.000Z",
-            None,
-            None,
-            None,
-            None,
-        )
+            position: 1,
+            title: "task",
+            provider: &ProviderId::Codex.into(),
+            model: "model",
+            prompt: "prompt",
+            worktree_path: None,
+            branch: None,
+            commit_sha: None,
+            thread_id: None,
+            status: task_status,
+            text: None,
+            error: None,
+            created_at: "2026-01-01T00:00:00.000Z",
+            finished_at: None,
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
 }
 

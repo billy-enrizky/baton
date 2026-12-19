@@ -568,6 +568,12 @@ jobs:
     if: needs.changes.outputs.test_needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # The test binary is compiled once per shard. Incremental state from the
+      # restored cache costs more than it saves for that single build, and the
+      # tests never need full debug info.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:

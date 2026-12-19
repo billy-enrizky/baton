@@ -999,13 +999,15 @@ fn start_engine(
         });
         if let Err(error) = runtime.block_on(crate::runtime::run_engine(
             engine_store,
-            engine_home,
-            adapters,
-            interrupts,
-            Vec::new(),
-            command_receiver,
-            engine_event_sender,
-            turn_event_sender,
+            crate::runtime::EngineInput {
+                home: engine_home,
+                adapters,
+                interrupt_handles: interrupts,
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender,
+                turn_event_sender,
+            },
         )) {
             eprintln!("baton: engine stopped: {error}");
         }

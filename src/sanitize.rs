@@ -38,71 +38,76 @@ pub fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
 /// Removes complete CSI and OSC sequences before the control sanitizer runs.
 /// This keeps a provider warning readable instead of turning its escape
 /// introducer into a replacement character and leaving the parameters behind.
+/// An escape with intermediate bytes (`ESC ( B`, `ESC # 8`, `ESC % G`) is
+/// consumed through its final byte, so the final byte cannot leak into text.
+/// An interrupted sequence leaves its interrupting byte for the sanitizer.
 pub fn strip_terminal_sequences(input: &str) -> Cow<'_, str> {
     if !input.contains('\u{1b}') && !input.contains('\u{9b}') && !input.contains('\u{9d}') {
         return Cow::Borrowed(input);
     }
+    let chars: Vec<char> = input.chars().collect();
     let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
         match ch {
-            '\u{1b}' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                        if next == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some('P' | 'X' | '^' | '_') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
+            '\u{1b}' => match chars.get(index).copied() {
+                Some('[') => index = skip_csi(&chars, index + 1),
+                Some(']') => index = skip_string_sequence(&chars, index + 1),
+                Some('P' | 'X' | '^' | '_') => index = skip_string_sequence(&chars, index + 1),
+                Some('\u{20}'..='\u{2f}') => index = skip_intermediate_escape(&chars, index),
+                Some('\u{30}'..='\u{7e}') => index += 1,
+                Some(_) | None => {}
             },
-            '\u{9b}' => {
-                for next in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            '\u{9d}' => {
-                for next in chars.by_ref() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                }
-            }
+            '\u{9b}' => index = skip_csi(&chars, index),
+            '\u{9d}' => index = skip_string_sequence(&chars, index),
             _ => output.push(ch),
         }
     }
     Cow::Owned(output)
+}
+
+/// An escape with intermediate bytes ends at a final byte in 0x30..0x7e.
+fn skip_intermediate_escape(chars: &[char], mut index: usize) -> usize {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\u{30}'..='\u{7e}' => return index + 1,
+            '\u{20}'..='\u{2f}' => index += 1,
+            _ => return index,
+        }
+    }
+    index
+}
+
+fn skip_csi(chars: &[char], mut index: usize) -> usize {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\u{40}'..='\u{7e}' => return index + 1,
+            '\u{20}'..='\u{3f}' => index += 1,
+            _ => return index,
+        }
+    }
+    index
+}
+
+/// An OSC, DCS, SOS, PM, or APC body ends at BEL, C1 ST, CAN, SUB, or ESC \.
+/// An ESC that does not start ST is left in place so it can begin a new escape.
+fn skip_string_sequence(chars: &[char], mut index: usize) -> usize {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\u{7}' | '\u{9c}' | '\u{18}' | '\u{1a}' => return index + 1,
+            '\u{1b}' => {
+                return if chars.get(index + 1) == Some(&'\\') {
+                    index + 2
+                } else {
+                    index
+                };
+            }
+            _ => index += 1,
+        }
+    }
+    index
 }
 
 /// Replaces terminal controls and line breaks so text stays in one table
@@ -163,6 +168,27 @@ mod tests {
             strip_terminal_sequences("before\u{9b}1mred\u{9b}0m"),
             "beforered"
         );
+    }
+
+    #[test]
+    fn intermediate_escapes_do_not_leak_their_final_byte() {
+        assert_eq!(strip_terminal_sequences("a\u{1b}(Bbold"), "abold");
+        assert_eq!(strip_terminal_sequences("a\u{1b}#8b"), "ab");
+        assert_eq!(strip_terminal_sequences("a\u{1b}%Gb"), "ab");
+    }
+
+    #[test]
+    fn an_interrupted_escape_leaves_its_next_byte() {
+        assert_eq!(strip_terminal_sequences("a\u{1b}\u{7}b"), "a\u{7}b");
+        // An ESC that ends an OSC starts the next escape instead of being lost.
+        assert_eq!(strip_terminal_sequences("a\u{1b}]0;t\u{1b}[31mb"), "ab");
+    }
+
+    #[test]
+    fn a_string_sequence_ends_at_can_sub_or_c1_st() {
+        assert_eq!(strip_terminal_sequences("a\u{1b}]0;t\u{18}b"), "ab");
+        assert_eq!(strip_terminal_sequences("a\u{1b}]0;t\u{1a}b"), "ab");
+        assert_eq!(strip_terminal_sequences("a\u{1b}Pq\u{9c}b"), "ab");
     }
 
     #[test]

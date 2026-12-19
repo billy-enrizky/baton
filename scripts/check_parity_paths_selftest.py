@@ -58,6 +58,32 @@ def row(
     return f"| {source} | {commit} | {disposition} | {upstream} | {baton} |"
 
 
+def merge_repo(root: Path) -> str:
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "ci@example.invalid")
+    git(root, "config", "user.name", "ci")
+    (root / "docs").mkdir()
+    (root / "docs" / "other.md").write_text("base\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "base")
+    git(root, "switch", "-q", "-c", "side")
+    (root / "docs" / "other.md").write_text("side\n")
+    git(root, "commit", "-qam", "side")
+    git(root, "switch", "-q", "main")
+    (root / "docs" / "other.md").write_text("main\n")
+    git(root, "commit", "-qam", "main")
+    subprocess.run(
+        ["git", "-C", str(root), "merge", "--no-ff", "side", "-m", "merge"],
+        capture_output=True,
+        check=False,
+    )
+    (root / "docs" / "other.md").write_text("merged\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "merge")
+    return git(root, "rev-parse", "HEAD")
+
+
 def document(pins: tuple[str, str, str], refresh_row: str) -> str:
     return f"""# Parity fixture
 
@@ -91,7 +117,8 @@ def main() -> int:
         pins = (tip, make_repo(root / "orca")[2], make_repo(root / "codex")[2])
         repo = root / "baton"
         (repo / "src").mkdir(parents=True)
-        (repo / "src" / "lib.rs").write_text("fn fixture_helper() {}\n\n#[test]\nfn fixture_test() {}\n")
+        (repo / "src" / "lib.rs").write_text("fn fixture_helper() {}\n\n#[test]\n// fixture comment between the attribute and the declaration\nfn fixture_test() {}\n")
+        (repo / "src" / "commented.rs").write_text('/* #[test]\nfn commented_test() {} */\nconst S: &str = "#[test] fn string_test() {}";\n')
         env = {
             **os.environ,
             "T3_CHECKOUT": str(t3),
@@ -212,6 +239,18 @@ def main() -> int:
                 "is Equivalent without a declared test",
             ),
             (
+                "equivalent with a commented-out test",
+                row(commit=f"`{first[:10]}`", baton="`src/commented.rs` `commented_test`"),
+                1,
+                "is Equivalent without a declared test",
+            ),
+            (
+                "equivalent with a test name in a string",
+                row(commit=f"`{first[:10]}`", baton="`src/commented.rs` `string_test`"),
+                1,
+                "is Equivalent without a declared test",
+            ),
+            (
                 "wrong upstream source",
                 row(commit=f"`{first[:10]}`", upstream="Orca: `docs/other.md`"),
                 1,
@@ -245,7 +284,9 @@ def main() -> int:
                 "cited path docs/new.md was changed by none of the listed commits",
             ),
         ]
+        scenario_count = 0
         for name, refresh_row, expected, needle in cases:
+            scenario_count += 1
             path = root / f"{name.replace(' ', '-')}.md"
             path.write_text(document(pins, refresh_row))
             result = check(path, repo, env)
@@ -277,6 +318,7 @@ def main() -> int:
         if result.returncode != 1 or "is the shallow boundary" not in result.stderr:
             print(f"shallow boundary: {result.stderr}", file=sys.stderr)
             return 1
+        scenario_count += 1
         capability = root / "capability.md"
         placeholder = "| T3 | `x` | Equivalent: fixture. | T3: `docs/other.md` | `src/lib.rs` |"
         capability.write_text(
@@ -299,7 +341,72 @@ def main() -> int:
         if "capability row has 6 cells, expected 7" not in result.stderr:
             print(f"malformed capability: {result.stderr}", file=sys.stderr)
             return 1
-    print("parity checker selftest passed")
+        scenario_count += 1
+
+        bad_header = root / "bad-header.md"
+        bad_header.write_text(
+            document(pins, placeholder)
+            .replace(
+                "| Source | Commit | Disposition | Upstream evidence | Baton evidence |\n"
+                "|---|---|---|---|---|",
+                "| Capability | Upstream evidence | Baton status | Evidence | Terminal decision "
+                "| First slice |\n|---|---|---|---|---|---|",
+            )
+            .replace(
+                placeholder,
+                "| Capability | T3: `docs/other.md` | Equivalent | `src/missing.rs` | None. | - | - |",
+            )
+        )
+        result = check(bad_header, repo, env)
+        if result.returncode != 1:
+            print(f"bad header exit {result.returncode}: {result.stderr}", file=sys.stderr)
+            return 1
+        if "capability header has 6 cells, expected 7" not in result.stderr:
+            print(f"bad header: {result.stderr}", file=sys.stderr)
+            return 1
+        if "missing Baton path src/missing.rs" not in result.stderr:
+            print(f"bad header data row was skipped: {result.stderr}", file=sys.stderr)
+            return 1
+        scenario_count += 1
+
+        bad_status = root / "bad-status.md"
+        bad_status.write_text(
+            document(pins, placeholder)
+            .replace(
+                "| Source | Commit | Disposition | Upstream evidence | Baton evidence |\n"
+                "|---|---|---|---|---|",
+                "| Capability | Upstream evidence | Baton status | Evidence | Terminal decision "
+                "| First slice | Plan |\n|---|---|---|---|---|---|---|",
+            )
+            .replace(
+                placeholder,
+                "| Capability | T3: `docs/other.md` | Covered in another form | `src/lib.rs` "
+                "| None. | - | - |",
+            )
+        )
+        result = check(bad_status, repo, env)
+        if result.returncode != 1 or "unknown status Covered in another form" not in result.stderr:
+            print(f"bad capability status: {result.stderr}", file=sys.stderr)
+            return 1
+        scenario_count += 1
+
+        merge_root = root / "merge"
+        merge_tip = merge_repo(merge_root)
+        merge_pins = (merge_tip, pins[1], pins[2])
+        merge_env = {**env, "T3_CHECKOUT": str(merge_root)}
+        merge_doc = root / "merge-row.md"
+        merge_doc.write_text(
+            document(
+                merge_pins,
+                row(commit=f"`{merge_tip[:10]}`", upstream="T3: `docs/other.md`"),
+            )
+        )
+        result = check(merge_doc, repo, merge_env)
+        if result.returncode != 0 or "0 bad commits" not in result.stderr:
+            print(f"merge commit: {result.stderr}", file=sys.stderr)
+            return 1
+        scenario_count += 1
+    print(f"parity checker selftest passed ({scenario_count} scenarios)")
     return 0
 
 

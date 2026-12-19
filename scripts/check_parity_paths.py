@@ -79,9 +79,9 @@ def parse_upstreams(document: Path) -> dict[str, tuple[Path, str]]:
 
 
 def table_kind(header: list[str]) -> str:
-    if len(header) == 7 and header[0] == "Capability" and header[1] == "Upstream evidence":
+    if len(header) >= 2 and header[0] == "Capability" and header[1] == "Upstream evidence":
         return "capability"
-    if header == REFRESH_HEADER:
+    if len(header) >= 4 and header[:4] == REFRESH_HEADER[:4]:
         return "refresh"
     return "other"
 
@@ -103,6 +103,24 @@ def table_rows(document: Path):
             kind = table_kind(header)
             continue
         yield line_number, kind, cells
+
+
+def iter_broken_table_headers(document: Path):
+    header = None
+    for line_number, line in enumerate(document.read_text().splitlines(), 1):
+        if not line.startswith("|"):
+            header = None
+            continue
+        if line.startswith("|---"):
+            continue
+        cells = parse_table_cells(line)
+        if header is None:
+            header = cells
+            kind = table_kind(cells)
+            expected = 7 if kind == "capability" else 5 if kind == "refresh" else None
+            if expected is not None and len(cells) != expected:
+                yield line_number, kind, len(cells), expected
+            continue
 
 
 def upstream_evidence(kind: str, cells: list[str]) -> str | None:
@@ -221,7 +239,7 @@ def iter_statuses(document: Path):
         else:
             continue
         if status:
-            yield line_number, status
+            yield line_number, kind, status
 
 
 def iter_broken_capability_rows(document: Path):
@@ -240,6 +258,81 @@ DISPOSITION_TEXT = re.compile(
     r"^(?:Equivalent|Covered in another form|Partial|Missing|Unmeasured|Design decision|N/A in a TUI):\s+\S"
 )
 NAMED_TEST = re.compile(r"`([A-Za-z0-9_:]+)`")
+
+
+def strip_rust_noncode(source: str) -> str:
+    out: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        if source.startswith("//", index):
+            newline = source.find("\n", index + 2)
+            if newline == -1:
+                break
+            out.append("\n")
+            index = newline + 1
+        elif source.startswith("/*", index):
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    if source[index] == "\n":
+                        out.append("\n")
+                    index += 1
+        elif source[index] == "r" and index + 1 < length and source[index + 1] in '#"':
+            cursor = index + 1
+            hashes = 0
+            while cursor < length and source[cursor] == "#":
+                hashes += 1
+                cursor += 1
+            if cursor < length and source[cursor] == '"':
+                cursor += 1
+                terminator = '"' + "#" * hashes
+                end = source.find(terminator, cursor)
+                if end == -1:
+                    break
+                for character in source[cursor:end]:
+                    if character == "\n":
+                        out.append("\n")
+                index = end + len(terminator)
+            else:
+                out.append(source[index])
+                index += 1
+        elif source[index] == '"':
+            index += 1
+            while index < length:
+                if source[index] == "\\":
+                    index += 2
+                elif source[index] == '"':
+                    index += 1
+                    break
+                else:
+                    if source[index] == "\n":
+                        out.append("\n")
+                    index += 1
+        elif source[index] == "'":
+            cursor = index + 1
+            if cursor < length and source[cursor] == "\\":
+                cursor += 2
+            else:
+                cursor += 1
+            if cursor < length and source[cursor] == "'":
+                index = cursor + 1
+            else:
+                out.append("'")
+                index += 1
+        else:
+            out.append(source[index])
+            index += 1
+    return "".join(out)
+
+
 DECLARED_TEST = re.compile(
     r"#\[(?:tokio::)?test(?:\([^\]]*\))?\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)"
 )
@@ -271,12 +364,14 @@ def refresh_row_problem(cells: list[str], repo: Path) -> str | None:
         return "has no Baton path"
     if cells[2].startswith("Equivalent:"):
         declared = set()
+        root = repo.resolve()
         for path in PATH_TOKEN.findall(cells[4]):
-            if not path.endswith(".rs"):
+            if not path.endswith(".rs") or not BATON_PATH.match(path):
                 continue
-            source = repo / path
-            if source.is_file():
-                declared.update(DECLARED_TEST.findall(source.read_text(errors="replace")))
+            source = (repo / path).resolve()
+            if root not in source.parents or not source.is_file():
+                continue
+            declared.update(DECLARED_TEST.findall(strip_rust_noncode(source.read_text(errors="replace"))))
         if not any(token.split("::")[-1] in declared for token in NAMED_TEST.findall(cells[4])):
             return "is Equivalent without a declared test"
     return None
@@ -327,9 +422,13 @@ def exists(checkout: Path, commit: str, path: str) -> bool:
 
 @lru_cache(maxsize=None)
 def history(checkout: Path, pin: str, path: str) -> frozenset[str]:
-    return frozenset(
-        git(checkout, "log", pin, "--format=%H", "--follow", "--", path).stdout.splitlines()
-    )
+    followed = git(
+        checkout, "log", pin, "--format=%H", "--follow", "--", path
+    ).stdout.splitlines()
+    complete = git(
+        checkout, "log", pin, "--format=%H", "--full-history", "--", path
+    ).stdout.splitlines()
+    return frozenset(followed) | frozenset(complete)
 
 
 def commit_problem(checkout: Path, pin: str, commit: str, paths: list[str]) -> str | None:
@@ -467,12 +566,26 @@ def main() -> int:
 
     statuses = list(iter_statuses(args.document))
     bad_status: list[tuple[int, str]] = []
-    for line_number, status in statuses:
-        if status not in STATUSES and status not in REFRESH_VERDICTS:
+    for line_number, kind, status in statuses:
+        vocabulary = STATUSES if kind == "capability" else REFRESH_VERDICTS
+        if status not in vocabulary:
             bad_status.append((line_number, status))
 
     for line_number, status in bad_status:
         LOGGER.error("%s:%s unknown status %s", args.document, line_number, status)
+
+    broken_headers = list(iter_broken_table_headers(args.document))
+    for line_number, kind, cell_count, expected in broken_headers:
+        LOGGER.error(
+            "%s:%s %s header has %s cells, expected %s",
+            args.document,
+            line_number,
+            kind,
+            cell_count,
+            expected,
+        )
+    if refresh_commits == 0:
+        LOGGER.error("%s has no recognized refresh rows; check the table header", args.document)
 
     broken_rows = list(iter_broken_capability_rows(args.document))
     for line_number, cell_count in broken_rows:
@@ -530,6 +643,8 @@ def main() -> int:
             or broken_rows
             or broken_refresh
             or bad_status
+            or broken_headers
+            or refresh_commits == 0
             or bad_code
         )
         else 1

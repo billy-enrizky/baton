@@ -102,6 +102,10 @@ pub struct AcpAdapter {
     /// The last mode Baton knows for each session. This survives an ACP
     /// runtime restart, so a new process cannot forget a permissive mode.
     session_modes: Mutex<HashMap<String, String>>,
+    /// The thinking-level config option id each session advertises. The id
+    /// differs by agent version (thinking_level today), so it is read from the
+    /// session/new response instead of being assumed.
+    session_effort_options: Mutex<HashMap<String, String>>,
     /// Antigravity reads account quota through a separate CLI subcommand.
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
     /// Antigravity writes each turn to a native SQLite trajectory under this profile.
@@ -1706,6 +1710,51 @@ fn antigravity_model_family(model: &str) -> &str {
     model
 }
 
+/// The thinking level encoded in an advertised Antigravity model id.
+fn antigravity_model_level(model: &str) -> Option<&str> {
+    ["xhigh", "high", "medium", "low"]
+        .into_iter()
+        .find(|level| model.ends_with(&format!("-{level}")))
+}
+
+/// Antigravity advertises its thinking level as a select config option in the
+/// thought_level category. The option id is agent-version specific.
+fn effort_option_id(setup: &Value) -> Option<String> {
+    let options = setup.get("configOptions").and_then(Value::as_array)?;
+    options.iter().find_map(|option| {
+        let is_effort = option.get("category").and_then(Value::as_str) == Some("thought_level")
+            && option.get("type").and_then(Value::as_str) == Some("select");
+        if !is_effort {
+            return None;
+        }
+        option.get("id").and_then(Value::as_str).map(str::to_string)
+    })
+}
+
+fn remember_effort_option(
+    session_effort_options: &Mutex<HashMap<String, String>>,
+    session_id: &str,
+    setup: &Value,
+) {
+    if let Some(option_id) = effort_option_id(setup) {
+        session_effort_options
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), option_id);
+    }
+}
+
+fn remembered_effort_option(
+    session_effort_options: &Mutex<HashMap<String, String>>,
+    session_id: &str,
+) -> Option<String> {
+    session_effort_options
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+}
+
 fn model_options(setup: &Value) -> Vec<String> {
     let mut models = Vec::new();
     let Some(options) = setup.get("configOptions").and_then(Value::as_array) else {
@@ -2711,6 +2760,7 @@ impl AcpAdapter {
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
+            session_effort_options: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             antigravity_profile: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
@@ -2771,6 +2821,7 @@ impl AcpAdapter {
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
+            session_effort_options: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             antigravity_profile: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
@@ -3071,6 +3122,21 @@ impl AcpAdapter {
             });
             self.request(runtime, "session/set_config_option", set_option)
                 .await?;
+            // The level suffix the catalog advertised is a separate config
+            // option; dropping it would run the family at the agent's default.
+            if let Some(level) = antigravity_model_level(model) {
+                if let Some(option_id) =
+                    remembered_effort_option(&self.session_effort_options, session_id)
+                {
+                    let set_level = json!({
+                        "sessionId": session_id,
+                        "configId": option_id,
+                        "value": level,
+                    });
+                    self.request(runtime, "session/set_config_option", set_level)
+                        .await?;
+                }
+            }
             return Ok(());
         }
         let set_model = json!({ "sessionId": session_id, "modelId": model });
@@ -3167,6 +3233,7 @@ impl BatonAdapter for AcpAdapter {
             .await?;
         if let Some(session_id) = created.get("sessionId").and_then(Value::as_str) {
             remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
+            remember_effort_option(&self.session_effort_options, session_id, &created);
             *runtime.warm_session.lock().await = Some(WarmSession {
                 cwd: input.cwd.clone(),
                 session_id: session_id.to_string(),
@@ -3190,6 +3257,7 @@ impl BatonAdapter for AcpAdapter {
             anyhow::bail!("acp agent did not return a session id");
         };
         remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
+        remember_effort_option(&self.session_effort_options, session_id, &created);
         *runtime.warm_session.lock().await = Some(WarmSession {
             cwd: input.cwd,
             session_id: session_id.to_string(),
@@ -3238,6 +3306,11 @@ impl BatonAdapter for AcpAdapter {
                             &session.native_session_id,
                             reported_mode_id(&resumed),
                         );
+                        remember_effort_option(
+                            &self.session_effort_options,
+                            &session.native_session_id,
+                            &resumed,
+                        );
                         session.native_session_id
                     }
                     None => {
@@ -3252,6 +3325,11 @@ impl BatonAdapter for AcpAdapter {
                                     &self.session_modes,
                                     session_id,
                                     reported_mode_id(&created),
+                                );
+                                remember_effort_option(
+                                    &self.session_effort_options,
+                                    session_id,
+                                    &created,
                                 );
                                 session_id.to_string()
                             }
@@ -3273,6 +3351,11 @@ impl BatonAdapter for AcpAdapter {
                                     &self.session_modes,
                                     session_id,
                                     reported_mode_id(&created),
+                                );
+                                remember_effort_option(
+                                    &self.session_effort_options,
+                                    session_id,
+                                    &created,
                                 );
                                 session_id.to_string()
                             }
@@ -3639,14 +3722,15 @@ mod tests {
         acp_background_roster, acp_reply_limit_notice, acp_text_from_unknown, acp_tool_call_diff,
         acp_tool_command, acp_tool_detail, acp_tool_output, acp_usage_limit_reset,
         antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
-        antigravity_question_prompts, antigravity_question_response,
+        antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
-        client_capabilities, elicitation_form_response, handle_session_update, merged_tool_call,
-        merged_tool_update, permission_choices, pick_permission_option, prompt_content,
-        question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
-        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
-        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
-        OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
+        client_capabilities, effort_option_id, elicitation_form_response, handle_session_update,
+        merged_tool_call, merged_tool_update, permission_choices, pick_permission_option,
+        prompt_content, question_answers_or_cancel, read_acp_client_text_file,
+        remember_effort_option, remember_tool_call, retained_prompt_cwd, tool_call_label,
+        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
+        AcpAdapter, BackgroundTask, HalvesSpawner, OpenPrompt, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -5571,6 +5655,176 @@ mod tests {
             antigravity_model_family("gemini-4-neon-high"),
             "gemini-4-neon"
         );
+    }
+
+    #[test]
+    fn antigravity_model_levels_come_from_the_variant_suffix() {
+        assert_eq!(antigravity_model_level("gemini-4-neon-high"), Some("high"));
+        assert_eq!(
+            antigravity_model_level("gemini-4-hydrogen-xhigh"),
+            Some("xhigh")
+        );
+        assert_eq!(antigravity_model_level("gemini-3.7-flash-low"), Some("low"));
+        assert_eq!(antigravity_model_level("gemini-3.7-flash"), None);
+    }
+
+    #[test]
+    fn antigravity_effort_option_ids_come_from_the_thought_level_category() {
+        let setup = json!({
+            "configOptions": [
+                { "id": "model", "category": "model", "type": "select", "options": [] },
+                { "id": "thinking_level", "category": "thought_level", "type": "select", "options": [] },
+                { "id": "mode", "category": "mode", "type": "select", "options": [] }
+            ]
+        });
+        assert_eq!(effort_option_id(&setup), Some("thinking_level".to_string()));
+        assert_eq!(effort_option_id(&json!({ "configOptions": [] })), None);
+        assert_eq!(effort_option_id(&json!({})), None);
+    }
+
+    async fn fake_antigravity_optioned_agent(
+        read: tokio::io::DuplexStream,
+        mut write: tokio::io::DuplexStream,
+        frames: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let frame: Value = match serde_json::from_str(line.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = frame.get("id").cloned();
+            match method {
+                "initialize" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 2 }
+                        }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "level-session",
+                                "configOptions": [
+                                    {
+                                        "id": "model",
+                                        "name": "Model",
+                                        "category": "model",
+                                        "type": "select",
+                                        "currentValue": "gemini-4-neon",
+                                        "options": [
+                                            { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                                        ]
+                                    },
+                                    {
+                                        "id": "thinking_level",
+                                        "name": "Thinking Level",
+                                        "category": "thought_level",
+                                        "type": "select",
+                                        "currentValue": "high",
+                                        "options": [
+                                            { "value": "low", "name": "Low" },
+                                            { "value": "high", "name": "High" },
+                                            { "value": "xhigh", "name": "XHigh" }
+                                        ]
+                                    }
+                                ]
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_config_option"
+                | "session/set_mode"
+                | "session/set_model"
+                | "session/resume"
+                | "session/load" => {
+                    frames
+                        .lock()
+                        .unwrap()
+                        .push(frame.get("params").cloned().unwrap_or(Value::Null));
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_antigravity_leveled_model_applies_the_family_and_the_level() {
+        use std::sync::Arc;
+
+        let frames: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let frames_for = frames.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_antigravity_optioned_agent(
+                server_read,
+                server_write,
+                frames_for.clone(),
+            ));
+            Ok(halves)
+        });
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("gemini");
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut adapter = AcpAdapter::new_antigravity(spawner, PathBuf::from("agy"), profile);
+        let runtime = adapter.ensure_runtime(&[]).await.unwrap();
+        adapter.ensure_initialized(&runtime, &[]).await.unwrap();
+        let created = adapter
+            .request(
+                &runtime,
+                "session/new",
+                json!({ "cwd": "/work", "mcpServers": [] }),
+            )
+            .await
+            .unwrap();
+        let session_id = created
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        remember_effort_option(&adapter.session_effort_options, &session_id, &created);
+        adapter
+            .select_model(&runtime, &session_id, "gemini-4-neon-xhigh")
+            .await
+            .unwrap();
+        let frames = frames.lock().unwrap();
+        assert!(
+            frames.iter().any(|params| {
+                params.get("configId") == Some(&json!("model"))
+                    && params.get("value") == Some(&json!("gemini-4-neon"))
+            }),
+            "{frames:?}"
+        );
+        assert!(
+            frames.iter().any(|params| {
+                params.get("configId") == Some(&json!("thinking_level"))
+                    && params.get("value") == Some(&json!("xhigh"))
+            }),
+            "{frames:?}"
+        );
+        adapter.dispose().await.unwrap();
     }
 
     #[test]

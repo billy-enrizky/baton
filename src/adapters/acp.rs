@@ -3849,11 +3849,11 @@ mod tests {
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
         client_capabilities, effort_option, elicitation_form_response, handle_session_update,
         merged_tool_call, merged_tool_update, permission_choices, pick_permission_option,
-        prompt_content, question_answers_or_cancel, read_acp_client_text_file,
-        remember_effort_option, remember_tool_call, retained_prompt_cwd, tool_call_label,
-        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
-        AcpAdapter, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
-        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
+        prompt_content, question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
+        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
+        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, EffortOption,
+        HalvesSpawner, OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{

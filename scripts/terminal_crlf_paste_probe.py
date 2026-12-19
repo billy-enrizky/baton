@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pty
+import shutil
 import sys
 import tempfile
 import time
@@ -93,8 +94,11 @@ def main() -> int:
                 wait_for_compact(master, "610a620a", args.timeout, transcript, args.width, args.height),
             )
         )
+        set_size(master, args.width, args.height)
+        pump(master, 0.4, transcript)
         screen = screen_text(transcript, args.width, args.height)
         compact = "".join(screen.split())
+        checks.append(("redraw keeps byte output", "610a620a" in compact))
         checks.append(("no carriage return byte", "0d" not in compact))
         evidence = Path(args.evidence_dir) / f"terminal-crlf-{int(time.time())}"
         evidence.mkdir(parents=True, exist_ok=True)
@@ -109,6 +113,7 @@ def main() -> int:
         except OSError:
             pass
         exit_code = reap(pid, 5)
+        shutil.rmtree(root, ignore_errors=True)
     summary = {
         "passed": all(ok for _, ok in checks) and exit_code == 0,
         "binary": binary_identity(binary),

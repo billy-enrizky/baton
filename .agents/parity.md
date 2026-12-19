@@ -894,7 +894,7 @@ Durable thread archive must not land before a thread-scoped operation claim or l
 
 | Capability | Upstream evidence | Baton status | Baton evidence and proof surface | Terminal decision | First slice | Plan |
 |---|---|---|---|---|---|---|
-| CRLF terminal paste | T3: `apps/web/src/components/terminal/terminalInputWriter.ts` | Equivalent | `src/terminal.rs` `write_text`, `pasted_crlf_arrives_as_lf_in_the_child`; `scripts/terminal_crlf_paste_probe.py` passes 4/4 on the debug build and installed 0.4.355 fails both byte checks | A bracketed paste into `/term` normalizes CRLF and bare CR to LF before the child sees it; other bytes stay unchanged | Delivered. | D9 |
+| CRLF terminal paste | T3: `apps/web/src/components/terminal/terminalInputWriter.ts` | Equivalent | `src/terminal.rs` `write_text`, `pasted_crlf_arrives_as_lf_in_the_child`; `scripts/terminal_crlf_paste_probe.py` passes 5/5 on the debug build and installed 0.4.355 fails all three byte checks | A bracketed paste into `/term` normalizes CRLF and bare CR to LF before the child sees it; other bytes stay unchanged | Delivered. | D9 |
 
 ## Sync procedure
 

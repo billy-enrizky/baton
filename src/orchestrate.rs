@@ -17,7 +17,8 @@ use crate::config::resolve_config;
 use crate::git_workflow::{self, Forge};
 use crate::roles::{RoleId, RoleRegistry, RoleSpec};
 use crate::store::{
-    BatonStore, NewOrchestrationRun, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict,
+    BatonStore, NewOrchestrationRun, NewOrchestrationTask, OrchestrationRunRow,
+    OrchestrationTaskRow, RunVerdict,
 };
 
 #[cfg(test)]
@@ -5117,36 +5118,40 @@ fn run_with_worker_bin_and_progress(
                 None => warning,
             });
         }
-        store.add_orchestration_task(
-            &task.id,
-            &run_id,
-            (position + 1) as i64,
-            &task.title,
-            &task.provider,
-            &task.model,
-            &task.prompt,
-            task.worktree
+        store.add_orchestration_task(&NewOrchestrationTask {
+            id: &task.id,
+            run_id: &run_id,
+            position: (position + 1) as i64,
+            title: &task.title,
+            provider: &task.provider,
+            model: &task.model,
+            prompt: &task.prompt,
+            worktree_path: task
+                .worktree
                 .as_ref()
                 .map(|worktree| worktree.path.to_string_lossy().to_string())
                 .as_deref(),
-            task.worktree
+            branch: task
+                .worktree
                 .as_ref()
                 .map(|worktree| worktree.branch.as_str()),
-            task.commit.as_deref(),
-            task.thread_id.as_deref(),
-            &task.status,
-            task.text.as_deref(),
-            task.error.as_deref(),
-            &task.created_at,
-            Some(&task.finished_at),
-            task.snapshot
+            commit_sha: task.commit.as_deref(),
+            thread_id: task.thread_id.as_deref(),
+            status: &task.status,
+            text: task.text.as_deref(),
+            error: task.error.as_deref(),
+            created_at: &task.created_at,
+            finished_at: Some(&task.finished_at),
+            snapshot_base: task
+                .snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.base_ref.as_str()),
-            task.snapshot
+            snapshot_tree: task
+                .snapshot
                 .as_ref()
                 .map(|snapshot| snapshot.tree.as_str()),
-            task.effort.as_deref(),
-        )?;
+            reasoning_effort: task.effort.as_deref(),
+        })?;
         if task.status == "completed" && task.commit.is_some() {
             let outcome = if review_enabled {
                 emit(
@@ -5698,7 +5703,7 @@ pub fn task_rows(store: &BatonStore, run_id: &str) -> Result<Vec<OrchestrationTa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::BatonStore;
+    use crate::store::{BatonStore, NewOrchestrationTask};
 
     fn plan_json(tasks: &str) -> String {
         format!("{{\"tasks\":[{tasks}]}}")
@@ -7975,27 +7980,27 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             ))
             .unwrap();
         store
-            .add_orchestration_task(
-                &format!("task-{run_id}"),
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: &format!("task-{run_id}"),
                 run_id,
-                1,
-                "worker task",
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                Some(&worktree.path.to_string_lossy()),
-                Some(&worktree.branch),
-                commit,
-                Some(&thread.id),
-                task_status,
-                Some("old answer"),
-                None,
-                "now",
-                Some("now"),
-                None,
-                None,
-                None,
-            )
+                position: 1,
+                title: "worker task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: Some(&worktree.path.to_string_lossy()),
+                branch: Some(&worktree.branch),
+                commit_sha: commit,
+                thread_id: Some(&thread.id),
+                status: task_status,
+                text: Some("old answer"),
+                error: None,
+                created_at: "now",
+                finished_at: Some("now"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         if commit.is_some() {
             store

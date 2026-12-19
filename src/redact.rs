@@ -12,7 +12,7 @@ pub fn collect<'a>(candidates: impl IntoIterator<Item = &'a str>) -> Vec<String>
         .filter(|value| value.len() >= MIN_SECRET_LEN)
         .map(str::to_string)
         .collect();
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     secrets.dedup();
     secrets
 }

@@ -2201,15 +2201,13 @@ fn hydrated_pending_resumes(store: &Arc<Mutex<BatonStore>>) -> Vec<PendingResume
         .list_pending_resumes()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|row| {
-            Some(PendingResume {
-                thread_id: row.thread_id,
-                provider: row.provider,
-                prompt: row.prompt,
-                turn: row.turn,
-                due_at: row.due_at,
-                reset_stamp: row.reset_stamp,
-            })
+        .map(|row| PendingResume {
+            thread_id: row.thread_id,
+            provider: row.provider,
+            prompt: row.prompt,
+            turn: row.turn,
+            due_at: row.due_at,
+            reset_stamp: row.reset_stamp,
         })
         .collect()
 }
@@ -25783,7 +25781,7 @@ fn handle_command(
                     .unwrap_or(0);
                 state.overlay = Overlay::EffortPicker { selected };
             }
-            Some(value) if matches!(value, "off" | "default" | "none") => {
+            Some("off" | "default" | "none") => {
                 let result = {
                     let guard = store.lock().unwrap();
                     ensure_persisted(&guard, &mut state.thread)

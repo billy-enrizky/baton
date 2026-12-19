@@ -2479,7 +2479,6 @@ fn panicked_worker(fallback: &WorkerFallback) -> (usize, WorkerResult) {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 /// A worker that produces no stdout for this window is stopped once and
 /// retried with a status prompt. `BATON_WORKER_QUIET_SECS=0` disables it.
 fn worker_quiet_after() -> Option<Duration> {
@@ -2490,25 +2489,47 @@ fn worker_quiet_after() -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
-fn run_worker(
-    task: &PlanTask,
+/// Everything one worker run needs, passed as a unit to `run_worker`.
+struct WorkerRun<'a> {
+    task: &'a PlanTask,
     index: usize,
-    run_id: &str,
-    home: &Path,
-    cwd: &Path,
-    repo_root: Option<&Path>,
-    repo_snapshot: Option<&worktree::RepoSnapshot>,
-    worker_bin: Option<&Path>,
-    host_id: Option<&str>,
-    implementor_prompt: &str,
-    goal: &str,
-    progress: Option<&ProgressFn<'_>>,
-    cancel: Option<&OrchestrationCancel>,
+    run_id: &'a str,
+    home: &'a Path,
+    cwd: &'a Path,
+    repo_root: Option<&'a Path>,
+    repo_snapshot: Option<&'a worktree::RepoSnapshot>,
+    worker_bin: Option<&'a Path>,
+    host_id: Option<&'a str>,
+    implementor_prompt: &'a str,
+    goal: &'a str,
+    progress: Option<&'a ProgressFn<'a>>,
+    cancel: Option<&'a OrchestrationCancel>,
     permission_mode: PermissionMode,
-    worker_setup: Option<&WorkerSetup>,
-    setup_audits: &Mutex<Vec<SetupAuditRecord>>,
+    worker_setup: Option<&'a WorkerSetup>,
+    setup_audits: &'a Mutex<Vec<SetupAuditRecord>>,
     quiet_after: Option<Duration>,
-) -> (usize, WorkerResult) {
+}
+
+fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
+    let WorkerRun {
+        task,
+        index,
+        run_id,
+        home,
+        cwd,
+        repo_root,
+        repo_snapshot,
+        worker_bin,
+        host_id,
+        implementor_prompt,
+        goal,
+        progress,
+        cancel,
+        permission_mode,
+        worker_setup,
+        setup_audits,
+        quiet_after,
+    } = run;
     let (index, result) = run_worker_inner(
         task,
         index,
@@ -4970,25 +4991,25 @@ fn run_with_worker_bin_and_progress(
                 };
                 let handle = scope.spawn(move || match gate.admit(index, cancel) {
                     Admission::Start => {
-                        let result = run_worker(
+                        let result = run_worker(WorkerRun {
                             task,
                             index,
-                            &run_id,
-                            &home,
-                            &cwd,
-                            Some(repo_root.as_path()),
-                            worker_snapshot,
-                            worker_bin.as_deref(),
-                            host_id.as_deref(),
-                            &implementor_prompt,
+                            run_id: &run_id,
+                            home: &home,
+                            cwd: &cwd,
+                            repo_root: Some(repo_root.as_path()),
+                            repo_snapshot: worker_snapshot,
+                            worker_bin: worker_bin.as_deref(),
+                            host_id: host_id.as_deref(),
+                            implementor_prompt: &implementor_prompt,
                             goal,
                             progress,
                             cancel,
                             permission_mode,
                             worker_setup,
                             setup_audits,
-                            worker_quiet_after(),
-                        );
+                            quiet_after: worker_quiet_after(),
+                        });
                         gate.settle(index, result.1.status == "completed");
                         result
                     }

@@ -296,6 +296,17 @@ pub struct BackgroundTask {
 /// are stripped, the text is sanitized, and the line is capped at 160
 /// characters so one noisy command cannot dominate the transcript.
 pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
+    // C1 next-line is the 8-bit form of ESC E, and both mean a new line in a
+    // terminal output stream. Split on them before the sanitizer runs, so a
+    // row tail never glues two lines together with a replacement glyph.
+    let normalized;
+    let output = match output {
+        Some(output) if output.contains('\u{85}') || output.contains("\u{1b}E") => {
+            normalized = output.replace("\u{1b}E", "\n").replace('\u{85}', "\n");
+            Some(normalized.as_str())
+        }
+        other => other,
+    };
     let Some(line) = output
         .map(str::lines)
         .into_iter()
@@ -840,6 +851,26 @@ mod tests {
                 Some("before\u{1b}]0;title\u{7}after\u{1b}Ppayload\u{1b}\\end")
             ),
             "run | beforeafterend"
+        );
+    }
+
+    #[test]
+    fn output_tail_splits_on_a_c1_next_line() {
+        assert_eq!(
+            detail_with_output("", Some("web: FAIL\u{85}api: PASS")),
+            "api: PASS"
+        );
+        assert_eq!(
+            detail_with_output("run", Some("first\u{85}  second  ")),
+            "run | second"
+        );
+    }
+
+    #[test]
+    fn output_tail_splits_on_an_esc_e_next_line() {
+        assert_eq!(
+            detail_with_output("", Some("web: FAIL\u{1b}Eapi: PASS")),
+            "api: PASS"
         );
     }
 

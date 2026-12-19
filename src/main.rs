@@ -6927,18 +6927,20 @@ fn run_chat(
     let shutdown_owner = client_refusal.is_none().then(|| store.clone());
     let result = tui::run_tui(
         store,
-        home.to_path_buf(),
-        cursor_home,
-        grok_home,
-        thread,
-        adapter_lifecycles,
-        engine_command_sender,
-        engine_event_receiver,
-        turn_event_receiver,
-        initial_prompt,
-        permission_override,
-        policy,
-        client_refusal,
+        tui::TuiLaunch {
+            home: home.to_path_buf(),
+            cursor_home,
+            grok_home,
+            thread,
+            adapter_lifecycles,
+            engine_command_sender,
+            engine_event_receiver,
+            turn_event_receiver,
+            initial_prompt,
+            permission_override,
+            policy,
+            client_refusal,
+        },
     );
 
     let _ = engine_task.join();

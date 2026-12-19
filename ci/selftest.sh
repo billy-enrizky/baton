@@ -243,6 +243,38 @@ if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/dedupe-base.yml" "$root/fixtures/check-ci/dedupe-head.yml" 2>&1); then
+  echo "removing an exact duplicate step was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/dedupe-base.yml" "$root/fixtures/check-ci/dedupe-empty.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI013 ' <<< "$output"; then
+  echo "removing every copy of a proof step was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/cache-if-base.yml" "$root/fixtures/check-ci/cache-if-head.yml" 2>&1); then
+  echo "a main-branch cache save that names its shard was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/cache-if-base.yml" "$root/fixtures/check-ci/cache-if-unpinned.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI013 ' <<< "$output"; then
+  echo "a cache save without the main branch was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --bootstrap "$root/fixtures/check-ci/check-without-cargo-check.yml" 2>&1); then
   echo "a check job proved by clippy-debt was refused" >&2
   printf '%s\n' "$output" >&2

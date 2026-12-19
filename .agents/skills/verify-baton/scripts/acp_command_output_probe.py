@@ -202,7 +202,7 @@ def main() -> int:
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     parser.add_argument("--width", type=int, default=120)
-    parser.add_argument("--height", type=int, default=40)
+    parser.add_argument("--height", type=int, default=55)
     args = parser.parse_args()
     binary = Path(args.binary).expanduser().resolve()
     root = Path(tempfile.mkdtemp(prefix="baton-acp-output-"))

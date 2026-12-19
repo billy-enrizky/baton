@@ -7042,8 +7042,9 @@ fn pre_tool_block_lines(state: &TuiState, text: &str, width: usize) -> Vec<Line<
     ) {
         lines.extend(assistant_identity_lines(&label, width));
     }
+    let text = crate::sanitize::sanitize_for_terminal(text);
     lines.extend(
-        markdown::render(text, width.saturating_sub(4).max(1))
+        markdown::render(&text, width.saturating_sub(4).max(1))
             .into_iter()
             .map(indent_assistant_line),
     );
@@ -7051,12 +7052,14 @@ fn pre_tool_block_lines(state: &TuiState, text: &str, width: usize) -> Vec<Line<
 }
 
 fn push_text_delta(streaming_text: &mut String, text: &str) {
-    streaming_text.push_str(&crate::sanitize::sanitize_terminal_text(text));
+    // Keep the delta raw here. The renderer strips sequences from the whole
+    // accumulated text, so a sequence split across two updates still closes.
+    streaming_text.push_str(text);
 }
 
 fn set_terminal_text(streaming_text: &mut String, final_text: String) {
     if !final_text.is_empty() {
-        *streaming_text = crate::sanitize::sanitize_terminal_text(&final_text).into_owned();
+        *streaming_text = crate::sanitize::sanitize_for_terminal(&final_text).into_owned();
     }
 }
 
@@ -36197,7 +36200,7 @@ fn draw_remote_view(
     } else {
         for message in messages.iter().skip(scroll) {
             let speaker = crate::sanitize::sanitize_single_line(&message.role);
-            let text = crate::sanitize::sanitize_terminal_text(&message.text);
+            let text = crate::sanitize::sanitize_for_terminal(&message.text);
             lines.push(Line::styled(
                 format!("{speaker} | {text}"),
                 Style::default().fg(COLORS.text),
@@ -39366,7 +39369,7 @@ fn question_reply_display(text: &str) -> Option<QuestionReplyDisplay> {
 }
 
 fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
-    let text = crate::sanitize::sanitize_terminal_text(text);
+    let text = crate::sanitize::sanitize_for_terminal(text);
     let limit = width.saturating_sub(2).max(1);
     text.split('\n')
         .flat_map(|line| wrap_plain_line(line, limit))
@@ -39731,8 +39734,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         ) {
             live.extend(assistant_identity_lines(&label, width));
         }
+        let streaming = crate::sanitize::sanitize_for_terminal(&state.streaming_text);
         live.extend(
-            markdown::render(&state.streaming_text, width.saturating_sub(4).max(1))
+            markdown::render(&streaming, width.saturating_sub(4).max(1))
                 .into_iter()
                 .map(indent_assistant_line),
         );
@@ -42356,7 +42360,7 @@ fn draw_secondary_body(
                     ),
                     Style::default().fg(COLORS.muted),
                 ));
-                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
+                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
                 let rendered = state
                     .markdown_cache
                     .borrow_mut()
@@ -42413,10 +42417,8 @@ fn draw_secondary_body(
             ));
         }
         if !run.streaming_text.is_empty() {
-            lines.extend(markdown::render(
-                &run.streaming_text,
-                width.saturating_sub(2),
-            ));
+            let streaming = crate::sanitize::sanitize_for_terminal(&run.streaming_text);
+            lines.extend(markdown::render(&streaming, width.saturating_sub(2)));
         }
     }
     if lines.is_empty() {
@@ -43003,7 +43005,7 @@ impl TuiState {
                     }
                     continue;
                 }
-                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
+                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
                 let mut first = true;
                 for raw in sanitized.lines() {
                     let prefix = if first { "› " } else { "  " };
@@ -43070,7 +43072,7 @@ impl TuiState {
                     }
                     last_assistant_label = Some(label);
                 }
-                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
+                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
                 let rendered = self
                     .markdown_cache
                     .borrow_mut()
@@ -47729,11 +47731,14 @@ mod tests {
             "bell reached the terminal buffer"
         );
         assert!(
-            rendered.contains('\u{fffd}'),
-            "the sanitizer must replace the escape introducer, not rely on the renderer to drop it"
+            !rendered.contains("spoofed title"),
+            "an OSC payload must not survive as text"
         );
-        assert!(rendered.contains("spoofed title"));
-        assert!(rendered.contains("after"));
+        assert!(
+            !rendered.contains('\u{fffd}'),
+            "a complete sequence must be stripped, not turned into a replacement glyph"
+        );
+        assert!(rendered.contains("beforeafter"), "{rendered}");
     }
 
     #[test]
@@ -52240,6 +52245,45 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert_eq!(text.matches("• codex | test-model").count(), 1, "{text}");
         assert!(text.contains("partial answer"), "{text}");
+    }
+
+    #[test]
+    fn a_split_escape_never_reaches_the_streaming_screen() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        state.thread.current_model = Some("test-model".into());
+        state.running = true;
+        for delta in ["before\u{1b}", "[31m", "red after"] {
+            apply_turn_event(&mut state, TurnEvent::TextDelta { text: delta.into() });
+        }
+        assert!(
+            state.streaming_text.contains('\u{1b}'),
+            "the buffer keeps the raw delta so the renderer can see the whole sequence"
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("beforered after"), "{text}");
+        assert!(!text.contains("31m"), "{text}");
+
+        state.streaming_text.clear();
+        for delta in ["a\u{1b}]0;", "title\u{7}b"] {
+            apply_turn_event(&mut state, TurnEvent::TextDelta { text: delta.into() });
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("ab"), "{text}");
+        assert!(!text.contains("title"), "{text}");
+
+        state.streaming_text.clear();
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "ding\u{7}".into(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("ding\u{fffd}"), "{text}");
     }
 
     fn background_task(id: &str, description: &str, needs_user_action: bool) -> BackgroundTask {

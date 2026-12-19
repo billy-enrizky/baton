@@ -36,6 +36,10 @@ Release sections below this point use these terms.
   two picker cursors). "None forbidden" is not a command deny-list. Evidence
   lands in a `slash-sweep-<epoch>-<pid>` directory.
 
+## 2026-12-19 v0.4.358 release
+
+v0.4.358 is released at `1c29bb0a`, tag `v0.4.358`, release run `50489332105`, every target green. The tap commit is `f6d0a54`; curl and Homebrew both report `baton 0.4.358 (1c29bb0a63d5f7952d9389904096cdf46db4798b)` with binary SHA-256 `fbc95a80c9e185a581c07ef9a192474fb93bee476abe9b87737b2c300dd593f2`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes: `fork_cutoff_probe.py` 23/23 at `fork-cutoff-1797685032`, `acp_command_output_probe.py` 21/21 at `acp-command-output-1797685051`, `antigravity_model_level_probe.py` 8/8 at `antigravity-model-level-1797685078`, `terminal_crlf_paste_probe.py` 5/5 at `terminal-crlf-1797685084`, and a fresh 83-command slash sweep with zero missing and zero forbidden at `slash-sweep-1797685095-53311`. The release carries the default fork cutoff fix from PR 1881: the latest answered turn is the default cutoff, terminal output recorded after it stays out, and a highest native fork verifies the cutoff identity before provider work and again at commit.
+
 ## 2026-12-19 v0.4.357 release
 
 v0.4.357 is released at `1e02e664`, tag `v0.4.357`, release run `50472507595`, every target green. The tap commit is `e4ebd82`; curl and Homebrew both report `baton 0.4.357 (1e02e664687bae2d059e7b664d08f0bb36da9286)` with binary SHA-256 `1e68693b3548747786aa04b425924b78bdaf454bf632c0fded5362feffa333df`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes: `acp_command_output_probe.py` 21/21 at `acp-command-output-1797674179`, `antigravity_model_level_probe.py` 8/8 at `antigravity-model-level-1797674182`, `terminal_crlf_paste_probe.py` 5/5 at `terminal-crlf-1797674173`, and a fresh 83-command slash sweep 83/83 with zero missing and zero forbidden at `slash-sweep-1797674189-59827`. The release carries the Antigravity model level, C1 next-line, and full escape-scanning fixes merged in PRs 1874, 1876, and 1877.

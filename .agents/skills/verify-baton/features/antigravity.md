@@ -54,7 +54,7 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - `adapters::acp::tests::a_running_command_shows_output_and_reads_content_when_only_an_exit_code_remains`
 - `adapters::acp::tests::a_search_names_its_output_and_a_fetch_keeps_the_agent_title`
 - `adapters::tests::output_tail_strips_osc_and_dcs_sequences`
-- `scripts/acp_command_output_probe.py`, 19/19 on the debug build and the release 0.4.354 negative control
+- `scripts/acp_command_output_probe.py`, 19/19 at `48bf4c2f` in `acp-command-output-1797652931` with the 55-line viewport and the release 0.4.354 negative control
 - `adapters::acp::tests::acp_usage_updates_report_used_and_context_size`
 - `tui::tests::an_acp_context_used_event_updates_the_cached_usage`
 - `tests/acp_adapter.rs::an_acp_agent_exit_fails_the_turn_and_restarts_cleanly`

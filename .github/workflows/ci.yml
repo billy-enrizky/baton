@@ -356,10 +356,6 @@ jobs:
         run: |
           set -euo pipefail
           (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
-      - name: Verify trusted tools are unchanged
-        run: |
-          set -euo pipefail
-          (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
 
   # The Windows cross-check runs as its own push-only job. Moving it out of
   # Check keeps it off the pull-request critical path while still compiling
@@ -649,7 +645,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Save Rust toolchain cache
-        if: github.job == 'test' && matrix.shard == 'lib' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.job == 'test' && matrix.shard == 'lib-1' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.rustup-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |

@@ -23,7 +23,7 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 `TurnEvent::QuestionRequest` carries `QuestionPrompt` values and a responder for `Vec<QuestionAnswer>`. Claude `question_control_response` parses `questions`, `options`, and `multiSelect`, emits the overlay, and answers `question_response`, which keys each answer by the question text and joins a multi-select answer into one comma-separated string; a dismissed question denies the tool because an `allow` with no answers would hand the model an empty result. Codex `handle_user_input_request` parses `questions`, `options`, `isOther`, `isSecret`, and an optional `multiSelect`, then `question_response` builds the native `{answers:{id:{answers:[...]}}}` result. ACP uses `handle_question_request` for both Grok and Antigravity: Grok builds the xAI text-keyed response, while Antigravity maps the answered label back to exactly one provider `optionId` and refuses an ambiguous or unknown label. The TUI stores a `QuestionState` per request, walks `index`, and `finish_question_answers` either advances to the next question or sends the batch. `question_key` handles the option cursor, Space toggles, and the custom input; `question_selected_labels` preserves display order; `draw_question` renders checkboxes, the header, wrapped question, options, custom row, and description.
 
 ## Gotchas
-- A pending question has no answer when its turn settles. Both the engine's `TurnFinished` and the turn event's settle call `cancel_pending_questions`, which drops the card and writes one `question.cancel` row per pending request with `turnEnded` in the result column. The cause is readable there because the payload is only digested. An answered card is already gone, so it records no cancel row.
+- A successful turn keeps a pending question. `detach_pending_questions` marks it in `follow_up_questions`, so the answer starts a new turn instead of answering the expired request. Codex receives the tagged `<send_user_message_question_reply>` envelope; other harnesses receive the readable question and answer. A failed or interrupted turn still calls `cancel_pending_questions`, drops the card, and writes one `question.cancel` row with `turnEnded` in the result column. An answered card is already gone, so it records no cancel row. The transcript renders the envelope as the question and answer, never as raw markers.
 - A question that arrives in the same read burst as the `turn/start` response is compared with the session thread recorded at `thread/start`, not only the active turn, so the turn's own thread is never mislabeled as a child. `codex_adapter_routes_user_input_questions` sends the question before the turn response and asserts no source.
 - Baton produces only `turnEnded`. It has no dismiss key, no provider withdraw event, no pending-card cap, and no restored card after a restart, so those causes do not occur.
 - Apply engine lifecycle before provider turn events, and do not clear pending interactions on `TurnStarted`. A provider can emit a question alongside a new turn; clearing at start loses the overlay and cancels the request. `TurnFinished`, `TurnFailed`, and `TurnInterrupted` own request cleanup. `a_turn_start_keeps_a_pending_interaction` covers the start case, and the release approval probe caught the race.
@@ -47,6 +47,11 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 - `question_picker_toggles_multi_select_options_in_display_order`
 - `child_question_overlay_names_the_child_and_lists_options`
 - `secret_question_masks_the_custom_answer`
+- `a_successful_turn_keeps_its_question_for_a_follow_up`
+- `a_failed_turn_still_records_why_its_question_was_cancelled`
+- `a_kept_question_answers_as_a_codex_follow_up`
+- `question_reply_display_parses_the_envelope`
+- `a_question_reply_envelope_renders_as_question_and_answer`
 - `codex_adapter_routes_user_input_questions`
 - `antigravity_interactions_become_question_prompts`
 - `antigravity_question_response_maps_a_unique_label_to_its_option_id`
@@ -55,4 +60,5 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 - `xai_multi_select_response_keeps_every_choice`
 - `acp_adapter_routes_antigravity_interactions_to_the_tui_surface`
 - `question_probe.py` runs a fake Codex app-server, answers an option and a custom note through the real TUI, and checks the answers map the server received.
+- `question_followup_probe.py` lets the fake Codex turn complete under an unanswered question, answers it, and checks the question stays, the old request gets no real answer, the second turn carries the envelope, the transcript hides the markers, and the audit has `question.answer` with no `question.cancel`.
 - `approval_probe.py` runs a fake Antigravity ACP agent, answers an approval request, answers an `interaction_` question, and answers a duplicate-label question by selecting `Same label [opt-two]`. It checks all native responses.

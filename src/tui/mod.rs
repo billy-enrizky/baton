@@ -2666,6 +2666,9 @@ pub struct TuiState {
     /// stop is queued instead of starting a new turn.
     interrupted_threads: std::collections::HashSet<String>,
     questions: Vec<QuestionState>,
+    /// Question ids whose turn already completed successfully. Their provider
+    /// request is gone, so an answer starts a follow-up turn instead.
+    follow_up_questions: std::collections::HashSet<String>,
     review: Option<ReviewState>,
     plans: std::collections::HashMap<
         String,
@@ -3043,6 +3046,7 @@ pub fn run_tui(
         approvals: Vec::new(),
         interrupted_threads: std::collections::HashSet::new(),
         questions: Vec::new(),
+        follow_up_questions: std::collections::HashSet::new(),
         review: None,
         plans: std::collections::HashMap::new(),
         plan_scroll_max: std::cell::Cell::new(0),
@@ -5145,7 +5149,11 @@ fn apply_engine_event(
             state
                 .approvals
                 .retain(|approval| approval.thread_id != thread_id);
-            cancel_pending_questions(state, &thread_id, "turnEnded");
+            if ok {
+                detach_pending_questions(state, &thread_id);
+            } else {
+                cancel_pending_questions(state, &thread_id, "turnEnded");
+            }
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
                 multi
                     .children
@@ -7603,7 +7611,11 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
         state
             .approvals
             .retain(|approval| approval.thread_id != thread_id);
-        cancel_pending_questions(state, &thread_id, "turnEnded");
+        if matches!(&event, TurnEvent::TurnCompleted { .. }) {
+            detach_pending_questions(state, &thread_id);
+        } else {
+            cancel_pending_questions(state, &thread_id, "turnEnded");
+        }
         if matches!(
             &event,
             TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. }
@@ -13016,7 +13028,7 @@ fn handle_key(
             question_key(question, key)
         };
         if let QuestionKey::Answer(answer) = outcome {
-            finish_question_answers(state, store, answer);
+            finish_question_answers(state, store, engine_command_sender, answer);
         }
         return;
     }
@@ -39283,6 +39295,36 @@ fn wrap_plain_line(line: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// Parses the async question-reply envelope into the text before it and its
+/// question/answer pairs. The renderer uses the readable form; the stored
+/// message keeps the exact text that was sent to the provider.
+fn question_reply_display(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    const START: &str = "<send_user_message_question_reply>";
+    const END: &str = "</send_user_message_question_reply>";
+    let start = text.find(START)?;
+    let end = text.rfind(END)?;
+    if end < start + START.len() {
+        return None;
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text[start + START.len()..end].trim()).ok()?;
+    let replies = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(_) => vec![value],
+        _ => return None,
+    };
+    let mut pairs = Vec::new();
+    for reply in replies {
+        let question = reply.get("question")?.as_str()?.to_string();
+        let answer = reply.get("answer")?.as_str()?.to_string();
+        if question.is_empty() || answer.is_empty() {
+            return None;
+        }
+        pairs.push((question, answer));
+    }
+    (!pairs.is_empty()).then(|| (text[..start].trim().to_string(), pairs))
+}
+
 fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
     let text = crate::sanitize::sanitize_terminal_text(text);
     let limit = width.saturating_sub(2).max(1);
@@ -40058,6 +40100,19 @@ fn record_question_answers(
     Ok(())
 }
 
+/// Keeps a pending question after a successful turn. The provider request is
+/// gone, so a later answer starts a new turn with the question and answer in
+/// its prompt. A failed or interrupted turn still cancels and records why.
+fn detach_pending_questions(state: &mut TuiState, thread_id: &str) {
+    for question in state
+        .questions
+        .iter()
+        .filter(|question| question.thread_id == thread_id)
+    {
+        state.follow_up_questions.insert(question.id.clone());
+    }
+}
+
 /// Drops every pending question for a settled thread and records one cause for
 /// each. Both the engine's TurnFinished and the turn event's settle call this;
 /// whichever arrives first records, and the second finds nothing to record.
@@ -40072,6 +40127,7 @@ fn cancel_pending_questions(state: &mut TuiState, thread_id: &str, cause: &str) 
         }
     });
     for (request_id, prompts) in cancelled {
+        state.follow_up_questions.remove(&request_id);
         record_question_cancel(state, thread_id, &request_id, prompts, cause);
     }
 }
@@ -40338,9 +40394,71 @@ fn question_selected_answers(question: &QuestionState) -> Vec<String> {
         .collect()
 }
 
+/// The prompt an answer sends after its turn already completed. Codex reads
+/// the tagged envelope as an async question reply; every other harness gets
+/// the readable question and answer.
+fn question_answer_labels(prompt: Option<&QuestionPrompt>, answers: &[String]) -> String {
+    answers
+        .iter()
+        .map(|answer| {
+            prompt
+                .and_then(|prompt| prompt.options.iter().find(|option| &option.id == answer))
+                .map(|option| option.label.clone())
+                .unwrap_or_else(|| answer.clone())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn question_reply_prompt(question: &QuestionState, provider: ProviderId) -> String {
+    if provider != ProviderId::Codex {
+        return question
+            .answers
+            .iter()
+            .map(|answer| {
+                let prompt = question
+                    .questions
+                    .iter()
+                    .find(|prompt| prompt.id == answer.id);
+                format!(
+                    "> {}\n\n{}",
+                    prompt.map(|prompt| prompt.question.as_str()).unwrap_or(""),
+                    question_answer_labels(prompt, &answer.answers)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    let replies = question
+        .answers
+        .iter()
+        .map(|answer| {
+            let prompt = question
+                .questions
+                .iter()
+                .find(|prompt| prompt.id == answer.id);
+            let text = prompt
+                .map(|prompt| prompt.question.as_str())
+                .unwrap_or("")
+                .replace(['\n', '\r'], " ")
+                .chars()
+                .take(512)
+                .collect::<String>();
+            serde_json::json!({
+                "questionItemId": answer.id,
+                "question": text,
+                "answer": question_answer_labels(prompt, &answer.answers),
+            })
+        })
+        .collect::<Vec<_>>();
+    let body = serde_json::to_string(&replies).unwrap_or_else(|_| "[]".into());
+    format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>")
+}
+
 fn finish_question_answers(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     answers: Vec<String>,
 ) {
     let Some(question) = state.questions.last_mut() else {
@@ -40361,7 +40479,20 @@ fn finish_question_answers(
     }
     let question = state.questions.pop().expect("question checked above");
     let count = question.answers.len();
+    let follow_up = state.follow_up_questions.remove(&question.id);
     match record_question_answers(store, &state.home, &question) {
+        Ok(()) if follow_up => {
+            let provider = store
+                .lock()
+                .unwrap()
+                .get_thread(&question.thread_id)
+                .ok()
+                .flatten()
+                .map(|thread| thread.current_provider)
+                .unwrap_or(ProviderId::Codex);
+            let prompt = question_reply_prompt(&question, provider);
+            submit(state, store, engine_command_sender, prompt);
+        }
         Ok(()) => {
             if question.respond.send(question.answers).is_err() {
                 state.notice = Some("question request expired".into());
@@ -40373,6 +40504,9 @@ fn finish_question_answers(
                     state.questions.len()
                 ));
             }
+        }
+        Err(error) if follow_up => {
+            state.notice = Some(format!("question not recorded; answer not sent: {error}"));
         }
         Err(error) => {
             let empty = question
@@ -42577,8 +42711,46 @@ impl TuiState {
             }
             if message.role == "user" {
                 last_assistant_label = None;
-                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
                 let body_width = width.saturating_sub(2);
+                if let Some((prefix, pairs)) = question_reply_display(&message.text) {
+                    if !prefix.is_empty() {
+                        for raw in prefix.lines() {
+                            for wrapped in wrap_transcript_text(raw, body_width) {
+                                all_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        "› ",
+                                        Style::default()
+                                            .fg(COLORS.accent)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                                ]));
+                            }
+                        }
+                    }
+                    for (question, answer) in pairs {
+                        for wrapped in wrap_transcript_text(&question, body_width) {
+                            all_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "› ",
+                                    Style::default()
+                                        .fg(COLORS.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                            ]));
+                        }
+                        for wrapped in wrap_transcript_text(&answer, body_width) {
+                            all_lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                            ]));
+                        }
+                        all_lines.push(Line::from(vec![Span::raw(" ")]));
+                    }
+                    continue;
+                }
+                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
                 let mut first = true;
                 for raw in sanitized.lines() {
                     let prefix = if first { "› " } else { "  " };
@@ -43688,6 +43860,7 @@ mod tests {
             approvals: Vec::new(),
             interrupted_threads: std::collections::HashSet::new(),
             questions: Vec::new(),
+            follow_up_questions: std::collections::HashSet::new(),
             review: None,
             plans: std::collections::HashMap::new(),
             plan_scroll_max: std::cell::Cell::new(0),
@@ -48298,7 +48471,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_turn_records_why_its_question_was_cancelled() {
+    fn a_successful_turn_keeps_its_question_for_a_follow_up() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -48335,7 +48508,52 @@ mod tests {
                 rollout_path: None,
             },
         );
+        assert_eq!(state.questions.len(), 1);
+        assert!(state.follow_up_questions.contains("question-request"));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(
+            !events.iter().any(|event| event.action == "question.cancel"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_still_records_why_its_question_was_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (respond, _receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        state.questions.push(QuestionState {
+            thread_id: thread_id.clone(),
+            id: "question-request".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: String::new(),
+                question: "Which database?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond,
+        });
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::TurnFailed {
+                error: "agent exited".into(),
+            },
+        );
         assert!(state.questions.is_empty());
+        assert!(state.follow_up_questions.is_empty());
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         let event = events
             .iter()
@@ -48350,6 +48568,140 @@ mod tests {
         assert!(
             !events.iter().any(|event| event.action == "question.answer"),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_kept_question_answers_as_a_codex_follow_up() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_provider(&thread_id, ProviderId::Codex, None)
+            .unwrap();
+        state.thread.current_provider = ProviderId::Codex;
+        let (respond, mut provider_answers) = tokio::sync::oneshot::channel();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::QuestionRequest {
+                id: "question-request".into(),
+                questions: vec![QuestionPrompt {
+                    id: "pick".into(),
+                    header: "Database".into(),
+                    question: "Which database?".into(),
+                    options: vec![QuestionOption {
+                        id: String::new(),
+                        label: "SQLite".into(),
+                        description: String::new(),
+                    }],
+                    allow_custom: false,
+                    multi_select: false,
+                    secret: false,
+                }],
+                source: None,
+                respond,
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "done".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        let (engine_command_sender, mut engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            vec!["SQLite".into()],
+        );
+        let command = engine_receiver
+            .try_recv()
+            .expect("the answer starts a follow-up");
+        match command {
+            EngineCommand::Submit {
+                thread_id: submitted,
+                text,
+                ..
+            } => {
+                assert_eq!(submitted, thread_id);
+                assert!(
+                    text.starts_with("<send_user_message_question_reply>"),
+                    "{text}"
+                );
+                assert!(
+                    text.ends_with("</send_user_message_question_reply>"),
+                    "{text}"
+                );
+                assert!(text.contains("\"questionItemId\":\"pick\""), "{text}");
+                assert!(text.contains("\"question\":\"Which database?\""), "{text}");
+                assert!(text.contains("\"answer\":\"SQLite\""), "{text}");
+            }
+            _ => panic!("expected a follow-up submit"),
+        }
+        assert!(
+            provider_answers.try_recv().is_err(),
+            "the expired provider request is not answered"
+        );
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(events.iter().any(|event| event.action == "question.answer"));
+        assert!(
+            !events.iter().any(|event| event.action == "question.cancel"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn question_reply_display_parses_the_envelope() {
+        let text = "<send_user_message_question_reply>\n[{\"answer\":\"SQLite\",\"question\":\"Which database?\",\"questionItemId\":\"db\"}]\n</send_user_message_question_reply>";
+        let (prefix, pairs) = question_reply_display(text).expect("envelope");
+        assert_eq!(prefix, "");
+        assert_eq!(
+            pairs,
+            vec![("Which database?".to_string(), "SQLite".to_string())]
+        );
+        let prefixed = format!("[goal: ship it]\n{text}");
+        assert_eq!(
+            question_reply_display(&prefixed).unwrap().0,
+            "[goal: ship it]"
+        );
+        assert!(question_reply_display("plain text").is_none());
+        assert!(question_reply_display(
+            "<send_user_message_question_reply>\nnot json\n</send_user_message_question_reply>"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_question_reply_envelope_renders_as_question_and_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let text = "<send_user_message_question_reply>\n[{\"answer\":\"SQLite\",\"question\":\"Which database?\",\"questionItemId\":\"db\"}]\n</send_user_message_question_reply>";
+        let history = vec![MessageRow {
+            id: 1,
+            thread_id: String::new(),
+            turn: 1,
+            role: "user".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: text.into(),
+            created_at: String::new(),
+        }];
+        let state = test_state(home.path(), &store, history);
+        let screen = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(screen.contains("Which database?"), "{screen}");
+        assert!(screen.contains("SQLite"), "{screen}");
+        assert!(
+            !screen.contains("send_user_message_question_reply"),
+            "{screen}"
         );
     }
 
@@ -48476,7 +48828,13 @@ mod tests {
             },
         );
 
-        finish_question_answers(&mut state, &read_only, vec!["hunter2".into()]);
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(
+            &mut state,
+            &read_only,
+            &engine_command_sender,
+            vec!["hunter2".into()],
+        );
         let answers = receiver.try_recv().unwrap();
         assert_eq!(answers.len(), 1);
         assert!(

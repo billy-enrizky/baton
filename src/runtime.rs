@@ -1584,13 +1584,13 @@ pub async fn run_engine(
                     .lock()
                     .unwrap()
                     .insert(thread_id.clone(), cancel_sender);
-                tokio::spawn(run_turn(
-                    store.clone(),
-                    home.clone(),
-                    adapters.clone(),
-                    adapter_indices.clone(),
-                    provider_claims.clone(),
-                    turn_cancellations.clone(),
+                tokio::spawn(run_turn(TurnRun {
+                    store: store.clone(),
+                    home: home.clone(),
+                    adapters: adapters.clone(),
+                    adapter_indices: adapter_indices.clone(),
+                    provider_claims: provider_claims.clone(),
+                    turn_cancellations: turn_cancellations.clone(),
                     cancel_receiver,
                     thread_id,
                     text,
@@ -1600,10 +1600,10 @@ pub async fn run_engine(
                     expected_provider,
                     retry,
                     drain_queued,
-                    engine_event_sender.clone(),
-                    turn_event_sender.clone(),
-                    active_threads.clone(),
-                ));
+                    engine_event_sender: engine_event_sender.clone(),
+                    turn_event_sender: turn_event_sender.clone(),
+                    active_threads: active_threads.clone(),
+                }));
             }
         }
     }
@@ -1668,7 +1668,9 @@ async fn warm_adapter(
         .await;
 }
 
-async fn run_turn(
+/// Everything one spawned turn owns: the shared handles, the thread and its
+/// text, and the admission flags the engine loop resolved before the spawn.
+struct TurnRun {
     store: SharedStore,
     home: std::path::PathBuf,
     adapters: Vec<SharedAdapter>,
@@ -1687,7 +1689,29 @@ async fn run_turn(
     engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: ThreadTurnEventSender,
     active_threads: Arc<Mutex<HashSet<String>>>,
-) {
+}
+
+async fn run_turn(run: TurnRun) {
+    let TurnRun {
+        store,
+        home,
+        adapters,
+        adapter_indices,
+        provider_claims,
+        turn_cancellations,
+        cancel_receiver,
+        thread_id,
+        text,
+        display_text,
+        permission_mode,
+        skip_handoff,
+        expected_provider,
+        retry,
+        drain_queued,
+        engine_event_sender,
+        turn_event_sender,
+        active_threads,
+    } = run;
     // A rejection keeps the text for a retry. A masked follow-up must never
     // put a secret answer into the queue or the notice.
     let rejected_text = display_text.clone().unwrap_or_else(|| text.clone());

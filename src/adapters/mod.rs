@@ -292,13 +292,10 @@ pub struct BackgroundTask {
     pub needs_user_action: bool,
 }
 
-/// Appends the last non-empty output line to a failed tool's detail, so the
-/// row explains itself. ANSI sequences are stripped, the text is sanitized,
-/// and the line is capped at 160 characters. A passing tool keeps its detail.
-pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> String {
-    if !failed {
-        return detail.to_string();
-    }
+/// Appends the last non-empty output line to a tool's detail. ANSI sequences
+/// are stripped, the text is sanitized, and the line is capped at 160
+/// characters so one noisy command cannot dominate the transcript.
+pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
     let Some(line) = output
         .map(str::lines)
         .into_iter()
@@ -309,7 +306,7 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
     else {
         return detail.to_string();
     };
-    let cleaned = strip_ansi(line);
+    let cleaned = crate::sanitize::strip_terminal_sequences(line);
     let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
     let mut capped: String = sanitized.chars().take(160).collect();
     if sanitized.chars().count() > 160 {
@@ -322,27 +319,13 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
     }
 }
 
-/// Drops ESC and any CSI sequence that follows it, so a colored compiler line
-/// reads as plain text in the row.
-fn strip_ansi(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\u{1b}' {
-            output.push(character);
-            continue;
-        }
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            while let Some(&next) = chars.peek() {
-                chars.next();
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        }
+/// A failed tool row includes its output tail so the row explains itself. A
+/// passing tool keeps its detail and does not turn command output into chrome.
+pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> String {
+    if !failed {
+        return detail.to_string();
     }
-    output
+    detail_with_output(detail, output)
 }
 
 #[derive(Debug)]
@@ -848,6 +831,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn output_tail_strips_osc_and_dcs_sequences() {
+        assert_eq!(
+            detail_with_output(
+                "run",
+                Some("before\u{1b}]0;title\u{7}after\u{1b}Ppayload\u{1b}\\end")
+            ),
+            "run | beforeafterend"
+        );
+    }
 
     #[test]
     fn lifecycle_moves_forward_and_never_resurrects() {

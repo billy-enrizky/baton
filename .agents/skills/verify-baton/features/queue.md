@@ -17,6 +17,8 @@ While a turn runs, send a second message. On Codex, Claude, and OpenCode it is s
 
 `TuiState.queued_messages` mirrors the durable `queued_messages` table. The picker reads that list and writes through `replace_queued_messages`, `take_queued_message`, and `clear_queued_messages`, so a delete, move, send, or clear survives a restart. Sending removes the row before dispatching, which keeps a failed dispatch from duplicating the message. The picker closes when the last item is deleted.
 
+The picker's `e` hands `/queue edit <n> ` to the composer with the cursor at the end. While the composer holds that command, `sync_queue_edit_draft` saves the text and the stable queued row id in `queue_edit_drafts` on every change. A fresh process or a return to the thread restores the line only when the in-memory tab draft is empty; the restored index follows the row if earlier items were consumed, and a draft whose row is gone is discarded. A queue rewrite, clear, rewind, or compact deletes the draft in the same transaction.
+
 ## Remote queue
 
 `baton attach --url <url> --thread <id> --queue [--json]` lists each queued follow-up with its stable database id. `--delete-queue <queue-id>` removes exactly that row with the operate scope, writes a `queue.delete` audit row in the same transaction, and returns the stored success on an idempotency-key replay. A read grant can list but not delete. A missing id or another key after a successful delete answers `not_found`; a read-scope delete answers `not_permitted`.
@@ -30,12 +32,18 @@ A second action picker per item would add a level for four actions that fit in t
 - The overlay shows at most eight rows. Use the exact `/queue move` command for a queue longer than eight when the target is off screen.
 - A queued item is per thread. Switching threads shows that thread's queue.
 - Sending a queued item is not undoable from the TUI; the transcript records the sent text.
+- One queued-edit draft exists per thread. Opening another edit replaces it; a draft whose target row was consumed or rewritten is discarded instead of editing a different item.
 
 ## Proof
 
 - `queue_command_opens_a_picker_and_sends_the_selected_item`
 - `queue_picker_deletes_and_clears_with_a_second_press`
 - `queue_picker_moves_the_selected_item_and_hands_edit_to_the_composer`
+- `queue_edit_draft_survives_a_restart_and_follows_the_queued_row`
+- `store::tests::queue_edit_drafts_round_trip_and_replace`
+- `store::tests::a_queue_rewrite_or_clear_discards_the_edit_draft`
+- `store::tests::a_schema_27_store_gains_the_queue_edit_draft_table`
+- `queue_edit_draft_probe.py` against the real TUI, including the stale-target restart
 - `queue_command_lists_and_clears_persisted_messages`
 - `queue_send_edit_and_move_control_the_durable_queue`
 - `queue_rejects_out_of_range_positions_and_keeps_the_queue`

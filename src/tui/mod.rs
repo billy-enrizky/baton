@@ -2548,6 +2548,10 @@ pub struct TuiState {
     /// prefers them without hiding the rest.
     slash_usage: Vec<String>,
     queued_messages: Vec<String>,
+    /// Whether this thread's in-progress `/queue edit` is saved, so a change
+    /// away from the command clears the persisted draft without a write on
+    /// every ordinary keystroke.
+    queue_edit_draft_saved: bool,
     goal: Option<String>,
     goal_paused: bool,
     custom_commands: Vec<CustomCommand>,
@@ -2961,6 +2965,7 @@ pub fn run_tui(
         prompt_history_index: None,
         slash_usage,
         queued_messages,
+        queue_edit_draft_saved: false,
         goal,
         goal_paused,
         custom_commands,
@@ -3176,6 +3181,7 @@ pub fn run_tui(
     let visible_thread = state.thread.id.clone();
     let initial_thread = state.thread.clone();
     restore_context(&mut state, &store, &initial_thread);
+    restore_queue_edit_draft(&mut state, &store);
     hydrate_plans(&mut state, &visible_thread);
 
     let mut startup_notes = Vec::new();
@@ -8295,6 +8301,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .label(std::path::Path::new(&thread.cwd));
     state.branch_label = branch_label;
     state.restore_composer();
+    restore_queue_edit_draft(state, store);
     state.restore_run_state();
     state.restore_pane_layout(store);
     refresh_cwd_state(state, store, &thread.cwd);
@@ -11961,6 +11968,7 @@ fn activate_thread(
     state.branch_label = branch_label;
     state.overlay = Overlay::None;
     state.restore_composer();
+    restore_queue_edit_draft(state, store);
     state.restore_run_state();
     if !swaps_pane {
         state.restore_pane_layout(store);
@@ -17636,8 +17644,9 @@ fn handle_key(
                     }
                 }
                 KeyCode::Char('e') => {
-                    state.input = format!("/queue edit {} ", selected + 1);
+                    state.set_input(format!("/queue edit {} ", selected + 1));
                     state.overlay = Overlay::None;
+                    sync_queue_edit_draft(state, store);
                 }
                 KeyCode::Char('d') => {
                     let mut messages = state.queued_messages.clone();
@@ -22683,13 +22692,86 @@ struct MultiArgs {
 /// Applies one composer key, then checks the new input for a file mention or
 /// a path command. Checking after the edit means `@` alone and `/file ` with a
 /// trailing space start the index on the key that created them.
+/// Splits an in-progress `/queue edit N text` line into a zero-based index and
+/// the drafted body. The picker produces the trailing space, so a missing body
+/// is a valid empty draft.
+fn queue_edit_parts(input: &str) -> Option<(usize, String)> {
+    let rest = input.strip_prefix("/queue edit ")?;
+    let (index, body) = match rest.split_once(' ') {
+        Some((index, body)) => (index, body),
+        None => (rest, ""),
+    };
+    let index = index.parse::<usize>().ok()?;
+    (index > 0).then(|| (index - 1, body.to_string()))
+}
+
+/// Saves or clears the active thread's queued-edit draft after the composer
+/// changed. Ordinary typing writes nothing.
+fn sync_queue_edit_draft(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    let Some((index, body)) = queue_edit_parts(&state.input) else {
+        if state.queue_edit_draft_saved {
+            let _ = store
+                .lock()
+                .unwrap()
+                .clear_queue_edit_draft(&state.thread.id);
+            state.queue_edit_draft_saved = false;
+        }
+        return;
+    };
+    let guard = store.lock().unwrap();
+    let entries = guard
+        .list_queued_message_entries(&state.thread.id)
+        .unwrap_or_default();
+    let Some(entry) = entries.get(index) else {
+        if state.queue_edit_draft_saved {
+            let _ = guard.clear_queue_edit_draft(&state.thread.id);
+            state.queue_edit_draft_saved = false;
+        }
+        return;
+    };
+    if guard
+        .save_queue_edit_draft(&state.thread.id, entry.id, &body)
+        .is_ok()
+    {
+        state.queue_edit_draft_saved = true;
+    }
+}
+
+/// Restores a queued-edit draft saved by an earlier process. The in-memory tab
+/// draft wins when it has text; a draft whose queued row is gone is discarded.
+fn restore_queue_edit_draft(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    state.queue_edit_draft_saved = false;
+    if !state.input.is_empty() {
+        sync_queue_edit_draft(state, store);
+        return;
+    }
+    let guard = store.lock().unwrap();
+    let Some(draft) = guard.load_queue_edit_draft(&state.thread.id).ok().flatten() else {
+        return;
+    };
+    let entries = guard
+        .list_queued_message_entries(&state.thread.id)
+        .unwrap_or_default();
+    let Some(position) = entries.iter().position(|entry| entry.id == draft.queue_id) else {
+        let _ = guard.clear_queue_edit_draft(&state.thread.id);
+        return;
+    };
+    drop(guard);
+    state.set_input(format!("/queue edit {} {}", position + 1, draft.body));
+    state.queue_edit_draft_saved = true;
+}
+
 fn handle_composer_key(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
+    let before = state.input.clone();
     handle_composer_key_inner(state, store, engine_command_sender, key);
+    if state.input != before {
+        sync_queue_edit_draft(state, store);
+    }
     if !shell_mode_input(&state.input) {
         ensure_file_reference_index(state);
     }
@@ -43455,6 +43537,7 @@ mod tests {
             prompt_history_index: None,
             slash_usage,
             queued_messages,
+            queue_edit_draft_saved: false,
             goal: None,
             goal_paused: false,
             custom_commands: Vec::new(),
@@ -85482,6 +85565,70 @@ exit 1
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('e')));
         assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(state.input, "/queue edit 2 ");
+    }
+
+    #[test]
+    fn queue_edit_draft_survives_a_restart_and_follows_the_queued_row() {
+        let (home, store, mut state, sender, _receiver) = queue_fixture(&["first", "second"]);
+        handle_command(&mut state, &store, &sender, "/queue");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('e')));
+        assert_eq!(state.input, "/queue edit 2 ");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .load_queue_edit_draft(&state.thread.id)
+                .unwrap()
+                .unwrap()
+                .body,
+            "",
+            "opening the edit persists an empty draft"
+        );
+        for character in "rewritten".chars() {
+            handle_composer_key(&mut state, &store, &sender, key(KeyCode::Char(character)));
+        }
+        let draft = store
+            .lock()
+            .unwrap()
+            .load_queue_edit_draft(&state.thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.body, "rewritten");
+
+        let mut fresh = test_state(home.path(), &store, Vec::new());
+        fresh.thread = state.thread.clone();
+        restore_queue_edit_draft(&mut fresh, &store);
+        assert_eq!(fresh.input, "/queue edit 2 rewritten");
+
+        store
+            .lock()
+            .unwrap()
+            .take_queued_message(&state.thread.id, 0)
+            .unwrap();
+        let mut moved = test_state(home.path(), &store, Vec::new());
+        moved.thread = state.thread.clone();
+        restore_queue_edit_draft(&mut moved, &store);
+        assert_eq!(
+            moved.input, "/queue edit 1 rewritten",
+            "the restored index follows the stable queued row"
+        );
+
+        store
+            .lock()
+            .unwrap()
+            .take_queued_message(&state.thread.id, 0)
+            .unwrap();
+        let mut gone = test_state(home.path(), &store, Vec::new());
+        gone.thread = state.thread.clone();
+        restore_queue_edit_draft(&mut gone, &store);
+        assert_eq!(gone.input, "");
+        assert!(store
+            .lock()
+            .unwrap()
+            .load_queue_edit_draft(&state.thread.id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

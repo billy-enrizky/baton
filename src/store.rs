@@ -2673,6 +2673,25 @@ impl BatonStore {
         Ok(changed == 1)
     }
 
+    /// Releases a claim that did not start a turn, restoring both timestamps
+    /// so the next scan retries the same occurrence. A stale claimed value
+    /// loses, so a second scheduler cannot undo a later claim.
+    pub fn release_schedule_claim(
+        &self,
+        id: &str,
+        previous_last_run_at: Option<&str>,
+        due_next_run_at: &str,
+        claimed_next_run_at: &str,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET last_run_at = ?1, next_run_at = ?2 WHERE id = ?3 AND next_run_at = ?4 AND enabled = 1",
+            params![previous_last_run_at, due_next_run_at, id, claimed_next_run_at],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     /// Pauses one schedule. Returns false when it was already paused, so a
     /// repeated command can say so instead of writing an audit row.
     pub fn pause_schedule(&self, id: &str) -> Result<bool> {
@@ -2683,6 +2702,24 @@ impl BatonStore {
         )?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Pauses one schedule and records why in the same transaction, so an
+    /// orphaned schedule stops retrying without an unexplained pause.
+    pub fn pause_schedule_with_audit(&self, id: &str, event: &NewAuditEvent) -> Result<bool> {
+        let created_at = now_iso();
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET enabled = 0 WHERE id = ?1 AND enabled = 1",
+            params![id],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Resumes one schedule and moves its next run to a caller-computed time, so
@@ -7428,6 +7465,102 @@ mod tests {
         );
         assert!(store.remove_schedule(&row.id).unwrap());
         assert!(store.list_schedules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_released_schedule_claim_restores_the_due_run() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "scheduled".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let row = store
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-27T10:15:00.000Z",
+            )
+            .unwrap();
+        assert!(store
+            .claim_schedule(
+                &row.id,
+                "2026-11-27T10:15:00.000Z",
+                "2026-11-27T10:30:00.000Z"
+            )
+            .unwrap());
+        assert!(
+            !store
+                .release_schedule_claim(
+                    &row.id,
+                    row.last_run_at.as_deref(),
+                    &row.next_run_at,
+                    "2026-11-27T10:45:00.000Z"
+                )
+                .unwrap(),
+            "a stale claim cannot release a later one"
+        );
+        assert!(store
+            .release_schedule_claim(
+                &row.id,
+                row.last_run_at.as_deref(),
+                &row.next_run_at,
+                "2026-11-27T10:30:00.000Z"
+            )
+            .unwrap());
+        let rows = store.list_schedules().unwrap();
+        assert_eq!(rows[0].next_run_at, row.next_run_at);
+        assert_eq!(rows[0].last_run_at, None, "a released claim records no run");
+        assert_eq!(
+            store.due_schedules_at(&row.next_run_at).unwrap().len(),
+            1,
+            "the restored row is due again"
+        );
+    }
+
+    #[test]
+    fn a_paused_schedule_and_its_audit_commit_together() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "scheduled".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let row = store
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-27T10:15:00.000Z",
+            )
+            .unwrap();
+        let event = crate::audit::event(
+            crate::audit::SCHEDULER_ACTOR,
+            "test",
+            Some(&row.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::SchedulePause,
+            &serde_json::json!({"reason": "its thread is archived"}),
+        )
+        .unwrap();
+        assert!(store.pause_schedule_with_audit(&row.id, &event).unwrap());
+        let rows = store.list_schedules().unwrap();
+        assert!(!rows[0].enabled);
+        assert_eq!(rows[0].next_run_at, row.next_run_at);
+        let audit = store.list_audit_events(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "schedule.pause");
+        assert!(!store.pause_schedule_with_audit(&row.id, &event).unwrap());
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
     }
 
     #[test]

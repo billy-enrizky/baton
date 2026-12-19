@@ -489,7 +489,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/diff` | Diff a checkpoint against the working tree; on a wide terminal the diff opens in the scrollable secondary pane |
 | `/rewind` | Restore a turn and optionally the code; `--native` uses a Codex or OpenCode native rollback, and a rollback that cannot finish within 30 seconds fails with the reason (`BATON_NATIVE_REWIND_TIMEOUT_SECS` changes the deadline) |
 | `/retry` | Retry a failed or unverified turn on the same harness |
-| `/queue` | Inspect, send, edit, delete, reorder, or clear queued follow-ups |
+| `/queue` | Inspect, send, edit, delete, reorder, or clear queued follow-ups; an in-progress edit is restored after a restart |
 | `/compact` | Compact the conversation; opens a picker for native Codex or Claude compaction, or a local stored summary |
 
 ### 7.5 Orchestration

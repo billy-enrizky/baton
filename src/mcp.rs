@@ -3137,7 +3137,7 @@ pub fn run_stdio(server: McpServer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::NewThread;
+    use crate::store::{NewThread, ProviderProcess};
     use crate::types::{PermissionMode, ProviderId};
 
     fn server() -> McpServer {
@@ -6016,17 +6016,17 @@ mod tests {
         let server = server();
         server
             .store
-            .record_provider_process(
-                u32::MAX,
-                ProviderId::OpenCode,
-                Some(41234),
-                "baton-test-process",
-                None,
-                "/work",
-                u32::MAX,
-                None,
-                None,
-            )
+            .record_provider_process(&ProviderProcess {
+                pid: u32::MAX,
+                provider: ProviderId::OpenCode,
+                port: Some(41234),
+                command: "baton-test-process",
+                process_start: None,
+                cwd: "/work",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
         let processes = tool_json(&server, "baton_processes", json!({}));
         assert_eq!(processes["schema_version"], status::SCHEMA_VERSION);

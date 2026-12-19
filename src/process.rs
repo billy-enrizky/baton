@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::store::{BatonStore, ProviderProcessRow};
+use crate::store::{BatonStore, ProviderProcess, ProviderProcessRow};
 use crate::types::ProviderId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,17 +132,17 @@ impl ProcessRecorder {
             .lock()
             .map_err(|_| anyhow::anyhow!("baton store lock poisoned"))?;
         let host_id = store.host_id().map(str::to_string);
-        store.record_provider_process(
+        store.record_provider_process(&ProviderProcess {
             pid,
             provider,
             port,
-            &command,
-            child.start.as_deref(),
-            &self.cwd,
+            command: &command,
+            process_start: child.start.as_deref(),
+            cwd: &self.cwd,
             owner_pid,
-            owner_start.as_deref(),
-            host_id.as_deref(),
-        )
+            owner_start: owner_start.as_deref(),
+            host_id: host_id.as_deref(),
+        })
     }
 
     pub fn forget(&self, pid: u32) {
@@ -801,17 +801,17 @@ mod tests {
         let pid = guard.0.id();
         let start = process_start(pid);
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                crate::types::ProviderId::Codex,
-                None,
-                "sleep 30",
-                start.as_deref(),
-                "/tmp",
-                std::process::id(),
-                current_process_start().as_deref(),
-                None,
-            )
+                provider: crate::types::ProviderId::Codex,
+                port: None,
+                command: "sleep 30",
+                process_start: start.as_deref(),
+                cwd: "/tmp",
+                owner_pid: std::process::id(),
+                owner_start: current_process_start().as_deref(),
+                host_id: None,
+            })
             .unwrap();
         let report = terminate_own_children(&store).unwrap();
         assert_eq!(report.reaped.len(), 1, "{report:?}");
@@ -884,17 +884,17 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         let (mut child, pid, command, start) = sleeper();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::OpenCode,
-                Some(41234),
-                &command,
-                Some(&start),
-                "/tmp/project",
-                u32::MAX,
-                None,
-                None,
-            )
+                provider: ProviderId::OpenCode,
+                port: Some(41234),
+                command: &command,
+                process_start: Some(&start),
+                cwd: "/tmp/project",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();
@@ -911,17 +911,17 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         let (mut child, pid, command, start) = sleeper();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::OpenCode,
-                None,
-                &command,
-                Some(&start),
-                "/tmp/project",
-                std::process::id(),
-                Some("an older process generation"),
-                None,
-            )
+                provider: ProviderId::OpenCode,
+                port: None,
+                command: &command,
+                process_start: Some(&start),
+                cwd: "/tmp/project",
+                owner_pid: std::process::id(),
+                owner_start: Some("an older process generation"),
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();
@@ -937,30 +937,30 @@ mod tests {
         let (mut old_child, old_pid, old_command, old_start) = sleeper();
         let (mut new_child, new_pid, new_command, new_start) = sleeper();
         store
-            .record_provider_process(
-                old_pid,
-                ProviderId::Codex,
-                None,
-                &old_command,
-                Some(&old_start),
-                "/tmp/project",
-                u32::MAX,
-                None,
-                Some("host-old"),
-            )
+            .record_provider_process(&ProviderProcess {
+                pid: old_pid,
+                provider: ProviderId::Codex,
+                port: None,
+                command: &old_command,
+                process_start: Some(&old_start),
+                cwd: "/tmp/project",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: Some("host-old"),
+            })
             .unwrap();
         store
-            .record_provider_process(
-                new_pid,
-                ProviderId::Codex,
-                None,
-                &new_command,
-                Some(&new_start),
-                "/tmp/project",
-                u32::MAX,
-                None,
-                Some("host-new"),
-            )
+            .record_provider_process(&ProviderProcess {
+                pid: new_pid,
+                provider: ProviderId::Codex,
+                port: None,
+                command: &new_command,
+                process_start: Some(&new_start),
+                cwd: "/tmp/project",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: Some("host-new"),
+            })
             .unwrap();
 
         let report = terminate_host_children(&store, "host-old").unwrap();
@@ -979,17 +979,17 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         let (mut child, pid, command, start) = sleeper();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::OpenCode,
-                None,
-                &command,
-                Some(&start),
-                "/tmp/project",
-                std::process::id(),
-                process_start(std::process::id()).as_deref(),
-                None,
-            )
+                provider: ProviderId::OpenCode,
+                port: None,
+                command: &command,
+                process_start: Some(&start),
+                cwd: "/tmp/project",
+                owner_pid: std::process::id(),
+                owner_start: process_start(std::process::id()).as_deref(),
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();
@@ -1005,17 +1005,17 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         let (mut child, pid, _, start) = sleeper();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::OpenCode,
-                None,
-                "definitely-not-this-process",
-                Some(&start),
-                "/tmp/project",
-                u32::MAX,
-                None,
-                None,
-            )
+                provider: ProviderId::OpenCode,
+                port: None,
+                command: "definitely-not-this-process",
+                process_start: Some(&start),
+                cwd: "/tmp/project",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();
@@ -1114,17 +1114,17 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         let (mut child, pid, command, _) = sleeper();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::Codex,
-                None,
-                &command,
-                None,
-                "/tmp/project",
-                u32::MAX,
-                None,
-                None,
-            )
+                provider: ProviderId::Codex,
+                port: None,
+                command: &command,
+                process_start: None,
+                cwd: "/tmp/project",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();
@@ -1148,17 +1148,17 @@ mod tests {
         let store = BatonStore::memory().unwrap();
         let (mut child, pid, command, _) = sleeper();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::Codex,
-                None,
-                &command,
-                Some("not the real start time"),
-                "/tmp/project",
-                u32::MAX,
-                None,
-                None,
-            )
+                provider: ProviderId::Codex,
+                port: None,
+                command: &command,
+                process_start: Some("not the real start time"),
+                cwd: "/tmp/project",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();
@@ -1236,17 +1236,17 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         store
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::OpenCode,
-                None,
-                "true",
-                None,
-                "/tmp",
-                u32::MAX,
-                None,
-                None,
-            )
+                provider: ProviderId::OpenCode,
+                port: None,
+                command: "true",
+                process_start: None,
+                cwd: "/tmp",
+                owner_pid: u32::MAX,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
 
         let report = reap_orphans(&store).unwrap();

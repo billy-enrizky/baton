@@ -2666,6 +2666,10 @@ pub struct TuiState {
     /// Threads whose current turn the user stopped. A steer rejected after the
     /// stop is queued instead of starting a new turn.
     interrupted_threads: std::collections::HashSet<String>,
+    /// Threads whose running turn acknowledged a steer in this turn. The
+    /// interrupt notice tells the user to send a follow-up when the steer
+    /// landed first, so the stop is not mistaken for a lost steer.
+    delivered_steers: std::collections::HashSet<String>,
     questions: Vec<QuestionState>,
     /// Question keys whose turn already completed successfully. Their
     /// provider request is gone, so an answer starts a follow-up turn instead.
@@ -3048,6 +3052,7 @@ pub fn run_tui(
         overlay: Overlay::None,
         approvals: Vec::new(),
         interrupted_threads: std::collections::HashSet::new(),
+        delivered_steers: std::collections::HashSet::new(),
         questions: Vec::new(),
         follow_up_questions: std::collections::HashSet::new(),
         review: None,
@@ -5105,6 +5110,7 @@ fn apply_engine_event(
         }
         EngineEvent::TurnStarted { thread_id } => {
             state.interrupted_threads.remove(&thread_id);
+            state.delivered_steers.remove(&thread_id);
             // A provider can emit a question alongside the start of a turn.
             // Start must not clear it; terminal events own request cleanup.
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
@@ -5229,6 +5235,7 @@ fn apply_engine_event(
             state.ring_attention();
             state.submit_pending = false;
             state.running = false;
+            let steer_landed = state.delivered_steers.remove(&state.thread.id);
             state.provider_finished = false;
             state.queued_provider = None;
             state.streaming_text.clear();
@@ -5246,6 +5253,10 @@ fn apply_engine_event(
             if !ok {
                 let detail = error.unwrap_or_else(|| "unknown error".into());
                 state.notice = Some(match phase {
+                    TurnPhase::Interrupted if steer_landed => {
+                        "interrupted after the steer landed; send a follow-up to continue"
+                            .to_string()
+                    }
                     TurnPhase::Interrupted => "turn interrupted".to_string(),
                     TurnPhase::Unverified => format!("turn unverified: {detail}"),
                     _ => format!("turn failed: {detail}"),
@@ -5499,6 +5510,13 @@ fn apply_engine_event(
                 state.notice = Some(format!(
                     "background turn in {title} rejected: {reason}; queued again"
                 ));
+            }
+        }
+        EngineEvent::SteerDelivered { thread_id, text } => {
+            state.delivered_steers.insert(thread_id.clone());
+            if thread_id == state.thread.id {
+                let preview: String = text.trim().chars().take(80).collect();
+                state.notice = Some(format!("steer delivered to the running turn: {preview}"));
             }
         }
         EngineEvent::SteerRejected {
@@ -22694,10 +22712,15 @@ fn handle_composer_key_inner(
         KeyCode::Esc => {
             if state.running {
                 state.interrupted_threads.insert(state.thread.id.clone());
+                let landed = state.delivered_steers.contains(&state.thread.id);
                 let _ = engine_command_sender.send(EngineCommand::Interrupt {
                     thread_id: state.thread.id.clone(),
                 });
-                state.notice = Some("interrupting...".into());
+                state.notice = Some(if landed {
+                    "interrupted after the steer landed; send a follow-up to continue".into()
+                } else {
+                    "interrupting...".into()
+                });
             } else if state.input.is_empty() {
                 if state.esc_primed {
                     state.esc_primed = false;
@@ -44139,6 +44162,7 @@ mod tests {
             overlay: Overlay::None,
             approvals: Vec::new(),
             interrupted_threads: std::collections::HashSet::new(),
+            delivered_steers: std::collections::HashSet::new(),
             questions: Vec::new(),
             follow_up_questions: std::collections::HashSet::new(),
             review: None,
@@ -57928,6 +57952,97 @@ JSON
         assert!(text.contains("src/lib.rs:2"), "anchored row: {text}");
         assert!(text.contains("new line"));
         assert!(text.contains("press n on a changed line"));
+    }
+
+    #[test]
+    fn esc_after_a_delivered_steer_names_the_follow_up() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::SteerDelivered {
+                thread_id: thread_id.clone(),
+                text: "try this".into(),
+            },
+            &engine_command_sender,
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("steer delivered to the running turn: try this"));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        match receiver.try_recv().expect("interrupt") {
+            EngineCommand::Interrupt {
+                thread_id: interrupted,
+            } => {
+                assert_eq!(interrupted, thread_id);
+            }
+            other => panic!(
+                "expected an interrupt command, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("interrupted after the steer landed; send a follow-up"));
+    }
+
+    #[test]
+    fn esc_without_a_delivered_steer_still_says_interrupting() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        match receiver.try_recv().expect("interrupt") {
+            EngineCommand::Interrupt { .. } => {}
+            other => panic!(
+                "expected an interrupt command, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        assert_eq!(state.notice.as_deref(), Some("interrupting..."));
+    }
+
+    #[test]
+    fn a_background_steer_acknowledgement_keeps_the_active_notice() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.notice = None;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::SteerDelivered {
+                thread_id: "another-thread".into(),
+                text: "try this".into(),
+            },
+            &engine_command_sender,
+        );
+        assert_eq!(state.notice, None);
+        assert!(state.delivered_steers.contains("another-thread"));
+        assert!(!state.delivered_steers.contains(&state.thread.id));
     }
 
     #[test]

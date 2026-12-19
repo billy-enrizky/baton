@@ -161,6 +161,8 @@ for line in sys.stdin:
         start("last-shell", "Run last", "execute", {"command": "last"})
         partial("last-shell", "running", {"stdout": "kept\n"})
         status_only("last-shell", "completed")
+        start("nel-shell", "Run nel", "execute", {"command": "nel"})
+        partial("nel-shell", "failed", {"stdout": "web: FAIL\u0085api: PASS"})
         start("search-output", "Search for marker", "search", {"query": "SYNC_MARKER"})
         partial("search-output", "completed", {"content": "found SYNC_MARKER"})
         start("fetch-title", "Fetch: https://example.test", "fetch", {"url": "https://example.test"})
@@ -275,6 +277,12 @@ def main() -> int:
         )
         checks.append(("string command", "Runstringstringcmd|ok" in compact))
         checks.append(("last output", "Runlastkept" in compact))
+        checks.append(
+            (
+                "next-line output",
+                "Runnelapi:PASS" in compact and "Runnelweb:FAIL" not in compact,
+            )
+        )
         checks.append(("prompt and stderr output", "Runpromptprompt|err" in compact))
         checks.append(("search output", "SearchformarkerfoundSYNC_MARKER" in compact))
         checks.append(("fetch title", "Fetch:https://example.testExamplepagetext" in compact))

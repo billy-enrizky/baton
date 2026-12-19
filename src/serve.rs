@@ -551,6 +551,7 @@ impl EngineLink {
         self.clear_live(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread_id.to_string(),
                 text: text.to_string(),
                 permission_mode,
@@ -574,6 +575,7 @@ impl EngineLink {
         self.clear_live(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread_id.to_string(),
                 text: text.to_string(),
                 permission_mode,

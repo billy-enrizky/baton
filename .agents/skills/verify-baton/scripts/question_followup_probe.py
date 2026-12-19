@@ -28,6 +28,7 @@ probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
 SECRET = "sk-probe-1234567890"
+SECRET_ANSWER = "hunter2-probe-answer"
 
 FAKE_CODEX = '''#!/usr/bin/env python3
 import json
@@ -124,8 +125,28 @@ for line in sys.stdin:
                     },
                 },
             })
-        else:
-            time.sleep(0.2)
+        elif turns == 2:
+            send({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "threadId": "native-question",
+                    "turnId": turn_id,
+                    "itemId": "call-secret",
+                    "questions": [
+                        {
+                            "id": "token",
+                            "header": "Secret",
+                            "question": "API token?",
+                            "isOther": True,
+                            "isSecret": True,
+                            "options": [],
+                        }
+                    ],
+                },
+            })
+            time.sleep(0.6)
             send({
                 "jsonrpc": "2.0",
                 "method": "turn/completed",
@@ -145,8 +166,29 @@ for line in sys.stdin:
                     },
                 },
             })
-    elif request_id == 91:
-        record({"request": 91, "frame": frame})
+        else:
+            time.sleep(0.2)
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "native-question",
+                    "turn": {
+                        "id": turn_id,
+                        "status": "completed",
+                        "items": [
+                            {
+                                "type": "agentMessage",
+                                "id": "msg-secret-follow-up",
+                                "text": "secret follow-up received",
+                                "phase": "final_answer",
+                            }
+                        ],
+                    },
+                },
+            })
+    elif request_id in (91, 92):
+        record({"request": request_id, "frame": frame})
     elif request_id is not None:
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
 '''
@@ -262,6 +304,36 @@ def run(binary: str, timeout: float, evidence: Path, width: int, height: int) ->
         probe.pump(master, 0.5, transcript)
         after_screen = screen_text(transcript, width, height)
         (evidence / "screen-after.txt").write_text(after_screen + "\n")
+        if "API token?" not in after_screen:
+            fail(
+                evidence,
+                "secret-question",
+                "the second turn did not leave its secret question",
+                transcript,
+                width,
+                height,
+                state_path,
+            )
+        (evidence / "screen-secret-kept.txt").write_text(after_screen + "\n")
+        os.write(master, b"\r")
+        probe.pump(master, 0.3, transcript)
+        os.write(master, SECRET_ANSWER.encode() + b"\r")
+        secret_answered = wait_for(
+            master, transcript, "secret follow-up received", timeout, width, height
+        )
+        if secret_answered is None:
+            fail(
+                evidence,
+                "secret-follow-up",
+                "the secret answer never reached a follow-up turn",
+                transcript,
+                width,
+                height,
+                state_path,
+            )
+        probe.pump(master, 0.5, transcript)
+        secret_screen = screen_text(transcript, width, height)
+        (evidence / "screen-secret-after.txt").write_text(secret_screen + "\n")
         exit_code = probe.reap(pid, 5)
         live_pid = None
 
@@ -278,12 +350,23 @@ def run(binary: str, timeout: float, evidence: Path, width: int, height: int) ->
             for record in records
             if "request" in record
         )
-        prompt = ""
-        if len(turns) >= 2:
-            inputs = turns[1].get("input") or []
-            prompt = "\n".join(item.get("text", "") for item in inputs if isinstance(item, dict))
+        prompts = []
+        for turn in turns[:3]:
+            inputs = turn.get("input") or []
+            prompts.append(
+                "\n".join(item.get("text", "") for item in inputs if isinstance(item, dict))
+            )
+        prompt = prompts[1] if len(prompts) >= 2 else ""
+        secret_prompt = prompts[2] if len(prompts) >= 3 else ""
         conn = sqlite3.connect(home / "baton.sqlite")
         events = list(conn.execute("SELECT action FROM audit_events ORDER BY id"))
+        stored = {
+            turn: text
+            for turn, text in conn.execute(
+                "SELECT turn, text FROM messages WHERE role = 'user' ORDER BY turn"
+            )
+        }
+        history = [row[0] for row in conn.execute("SELECT text FROM prompt_history")]
         conn.close()
         actions = [row[0] for row in events]
         checks = {
@@ -300,7 +383,18 @@ def run(binary: str, timeout: float, evidence: Path, width: int, height: int) ->
             "the transcript shows the answer": "Answer later" in after_screen,
             "the answer is audited": "question.answer" in actions,
             "no cancel is recorded": "question.cancel" not in actions,
-            "the secret never reaches the screen": SECRET not in after_screen,
+            "the config secret never reaches the screen": SECRET not in after_screen,
+            "the secret question survives its settled turn": "API token?" in after_screen,
+            "the secret answer starts a third turn": len(turns) >= 3,
+            "the secret reaches the provider": SECRET_ANSWER in secret_prompt,
+            "the secret follow-up completes": "secret follow-up received" in secret_screen,
+            "the transcript masks the secret answer": SECRET_ANSWER not in secret_screen
+            and "***" in secret_screen,
+            "the stored message masks the secret answer": "***" in stored.get(3, "")
+            and SECRET_ANSWER not in stored.get(3, ""),
+            "prompt history masks the secret answer": all(
+                SECRET_ANSWER not in row for row in history
+            ),
             "the TUI exits": exit_code in (0, -signal.SIGTERM),
         }
         result = {
@@ -309,6 +403,9 @@ def run(binary: str, timeout: float, evidence: Path, width: int, height: int) ->
             "checks": [{"name": name, "passed": ok} for name, ok in checks.items()],
             "turns": len(turns),
             "prompt": prompt,
+            "secret_prompt": secret_prompt,
+            "stored_turn_3": stored.get(3, ""),
+            "prompt_history": history,
             "actions": actions,
             "evidence": str(evidence),
         }

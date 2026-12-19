@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use baton::store::BatonStore;
+use baton::store::{BatonStore, NewThread};
+use baton::types::ProviderId;
 
 fn baton(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_baton"))
@@ -97,8 +98,17 @@ fn a_detached_host_advances_a_due_schedule_without_a_tui() {
     let due = (chrono::Utc::now() - chrono::Duration::minutes(1))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "scheduled".into(),
+            cwd: home.path().to_string_lossy().to_string(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
     store
-        .add_schedule("missing-thread", "scheduled prompt", "* * * * *", &due)
+        .add_schedule(&thread.id, "scheduled prompt", "* * * * *", &due)
         .unwrap();
     drop(store);
 

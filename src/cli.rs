@@ -442,10 +442,10 @@ pub enum Commands {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// Branch a thread's conversation into a new thread
+    /// Branch a thread through its latest answered turn into a new thread
     Fork {
         title: Vec<String>,
-        /// Copy only messages and turns through this completed turn
+        /// Use this terminal turn instead of the latest answered turn
         #[arg(long)]
         turn: Option<i64>,
         /// Fork the provider's native session when supported (Codex and OpenCode)

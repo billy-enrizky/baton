@@ -4621,27 +4621,31 @@ pub fn plan_with_progress(
     Ok(plan)
 }
 
+pub struct RunOptions<'a> {
+    pub coordinator_provider: ProviderId,
+    pub coordinator_model: &'a str,
+    pub max_tasks: usize,
+    pub plan_path: Option<&'a Path>,
+    pub permission_mode: PermissionMode,
+}
+
 pub fn run(
     goal: &str,
     cwd: &Path,
     home: &Path,
-    coordinator_provider: ProviderId,
-    coordinator_model: &str,
-    max_tasks: usize,
-    plan_path: Option<&Path>,
+    options: RunOptions<'_>,
     store: &BatonStore,
-    permission_mode: PermissionMode,
 ) -> Result<RunReport> {
     run_with_progress(
         goal,
         cwd,
         home,
-        coordinator_provider,
-        coordinator_model,
-        max_tasks,
-        plan_path,
+        options.coordinator_provider,
+        options.coordinator_model,
+        options.max_tasks,
+        options.plan_path,
         store,
-        permission_mode,
+        options.permission_mode,
         None,
         None,
     )

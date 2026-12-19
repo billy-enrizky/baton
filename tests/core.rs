@@ -6411,30 +6411,31 @@ fn secret_check_reports_a_keychain_source_without_printing_the_value() {
     assert_eq!(codex["key_present"], true);
 }
 
-fn usage_row(
-    thread_id: &str,
+struct UsageRowSpec<'a> {
     turn: i64,
     provider: ProviderId,
-    model: Option<&str>,
-    created_at: &str,
+    model: Option<&'a str>,
+    created_at: &'a str,
     input: i64,
     output: i64,
     cache_read: i64,
     cost: Option<f64>,
-) -> baton::store::UsageRow {
+}
+
+fn usage_row(thread_id: &str, spec: UsageRowSpec<'_>) -> baton::store::UsageRow {
     baton::store::UsageRow {
         thread_id: thread_id.to_string(),
-        turn,
-        provider,
-        model: model.map(str::to_string),
+        turn: spec.turn,
+        provider: spec.provider,
+        model: spec.model.map(str::to_string),
         usage: TurnUsage {
-            input_tokens: input,
-            output_tokens: output,
-            cache_read_tokens: cache_read,
+            input_tokens: spec.input,
+            output_tokens: spec.output,
+            cache_read_tokens: spec.cache_read,
             cache_creation_tokens: 0,
-            cost_usd: cost,
+            cost_usd: spec.cost,
         },
-        created_at: created_at.to_string(),
+        created_at: spec.created_at.to_string(),
     }
 }
 
@@ -6443,36 +6444,42 @@ fn group_usage_sums_days_models_and_providers() {
     let rows = vec![
         usage_row(
             "t1",
-            1,
-            ProviderId::Codex,
-            Some("gpt-6.1-sol"),
-            "2026-11-24T10:00:00Z",
-            10,
-            2,
-            5,
-            Some(0.01),
+            UsageRowSpec {
+                turn: 1,
+                provider: ProviderId::Codex,
+                model: Some("gpt-6.1-sol"),
+                created_at: "2026-11-24T10:00:00Z",
+                input: 10,
+                output: 2,
+                cache_read: 5,
+                cost: Some(0.01),
+            },
         ),
         usage_row(
             "t1",
-            2,
-            ProviderId::Codex,
-            Some("gpt-6.1-sol"),
-            "2026-11-25T10:00:00Z",
-            20,
-            4,
-            10,
-            Some(0.02),
+            UsageRowSpec {
+                turn: 2,
+                provider: ProviderId::Codex,
+                model: Some("gpt-6.1-sol"),
+                created_at: "2026-11-25T10:00:00Z",
+                input: 20,
+                output: 4,
+                cache_read: 10,
+                cost: Some(0.02),
+            },
         ),
         usage_row(
             "t2",
-            1,
-            ProviderId::Claude,
-            None,
-            "2026-11-25T11:00:00Z",
-            30,
-            6,
-            15,
-            None,
+            UsageRowSpec {
+                turn: 1,
+                provider: ProviderId::Claude,
+                model: None,
+                created_at: "2026-11-25T11:00:00Z",
+                input: 30,
+                output: 6,
+                cache_read: 15,
+                cost: None,
+            },
         ),
     ];
 

@@ -660,6 +660,9 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
+          # The test binary is compiled once per shard. Incremental state from
+          # the restored cache costs more than it saves for that single build.
+          export CARGO_INCREMENTAL=0
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'

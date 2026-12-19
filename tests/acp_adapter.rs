@@ -1,4 +1,4 @@
-use baton::adapters::acp::AcpAdapter;
+use baton::adapters::acp::{AcpAdapter, HalvesSpawner};
 use baton::adapters::{
     duplex_halves, BatonAdapter, ModelListInput, TransportHalves, TurnEvent, WarmInput,
 };
@@ -908,17 +908,16 @@ async fn fake_acp_plan(
 }
 
 async fn cancelled_turn_events(by_state_update: bool) -> Vec<TurnEvent> {
-    let spawner: Arc<dyn Fn(&[(String, String)]) -> anyhow::Result<TransportHalves> + Send + Sync> =
-        Arc::new(move |_auth_env: &[(String, String)]| {
-            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-            tokio::spawn(fake_acp_agent_cancelled(
-                server_read,
-                server_write,
-                by_state_update,
-                false,
-            ));
-            Ok(halves)
-        });
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_cancelled(
+            server_read,
+            server_write,
+            by_state_update,
+            false,
+        ));
+        Ok(halves)
+    });
     let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -946,12 +945,11 @@ async fn cancelled_turn_events(by_state_update: bool) -> Vec<TurnEvent> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_acp_session_starts_a_fresh_one() {
-    let spawner: Arc<dyn Fn(&[(String, String)]) -> anyhow::Result<TransportHalves> + Send + Sync> =
-        Arc::new(|_auth_env: &[(String, String)]| {
-            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-            tokio::spawn(fake_acp_agent_lost_session(server_read, server_write));
-            Ok(halves)
-        });
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_lost_session(server_read, server_write));
+        Ok(halves)
+    });
     let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -996,17 +994,16 @@ async fn a_lost_acp_session_starts_a_fresh_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_interrupt_handle_cancels_a_running_acp_turn() {
-    let spawner: Arc<dyn Fn(&[(String, String)]) -> anyhow::Result<TransportHalves> + Send + Sync> =
-        Arc::new(|_auth_env: &[(String, String)]| {
-            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-            tokio::spawn(fake_acp_agent_cancelled(
-                server_read,
-                server_write,
-                false,
-                true,
-            ));
-            Ok(halves)
-        });
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_cancelled(
+            server_read,
+            server_write,
+            false,
+            true,
+        ));
+        Ok(halves)
+    });
     let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
     let handle = adapter.interrupt_handle();
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
@@ -1177,12 +1174,11 @@ async fn an_acp_agent_exit_fails_the_turn_and_restarts_cleanly() {
 
 #[tokio::test]
 async fn an_acp_error_before_the_prompt_releases_the_event_sender() {
-    let spawner: Arc<dyn Fn(&[(String, String)]) -> anyhow::Result<TransportHalves> + Send + Sync> =
-        Arc::new(|_auth_env: &[(String, String)]| {
-            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
-            tokio::spawn(fake_acp_session_error(server_read, server_write));
-            Ok(halves)
-        });
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_session_error(server_read, server_write));
+        Ok(halves)
+    });
     let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     let result = tokio::time::timeout(

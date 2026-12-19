@@ -1348,12 +1348,14 @@ fn main_result(started: Instant) -> Result<()> {
                 &prompt,
                 &cwd,
                 &home,
-                provider,
-                &model,
-                1,
-                Some(&plan_path),
+                orchestrate::RunOptions {
+                    coordinator_provider: provider,
+                    coordinator_model: &model,
+                    max_tasks: 1,
+                    plan_path: Some(&plan_path),
+                    permission_mode,
+                },
                 &store,
-                permission_mode,
             );
             let _ = std::fs::remove_file(&plan_path);
             let report = result?;

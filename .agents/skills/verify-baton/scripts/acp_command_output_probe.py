@@ -42,6 +42,13 @@ def start(call_id, title, kind, raw_input):
         "rawInput": raw_input,
     })
 
+def status_only(call_id, status):
+    update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": call_id,
+        "status": status,
+    })
+
 def partial(call_id, status, raw_output, content=None):
     value = {
         "sessionUpdate": "tool_call_update",
@@ -127,6 +134,33 @@ for line in sys.stdin:
                 "stderr": "err\n",
             },
         )
+        start("nested-array-shell", "Run nested", "execute", {"command": "nested"})
+        partial(
+            "nested-array-shell",
+            "failed",
+            {
+                "content": [
+                    {"content": {"stdout": [111, 117, 116, 10]}},
+                    {"content": {"stderr": "err\n"}},
+                ]
+            },
+        )
+        start("latest-shell", "Run latest", "execute", {"command": "latest"})
+        partial(
+            "latest-shell",
+            "completed",
+            {
+                "content": [
+                    {"stdout": "first\n"},
+                    {"stdout": "second\n"},
+                ]
+            },
+        )
+        start("string-shell", "Run string", "execute", "stringcmd")
+        partial("string-shell", "completed", {"stdout": "ok\n"})
+        start("last-shell", "Run last", "execute", {"command": "last"})
+        partial("last-shell", "running", {"stdout": "kept\n"})
+        status_only("last-shell", "completed")
         start("search-output", "Search for marker", "search", {"query": "SYNC_MARKER"})
         partial("search-output", "completed", {"content": "found SYNC_MARKER"})
         start("fetch-title", "Fetch: https://example.test", "fetch", {"url": "https://example.test"})
@@ -232,6 +266,15 @@ def main() -> int:
         checks.append(("byte output", "Runbytesbuilt|warn" in compact))
         checks.append(("wrapped byte output", "Runwrappedout|err" in compact))
         checks.append(("array output", "Runarrayout|err" in compact))
+        checks.append(("nested array output", "Runnestedout|err" in compact))
+        checks.append(
+            (
+                "latest array stream",
+                "Runlatestsecond" in compact and "Runlatestfirst" not in compact,
+            )
+        )
+        checks.append(("string command", "Runstringstringcmd|ok" in compact))
+        checks.append(("last output", "Runlastkept" in compact))
         checks.append(("prompt and stderr output", "Runpromptprompt|err" in compact))
         checks.append(("search output", "SearchformarkerfoundSYNC_MARKER" in compact))
         checks.append(("fetch title", "Fetch:https://example.testExamplepagetext" in compact))

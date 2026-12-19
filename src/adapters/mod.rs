@@ -306,7 +306,7 @@ pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
     else {
         return detail.to_string();
     };
-    let cleaned = strip_ansi(line);
+    let cleaned = crate::sanitize::strip_terminal_sequences(line);
     let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
     let mut capped: String = sanitized.chars().take(160).collect();
     if sanitized.chars().count() > 160 {
@@ -326,29 +326,6 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
         return detail.to_string();
     }
     detail_with_output(detail, output)
-}
-
-/// Drops ESC and any CSI sequence that follows it, so a colored compiler line
-/// reads as plain text in the row.
-fn strip_ansi(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character != '\u{1b}' {
-            output.push(character);
-            continue;
-        }
-        if chars.peek() == Some(&'[') {
-            chars.next();
-            while let Some(&next) = chars.peek() {
-                chars.next();
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        }
-    }
-    output
 }
 
 #[derive(Debug)]
@@ -854,6 +831,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn output_tail_strips_osc_and_dcs_sequences() {
+        assert_eq!(
+            detail_with_output(
+                "run",
+                Some("before\u{1b}]0;title\u{7}after\u{1b}Ppayload\u{1b}\\end")
+            ),
+            "run | beforeafterend"
+        );
+    }
 
     #[test]
     fn lifecycle_moves_forward_and_never_resurrects() {

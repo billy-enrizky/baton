@@ -156,15 +156,16 @@ fn spawn_reader(runtime: Arc<AcpRuntime>) {
                     let mut params = frame.get("params").cloned().unwrap_or(Value::Null);
                     if method == "session/update" {
                         if let Some(update) = params.get("update") {
-                            let mut calls = runtime.tool_calls.lock().unwrap();
-                            remember_tool_call(&mut calls, update);
-                            let remembered = update
-                                .get("toolCallId")
-                                .and_then(Value::as_str)
-                                .and_then(|id| calls.get(id))
-                                .cloned();
-                            drop(calls);
+                            let remembered = {
+                                let calls = runtime.tool_calls.lock().unwrap();
+                                update
+                                    .get("toolCallId")
+                                    .and_then(Value::as_str)
+                                    .and_then(|id| calls.get(id))
+                                    .cloned()
+                            };
                             let merged = merged_tool_update(update, remembered.as_ref());
+                            remember_tool_call(&mut runtime.tool_calls.lock().unwrap(), &merged);
                             if let Some(params) = params.as_object_mut() {
                                 params.insert("update".into(), merged);
                             }
@@ -430,56 +431,61 @@ fn acp_combine_split_tails(stdout: Option<String>, stderr: Option<String>) -> Op
     }
 }
 
-fn acp_split_output_tail(value: &Value) -> Option<String> {
-    if let Some(entries) = value.as_array() {
-        let mut stdout = None;
-        let mut stderr = None;
-        let mut fallback = None;
-        for entry in entries {
-            if let Some(record) = entry.as_object() {
-                if stdout.is_none() {
-                    stdout = record.get("stdout").and_then(acp_output_tail);
-                }
-                if stderr.is_none() {
-                    stderr = record.get("stderr").and_then(acp_output_tail);
-                }
+#[derive(Default)]
+struct AcpOutputTails {
+    stdout: Option<String>,
+    stderr: Option<String>,
+    prompt: Option<String>,
+}
+
+impl AcpOutputTails {
+    fn collect(&mut self, value: &Value) {
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                self.collect(entry);
             }
-            if fallback.is_none() {
-                fallback = acp_split_output_tail(entry);
-            }
+            return;
         }
-        if let Some(output) = acp_combine_split_tails(stdout, stderr) {
-            return Some(output);
-        }
-        return fallback;
-    }
-    let record = value.as_object()?;
-    let stdout = record.get("stdout").and_then(acp_output_tail);
-    let stderr = record.get("stderr").and_then(acp_output_tail);
-    let prompt = record.get("output_for_prompt").and_then(acp_output_tail);
-    if let (Some(stdout), Some(stderr)) = (stdout.as_ref(), stderr.as_ref()) {
-        return acp_combine_split_tails(Some(stdout.clone()), Some(stderr.clone()));
-    }
-    if let Some(stdout) = stdout {
-        return Some(prompt.unwrap_or(stdout));
-    }
-    if let Some(stderr) = stderr {
-        return match prompt {
-            Some(prompt) => acp_combine_split_tails(Some(prompt), Some(stderr)),
-            None => Some(stderr),
+        let Some(record) = value.as_object() else {
+            return;
         };
-    }
-    if let Some(prompt) = prompt {
-        return Some(prompt);
-    }
-    for key in ["Result", "result", "content"] {
-        if let Some(nested) = record.get(key) {
-            if let Some(output) = acp_split_output_tail(nested) {
-                return Some(output);
+        if let Some(stdout) = record.get("stdout").and_then(acp_output_tail) {
+            self.stdout = Some(stdout);
+        }
+        if let Some(stderr) = record.get("stderr").and_then(acp_output_tail) {
+            self.stderr = Some(stderr);
+        }
+        if let Some(prompt) = record.get("output_for_prompt").and_then(acp_output_tail) {
+            self.prompt = Some(prompt);
+        }
+        for key in ["Result", "result", "content"] {
+            if let Some(nested) = record.get(key) {
+                self.collect(nested);
             }
         }
     }
-    None
+
+    fn finish(self) -> Option<String> {
+        if let (Some(stdout), Some(stderr)) = (self.stdout.as_ref(), self.stderr.as_ref()) {
+            return acp_combine_split_tails(Some(stdout.clone()), Some(stderr.clone()));
+        }
+        if let Some(stdout) = self.stdout {
+            return Some(self.prompt.unwrap_or(stdout));
+        }
+        if let Some(stderr) = self.stderr {
+            return match self.prompt {
+                Some(prompt) => acp_combine_split_tails(Some(prompt), Some(stderr)),
+                None => Some(stderr),
+            };
+        }
+        self.prompt
+    }
+}
+
+fn acp_split_output_tail(value: &Value) -> Option<String> {
+    let mut tails = AcpOutputTails::default();
+    tails.collect(value);
+    tails.finish()
 }
 
 /// Command, search, and fetch rows carry output. A split stdout and stderr
@@ -505,9 +511,9 @@ fn acp_tool_detail(update: &Value, title: &str, fallback: &str) -> String {
     let command = acp_tool_command(update);
     match (output, command) {
         (Some(output), Some(command)) if !title.contains(&command) => {
-            crate::adapters::detail_with_output(&command, Some(&output))
+            format!("{command} | {output}")
         }
-        (Some(output), _) => crate::adapters::detail_with_output("", Some(&output)),
+        (Some(output), _) => output,
         (None, Some(command)) if !title.contains(&command) => command,
         (None, _) => fallback.to_string(),
     }
@@ -634,18 +640,30 @@ fn merged_tool_call(request: Option<&Value>, remembered: Option<&Value>) -> Opti
 /// output, so the title and kind must survive the frame boundary.
 fn merged_tool_update(update: &Value, remembered: Option<&Value>) -> Value {
     let mut merged = update.clone();
-    let Some(record) = merged.as_object_mut() else {
-        return merged;
-    };
-    for key in ["title", "kind", "rawInput", "locations"] {
-        if record.get(key).is_some_and(meaningful_tool_field) {
-            continue;
+    {
+        let Some(record) = merged.as_object_mut() else {
+            return merged;
+        };
+        for key in ["title", "kind", "rawInput", "locations"] {
+            if record.get(key).is_some_and(meaningful_tool_field) {
+                continue;
+            }
+            if let Some(value) = remembered
+                .and_then(|call| call.get(key))
+                .filter(|value| meaningful_tool_field(value))
+            {
+                record.insert(key.to_string(), value.clone());
+            }
         }
-        if let Some(value) = remembered
-            .and_then(|call| call.get(key))
+    }
+    if acp_tool_output(&merged).is_none() {
+        if let Some(last) = remembered
+            .and_then(|call| call.get("lastOutput"))
             .filter(|value| meaningful_tool_field(value))
         {
-            record.insert(key.to_string(), value.clone());
+            if let Some(record) = merged.as_object_mut() {
+                record.insert("rawOutput".into(), json!({ "text": last.clone() }));
+            }
         }
     }
     merged
@@ -698,6 +716,17 @@ fn remember_tool_call(calls: &mut HashMap<String, Value>, update: &Value) {
             json!(title.chars().take(400).collect::<String>()),
         );
     }
+    if let Some(raw) = update
+        .get("rawInput")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+    {
+        entry.insert(
+            "rawInput".into(),
+            json!(raw.chars().take(400).collect::<String>()),
+        );
+    }
     if let Some(raw) = update.get("rawInput").and_then(Value::as_object) {
         let mut kept = serde_json::Map::new();
         for key in [
@@ -724,6 +753,9 @@ fn remember_tool_call(calls: &mut HashMap<String, Value>, update: &Value) {
         if !kept.is_empty() {
             entry.insert("rawInput".into(), Value::Object(kept));
         }
+    }
+    if let Some(output) = acp_tool_output(update) {
+        entry.insert("lastOutput".into(), json!(output));
     }
     if let Some(locations) = update.get("locations").and_then(Value::as_array) {
         let kept: Vec<Value> = locations
@@ -4722,6 +4754,110 @@ mod tests {
             }
         }));
         assert_eq!(output.as_deref(), Some("out | err"));
+    }
+
+    #[test]
+    fn acp_command_output_collects_nested_tails_from_sibling_blocks() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "content": [
+                    { "content": { "stdout": "out\n" } },
+                    { "content": { "stderr": "err\n" } }
+                ]
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("out | err"));
+    }
+
+    #[test]
+    fn acp_command_output_keeps_the_latest_stream_in_an_array() {
+        let output = acp_tool_output(&json!({
+            "kind": "execute",
+            "rawOutput": {
+                "content": [
+                    { "stdout": "first\n" },
+                    { "stdout": "second\n" }
+                ]
+            }
+        }));
+        assert_eq!(output.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_partial_tool_update_keeps_a_string_command() {
+        let mut calls = HashMap::new();
+        remember_tool_call(
+            &mut calls,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "string-command",
+                "title": "Run",
+                "kind": "execute",
+                "rawInput": "npm test"
+            }),
+        );
+        let merged = merged_tool_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "string-command",
+                "status": "completed",
+                "rawOutput": { "stdout": "ok\n" }
+            }),
+            calls.get("string-command"),
+        );
+        assert_eq!(acp_tool_command(&merged).as_deref(), Some("npm test"));
+    }
+
+    #[test]
+    fn a_status_only_completion_keeps_the_last_output() {
+        let mut calls = HashMap::new();
+        remember_tool_call(
+            &mut calls,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "last-output",
+                "title": "Run",
+                "kind": "execute",
+                "rawInput": { "command": "probe" }
+            }),
+        );
+        let running = merged_tool_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "last-output",
+                "status": "running",
+                "rawOutput": { "stdout": "working...\n" }
+            }),
+            calls.get("last-output"),
+        );
+        remember_tool_call(&mut calls, &running);
+        let merged = merged_tool_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "last-output",
+                "status": "completed",
+                "rawOutput": { "exit_code": 0 }
+            }),
+            calls.get("last-output"),
+        );
+        assert_eq!(acp_tool_output(&merged).as_deref(), Some("working..."));
+    }
+
+    #[test]
+    fn combined_split_tails_are_not_capped_twice() {
+        let stdout = "a".repeat(100);
+        let stderr = "b".repeat(100);
+        let detail = acp_tool_detail(
+            &json!({
+                "kind": "execute",
+                "rawOutput": { "stdout": format!("{stdout}\n"), "stderr": format!("{stderr}\n") }
+            }),
+            "Run",
+            "call-1",
+        );
+        assert!(detail.contains(&stdout), "{detail}");
+        assert!(detail.ends_with(&stderr), "{detail}");
     }
 
     #[test]

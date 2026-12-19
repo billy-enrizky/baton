@@ -1135,16 +1135,26 @@ pub fn build_adapters(
     adapters
 }
 
-pub async fn run_engine(
-    store: SharedStore,
-    home: std::path::PathBuf,
-    adapters: Vec<SharedAdapter>,
-    interrupt_handles: Vec<(crate::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)>,
-    steer_handles: Vec<(crate::types::ProviderKey, SteerHandle)>,
-    mut command_receiver: tokio::sync::mpsc::UnboundedReceiver<EngineCommand>,
-    engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
-    turn_event_sender: ThreadTurnEventSender,
-) -> Result<()> {
+pub struct EngineInput {
+    pub home: std::path::PathBuf,
+    pub adapters: Vec<SharedAdapter>,
+    pub interrupt_handles: Vec<(crate::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)>,
+    pub steer_handles: Vec<(crate::types::ProviderKey, SteerHandle)>,
+    pub command_receiver: tokio::sync::mpsc::UnboundedReceiver<EngineCommand>,
+    pub engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
+    pub turn_event_sender: ThreadTurnEventSender,
+}
+
+pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
+    let EngineInput {
+        home,
+        adapters,
+        interrupt_handles,
+        steer_handles,
+        mut command_receiver,
+        engine_event_sender,
+        turn_event_sender,
+    } = input;
     let active_threads: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let adapter_indices: Arc<HashMap<crate::types::ProviderKey, usize>> = Arc::new({
         let mut indices = HashMap::new();
@@ -2999,13 +3009,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            home.path().to_path_buf(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            engine_sender,
-            turn_sender,
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters: Vec::new(),
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: engine_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {
@@ -5288,13 +5300,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            vec![(crate::types::ProviderKey::from(ProviderId::Codex), steer)],
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: vec![(crate::types::ProviderKey::from(ProviderId::Codex), steer)],
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         (
             store,
@@ -5478,13 +5492,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            handles,
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: handles,
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {
@@ -5605,13 +5621,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            vec![adapter],
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters: vec![adapter],
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         let submit = |text: &str| EngineCommand::Submit {
             display_text: None,
@@ -5705,13 +5723,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            handles,
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: handles,
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {
@@ -5812,13 +5832,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
 
         command_sender
@@ -5886,13 +5908,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
 
         command_sender
@@ -6028,13 +6052,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            handles,
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: handles,
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
 
         command_sender
@@ -6152,13 +6178,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store,
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {
@@ -6281,13 +6309,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store,
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
 
         for _ in 0..3 {
@@ -6358,13 +6388,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store,
-            home.path().to_path_buf(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters: Vec::new(),
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::PreviewHandoff {
@@ -6441,13 +6473,15 @@ mod tests {
         let (turn_sender, turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store,
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         for thread_id in [&codex_thread.id, &claude_thread.id] {
             command_sender
@@ -6504,13 +6538,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store,
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::ListModels {
@@ -6586,13 +6622,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store,
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::ReadRateLimits {
@@ -6659,13 +6697,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         for text in ["first", "second"] {
             command_sender
@@ -6726,13 +6766,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            std::path::PathBuf::from("/tmp"),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {
@@ -6825,13 +6867,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            home.path().to_path_buf(),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         for text in ["first", "second"] {
             command_sender
@@ -6903,13 +6947,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            home.path().to_path_buf(),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {
@@ -6985,13 +7031,15 @@ mod tests {
         let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
         let engine = tokio::spawn(run_engine(
             store.clone(),
-            home.path().to_path_buf(),
-            adapters,
-            Vec::new(),
-            Vec::new(),
-            command_receiver,
-            event_sender,
-            turn_sender,
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
         ));
         command_sender
             .send(EngineCommand::Submit {

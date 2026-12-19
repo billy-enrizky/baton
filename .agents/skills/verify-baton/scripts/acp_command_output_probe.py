@@ -163,6 +163,8 @@ for line in sys.stdin:
         status_only("last-shell", "completed")
         start("nel-shell", "Run nel", "execute", {"command": "nel"})
         partial("nel-shell", "failed", {"stdout": "web: FAIL\u0085api: PASS"})
+        start("charset-shell", "Run charset", "execute", {"command": "charset"})
+        partial("charset-shell", "completed", {"stdout": "\u001b(BRETAINED\n"})
         start("search-output", "Search for marker", "search", {"query": "SYNC_MARKER"})
         partial("search-output", "completed", {"content": "found SYNC_MARKER"})
         start("fetch-title", "Fetch: https://example.test", "fetch", {"url": "https://example.test"})
@@ -281,6 +283,12 @@ def main() -> int:
             (
                 "next-line output",
                 "Runnelapi:PASS" in compact and "Runnelweb:FAIL" not in compact,
+            )
+        )
+        checks.append(
+            (
+                "charset reset removed",
+                "RuncharsetRETAINED" in compact and "RuncharsetBRETAINED" not in compact,
             )
         )
         checks.append(("prompt and stderr output", "Runpromptprompt|err" in compact))

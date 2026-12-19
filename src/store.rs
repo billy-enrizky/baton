@@ -22,6 +22,7 @@ pub struct ScheduleRow {
     pub last_run_at: Option<String>,
     pub created_at: String,
     pub enabled: bool,
+    pub claimed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,6 +740,7 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
         last_run_at: row.get(5)?,
         created_at: row.get(6)?,
         enabled: row.get::<_, i64>(7)? != 0,
+        claimed_at: row.get(8)?,
     })
 }
 
@@ -814,7 +816,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 28;
+pub const SCHEMA_VERSION: i64 = 29;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1195,7 +1197,8 @@ CREATE TABLE IF NOT EXISTS schedules (
   next_run_at TEXT NOT NULL,
   last_run_at TEXT,
   created_at TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1
+  enabled INTEGER NOT NULL DEFAULT 1,
+  claimed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS schedules_next_run_idx ON schedules (enabled, next_run_at);
 CREATE TABLE IF NOT EXISTS pending_resumes (
@@ -1298,7 +1301,8 @@ SELECT
     queue_edit_drafts.queue_id,
     queue_edit_drafts.body,
     queue_edit_drafts.updated_at,
-    subagents.effort
+    subagents.effort,
+    schedules.claimed_at
 FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies
 WHERE 0";
 
@@ -1365,6 +1369,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("live_replies", "text"),
     ("live_replies", "updated_at"),
     ("subagents", "effort"),
+    ("schedules", "claimed_at"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -1441,6 +1446,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "provider_processes", "host_id", "TEXT")?;
     ensure_column(db, "audit_events", "target", "TEXT")?;
     ensure_column(db, "subagents", "effort", "TEXT")?;
+    ensure_column(db, "schedules", "claimed_at", "TEXT")?;
     if !schema_is_complete(db) {
         let gaps = schema_gaps(db);
         let named = if gaps.is_empty() {
@@ -2631,6 +2637,7 @@ impl BatonStore {
             last_run_at: None,
             created_at: now.clone(),
             enabled: true,
+            claimed_at: None,
         };
         self.write_execute(
             "INSERT INTO schedules (id, thread_id, prompt, expression, next_run_at, created_at, enabled) VALUES (?, ?, ?, ?, ?, ?, 1)",
@@ -2696,7 +2703,7 @@ impl BatonStore {
 
     pub fn list_schedules(&self) -> Result<Vec<ScheduleRow>> {
         let mut statement = self.db.prepare(
-            "SELECT id, thread_id, prompt, expression, next_run_at, last_run_at, created_at, enabled FROM schedules ORDER BY next_run_at, id",
+            "SELECT id, thread_id, prompt, expression, next_run_at, last_run_at, created_at, enabled, claimed_at FROM schedules ORDER BY next_run_at, id",
         )?;
         let rows = statement
             .query_map([], schedule_row)?
@@ -2706,7 +2713,7 @@ impl BatonStore {
 
     pub fn due_schedules_at(&self, now: &str) -> Result<Vec<ScheduleRow>> {
         let mut statement = self.db.prepare(
-            "SELECT id, thread_id, prompt, expression, next_run_at, last_run_at, created_at, enabled FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at, id",
+            "SELECT id, thread_id, prompt, expression, next_run_at, last_run_at, created_at, enabled, claimed_at FROM schedules WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at, id",
         )?;
         let rows = statement
             .query_map(params![now], schedule_row)?
@@ -2721,14 +2728,40 @@ impl BatonStore {
         id: &str,
         expected_next_run_at: &str,
         next_run_at: &str,
+        claimed_at: &str,
     ) -> Result<bool> {
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET last_run_at = next_run_at, next_run_at = ? WHERE id = ? AND next_run_at = ? AND enabled = 1",
-            params![next_run_at, id, expected_next_run_at],
+            "UPDATE schedules SET last_run_at = next_run_at, next_run_at = ?, claimed_at = ? WHERE id = ? AND next_run_at = ? AND enabled = 1",
+            params![next_run_at, claimed_at, id, expected_next_run_at],
         )?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Marks a claimed tick as accepted once its turn is submitted, so a
+    /// restart does not reclaim a tick that already reached the engine.
+    pub fn accept_schedule_claim(&self, id: &str, claimed_next_run_at: &str) -> Result<bool> {
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET claimed_at = NULL WHERE id = ? AND next_run_at = ? AND enabled = 1",
+            params![id, claimed_next_run_at],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    /// Reclaims every lease left by a stopped process. The host claim makes a
+    /// live host the only writer, so a lease at startup belongs to a process
+    /// that is gone. The row becomes due again with no recorded run.
+    pub fn reclaim_orphaned_schedule_claims(&self) -> Result<usize> {
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET next_run_at = last_run_at, last_run_at = NULL, claimed_at = NULL WHERE claimed_at IS NOT NULL AND last_run_at IS NOT NULL AND enabled = 1",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Releases a claim that did not start a turn, restoring both timestamps
@@ -2743,7 +2776,7 @@ impl BatonStore {
     ) -> Result<bool> {
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET last_run_at = ?1, next_run_at = ?2 WHERE id = ?3 AND next_run_at = ?4 AND enabled = 1",
+            "UPDATE schedules SET last_run_at = ?1, next_run_at = ?2, claimed_at = NULL WHERE id = ?3 AND next_run_at = ?4 AND enabled = 1",
             params![previous_last_run_at, due_next_run_at, id, claimed_next_run_at],
         )?;
         tx.commit()?;
@@ -2755,7 +2788,7 @@ impl BatonStore {
     pub fn pause_schedule(&self, id: &str) -> Result<bool> {
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET enabled = 0 WHERE id = ?1 AND enabled = 1",
+            "UPDATE schedules SET enabled = 0, claimed_at = NULL WHERE id = ?1 AND enabled = 1",
             params![id],
         )?;
         tx.commit()?;
@@ -2768,7 +2801,7 @@ impl BatonStore {
         let created_at = now_iso();
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET enabled = 0 WHERE id = ?1 AND enabled = 1",
+            "UPDATE schedules SET enabled = 0, claimed_at = NULL WHERE id = ?1 AND enabled = 1",
             params![id],
         )?;
         if changed == 0 {
@@ -2785,7 +2818,7 @@ impl BatonStore {
     pub fn resume_schedule(&self, id: &str, next_run_at: &str) -> Result<bool> {
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET enabled = 1, next_run_at = ?1 WHERE id = ?2 AND enabled = 0",
+            "UPDATE schedules SET enabled = 1, next_run_at = ?1, claimed_at = NULL WHERE id = ?2 AND enabled = 0",
             params![next_run_at, id],
         )?;
         tx.commit()?;
@@ -2828,7 +2861,7 @@ impl BatonStore {
         let created_at = now_iso();
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3 AND enabled = 1",
+            "UPDATE schedules SET next_run_at = ?1, claimed_at = NULL WHERE id = ?2 AND next_run_at = ?3 AND enabled = 1",
             params![next_run_at, id, expected_next_run_at],
         )?;
         if changed == 0 {
@@ -2848,7 +2881,7 @@ impl BatonStore {
     ) -> Result<bool> {
         let tx = self.write()?;
         let changed = tx.execute(
-            "UPDATE schedules SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3 AND enabled = 1",
+            "UPDATE schedules SET next_run_at = ?1, claimed_at = NULL WHERE id = ?2 AND next_run_at = ?3 AND enabled = 1",
             params![next_run_at, id, expected_next_run_at],
         )?;
         tx.commit()?;
@@ -7453,14 +7486,16 @@ mod tests {
             .claim_schedule(
                 &row.id,
                 "2026-11-27T10:15:00.000Z",
-                "2026-11-27T10:30:00.000Z"
+                "2026-11-27T10:30:00.000Z",
+                "2026-11-27T10:15:00.000Z"
             )
             .unwrap());
         assert!(!store
             .claim_schedule(
                 &row.id,
                 "2026-11-27T10:15:00.000Z",
-                "2026-11-27T10:45:00.000Z"
+                "2026-11-27T10:45:00.000Z",
+                "2026-11-27T10:15:00.000Z"
             )
             .unwrap());
         let rows = store.list_schedules().unwrap();
@@ -7469,6 +7504,14 @@ mod tests {
             rows[0].last_run_at.as_deref(),
             Some("2026-11-27T10:15:00.000Z")
         );
+        assert_eq!(
+            rows[0].claimed_at.as_deref(),
+            Some("2026-11-27T10:15:00.000Z")
+        );
+        assert!(store
+            .accept_schedule_claim(&row.id, "2026-11-27T10:30:00.000Z")
+            .unwrap());
+        assert_eq!(store.list_schedules().unwrap()[0].claimed_at, None);
         assert!(store.remove_schedule(&row.id).unwrap());
         assert!(store.list_schedules().unwrap().is_empty());
     }
@@ -7497,7 +7540,8 @@ mod tests {
             .claim_schedule(
                 &row.id,
                 "2026-11-27T10:15:00.000Z",
-                "2026-11-27T10:30:00.000Z"
+                "2026-11-27T10:30:00.000Z",
+                "2026-11-27T10:15:00.000Z"
             )
             .unwrap());
         assert!(
@@ -7522,6 +7566,10 @@ mod tests {
         let rows = store.list_schedules().unwrap();
         assert_eq!(rows[0].next_run_at, row.next_run_at);
         assert_eq!(rows[0].last_run_at, None, "a released claim records no run");
+        assert_eq!(
+            rows[0].claimed_at, None,
+            "a released claim clears its lease"
+        );
         assert_eq!(
             store.due_schedules_at(&row.next_run_at).unwrap().len(),
             1,
@@ -7567,6 +7615,58 @@ mod tests {
         assert_eq!(audit[0].action, "schedule.pause");
         assert!(!store.pause_schedule_with_audit(&row.id, &event).unwrap());
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reclaimed_schedule_claim_restores_the_due_run() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "scheduled".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let row = store
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-27T10:15:00.000Z",
+            )
+            .unwrap();
+        assert!(store
+            .claim_schedule(
+                &row.id,
+                "2026-11-27T10:15:00.000Z",
+                "2026-11-27T10:30:00.000Z",
+                "2026-11-27T10:15:01.000Z"
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .due_schedules_at("2026-11-27T10:20:00.000Z")
+                .unwrap()
+                .len(),
+            0,
+            "a claimed row is not due"
+        );
+        assert_eq!(store.reclaim_orphaned_schedule_claims().unwrap(), 1);
+        let rows = store.list_schedules().unwrap();
+        assert_eq!(rows[0].next_run_at, row.next_run_at);
+        assert_eq!(rows[0].last_run_at, None);
+        assert_eq!(rows[0].claimed_at, None);
+        assert_eq!(
+            store
+                .due_schedules_at("2026-11-27T10:20:00.000Z")
+                .unwrap()
+                .len(),
+            1,
+            "the reclaimed row is due again"
+        );
+        assert_eq!(store.reclaim_orphaned_schedule_claims().unwrap(), 0);
     }
 
     #[test]
@@ -8093,7 +8193,7 @@ mod tests {
         assert!(!store.pause_schedule(&row.id).unwrap());
         assert!(store.due_schedules_at(due).unwrap().is_empty());
         assert!(!store
-            .claim_schedule(&row.id, due, "2026-11-27T10:30:00.000Z")
+            .claim_schedule(&row.id, due, "2026-11-27T10:30:00.000Z", due)
             .unwrap());
         let paused = &store.list_schedules().unwrap()[0];
         assert!(!paused.enabled);
@@ -8141,14 +8241,16 @@ mod tests {
             .claim_schedule(
                 &row.id,
                 "2026-11-27T09:00:00.000Z",
-                "2026-11-27T11:00:00.000Z"
+                "2026-11-27T11:00:00.000Z",
+                "2026-11-27T09:00:00.000Z"
             )
             .unwrap());
         assert!(store
             .claim_schedule(
                 &row.id,
                 "2026-11-27T10:00:00.000Z",
-                "2026-11-27T11:00:00.000Z"
+                "2026-11-27T11:00:00.000Z",
+                "2026-11-27T10:00:00.000Z"
             )
             .unwrap());
     }

@@ -36,6 +36,10 @@ Release sections below this point use these terms.
   two picker cursors). "None forbidden" is not a command deny-list. Evidence
   lands in a `slash-sweep-<epoch>-<pid>` directory.
 
+## 2026-12-19 v0.4.357 release
+
+v0.4.357 is released at `1e02e664`, tag `v0.4.357`, release run `50472507595`, every target green. The tap commit is `e4ebd82`; curl and Homebrew both report `baton 0.4.357 (1e02e664687bae2d059e7b664d08f0bb36da9286)` with binary SHA-256 `1e68693b3548747786aa04b425924b78bdaf454bf632c0fded5362feffa333df`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes: `acp_command_output_probe.py` 21/21 at `acp-command-output-1797674179`, `antigravity_model_level_probe.py` 8/8 at `antigravity-model-level-1797674182`, `terminal_crlf_paste_probe.py` 5/5 at `terminal-crlf-1797674173`, and a fresh 83-command slash sweep 83/83 with zero missing and zero forbidden at `slash-sweep-1797674189-59827`. The release carries the Antigravity model level, C1 next-line, and full escape-scanning fixes merged in PRs 1874, 1876, and 1877.
+
 ## 2026-12-19 v0.4.356 release and the measured test-compile floor
 
 v0.4.356 is released at `e1cc950b`, tag `v0.4.356`, release run

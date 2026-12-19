@@ -124,17 +124,21 @@ fn strip_injected_block(text: &str) -> Option<&str> {
     None
 }
 
-fn finish_session(
-    provider: ProviderId,
-    provider_session_id: String,
+struct SessionMeta {
     title: Option<String>,
     model: Option<String>,
     cwd: Option<String>,
+}
+
+fn finish_session(
+    provider: ProviderId,
+    provider_session_id: String,
+    meta: SessionMeta,
     messages: Vec<(String, String, String, bool)>,
-    _fallback_timestamp: &str,
     path: PathBuf,
     last_active_ms: i64,
 ) -> Option<DiscoveredSession> {
+    let SessionMeta { title, model, cwd } = meta;
     if provider_session_id.trim().is_empty() {
         return None;
     }
@@ -236,11 +240,8 @@ pub fn parse_claude_transcript(contents: &str, path: &Path, last_active_ms: i64,
     finish_session(
         ProviderId::Claude,
         provider_session_id,
-        title,
-        model,
-        cwd,
+        SessionMeta { title, model, cwd },
         messages,
-        &fallback_timestamp,
         path.to_path_buf(),
         last_active_ms,
     )
@@ -424,11 +425,12 @@ pub fn parse_codex_transcript(contents: &str, path: &Path, last_active_ms: i64) 
     finish_session(
         ProviderId::Codex,
         provider_session_id,
-        None,
-        model,
-        cwd,
+        SessionMeta {
+            title: None,
+            model,
+            cwd,
+        },
         messages,
-        &fallback_timestamp,
         path.to_path_buf(),
         last_active_ms,
     )
@@ -526,11 +528,12 @@ pub fn parse_cursor_transcript(
     finish_session(
         ProviderId::Cursor,
         fallback_session_id.to_string(),
-        None,
-        None,
-        cwd,
+        SessionMeta {
+            title: None,
+            model: None,
+            cwd,
+        },
         messages,
-        &fallback_timestamp,
         path.to_path_buf(),
         last_active_ms,
     )
@@ -800,11 +803,8 @@ pub fn parse_grok_updates(
     finish_session(
         ProviderId::Grok,
         session_id.to_string(),
-        title,
-        model,
-        cwd,
+        SessionMeta { title, model, cwd },
         messages,
-        &fallback_timestamp,
         path.to_path_buf(),
         last_active_ms,
     )
@@ -1460,11 +1460,12 @@ fn parse_antigravity_transcript(
     finish_session(
         ProviderId::Antigravity,
         session_id.to_string(),
-        None,
-        model,
-        cwd,
+        SessionMeta {
+            title: None,
+            model,
+            cwd,
+        },
         messages,
-        &fallback_timestamp,
         path.to_path_buf(),
         last_active_ms,
     )

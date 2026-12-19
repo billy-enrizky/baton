@@ -162,6 +162,15 @@ pub struct NewAuditEvent {
     pub retention: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct NewReviewNote<'a> {
+    pub path: &'a str,
+    pub line: usize,
+    pub added: bool,
+    pub body: &'a str,
+    pub diff_fingerprint: &'a str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEventRow {
     pub id: i64,
@@ -213,7 +222,7 @@ impl GrantRow {
 
 #[derive(Debug)]
 pub enum StartBudgetAppend {
-    Accepted(AuditEventRow),
+    Accepted(Box<AuditEventRow>),
     Refused { used: u64, cap: u32 },
 }
 
@@ -3916,15 +3925,11 @@ impl BatonStore {
         &self,
         thread_id: &str,
         turn: i64,
-        path: &str,
-        line: usize,
-        added: bool,
-        body: &str,
-        diff_fingerprint: &str,
+        note: &NewReviewNote<'_>,
     ) -> Result<i64> {
         self.write_execute(
             "INSERT INTO review_notes (thread_id, turn, path, line, added, body, diff_fingerprint, created_at, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-            params![thread_id, turn, path, line as i64, if added { 1 } else { 0 }, body, diff_fingerprint, now_iso()],
+            params![thread_id, turn, note.path, note.line as i64, if note.added { 1 } else { 0 }, note.body, note.diff_fingerprint, now_iso()],
         )?;
         Ok(self.db.last_insert_rowid())
     }
@@ -5234,8 +5239,8 @@ impl BatonStore {
         }
         let event_id = Self::insert_audit_event_in(&tx, event, &now)?;
         tx.commit()?;
-        Ok(StartBudgetAppend::Accepted(Self::audit_event_row(
-            event_id, now, event,
+        Ok(StartBudgetAppend::Accepted(Box::new(
+            Self::audit_event_row(event_id, now, event),
         )))
     }
 

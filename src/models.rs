@@ -3,8 +3,12 @@ use std::path::{Path, PathBuf};
 
 use crate::types::ProviderId;
 
-pub const MAX_CACHED_MODELS: usize = 200;
-const MAX_MODEL_CACHE_BYTES: u64 = 64 * 1024;
+/// This bound only guards against an unbounded catalog from a hostile or
+/// broken endpoint. 1000 covers every harness we know.
+pub const MAX_CACHED_MODELS: usize = 1000;
+/// A full 1000-model listing with long provider prefixes stays under this
+/// bound, and the bound still rejects a runaway file.
+const MAX_MODEL_CACHE_BYTES: u64 = 256 * 1024;
 
 /// One loaded catalog and where each part came from, so a notice can say
 /// whether the listing was live, cached, or both.
@@ -425,6 +429,39 @@ mod tests {
                 .filter(|model| model.as_str() == "gpt-6.1-sol")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn live_catalog_merge_keeps_250_distinct_models() {
+        let live: Vec<String> = (0..250).map(|index| format!("model-{index}")).collect();
+        let merged = merge_live_catalog(ProviderId::Cursor, live.clone());
+        assert_eq!(merged[..250], live[..]);
+    }
+
+    #[test]
+    fn live_catalog_merge_bounds_1001_distinct_models_to_1000() {
+        let live: Vec<String> = (0..1001).map(|index| format!("model-{index}")).collect();
+        let cleaned = cleaned_models(live.clone());
+        assert_eq!(cleaned.len(), 1000);
+        assert_eq!(cleaned[..], live[..1000]);
+
+        // The known catalog is appended after the bounded live part.
+        let merged = merge_live_catalog(ProviderId::Cursor, live);
+        assert_eq!(merged[..1000], cleaned[..]);
+        assert!(!merged.contains(&"model-1000".to_string()));
+    }
+
+    #[test]
+    fn a_large_catalog_round_trips_through_the_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let models: Vec<String> = (0..1000)
+            .map(|index| format!("model-{index}-{}", "x".repeat(100)))
+            .collect();
+        write_cached_catalog(home.path(), ProviderId::OpenCode, &models).unwrap();
+        assert_eq!(
+            read_cached_catalog(home.path(), ProviderId::OpenCode),
+            models
         );
     }
 

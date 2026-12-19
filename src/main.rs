@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use adapters::TurnEvent;
 use config::resolve_config;
-use runtime::{run_engine, EngineCommand, EngineEvent};
+use runtime::{run_engine, EngineCommand, EngineEvent, EngineInput};
 use store::{BatonStore, NewThread};
 use types::{
     is_effort_clear, normalize_reasoning_effort, PermissionMode, ProviderId, ProviderKey,
@@ -872,13 +872,15 @@ fn main_result(started: Instant) -> Result<()> {
                     .expect("tokio runtime");
                 let _ = rt.block_on(run_engine(
                     engine_store,
-                    runtime_home,
-                    adapters,
-                    interrupt_handles,
-                    Vec::new(),
-                    engine_command_receiver,
-                    engine_event_sender,
-                    turn_event_sender,
+                    EngineInput {
+                        home: runtime_home,
+                        adapters,
+                        interrupt_handles,
+                        steer_handles: Vec::new(),
+                        command_receiver: engine_command_receiver,
+                        engine_event_sender,
+                        turn_event_sender,
+                    },
                 ));
             });
 
@@ -6916,13 +6918,15 @@ fn run_chat(
             .expect("tokio runtime");
         let _ = rt.block_on(run_engine(
             engine_store,
-            runtime_home,
-            adapters,
-            interrupt_handles,
-            steer_handles,
-            engine_command_receiver,
-            engine_event_sender,
-            turn_event_sender,
+            EngineInput {
+                home: runtime_home,
+                adapters,
+                interrupt_handles,
+                steer_handles,
+                command_receiver: engine_command_receiver,
+                engine_event_sender,
+                turn_event_sender,
+            },
         ));
     });
 

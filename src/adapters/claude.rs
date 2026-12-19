@@ -588,7 +588,8 @@ fn tool_input_summary(input: &Value) -> Option<String> {
 }
 
 /// A Claude tool result carries the child's answer as a string or as text
-/// blocks. Keep one bounded line for the subagent row instead of the task title.
+/// blocks. Keep one bounded line for the subagent row or a WebFetch summary
+/// instead of the raw payload.
 fn tool_result_text(block: &Value) -> Option<String> {
     let content = block.get("content")?;
     let raw = if let Some(text) = content.as_str() {
@@ -1306,6 +1307,10 @@ impl BatonAdapter for ClaudeAdapter {
                                             failure.as_deref(),
                                         ))
                                         .filter(|detail| !detail.is_empty())
+                                    } else if tool == "WebFetch" {
+                                        // The input names the URL; the result is
+                                        // the fetched summary the row should show.
+                                        tool_result_text(block).or(detail)
                                     } else {
                                         detail
                                     };

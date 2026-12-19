@@ -20,7 +20,10 @@ use crate::config::resolve_config;
 use crate::orchestrate;
 use crate::process;
 use crate::status::{self, ThreadStatus, TurnStatus};
-use crate::store::{BatonStore, MessageRow, NewAuditEvent, StartBudgetAppend, ThreadRow, TurnRow};
+use crate::store::{
+    BatonStore, MessageRow, NewAuditEvent, NewOrchestrationRun, StartBudgetAppend, ThreadRow,
+    TurnRow,
+};
 use crate::usage::{format_usage_line, sum_usage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1754,13 +1757,15 @@ fn record_failed_async_run(
                 "failed",
             )?;
             store.create_orchestration_run_owned_with_audit(
-                run_id,
-                goal,
-                provider,
-                model,
-                Some(&summary),
-                r#"{"summary":"orchestration process failed","tasks":[]}"#,
-                false,
+                &NewOrchestrationRun::new(
+                    run_id,
+                    goal,
+                    provider,
+                    model,
+                    Some(&summary),
+                    r#"{"summary":"orchestration process failed","tasks":[]}"#,
+                    false,
+                ),
                 Some(child_pid),
                 None,
                 &start,
@@ -3455,13 +3460,15 @@ mod tests {
         .unwrap();
         store
             .create_orchestration_run_owned_with_audit(
-                id,
-                "another owner",
-                ProviderId::Codex,
-                "model-1",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    id,
+                    "another owner",
+                    ProviderId::Codex,
+                    "model-1",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(9999),
                 None,
                 &event,
@@ -3508,13 +3515,15 @@ mod tests {
         .unwrap();
         store
             .create_orchestration_run_owned_with_audit(
-                id,
-                "own run",
-                ProviderId::Codex,
-                "model-1",
-                None,
-                "{}",
-                false,
+                &NewOrchestrationRun::new(
+                    id,
+                    "own run",
+                    ProviderId::Codex,
+                    "model-1",
+                    None,
+                    "{}",
+                    false,
+                ),
                 Some(DEAD_PID),
                 None,
                 &event,
@@ -3580,7 +3589,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(150));
             writer
-                .create_orchestration_run(
+                .create_orchestration_run(&NewOrchestrationRun::new(
                     "pending-run-1",
                     "wait for me",
                     ProviderId::Codex,
@@ -3588,7 +3597,7 @@ mod tests {
                     Some("waited"),
                     r#"{"summary":"waited","reply":"done"}"#,
                     false,
-                )
+                ))
                 .unwrap();
             writer
                 .finish_orchestration_run("pending-run-1", "completed")
@@ -6039,7 +6048,7 @@ mod tests {
     fn seed_running_orchestration(server: &McpServer) {
         server
             .store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-settle-1",
                 "settle me",
                 ProviderId::Codex,
@@ -6047,7 +6056,7 @@ mod tests {
                 Some("one worker"),
                 r#"{"summary":"one worker","tasks":[{"title":"worker","provider":"codex","prompt":"do it"}]}"#,
                 false,
-            )
+            ))
             .unwrap();
         server
             .store
@@ -6124,7 +6133,7 @@ mod tests {
         let plan = r#"{"summary":"one worker","tasks":[{"title":"worker","provider":"codex","prompt":"do it"}]}"#;
         server
             .store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-mcp-1234",
                 "read orchestration",
                 ProviderId::Codex,
@@ -6132,7 +6141,7 @@ mod tests {
                 Some("one worker"),
                 plan,
                 false,
-            )
+            ))
             .unwrap();
         server
             .store

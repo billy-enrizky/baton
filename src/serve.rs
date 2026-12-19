@@ -3611,7 +3611,7 @@ mod tests {
     use super::*;
     use crate::claim::{acquire, ClaimOutcome, SystemProbe};
     use crate::grants::{mint, GrantRequest, Scope};
-    use crate::store::{NewOrchestrationRun, NewThread};
+    use crate::store::{NewOrchestrationRun, NewOrchestrationTask, NewThread};
     use crate::types::ProviderId;
 
     fn scheduled_thread(store: &BatonStore, work: &std::path::Path) -> crate::store::ThreadRow {
@@ -6167,27 +6167,27 @@ mod tests {
             )
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-host",
-                "run-host",
-                1,
-                "host task",
-                &ProviderId::Codex.into(),
-                "model",
-                "do host",
-                Some("/tmp/host-worktree"),
-                None,
-                None,
-                Some(&thread_id),
-                "queued",
-                None,
-                None,
-                "2026-11-26T00:00:00.000Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-host",
+                run_id: "run-host",
+                position: 1,
+                title: "host task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "do host",
+                worktree_path: Some("/tmp/host-worktree"),
+                branch: None,
+                commit_sha: None,
+                thread_id: Some(&thread_id),
+                status: "queued",
+                text: None,
+                error: None,
+                created_at: "2026-11-26T00:00:00.000Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
 
         finish_host(&store, &claim.host_id, Ok(())).unwrap();

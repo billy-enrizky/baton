@@ -1,8 +1,8 @@
 use baton::handoff::{build_handoff, handoff_prompt, wrap_prompt_with_handoff, HandoffMessage};
 use baton::scanner::{parse_claude_transcript, parse_codex_transcript};
 use baton::store::{
-    BatonStore, ImportedMessage, NativeForkCutoff, NewOrchestrationRun, NewReviewNote, NewThread,
-    PinMoveOutcome,
+    BatonStore, ImportedMessage, NativeForkCutoff, NewOrchestrationRun, NewOrchestrationTask,
+    NewReviewNote, NewThread, PinMoveOutcome,
 };
 use baton::types::{PermissionMode, ProviderId, SessionMode, TurnPhase, TurnUsage};
 use baton::usage::{cache_hit_rate, format_token_count, format_usage_line, sum_usage};
@@ -223,27 +223,27 @@ for line in sys.stdin:
         ))
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-1",
-            "run-12345678",
-            1,
-            "worker",
-            &ProviderId::Codex.into(),
-            "fake-model",
-            "prompt",
-            Some(&worktree_text),
-            Some("baton/test/worker"),
-            Some("old-commit"),
-            Some("worker-thread"),
-            "completed",
-            Some("old answer"),
-            None,
-            "2026-12-10T00:00:00Z",
-            Some("2026-12-10T00:00:01Z"),
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-1",
+            run_id: "run-12345678",
+            position: 1,
+            title: "worker",
+            provider: &ProviderId::Codex.into(),
+            model: "fake-model",
+            prompt: "prompt",
+            worktree_path: Some(&worktree_text),
+            branch: Some("baton/test/worker"),
+            commit_sha: Some("old-commit"),
+            thread_id: Some("worker-thread"),
+            status: "completed",
+            text: Some("old answer"),
+            error: None,
+            created_at: "2026-12-10T00:00:00Z",
+            finished_at: Some("2026-12-10T00:00:01Z"),
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
         .set_orchestration_task_review(
@@ -618,27 +618,27 @@ fn shipped_worktree_branches_are_only_the_ones_with_pr_urls() {
         ("task-2", "baton/run-1/two", None),
     ] {
         store
-            .add_orchestration_task(
+            .add_orchestration_task(&NewOrchestrationTask {
                 id,
-                "run-1",
-                1,
-                id,
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                Some("/tmp/worktree"),
-                Some(branch),
-                Some("commit"),
-                None,
-                "completed",
-                None,
-                None,
-                "now",
-                Some("now"),
-                None,
-                None,
-                None,
-            )
+                run_id: "run-1",
+                position: 1,
+                title: id,
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: Some("/tmp/worktree"),
+                branch: Some(branch),
+                commit_sha: Some("commit"),
+                thread_id: None,
+                status: "completed",
+                text: None,
+                error: None,
+                created_at: "now",
+                finished_at: Some("now"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         if let Some(pr) = pr {
             store.mark_orchestration_task_pr(id, pr).unwrap();
@@ -665,27 +665,27 @@ fn worker_followup_updates_task_and_clears_merge_and_pr_markers() {
         ))
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-followup",
-            "run-followup",
-            1,
-            "worker task",
-            &ProviderId::Codex.into(),
-            "model",
-            "prompt",
-            Some("/tmp/worktree"),
-            Some("baton/run-followup/worker-task"),
-            Some("old-commit"),
-            Some("thread-worker"),
-            "completed",
-            Some("old text"),
-            None,
-            "now",
-            Some("now"),
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-followup",
+            run_id: "run-followup",
+            position: 1,
+            title: "worker task",
+            provider: &ProviderId::Codex.into(),
+            model: "model",
+            prompt: "prompt",
+            worktree_path: Some("/tmp/worktree"),
+            branch: Some("baton/run-followup/worker-task"),
+            commit_sha: Some("old-commit"),
+            thread_id: Some("thread-worker"),
+            status: "completed",
+            text: Some("old text"),
+            error: None,
+            created_at: "now",
+            finished_at: Some("now"),
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
         .mark_orchestration_task_merged("task-followup", "merged")
@@ -769,27 +769,27 @@ fn worker_failure_without_a_commit_updates_task_and_run_status() {
         ))
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-failure",
-            "run-failure",
-            1,
-            "worker task",
-            &ProviderId::Codex.into(),
-            "model",
-            "prompt",
-            Some("/tmp/worktree"),
-            Some("baton/run-failure/worker-task"),
-            None,
-            Some("thread-failure"),
-            "completed",
-            None,
-            None,
-            "now",
-            Some("now"),
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-failure",
+            run_id: "run-failure",
+            position: 1,
+            title: "worker task",
+            provider: &ProviderId::Codex.into(),
+            model: "model",
+            prompt: "prompt",
+            worktree_path: Some("/tmp/worktree"),
+            branch: Some("baton/run-failure/worker-task"),
+            commit_sha: None,
+            thread_id: Some("thread-failure"),
+            status: "completed",
+            text: None,
+            error: None,
+            created_at: "now",
+            finished_at: Some("now"),
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
         .finish_orchestration_run("run-failure", "completed")
@@ -6131,73 +6131,73 @@ fn abandoned_orchestration_is_reconciled_without_losing_completed_tasks() {
         )
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-done",
-            "run-abandoned",
-            1,
-            "completed worker",
-            &ProviderId::Codex.into(),
-            "model",
-            "done",
-            Some("/tmp/done"),
-            Some("baton/run/done"),
-            Some("abc123"),
-            Some("thread-done"),
-            "completed",
-            Some("finished"),
-            None,
-            "now",
-            Some("now"),
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-done",
+            run_id: "run-abandoned",
+            position: 1,
+            title: "completed worker",
+            provider: &ProviderId::Codex.into(),
+            model: "model",
+            prompt: "done",
+            worktree_path: Some("/tmp/done"),
+            branch: Some("baton/run/done"),
+            commit_sha: Some("abc123"),
+            thread_id: Some("thread-done"),
+            status: "completed",
+            text: Some("finished"),
+            error: None,
+            created_at: "now",
+            finished_at: Some("now"),
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-running",
-            "run-abandoned",
-            2,
-            "running worker",
-            &ProviderId::Codex.into(),
-            "model",
-            "running",
-            Some("/tmp/running"),
-            Some("baton/run/running"),
-            None,
-            Some("thread-running"),
-            "running",
-            None,
-            None,
-            "now",
-            None,
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-running",
+            run_id: "run-abandoned",
+            position: 2,
+            title: "running worker",
+            provider: &ProviderId::Codex.into(),
+            model: "model",
+            prompt: "running",
+            worktree_path: Some("/tmp/running"),
+            branch: Some("baton/run/running"),
+            commit_sha: None,
+            thread_id: Some("thread-running"),
+            status: "running",
+            text: None,
+            error: None,
+            created_at: "now",
+            finished_at: None,
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-waiting",
-            "run-abandoned",
-            3,
-            "waiting worker",
-            &ProviderId::Codex.into(),
-            "model",
-            "waiting",
-            Some("/tmp/waiting"),
-            Some("baton/run/waiting"),
-            Some("def456"),
-            Some("thread-waiting"),
-            "needs_input",
-            Some("BATON_QUESTION: choose a path"),
-            None,
-            "now",
-            Some("now"),
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-waiting",
+            run_id: "run-abandoned",
+            position: 3,
+            title: "waiting worker",
+            provider: &ProviderId::Codex.into(),
+            model: "model",
+            prompt: "waiting",
+            worktree_path: Some("/tmp/waiting"),
+            branch: Some("baton/run/waiting"),
+            commit_sha: Some("def456"),
+            thread_id: Some("thread-waiting"),
+            status: "needs_input",
+            text: Some("BATON_QUESTION: choose a path"),
+            error: None,
+            created_at: "now",
+            finished_at: Some("now"),
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
         .start_turn_record("thread-done", 1, ProviderId::Codex, Some("model"))
@@ -6973,27 +6973,27 @@ fn seed_wait_run(home: &Path) {
         ))
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-wait-1",
-            "run-wait-1",
-            1,
-            "worker",
-            &ProviderId::Codex.into(),
-            "model-1",
-            "do it",
-            None,
-            None,
-            None,
-            None,
-            "running",
-            None,
-            None,
-            "2026-12-02T00:00:00Z",
-            None,
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-wait-1",
+            run_id: "run-wait-1",
+            position: 1,
+            title: "worker",
+            provider: &ProviderId::Codex.into(),
+            model: "model-1",
+            prompt: "do it",
+            worktree_path: None,
+            branch: None,
+            commit_sha: None,
+            thread_id: None,
+            status: "running",
+            text: None,
+            error: None,
+            created_at: "2026-12-02T00:00:00Z",
+            finished_at: None,
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
 }
 
@@ -7099,27 +7099,27 @@ fn runs_wait_returns_when_a_pending_run_appears() {
         ))
         .unwrap();
     store
-        .add_orchestration_task(
-            "task-pending-2",
-            "run-pending-2",
-            1,
-            "worker",
-            &ProviderId::Codex.into(),
-            "model-1",
-            "do it",
-            None,
-            None,
-            None,
-            None,
-            "running",
-            None,
-            None,
-            "2026-12-02T00:00:00Z",
-            None,
-            None,
-            None,
-            None,
-        )
+        .add_orchestration_task(&NewOrchestrationTask {
+            id: "task-pending-2",
+            run_id: "run-pending-2",
+            position: 1,
+            title: "worker",
+            provider: &ProviderId::Codex.into(),
+            model: "model-1",
+            prompt: "do it",
+            worktree_path: None,
+            branch: None,
+            commit_sha: None,
+            thread_id: None,
+            status: "running",
+            text: None,
+            error: None,
+            created_at: "2026-12-02T00:00:00Z",
+            finished_at: None,
+            snapshot_base: None,
+            snapshot_tree: None,
+            reasoning_effort: None,
+        })
         .unwrap();
     store
         .update_orchestration_task_success("task-pending-2", Some("done"), None, true)

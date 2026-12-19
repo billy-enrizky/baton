@@ -288,7 +288,12 @@ async fn await_hook<T>(
 pub enum EngineCommand {
     Submit {
         thread_id: String,
+        /// The prompt the provider receives. A question follow-up can carry a
+        /// secret answer, so this text is never what the transcript stores.
         text: String,
+        /// What the store, prompt history, and transcript show instead of
+        /// `text`. None means the two are the same.
+        display_text: Option<String>,
         permission_mode: PermissionMode,
         skip_handoff: bool,
         expected_provider: Option<crate::types::ProviderKey>,
@@ -1510,12 +1515,14 @@ pub async fn run_engine(
             EngineCommand::Submit {
                 thread_id,
                 text,
+                display_text,
                 permission_mode,
                 skip_handoff,
                 expected_provider,
                 retry,
                 drain_queued,
             } => {
+                let rejected_text = || display_text.clone().unwrap_or_else(|| text.clone());
                 if let Some(expected_provider) = expected_provider.clone() {
                     let current = store
                         .lock()
@@ -1526,7 +1533,7 @@ pub async fn run_engine(
                         Ok(Some(thread)) => {
                             let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                                 thread_id,
-                                text,
+                                text: rejected_text(),
                                 reason: format!(
                                     "the thread harness changed to {} while retry was confirming",
                                     thread.provider_key
@@ -1538,7 +1545,7 @@ pub async fn run_engine(
                         Ok(None) => {
                             let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                                 thread_id,
-                                text,
+                                text: rejected_text(),
                                 reason: "the thread no longer exists while retry was confirming"
                                     .into(),
                                 retry,
@@ -1548,7 +1555,7 @@ pub async fn run_engine(
                         Err(error) => {
                             let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                                 thread_id,
-                                text,
+                                text: rejected_text(),
                                 reason: format!(
                                     "cannot read the thread for retry admission: {error}"
                                 ),
@@ -1562,7 +1569,7 @@ pub async fn run_engine(
                 if !accepted {
                     let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                         thread_id,
-                        text,
+                        text: rejected_text(),
                         reason: "a turn is already running for this thread".into(),
                         retry,
                     });
@@ -1583,6 +1590,7 @@ pub async fn run_engine(
                     cancel_receiver,
                     thread_id,
                     text,
+                    display_text,
                     permission_mode,
                     skip_handoff,
                     expected_provider,
@@ -1666,6 +1674,7 @@ async fn run_turn(
     cancel_receiver: tokio::sync::watch::Receiver<bool>,
     thread_id: String,
     text: String,
+    display_text: Option<String>,
     permission_mode: PermissionMode,
     skip_handoff: bool,
     expected_provider: Option<crate::types::ProviderKey>,
@@ -1675,6 +1684,9 @@ async fn run_turn(
     turn_event_sender: ThreadTurnEventSender,
     active_threads: Arc<Mutex<HashSet<String>>>,
 ) {
+    // A rejection keeps the text for a retry. A masked follow-up must never
+    // put a secret answer into the queue or the notice.
+    let rejected_text = display_text.clone().unwrap_or_else(|| text.clone());
     let expected_turn = store
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1697,6 +1709,7 @@ async fn run_turn(
         cancel_receiver,
         &thread_id,
         &text,
+        display_text.as_deref(),
         permission_mode,
         skip_handoff,
         expected_provider,
@@ -1710,7 +1723,7 @@ async fn run_turn(
             guard.abandon();
             let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                 thread_id,
-                text,
+                text: rejected_text,
                 reason: refused.to_string(),
                 retry,
             });
@@ -1737,7 +1750,7 @@ async fn run_turn(
         guard.abandon();
         let _ = engine_event_sender.send(EngineEvent::TurnRejected {
             thread_id,
-            text,
+            text: rejected_text,
             reason,
             retry,
         });
@@ -2010,6 +2023,7 @@ async fn execute_turn(
     mut cancel_receiver: tokio::sync::watch::Receiver<bool>,
     thread_id: &str,
     text: &str,
+    display_text: Option<&str>,
     permission_mode: PermissionMode,
     skip_handoff: bool,
     expected_provider: Option<crate::types::ProviderKey>,
@@ -2142,6 +2156,9 @@ async fn execute_turn(
             &cwd,
             project_root.as_deref(),
         ))?;
+    // The provider reads `text`; the store, echo, queue, and title read the
+    // display form, so a masked follow-up never persists a secret answer.
+    let stored_text = display_text.unwrap_or(text);
     let expanded_prompt = crate::memory::expand_memories(&memories, text);
     if builtin == Some(ProviderId::Claude) {
         if let Some(command) = claude_builtin_reset(&expanded_prompt) {
@@ -2200,7 +2217,7 @@ async fn execute_turn(
                     model: Some(&model),
                     profile: turn_profile.as_deref(),
                 },
-                text,
+                stored_text,
                 drain_queued,
                 &audit,
             )?
@@ -2213,14 +2230,14 @@ async fn execute_turn(
     let _ = engine_event_sender.send(EngineEvent::UserEcho {
         thread_id: thread_id.to_string(),
         turn,
-        text: text.to_string(),
+        text: stored_text.to_string(),
         provider: key.clone(),
         model: Some(model.clone()),
     });
     let _ = Instant::now();
 
     if thread_title == "New thread" {
-        let title = derive_title(text);
+        let title = derive_title(stored_text);
         store
             .lock()
             .unwrap()
@@ -2964,6 +2981,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "hi".into(),
                 permission_mode: PermissionMode::Default,
@@ -3635,6 +3653,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "hello",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -3694,6 +3713,7 @@ mod tests {
         adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
         thread_id: &str,
         text: &str,
+        display_text: Option<&str>,
     ) -> Result<()> {
         let home_path = home.to_path_buf();
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
@@ -3709,6 +3729,7 @@ mod tests {
             cancel_receiver,
             thread_id,
             text,
+            display_text,
             PermissionMode::Default,
             false,
             None,
@@ -3770,6 +3791,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "hello $memories",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -3791,6 +3813,78 @@ mod tests {
                 .any(|message| message.role == "user" && message.text == "hello $memories"),
             "the transcript keeps the raw prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_masked_follow_up_reaches_the_harness_but_stores_the_masked_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "masked".into(),
+                cwd,
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let result = execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "token hunter2",
+            Some("token ***"),
+            PermissionMode::Default,
+            false,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            captured.lock().unwrap().as_deref(),
+            Some("token hunter2"),
+            "the provider receives the real value"
+        );
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        let user = messages
+            .iter()
+            .find(|message| message.role == "user")
+            .expect("user message");
+        assert_eq!(user.text, "token ***");
+        assert!(!user.text.contains("hunter2"));
+        let echo = engine_receiver
+            .try_iter()
+            .find_map(|event| match event {
+                EngineEvent::UserEcho { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("user echo");
+        assert_eq!(echo, "token ***");
     }
 
     #[tokio::test]
@@ -3850,6 +3944,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "$review this change",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -3965,6 +4060,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -4043,6 +4139,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -4146,6 +4243,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -4223,6 +4321,7 @@ mod tests {
             &adapter_indices,
             &thread_a.id,
             "first",
+            None,
         )
         .await
         .expect("first turn");
@@ -4255,6 +4354,7 @@ mod tests {
             &adapter_indices,
             &thread_a.id,
             "second",
+            None,
         )
         .await
         .expect("second turn keeps the pin");
@@ -4277,6 +4377,7 @@ mod tests {
             &adapter_indices,
             &thread_b.id,
             "third",
+            None,
         )
         .await
         .expect("new thread turn");
@@ -4397,6 +4498,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -4529,6 +4631,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             true,
             None,
@@ -4589,6 +4692,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             true,
             None,
@@ -4642,6 +4746,7 @@ mod tests {
                 &adapter_indices,
                 &thread.id,
                 text,
+                None,
             )
             .await
             .expect_err("a Claude reset prompt is refused");
@@ -4661,6 +4766,7 @@ mod tests {
             &adapter_indices,
             &thread.id,
             "please explain /clear",
+            None,
         )
         .await
         .expect("a normal prompt still starts");
@@ -4717,6 +4823,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             true,
             None,
@@ -4792,6 +4899,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             true,
             None,
@@ -4877,6 +4985,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -4971,6 +5080,7 @@ mod tests {
             cancel_receiver,
             &thread.id,
             "next",
+            None,
             PermissionMode::Default,
             false,
             None,
@@ -5184,6 +5294,7 @@ mod tests {
             steer_test_engine(steer).await;
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
@@ -5248,6 +5359,7 @@ mod tests {
             steer_test_engine(steer).await;
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
@@ -5343,6 +5455,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
@@ -5468,6 +5581,7 @@ mod tests {
             turn_sender,
         ));
         let submit = |text: &str| EngineCommand::Submit {
+            display_text: None,
             thread_id: thread.id.clone(),
             text: text.into(),
             permission_mode: PermissionMode::Default,
@@ -5568,6 +5682,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: claude_thread.id.clone(),
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
@@ -5675,6 +5790,7 @@ mod tests {
 
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
@@ -5748,6 +5864,7 @@ mod tests {
 
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: first.id.clone(),
                 text: "first prompt".into(),
                 permission_mode: PermissionMode::Default,
@@ -5761,6 +5878,7 @@ mod tests {
 
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: second.id.clone(),
                 text: "second prompt".into(),
                 permission_mode: PermissionMode::Default,
@@ -5888,6 +6006,7 @@ mod tests {
 
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: first.id.clone(),
                 text: "first prompt".into(),
                 permission_mode: PermissionMode::Default,
@@ -5900,6 +6019,7 @@ mod tests {
         assert_eq!(next_started(&mut started_receiver).await, first.id);
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: second.id.clone(),
                 text: "second prompt".into(),
                 permission_mode: PermissionMode::Default,
@@ -6009,6 +6129,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
@@ -6300,6 +6421,7 @@ mod tests {
         for thread_id in [&codex_thread.id, &claude_thread.id] {
             command_sender
                 .send(EngineCommand::Submit {
+                    display_text: None,
                     thread_id: thread_id.clone(),
                     text: "hello".into(),
                     permission_mode: PermissionMode::Default,
@@ -6517,6 +6639,7 @@ mod tests {
         for text in ["first", "second"] {
             command_sender
                 .send(EngineCommand::Submit {
+                    display_text: None,
                     thread_id: thread.id.clone(),
                     text: text.into(),
                     permission_mode: PermissionMode::Default,
@@ -6582,6 +6705,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "retry seed".into(),
                 permission_mode: PermissionMode::Default,
@@ -6681,6 +6805,7 @@ mod tests {
         for text in ["first", "second"] {
             command_sender
                 .send(EngineCommand::Submit {
+                    display_text: None,
                     thread_id: thread.id.clone(),
                     text: text.into(),
                     permission_mode: PermissionMode::Default,
@@ -6757,6 +6882,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "second".into(),
                 permission_mode: PermissionMode::Default,
@@ -6838,6 +6964,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: "queued one".into(),
                 permission_mode: PermissionMode::Default,

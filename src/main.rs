@@ -883,6 +883,7 @@ fn main_result(started: Instant) -> Result<()> {
             });
 
             let _ = engine_command_sender.send(EngineCommand::Submit {
+                display_text: None,
                 thread_id: thread.id.clone(),
                 text: prompt,
                 permission_mode,

@@ -3465,6 +3465,15 @@ fn fire_due_schedules_at(
             eprintln!("baton: schedule {short} skipped a missed run");
             continue;
         }
+        let thread = store.lock().unwrap().get_thread(&row.thread_id)?;
+        let Some(thread) = thread else {
+            pause_orphaned_schedule(store, &row, &installation, "its thread no longer exists");
+            continue;
+        };
+        if thread.archived_at.is_some() {
+            pause_orphaned_schedule(store, &row, &installation, "its thread is archived");
+            continue;
+        }
         if missed {
             eprintln!("baton: schedule {short} fired a missed run once");
         }
@@ -3473,18 +3482,6 @@ fn fire_due_schedules_at(
             .unwrap()
             .claim_schedule(&row.id, &row.next_run_at, &next)?
         {
-            continue;
-        }
-        let thread = store.lock().unwrap().get_thread(&row.thread_id)?;
-        let Some(thread) = thread else {
-            eprintln!(
-                "baton: schedule {short} points at missing thread {}",
-                &row.thread_id[..8.min(row.thread_id.len())]
-            );
-            continue;
-        };
-        if thread.archived_at.is_some() {
-            eprintln!("baton: schedule {short} skipped; its thread is archived");
             continue;
         }
         let payload = serde_json::json!({
@@ -3505,15 +3502,30 @@ fn fire_due_schedules_at(
         let audit = match audit {
             Ok(audit) => audit,
             Err(error) => {
-                eprintln!("baton: schedule {short} audit failed: {error}; run skipped");
+                release_schedule_claim(store, &row, &next);
+                eprintln!(
+                    "baton: schedule {short} audit failed: {error}; run not started and the tick is restored"
+                );
                 continue;
             }
         };
         if let Err(error) = store.lock().unwrap().append_audit_event(&audit) {
-            eprintln!("baton: schedule {short} audit failed: {error}; run skipped");
+            release_schedule_claim(store, &row, &next);
+            eprintln!(
+                "baton: schedule {short} audit failed: {error}; run not started and the tick is restored"
+            );
             continue;
         }
-        let link = pool.engine_for(Path::new(&thread.cwd))?;
+        let link = match pool.engine_for(Path::new(&thread.cwd)) {
+            Ok(link) => link,
+            Err(error) => {
+                release_schedule_claim(store, &row, &next);
+                eprintln!(
+                    "baton: schedule {short} engine unavailable: {error}; the tick is restored"
+                );
+                continue;
+            }
+        };
         let text = match (&thread.goal, thread.goal_paused) {
             (Some(goal), false) => format!("[goal: {goal}]\n{}", row.prompt),
             _ => row.prompt.clone(),
@@ -3521,8 +3533,9 @@ fn fire_due_schedules_at(
         let accepted = link.submit(&thread.id, &text, thread.permission_mode);
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !accepted {
+            release_schedule_claim(store, &row, &next);
             eprintln!(
-                "baton: schedule {short} could not start a turn for {}",
+                "baton: schedule {short} could not start a turn for {}; the tick is restored",
                 &thread.id[..8.min(thread.id.len())]
             );
         } else if let Err(error) = store.lock().unwrap().add_notification(
@@ -3534,6 +3547,61 @@ fn fire_due_schedules_at(
         }
     }
     Ok(())
+}
+
+fn release_schedule_claim(
+    store: &Arc<Mutex<BatonStore>>,
+    row: &crate::store::ScheduleRow,
+    claimed_next_run_at: &str,
+) {
+    if let Err(error) = store.lock().unwrap().release_schedule_claim(
+        &row.id,
+        row.last_run_at.as_deref(),
+        &row.next_run_at,
+        claimed_next_run_at,
+    ) {
+        eprintln!(
+            "baton: schedule {} could not restore its claim: {error}",
+            &row.id[..8.min(row.id.len())]
+        );
+    }
+}
+
+fn pause_orphaned_schedule(
+    store: &Arc<Mutex<BatonStore>>,
+    row: &crate::store::ScheduleRow,
+    installation: &str,
+    reason: &str,
+) {
+    let short = &row.id[..8.min(row.id.len())];
+    let payload = serde_json::json!({
+        "thread_id": row.thread_id,
+        "expression": row.expression,
+        "reason": reason,
+    });
+    let audit = match crate::audit::event(
+        crate::audit::SCHEDULER_ACTOR,
+        installation,
+        Some(&row.id),
+        Some(&row.thread_id),
+        crate::audit::AuditAction::SchedulePause,
+        &payload,
+    ) {
+        Ok(audit) => audit,
+        Err(error) => {
+            eprintln!("baton: schedule {short} pause audit failed: {error}; schedule stays due");
+            return;
+        }
+    };
+    match store
+        .lock()
+        .unwrap()
+        .pause_schedule_with_audit(&row.id, &audit)
+    {
+        Ok(true) => eprintln!("baton: schedule {short} paused; {reason}"),
+        Ok(false) => {}
+        Err(error) => eprintln!("baton: schedule {short} pause failed: {error}"),
+    }
 }
 
 #[cfg(test)]
@@ -3631,6 +3699,52 @@ mod tests {
                 && event.target.as_deref() == Some(&row.id)));
         fire_due_schedules(&store, home.path(), &pool).unwrap();
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn fire_due_schedules_restores_a_refused_submit() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let due = due_expression();
+        store
+            .lock()
+            .unwrap()
+            .add_schedule(&thread.id, "run it", "* * * * *", &due)
+            .unwrap();
+        let (pool, receiver) = fake_pool(home.path(), work.path());
+        drop(receiver);
+        fire_due_schedules(&store, home.path(), &pool).unwrap();
+        let rows = store.lock().unwrap().list_schedules().unwrap();
+        assert_eq!(rows[0].next_run_at, due, "the refused tick is due again");
+        assert_eq!(rows[0].last_run_at, None, "no run is recorded");
+    }
+
+    #[test]
+    fn fire_due_schedules_pauses_an_archived_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let due = due_expression();
+        let row = store
+            .lock()
+            .unwrap()
+            .add_schedule(&thread.id, "run it", "* * * * *", &due)
+            .unwrap();
+        store.lock().unwrap().archive_thread(&thread.id).unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_schedules(&store, home.path(), &pool).unwrap();
+        let rows = store.lock().unwrap().list_schedules().unwrap();
+        assert!(!rows[0].enabled, "an orphaned schedule is paused");
+        assert_eq!(rows[0].next_run_at, due, "the pause consumes no tick");
+        assert!(receiver.try_recv().is_err(), "no turn is dispatched");
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(audit
+            .iter()
+            .any(|event| event.action == "schedule.pause"
+                && event.target.as_deref() == Some(&row.id)));
     }
 
     #[test]

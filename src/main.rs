@@ -1929,15 +1929,18 @@ fn main_result(started: Instant) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("no threads in this directory yet"))?,
             };
             let mut transcript_turn = turn;
+            let mut transcript_cutoff = None;
             if native {
                 if transcript_turn.is_none() {
-                    transcript_turn = Some(store.latest_fork_turn(&source.id)?);
+                    let cutoff = store.latest_fork_cutoff(&source.id)?;
+                    transcript_turn = Some(cutoff.turn);
+                    transcript_cutoff = Some(cutoff);
                 }
                 if source.current_provider == ProviderId::OpenCode {
                     let last_message_turn = store.next_turn_number(&source.id)? - 1;
                     if transcript_turn.unwrap_or(0) < last_message_turn {
                         anyhow::bail!(
-                            "{} native fork keeps the whole session, but the source has messages after turn {}; omit --native or fork those messages explicitly",
+                            "{} native fork keeps the whole session, but the source has messages after turn {}; omit --native to fork a transcript",
                             source.current_provider,
                             transcript_turn.unwrap_or(0)
                         );
@@ -1959,17 +1962,20 @@ fn main_result(started: Instant) -> Result<()> {
                     .build()?;
                 let recorder_store = Arc::new(Mutex::new(open_store(None)?));
                 let recorder = process::ProcessRecorder::new(recorder_store, source.cwd.clone());
-                let native_turn = if source.current_provider == ProviderId::Codex {
-                    transcript_turn
-                } else {
-                    turn
+                let scope = match turn {
+                    Some(turn) => provider_runtime::NativeForkScope::Through(turn),
+                    None => match (source.current_provider, transcript_cutoff.as_ref()) {
+                        (ProviderId::Codex, Some(cutoff)) => {
+                            provider_runtime::NativeForkScope::Latest {
+                                cutoff: cutoff.turn,
+                                identity: cutoff.identity.as_str(),
+                            }
+                        }
+                        _ => provider_runtime::NativeForkScope::Whole,
+                    },
                 };
                 native_session = runtime.block_on(provider_runtime::fork_native_session(
-                    &store,
-                    &home,
-                    &source,
-                    native_turn,
-                    recorder,
+                    &store, &home, &source, scope, recorder,
                 ))?;
                 if native_session.is_none() {
                     anyhow::bail!(
@@ -1979,12 +1985,16 @@ fn main_result(started: Instant) -> Result<()> {
                 }
             }
             let forked = if native {
-                let cutoff = transcript_turn
-                    .ok_or_else(|| anyhow::anyhow!("native fork cutoff was not resolved"))?;
+                let cutoff = match (turn, transcript_cutoff.as_ref()) {
+                    (Some(turn), _) => store::NativeForkCutoff::Turn(turn),
+                    (None, Some(cutoff)) => store::NativeForkCutoff::Resolved(cutoff),
+                    (None, None) => {
+                        anyhow::bail!("native fork cutoff was not resolved");
+                    }
+                };
                 let result = store.fork_native_thread_at_cutoff(
                     &source.id,
                     &title,
-                    turn,
                     cutoff,
                     source.current_provider == ProviderId::OpenCode,
                 );

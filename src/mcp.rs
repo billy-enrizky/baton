@@ -1351,15 +1351,18 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let mut transcript_turn = turn;
+                let mut transcript_cutoff = None;
                 if native {
                     if transcript_turn.is_none() {
-                        transcript_turn = Some(self.store.latest_fork_turn(&thread.id)?);
+                        let cutoff = self.store.latest_fork_cutoff(&thread.id)?;
+                        transcript_turn = Some(cutoff.turn);
+                        transcript_cutoff = Some(cutoff);
                     }
                     if thread.current_provider == crate::types::ProviderId::OpenCode {
                         let last_message_turn = self.store.next_turn_number(&thread.id)? - 1;
                         if transcript_turn.unwrap_or(0) < last_message_turn {
                             anyhow::bail!(
-                                "{} native fork keeps the whole session, but the source has messages after turn {}; omit native or fork those messages explicitly",
+                                "{} native fork keeps the whole session, but the source has messages after turn {}; omit native to fork a transcript",
                                 thread.current_provider,
                                 transcript_turn.unwrap_or(0)
                             );
@@ -1384,17 +1387,23 @@ impl McpServer {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    let native_turn = if thread.current_provider == crate::types::ProviderId::Codex
-                    {
-                        transcript_turn
-                    } else {
-                        turn
+                    let scope = match turn {
+                        Some(turn) => crate::provider_runtime::NativeForkScope::Through(turn),
+                        None => match (thread.current_provider, transcript_cutoff.as_ref()) {
+                            (crate::types::ProviderId::Codex, Some(cutoff)) => {
+                                crate::provider_runtime::NativeForkScope::Latest {
+                                    cutoff: cutoff.turn,
+                                    identity: cutoff.identity.as_str(),
+                                }
+                            }
+                            _ => crate::provider_runtime::NativeForkScope::Whole,
+                        },
                     };
                     runtime.block_on(crate::provider_runtime::fork_native_session(
                         &self.store,
                         &self.home,
                         &thread,
-                        native_turn,
+                        scope,
                         crate::process::ProcessRecorder::disabled(),
                     ))?
                 } else {
@@ -1404,12 +1413,16 @@ impl McpServer {
                     let audit = audit
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("fork audit event was not built"))?;
-                    let cutoff = transcript_turn
-                        .ok_or_else(|| anyhow::anyhow!("native fork cutoff was not resolved"))?;
+                    let cutoff = match (turn, transcript_cutoff.as_ref()) {
+                        (Some(turn), _) => crate::store::NativeForkCutoff::Turn(turn),
+                        (None, Some(cutoff)) => crate::store::NativeForkCutoff::Resolved(cutoff),
+                        (None, None) => {
+                            anyhow::bail!("native fork cutoff was not resolved");
+                        }
+                    };
                     let result = self.store.fork_native_thread_at_cutoff_with_audit(
                         &thread.id,
                         &title,
-                        turn,
                         cutoff,
                         thread.current_provider == crate::types::ProviderId::OpenCode,
                         audit,

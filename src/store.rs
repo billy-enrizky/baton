@@ -653,13 +653,31 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ForkBoundary {
     Whole,
     Turn(i64),
     LatestReply,
-    VerifiedLatestReply(i64),
-    VerifiedWholeSessionCutoff(i64),
+    VerifiedLatestReply { cutoff: i64, identity: String },
+    VerifiedWholeSessionCutoff { cutoff: i64, identity: String },
+}
+
+/// The cutoff a default fork resolved before a provider call, plus a digest
+/// over the source history and provider session it names. The commit compares
+/// the digest so a rewind that replaces answered turns is refused instead of
+/// attaching a transcript to a provider copy of different history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkCutoff {
+    pub turn: i64,
+    pub identity: String,
+}
+
+/// The boundary a native fork transcript uses. A resolved cutoff carries the
+/// identity to verify at commit; an explicit turn keeps its named cutoff.
+#[derive(Debug, Clone, Copy)]
+pub enum NativeForkCutoff<'a> {
+    Resolved(&'a ForkCutoff),
+    Turn(i64),
 }
 
 enum ForkAudit<'a> {
@@ -1942,6 +1960,27 @@ impl BatonStore {
         Self::latest_reply_turn(&turns, &messages)
     }
 
+    /// The latest replied cutoff plus the identity a native fork commit has to
+    /// match. Resolve this before the provider call and pass it back to
+    /// `fork_native_thread_at_cutoff`.
+    pub fn latest_fork_cutoff(&self, source_id: &str) -> Result<ForkCutoff> {
+        let source = self
+            .get_thread(source_id)?
+            .ok_or_else(|| anyhow::anyhow!("thread not found: {source_id}"))?;
+        let turns = self.list_turn_records(source_id)?;
+        let messages = self.list_messages(source_id)?;
+        let turn = Self::latest_reply_turn(&turns, &messages)?;
+        let session = self.get_provider_session(source_id, source.current_provider)?;
+        let identity = Self::fork_identity(
+            &messages,
+            turn,
+            session
+                .as_ref()
+                .map(|session| session.native_session_id.as_str()),
+        )?;
+        Ok(ForkCutoff { turn, identity })
+    }
+
     /// Branch through the latest assistant reply and return the cutoff so the
     /// caller can name what the fork kept. The cutoff, copy, and commit share
     /// one write transaction.
@@ -2004,11 +2043,10 @@ impl BatonStore {
         &self,
         source_id: &str,
         title: &str,
-        requested_turn: Option<i64>,
-        cutoff: i64,
+        cutoff: NativeForkCutoff<'_>,
         whole_session: bool,
     ) -> Result<ThreadRow> {
-        let boundary = Self::native_fork_boundary(requested_turn, cutoff, whole_session);
+        let boundary = Self::native_fork_boundary(cutoff, whole_session);
         let (thread, _, _) = self.fork_thread_inner(source_id, title, boundary, ForkAudit::None)?;
         Ok(thread)
     }
@@ -2018,29 +2056,34 @@ impl BatonStore {
         &self,
         source_id: &str,
         title: &str,
-        requested_turn: Option<i64>,
-        cutoff: i64,
+        cutoff: NativeForkCutoff<'_>,
         whole_session: bool,
         event: &NewAuditEvent,
     ) -> Result<(ThreadRow, AuditEventRow)> {
-        let boundary = Self::native_fork_boundary(requested_turn, cutoff, whole_session);
+        let boundary = Self::native_fork_boundary(cutoff, whole_session);
         let (thread, audit, _) =
             self.fork_thread_inner(source_id, title, boundary, ForkAudit::Fixed(event))?;
         let audit = audit.ok_or_else(|| anyhow::anyhow!("fork audit event was not written"))?;
         Ok((thread, audit))
     }
 
-    fn native_fork_boundary(
-        requested_turn: Option<i64>,
-        cutoff: i64,
-        whole_session: bool,
-    ) -> ForkBoundary {
-        if requested_turn.is_some() {
-            ForkBoundary::Turn(cutoff)
-        } else if whole_session {
-            ForkBoundary::VerifiedWholeSessionCutoff(cutoff)
-        } else {
-            ForkBoundary::VerifiedLatestReply(cutoff)
+    fn native_fork_boundary(cutoff: NativeForkCutoff<'_>, whole_session: bool) -> ForkBoundary {
+        match cutoff {
+            NativeForkCutoff::Turn(turn) => ForkBoundary::Turn(turn),
+            NativeForkCutoff::Resolved(cutoff) => {
+                let identity = cutoff.identity.clone();
+                if whole_session {
+                    ForkBoundary::VerifiedWholeSessionCutoff {
+                        cutoff: cutoff.turn,
+                        identity,
+                    }
+                } else {
+                    ForkBoundary::VerifiedLatestReply {
+                        cutoff: cutoff.turn,
+                        identity,
+                    }
+                }
+            }
         }
     }
 
@@ -2162,6 +2205,75 @@ impl BatonStore {
             .ok_or_else(|| anyhow::anyhow!("no completed assistant reply to fork from"))
     }
 
+    /// Terminal output and orchestration notes carry turn 0 with increasing
+    /// ids. Bound them by the last stored message at or before the cutoff so a
+    /// fork never shows output recorded after the turn it reports as its end.
+    fn bound_messages_to_cutoff(messages: &mut Vec<MessageRow>, cutoff: i64) {
+        let boundary = messages
+            .iter()
+            .filter(|message| message.turn > 0 && message.turn <= cutoff)
+            .map(|message| message.id)
+            .max()
+            .or_else(|| {
+                messages
+                    .iter()
+                    .filter(|message| message.turn > cutoff)
+                    .map(|message| message.id)
+                    .min()
+                    .and_then(|id| id.checked_sub(1))
+            });
+        messages.retain(|message| {
+            if message.turn > 0 {
+                message.turn <= cutoff
+            } else {
+                boundary.is_none_or(|boundary| message.id <= boundary)
+            }
+        });
+    }
+
+    /// A digest over the messages the provider copied and the provider session
+    /// they came from. Message ids are AUTOINCREMENT, so a rewind that deletes
+    /// and re-adds a turn produces a different digest even when the number and
+    /// text repeat.
+    fn fork_identity(
+        messages: &[MessageRow],
+        cutoff: i64,
+        session: Option<&str>,
+    ) -> Result<String> {
+        let history = messages
+            .iter()
+            .filter(|message| message.turn > 0 && message.turn <= cutoff)
+            .map(|message| serde_json::json!([message.id, message.turn, message.role]))
+            .collect::<Vec<_>>();
+        crate::audit::payload_digest(&serde_json::json!({
+            "native_session_id": session,
+            "messages": history,
+        }))
+    }
+
+    fn verify_fork_identity(
+        &self,
+        source: &ThreadRow,
+        messages: &[MessageRow],
+        cutoff: i64,
+        expected: &str,
+    ) -> Result<()> {
+        let session = self.get_provider_session(&source.id, source.current_provider)?;
+        let current = Self::fork_identity(
+            messages,
+            cutoff,
+            session
+                .as_ref()
+                .map(|session| session.native_session_id.as_str()),
+        )?;
+        if current != expected {
+            anyhow::bail!(
+                "source history changed after the native fork: the messages at or before turn {cutoff} were replaced"
+            );
+        }
+        Ok(())
+    }
+
     fn check_fork_turn(turns: &[TurnRow], messages: &[MessageRow], cutoff: i64) -> Result<()> {
         if cutoff <= 0 {
             anyhow::bail!("turn {cutoff} not found in thread");
@@ -2224,28 +2336,29 @@ impl BatonStore {
             }
             ForkBoundary::Turn(cutoff) => {
                 Self::check_fork_turn(&turns, &messages, cutoff)?;
-                messages.retain(|message| message.turn <= cutoff);
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
                 turns.retain(|turn| turn.turn <= cutoff);
                 Some(cutoff)
             }
             ForkBoundary::LatestReply => {
                 let cutoff = Self::latest_reply_turn(&turns, &messages)?;
-                messages.retain(|message| message.turn <= cutoff);
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
                 turns.retain(|turn| turn.turn <= cutoff);
                 Some(cutoff)
             }
-            ForkBoundary::VerifiedLatestReply(cutoff) => {
+            ForkBoundary::VerifiedLatestReply { cutoff, identity } => {
                 let latest = Self::latest_reply_turn(&turns, &messages)?;
                 if latest != cutoff {
                     anyhow::bail!(
                         "source changed after the native fork: latest reply turn is {latest}, fork used turn {cutoff}"
                     );
                 }
-                messages.retain(|message| message.turn <= cutoff);
+                self.verify_fork_identity(&source, &messages, cutoff, &identity)?;
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
                 turns.retain(|turn| turn.turn <= cutoff);
                 Some(cutoff)
             }
-            ForkBoundary::VerifiedWholeSessionCutoff(cutoff) => {
+            ForkBoundary::VerifiedWholeSessionCutoff { cutoff, identity } => {
                 let latest = Self::latest_reply_turn(&turns, &messages)?;
                 let last = messages
                     .iter()
@@ -2257,7 +2370,8 @@ impl BatonStore {
                         "source changed after the native fork: latest reply turn is {latest}, latest message turn is {last}, fork used turn {cutoff}"
                     );
                 }
-                messages.retain(|message| message.turn <= cutoff);
+                self.verify_fork_identity(&source, &messages, cutoff, &identity)?;
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
                 turns.retain(|turn| turn.turn <= cutoff);
                 Some(cutoff)
             }

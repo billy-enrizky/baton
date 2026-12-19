@@ -29,6 +29,7 @@ fork that cannot carry the cutoff.
 - A fork without `--turn` walks back over entire failed and interrupted turns that have no assistant reply. A steer stays inside the turn it joined, so the cutoff is turn-level.
 - A `--turn` fork may branch through any terminal cutoff, including failed or interrupted work, while a later source turn is still running.
 - Imported threads carry messages without turn rows; a fork still uses the latest assistant message and copies no turn row that does not exist.
+- Terminal output and orchestration notes carry turn 0. A cutoff copy keeps only the rows recorded at or before the cutoff message, so output that ran after the reported endpoint stays out. Whole-thread paths such as `/btw` keep every row.
 - An OpenCode native fork keeps the whole session, so a source with messages after the cutoff is refused with guidance instead of attaching a native session that still holds the tail.
 - Native sessions, usage, queues, checkpoints, and review notes are intentionally not copied.
 - Proven by `store_fork_from_last_reply_skips_unanswered_tails`, `store_fork_from_last_reply_keeps_an_answered_failed_turn_and_refuses_an_empty_thread`, `mcp::tests::fork_without_a_turn_skips_an_unanswered_tail`, `mcp::tests::native_fork_refuses_an_opencode_tail_it_cannot_cut`, `tui::tests::fork_command_skips_an_unanswered_failed_tail`, and `fork_cutoff_probe.py`.

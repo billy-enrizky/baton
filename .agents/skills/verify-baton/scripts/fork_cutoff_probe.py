@@ -53,6 +53,14 @@ def seed_thread(binary: str, env: dict[str, str], cwd: Path, home: Path) -> str:
         (thread_id,),
     )
     conn.execute(
+        "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 0, 'shell', NULL, NULL, 'ls before', ?)",
+        (thread_id, stamp),
+    )
+    conn.execute(
+        "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 0, 'shell-output', NULL, NULL, 'exit 0\nbefore.txt', ?)",
+        (thread_id, stamp),
+    )
+    conn.execute(
         "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 1, 'user', 'claude', NULL, ?, ?)",
         (thread_id, "first prompt", stamp),
     )
@@ -76,6 +84,14 @@ def seed_thread(binary: str, env: dict[str, str], cwd: Path, home: Path) -> str:
             "INSERT INTO turns (thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at) VALUES (?, ?, 'claude', NULL, ?, ?, NULL, ?, ?)",
             (thread_id, turn, phase, error, stamp, stamp),
         )
+    conn.execute(
+        "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 0, 'shell', NULL, NULL, 'pwd after', ?)",
+        (thread_id, stamp),
+    )
+    conn.execute(
+        "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 0, 'shell-output', NULL, NULL, 'exit 0\nafter.txt', ?)",
+        (thread_id, stamp),
+    )
     conn.commit()
     conn.close()
     return thread_id
@@ -254,6 +270,8 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
     cli_messages, cli_turns = fork_rows(home, "cli cutoff")
     imported_messages, imported_turns = fork_rows(home, "imported fork")
     expected_messages = [
+        (0, "shell", "ls before"),
+        (0, "shell-output", "exit 0\nbefore.txt"),
         (1, "user", "first prompt"),
         (1, "assistant", "first reply"),
     ]
@@ -267,6 +285,12 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         "tui drops interrupted tail": all(
             text != "interrupted tail prompt" for _, _, text in tui_messages
         ),
+        "tui keeps terminal output before the cutoff": any(
+            text == "ls before" for _, _, text in tui_messages
+        ),
+        "tui drops terminal output after the cutoff": all(
+            text != "pwd after" for _, _, text in tui_messages
+        ),
         "tui copies one terminal turn": tui_turns == [(1, "completed")],
         "cli names the cutoff": "through turn 1" in cli.stdout,
         "cli exits cleanly": cli.returncode == 0,
@@ -274,6 +298,9 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         "cli drops the unanswered tails": all(
             text not in {"failed tail prompt", "interrupted tail prompt"}
             for _, _, text in cli_messages
+        ),
+        "cli drops terminal output after the cutoff": all(
+            text != "pwd after" for _, _, text in cli_messages
         ),
         "cli copies one terminal turn": cli_turns == [(1, "completed")],
         "imported CLI exits cleanly": imported_fork.returncode == 0,

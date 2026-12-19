@@ -278,11 +278,21 @@ pub fn ensure_session_profile(
     Ok(())
 }
 
+/// What a native fork should copy. A default fork carries the cutoff resolved
+/// before the provider call so the call can recheck the source and the commit
+/// can bind the provider copy to the same history.
+#[derive(Debug, Clone, Copy)]
+pub enum NativeForkScope<'a> {
+    Latest { cutoff: i64, identity: &'a str },
+    Through(i64),
+    Whole,
+}
+
 pub async fn fork_native_session(
     store: &BatonStore,
     home: &Path,
     source: &ThreadRow,
-    through_turn: Option<i64>,
+    scope: NativeForkScope<'_>,
     recorder: ProcessRecorder,
 ) -> Result<Option<(ProviderId, String, String)>> {
     if let Some(session) = store.get_provider_session(&source.id, source.current_provider)? {
@@ -294,17 +304,16 @@ pub async fn fork_native_session(
         )?;
     }
     match source.current_provider {
-        ProviderId::Codex => Ok(
-            fork_codex_session(store, home, source, through_turn, recorder)
-                .await?
-                .map(|(id, model)| (ProviderId::Codex, id, model)),
-        ),
+        ProviderId::Codex => Ok(fork_codex_session(store, home, source, scope, recorder)
+            .await?
+            .map(|(id, model)| (ProviderId::Codex, id, model))),
         ProviderId::OpenCode => {
-            Ok(
-                fork_opencode_session(store, home, source, through_turn, recorder)
-                    .await?
-                    .map(|(id, model)| (ProviderId::OpenCode, id, model)),
-            )
+            if matches!(scope, NativeForkScope::Through(_)) {
+                anyhow::bail!("opencode native fork supports whole sessions only; omit --turn");
+            }
+            Ok(fork_opencode_session(store, home, source, recorder)
+                .await?
+                .map(|(id, model)| (ProviderId::OpenCode, id, model)))
         }
         _ => anyhow::bail!(
             "{} has no native fork; omit --native to fork this transcript",
@@ -317,12 +326,8 @@ async fn fork_opencode_session(
     store: &BatonStore,
     home: &Path,
     source: &ThreadRow,
-    through_turn: Option<i64>,
     recorder: ProcessRecorder,
 ) -> Result<Option<(String, String)>> {
-    if through_turn.is_some() {
-        anyhow::bail!("opencode native fork supports whole sessions only; omit --turn");
-    }
     let session = store
         .get_provider_session(&source.id, ProviderId::OpenCode)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
@@ -624,12 +629,29 @@ pub async fn fork_codex_session(
     store: &BatonStore,
     home: &Path,
     source: &ThreadRow,
-    through_turn: Option<i64>,
+    scope: NativeForkScope<'_>,
     recorder: ProcessRecorder,
 ) -> Result<Option<(String, String)>> {
     if source.current_provider != ProviderId::Codex {
         anyhow::bail!("native fork is implemented for codex only");
     }
+    // A default fork rechecks the source before any provider work starts, so a
+    // turn that opened after the cutoff was resolved is refused before a
+    // native session exists.
+    let through_turn = match scope {
+        NativeForkScope::Latest { cutoff, identity } => {
+            let current = store.latest_fork_cutoff(&source.id)?;
+            if current.turn != cutoff || current.identity != identity {
+                anyhow::bail!(
+                    "source changed after the cutoff was resolved: latest reply turn is {}, fork used turn {cutoff}",
+                    current.turn
+                );
+            }
+            Some(cutoff)
+        }
+        NativeForkScope::Through(turn) => Some(turn),
+        NativeForkScope::Whole => None,
+    };
     let session = store
         .get_provider_session(&source.id, ProviderId::Codex)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
@@ -767,7 +789,7 @@ mod tests {
             &store,
             Path::new("/tmp"),
             &cursor,
-            None,
+            NativeForkScope::Whole,
             ProcessRecorder::disabled(),
         )
         .await
@@ -790,7 +812,7 @@ mod tests {
             &store,
             Path::new("/tmp"),
             &opencode,
-            None,
+            NativeForkScope::Whole,
             ProcessRecorder::disabled(),
         )
         .await
@@ -798,6 +820,94 @@ mod tests {
         assert!(error
             .to_string()
             .contains("source thread has no opencode session"));
+    }
+
+    #[tokio::test]
+    async fn native_fork_latest_scope_rechecks_the_source_before_provider_work() {
+        use crate::types::TurnPhase;
+
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "codex".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "prompt")
+            .unwrap();
+        store
+            .add_message(&thread.id, 1, "assistant", Some("codex"), None, "reply")
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        let cutoff = store.latest_fork_cutoff(&thread.id).unwrap();
+
+        store
+            .add_message(&thread.id, 2, "user", Some("codex"), None, "second prompt")
+            .unwrap();
+        store
+            .add_message(
+                &thread.id,
+                2,
+                "assistant",
+                Some("codex"),
+                None,
+                "second reply",
+            )
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 2, ProviderId::Codex, None)
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 2, TurnPhase::Completed, None)
+            .unwrap();
+
+        let error = fork_native_session(
+            &store,
+            Path::new("/tmp"),
+            &thread,
+            NativeForkScope::Latest {
+                cutoff: cutoff.turn,
+                identity: &cutoff.identity,
+            },
+            ProcessRecorder::disabled(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("source changed after the cutoff was resolved"),
+            "{error}"
+        );
+
+        let fresh = store.latest_fork_cutoff(&thread.id).unwrap();
+        let error = fork_native_session(
+            &store,
+            Path::new("/tmp"),
+            &thread,
+            NativeForkScope::Latest {
+                cutoff: fresh.turn,
+                identity: &fresh.identity,
+            },
+            ProcessRecorder::disabled(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("source thread has no codex session"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -951,7 +1061,7 @@ mod tests {
                 &store,
                 Path::new("/tmp"),
                 &thread,
-                None,
+                NativeForkScope::Whole,
                 ProcessRecorder::disabled(),
             ))
             .unwrap_err();

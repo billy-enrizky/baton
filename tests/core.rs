@@ -1,6 +1,6 @@
 use baton::handoff::{build_handoff, handoff_prompt, wrap_prompt_with_handoff, HandoffMessage};
 use baton::scanner::{parse_claude_transcript, parse_codex_transcript};
-use baton::store::{BatonStore, ImportedMessage, NewThread, PinMoveOutcome};
+use baton::store::{BatonStore, ImportedMessage, NativeForkCutoff, NewThread, PinMoveOutcome};
 use baton::types::{PermissionMode, ProviderId, SessionMode, TurnPhase, TurnUsage};
 use baton::usage::{cache_hit_rate, format_token_count, format_usage_line, sum_usage};
 use std::io::{BufRead, Write};
@@ -3828,6 +3828,8 @@ fn store_fork_from_last_reply_skips_unanswered_tails() {
         .unwrap();
 
     assert_eq!(store.latest_fork_turn(&source.id).unwrap(), 1);
+    let first_cutoff = store.latest_fork_cutoff(&source.id).unwrap();
+    assert_eq!(first_cutoff.turn, 1);
     assert_eq!(
         store.fork_provider_turn_id(&source.id, None).unwrap(),
         Some("provider-turn-1".into())
@@ -3865,8 +3867,15 @@ fn store_fork_from_last_reply_skips_unanswered_tails() {
     store
         .finish_turn_record(&source.id, 4, TurnPhase::Completed, None)
         .unwrap();
+    let fourth_cutoff = store.latest_fork_cutoff(&source.id).unwrap();
+    assert_eq!(fourth_cutoff.turn, 4);
     let error = store
-        .fork_native_thread_at_cutoff(&source.id, "stale native fork", None, 1, false)
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "stale native fork",
+            NativeForkCutoff::Resolved(&first_cutoff),
+            false,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("latest reply turn is 4"), "{error}");
@@ -3888,13 +3897,23 @@ fn store_fork_from_last_reply_skips_unanswered_tails() {
         .finish_turn_record(&source.id, 5, TurnPhase::Failed, Some("fixture failure"))
         .unwrap();
     let error = store
-        .fork_native_thread_at_cutoff(&source.id, "whole session tail", None, 4, true)
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "whole session tail",
+            NativeForkCutoff::Resolved(&fourth_cutoff),
+            true,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("latest message turn is 5"), "{error}");
 
     let explicit = store
-        .fork_native_thread_at_cutoff(&source.id, "explicit native cutoff", Some(1), 1, false)
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "explicit native cutoff",
+            NativeForkCutoff::Turn(1),
+            false,
+        )
         .unwrap();
     assert_eq!(store.list_messages(&explicit.id).unwrap().len(), 2);
 
@@ -3911,10 +3930,151 @@ fn store_fork_from_last_reply_skips_unanswered_tails() {
     assert!(error.contains("turn is open"), "{error}");
     assert_eq!(store.list_threads(None).unwrap().len(), before);
     let error = store
-        .fork_native_thread_at_cutoff(&source.id, "open native fork", None, 4, false)
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "open native fork",
+            NativeForkCutoff::Resolved(&fourth_cutoff),
+            false,
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("turn is open"), "{error}");
+}
+
+#[test]
+fn store_native_fork_verifies_the_resolved_cutoff_identity() {
+    let store = BatonStore::memory().unwrap();
+    let source = store
+        .create_thread(NewThread {
+            title: "source".into(),
+            cwd: "/tmp/project".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: Some("model-1".into()),
+        })
+        .unwrap();
+    let answer = |text: &str| {
+        store
+            .add_message(
+                &source.id,
+                1,
+                "user",
+                Some("codex"),
+                Some("model-1"),
+                "prompt",
+            )
+            .unwrap();
+        store
+            .add_message(
+                &source.id,
+                1,
+                "assistant",
+                Some("codex"),
+                Some("model-1"),
+                text,
+            )
+            .unwrap();
+        store
+            .start_turn_record(&source.id, 1, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        store
+            .finish_turn_record(&source.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+    };
+    answer("first reply");
+    let cutoff = store.latest_fork_cutoff(&source.id).unwrap();
+
+    let unchanged = store
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "unchanged",
+            NativeForkCutoff::Resolved(&cutoff),
+            false,
+        )
+        .unwrap();
+    assert_eq!(store.list_messages(&unchanged.id).unwrap().len(), 2);
+
+    store.rewind_thread(&source.id, 1).unwrap();
+    answer("replacement reply");
+    let error = store
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "replaced",
+            NativeForkCutoff::Resolved(&cutoff),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("source history changed"), "{error}");
+
+    let fresh = store.latest_fork_cutoff(&source.id).unwrap();
+    let replaced = store
+        .fork_native_thread_at_cutoff(
+            &source.id,
+            "re-resolved",
+            NativeForkCutoff::Resolved(&fresh),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .list_messages(&replaced.id)
+            .unwrap()
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["prompt", "replacement reply"]
+    );
+}
+
+#[test]
+fn store_fork_bounds_terminal_output_to_the_cutoff() {
+    let store = BatonStore::memory().unwrap();
+    let source = store
+        .create_thread(NewThread {
+            title: "source".into(),
+            cwd: "/tmp/project".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: Some("model-1".into()),
+        })
+        .unwrap();
+    store
+        .add_terminal_result(&source.id, "ls", "exit 0", "before.txt")
+        .unwrap();
+    store
+        .add_message(&source.id, 1, "user", Some("codex"), None, "prompt")
+        .unwrap();
+    store
+        .add_message(&source.id, 1, "assistant", Some("codex"), None, "reply")
+        .unwrap();
+    store
+        .start_turn_record(&source.id, 1, ProviderId::Codex, None)
+        .unwrap();
+    store
+        .finish_turn_record(&source.id, 1, TurnPhase::Completed, None)
+        .unwrap();
+    store
+        .add_terminal_result(&source.id, "pwd", "exit 0", "after.txt")
+        .unwrap();
+
+    let (forked, cutoff) = store
+        .fork_thread_from_last_reply(&source.id, "bounded")
+        .unwrap();
+    assert_eq!(cutoff, 1);
+    assert_eq!(
+        store
+            .list_messages(&forked.id)
+            .unwrap()
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect::<Vec<_>>(),
+        vec!["shell", "shell-output", "user", "assistant"],
+        "turn-zero output recorded after the cutoff stays out"
+    );
+
+    let whole = store.fork_thread(&source.id, "whole").unwrap();
+    assert_eq!(store.list_messages(&whole.id).unwrap().len(), 6);
 }
 
 #[test]

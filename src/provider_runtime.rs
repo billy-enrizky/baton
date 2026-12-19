@@ -326,6 +326,8 @@ async fn fork_opencode_session(
     let session = store
         .get_provider_session(&source.id, ProviderId::OpenCode)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
+    let cutoff = store.latest_fork_turn(&source.id)?;
+    store.ensure_fork_turn_provider(&source.id, cutoff, ProviderId::OpenCode)?;
     let provider_config = pinned_provider_config(store, home, source, ProviderId::OpenCode)?;
     let model = source
         .current_model

@@ -2,24 +2,33 @@
 
 ## Sub-features
 - Branch a conversation without changing the source
-- Optional cutoff at a completed turn
+- Default cutoff at the latest terminal turn with an assistant reply
+- Optional explicit cutoff at a terminal turn
 - JSON identity for the source and fork
 - New thread opens with a transcript handoff, not a shared native session
 
 ## How to get to it (user POV)
 Run `baton fork [-t source] [--turn N] [--json] [title]`, or use `/fork` in the TUI.
 
+`/btw` and `/worktree` are separate whole-thread copy paths. A side chat starts from
+the entire current transcript, and a worktree can start from a draft thread with
+no turns, so neither applies the reply cutoff described here.
+
 ## Driving it with the PTY/CLI harness
 ```sh
-tmp=$(mktemp -d)
-cwd=$(mktemp -d)
-BATON_HOME="$tmp" target/debug/baton -C "$cwd" new "source thread" >/dev/null
-source=$(BATON_HOME="$tmp" target/debug/baton -C "$cwd" threads --json | jq -r '.[0].thread_id // .threads[0].thread_id')
-BATON_HOME="$tmp" target/debug/baton -C "$cwd" fork -t "$source" --json branch | jq -e '.source_thread_id and .thread_id'
-BATON_HOME="$tmp" target/debug/baton -C "$cwd" threads --json | jq -e '(length // .count) == 2'
+uv run python .agents/skills/verify-baton/scripts/fork_cutoff_probe.py --binary target/debug/baton
 ```
 
+The probe seeds a completed turn, failed and interrupted tails, an imported
+thread with messages and no turn rows, and an OpenCode source with a tail. It
+checks the TUI, the CLI, the imported-thread path, and the refusal of a native
+fork that cannot carry the cutoff.
+
 ## Gotchas
-- A whole-thread fork is refused while a source turn is open.
-- A `--turn` fork may branch through a completed cutoff while a later source turn is still running.
+- A fork without `--turn` is refused while a source turn is open.
+- A fork without `--turn` walks back over entire failed and interrupted turns that have no assistant reply. A steer stays inside the turn it joined, so the cutoff is turn-level.
+- A `--turn` fork may branch through any terminal cutoff, including failed or interrupted work, while a later source turn is still running.
+- Imported threads carry messages without turn rows; a fork still uses the latest assistant message and copies no turn row that does not exist.
+- An OpenCode native fork keeps the whole session, so a source with messages after the cutoff is refused with guidance instead of attaching a native session that still holds the tail.
 - Native sessions, usage, queues, checkpoints, and review notes are intentionally not copied.
+- Proven by `store_fork_from_last_reply_skips_unanswered_tails`, `store_fork_from_last_reply_keeps_an_answered_failed_turn_and_refuses_an_empty_thread`, `mcp::tests::fork_without_a_turn_skips_an_unanswered_tail`, `mcp::tests::native_fork_refuses_an_opencode_tail_it_cannot_cut`, `tui::tests::fork_command_skips_an_unanswered_failed_tail`, and `fork_cutoff_probe.py`.

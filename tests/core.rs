@@ -3790,6 +3790,266 @@ fn store_fork_can_stop_at_a_completed_turn() {
 }
 
 #[test]
+fn store_fork_from_last_reply_skips_unanswered_tails() {
+    let store = BatonStore::memory().unwrap();
+    let source = store
+        .create_thread(NewThread {
+            title: "source".into(),
+            cwd: "/tmp/project".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: Some("model-1".into()),
+        })
+        .unwrap();
+    for (turn, role, text) in [
+        (1, "user", "first prompt"),
+        (1, "assistant", "first reply"),
+        (2, "user", "failed tail prompt"),
+        (3, "user", "interrupted tail prompt"),
+    ] {
+        store
+            .add_message(&source.id, turn, role, Some("codex"), Some("model-1"), text)
+            .unwrap();
+    }
+    for (turn, phase, error) in [
+        (1, TurnPhase::Completed, None),
+        (2, TurnPhase::Failed, Some("fixture failure")),
+        (3, TurnPhase::Interrupted, Some("fixture interruption")),
+    ] {
+        store
+            .start_turn_record(&source.id, turn, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        store
+            .finish_turn_record(&source.id, turn, phase, error)
+            .unwrap();
+    }
+    store
+        .set_turn_provider_id(&source.id, 1, "provider-turn-1")
+        .unwrap();
+
+    assert_eq!(store.latest_fork_turn(&source.id).unwrap(), 1);
+    assert_eq!(
+        store.fork_provider_turn_id(&source.id, None).unwrap(),
+        Some("provider-turn-1".into())
+    );
+    let (forked, cutoff) = store
+        .fork_thread_from_last_reply(&source.id, "fork")
+        .unwrap();
+    assert_eq!(cutoff, 1);
+    let messages = store.list_messages(&forked.id).unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| (message.turn, message.role.as_str(), message.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(1, "user", "first prompt"), (1, "assistant", "first reply")]
+    );
+    assert_eq!(
+        store
+            .list_turn_records(&forked.id)
+            .unwrap()
+            .iter()
+            .map(|turn| (turn.turn, turn.phase))
+            .collect::<Vec<_>>(),
+        vec![(1, TurnPhase::Completed)]
+    );
+
+    for (role, text) in [("user", "newer prompt"), ("assistant", "newer reply")] {
+        store
+            .add_message(&source.id, 4, role, Some("codex"), Some("model-1"), text)
+            .unwrap();
+    }
+    store
+        .start_turn_record(&source.id, 4, ProviderId::Codex, Some("model-1"))
+        .unwrap();
+    store
+        .finish_turn_record(&source.id, 4, TurnPhase::Completed, None)
+        .unwrap();
+    let error = store
+        .fork_native_thread_at_cutoff(&source.id, "stale native fork", None, 1, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("latest reply turn is 4"), "{error}");
+
+    store
+        .add_message(
+            &source.id,
+            5,
+            "user",
+            Some("codex"),
+            Some("model-1"),
+            "tail prompt",
+        )
+        .unwrap();
+    store
+        .start_turn_record(&source.id, 5, ProviderId::Codex, Some("model-1"))
+        .unwrap();
+    store
+        .finish_turn_record(&source.id, 5, TurnPhase::Failed, Some("fixture failure"))
+        .unwrap();
+    let error = store
+        .fork_native_thread_at_cutoff(&source.id, "whole session tail", None, 4, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("latest message turn is 5"), "{error}");
+
+    let explicit = store
+        .fork_native_thread_at_cutoff(&source.id, "explicit native cutoff", Some(1), 1, false)
+        .unwrap();
+    assert_eq!(store.list_messages(&explicit.id).unwrap().len(), 2);
+
+    store
+        .start_turn_record(&source.id, 6, ProviderId::Codex, Some("model-1"))
+        .unwrap();
+    let error = store.latest_fork_turn(&source.id).unwrap_err().to_string();
+    assert!(error.contains("turn is open"), "{error}");
+    let before = store.list_threads(None).unwrap().len();
+    let error = store
+        .fork_thread_from_last_reply(&source.id, "open fork")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("turn is open"), "{error}");
+    assert_eq!(store.list_threads(None).unwrap().len(), before);
+    let error = store
+        .fork_native_thread_at_cutoff(&source.id, "open native fork", None, 4, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("turn is open"), "{error}");
+}
+
+#[test]
+fn store_fork_from_last_reply_keeps_an_answered_failed_turn_and_refuses_an_empty_thread() {
+    let store = BatonStore::memory().unwrap();
+    let answered = store
+        .create_thread(NewThread {
+            title: "answered failure".into(),
+            cwd: "/tmp/answered".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(&answered.id, 1, "user", Some("codex"), None, "prompt")
+        .unwrap();
+    store
+        .add_message(
+            &answered.id,
+            1,
+            "assistant",
+            Some("codex"),
+            None,
+            "partial reply",
+        )
+        .unwrap();
+    store
+        .start_turn_record(&answered.id, 1, ProviderId::Codex, None)
+        .unwrap();
+    store
+        .finish_turn_record(
+            &answered.id,
+            1,
+            TurnPhase::Failed,
+            Some("stopped after replying"),
+        )
+        .unwrap();
+
+    assert_eq!(store.latest_fork_turn(&answered.id).unwrap(), 1);
+    let (forked, cutoff) = store
+        .fork_thread_from_last_reply(&answered.id, "answered fork")
+        .unwrap();
+    assert_eq!(cutoff, 1);
+    assert_eq!(store.list_messages(&forked.id).unwrap().len(), 2);
+
+    let unanswered = store
+        .create_thread(NewThread {
+            title: "unanswered".into(),
+            cwd: "/tmp/unanswered".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(&unanswered.id, 1, "user", Some("codex"), None, "prompt")
+        .unwrap();
+    store
+        .start_turn_record(&unanswered.id, 1, ProviderId::Codex, None)
+        .unwrap();
+    store
+        .finish_turn_record(&unanswered.id, 1, TurnPhase::Failed, Some("no reply"))
+        .unwrap();
+    let before = store.list_threads(None).unwrap().len();
+    let error = store
+        .fork_thread_from_last_reply(&unanswered.id, "empty fork")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no completed assistant reply"), "{error}");
+    assert_eq!(store.list_threads(None).unwrap().len(), before);
+}
+
+#[test]
+fn fork_provider_turn_id_rejects_a_cutoff_from_another_provider() {
+    let store = BatonStore::memory().unwrap();
+    let source = store
+        .create_thread(NewThread {
+            title: "switched".into(),
+            cwd: "/tmp/switched".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: Some("model-1".into()),
+        })
+        .unwrap();
+    store
+        .add_message(
+            &source.id,
+            1,
+            "user",
+            Some("codex"),
+            Some("model-1"),
+            "prompt",
+        )
+        .unwrap();
+    store
+        .add_message(
+            &source.id,
+            1,
+            "assistant",
+            Some("codex"),
+            Some("model-1"),
+            "reply",
+        )
+        .unwrap();
+    store
+        .start_turn_record(&source.id, 1, ProviderId::Codex, Some("model-1"))
+        .unwrap();
+    store
+        .finish_turn_record(&source.id, 1, TurnPhase::Completed, None)
+        .unwrap();
+    store
+        .set_turn_provider_id(&source.id, 1, "codex-turn")
+        .unwrap();
+    store
+        .set_thread_provider(
+            &source.id,
+            baton::types::ProviderKey::parse("opencode").unwrap(),
+            None,
+        )
+        .unwrap();
+
+    for cutoff in [Some(1), None] {
+        let error = store
+            .fork_provider_turn_id(&source.id, cutoff)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ran on codex") && error.contains("active provider is opencode"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn store_provider_sessions_per_provider() {
     let store = BatonStore::memory().unwrap();
     let thread = store
@@ -5010,6 +5270,22 @@ fn store_import_thread() {
     );
     assert_eq!(store.list_messages(&thread.id).unwrap().len(), 3);
     assert_eq!(store.next_turn_number(&thread.id).unwrap(), 3);
+    assert_eq!(store.latest_fork_turn(&thread.id).unwrap(), 1);
+    let (forked, cutoff) = store
+        .fork_thread_from_last_reply(&thread.id, "imported fork")
+        .unwrap();
+    assert_eq!(cutoff, 1);
+    assert_eq!(
+        store
+            .list_messages(&forked.id)
+            .unwrap()
+            .iter()
+            .map(|message| (message.turn, message.role.as_str(), message.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(1, "user", "fix the bug"), (1, "assistant", "done"),]
+    );
+    assert!(store.list_turn_records(&forked.id).unwrap().is_empty());
+    assert_eq!(store.next_turn_number(&forked.id).unwrap(), 2);
 }
 
 #[test]

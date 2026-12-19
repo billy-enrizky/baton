@@ -1350,33 +1350,109 @@ impl McpServer {
                     .get("native")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let audit = self.mutation_audit(
-                    &thread.id,
-                    crate::audit::AuditAction::ThreadFork,
-                    &json!({
-                        "source_thread_id": thread.id,
-                        "title": title,
-                        "through_turn": turn,
-                        "native": native,
-                    }),
-                )?;
+                let mut transcript_turn = turn;
+                if native {
+                    if transcript_turn.is_none() {
+                        transcript_turn = Some(self.store.latest_fork_turn(&thread.id)?);
+                    }
+                    if thread.current_provider == crate::types::ProviderId::OpenCode {
+                        let last_message_turn = self.store.next_turn_number(&thread.id)? - 1;
+                        if transcript_turn.unwrap_or(0) < last_message_turn {
+                            anyhow::bail!(
+                                "{} native fork keeps the whole session, but the source has messages after turn {}; omit native or fork those messages explicitly",
+                                thread.current_provider,
+                                transcript_turn.unwrap_or(0)
+                            );
+                        }
+                    }
+                }
+                let audit = if native || turn.is_some() {
+                    Some(self.mutation_audit(
+                        &thread.id,
+                        crate::audit::AuditAction::ThreadFork,
+                        &json!({
+                            "source_thread_id": thread.id,
+                            "title": title,
+                            "through_turn": transcript_turn,
+                            "native": native,
+                        }),
+                    )?)
+                } else {
+                    None
+                };
                 let native_session = if native {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
+                    let native_turn = if thread.current_provider == crate::types::ProviderId::Codex
+                    {
+                        transcript_turn
+                    } else {
+                        turn
+                    };
                     runtime.block_on(crate::provider_runtime::fork_native_session(
                         &self.store,
                         &self.home,
                         &thread,
-                        turn,
+                        native_turn,
                         crate::process::ProcessRecorder::disabled(),
                     ))?
                 } else {
                     None
                 };
-                let (forked, _) = self
-                    .store
-                    .fork_thread_through_turn_with_audit(&thread.id, &title, turn, &audit)?;
+                let forked = if native {
+                    let audit = audit
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("fork audit event was not built"))?;
+                    let cutoff = transcript_turn
+                        .ok_or_else(|| anyhow::anyhow!("native fork cutoff was not resolved"))?;
+                    let result = self.store.fork_native_thread_at_cutoff_with_audit(
+                        &thread.id,
+                        &title,
+                        turn,
+                        cutoff,
+                        thread.current_provider == crate::types::ProviderId::OpenCode,
+                        audit,
+                    );
+                    match result {
+                        Ok((forked, _)) => forked,
+                        Err(error) => {
+                            if let Some((provider, native_id, _)) = native_session.as_ref() {
+                                anyhow::bail!(
+                                    "{provider} native fork {native_id} was created, but the transcript fork failed: {error}"
+                                );
+                            }
+                            return Err(error);
+                        }
+                    }
+                } else if turn.is_some() {
+                    let audit = audit
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("fork audit event was not built"))?;
+                    let (forked, _) = self
+                        .store
+                        .fork_thread_through_turn_with_audit(&thread.id, &title, turn, audit)?;
+                    forked
+                } else {
+                    let build = |cutoff| {
+                        self.mutation_audit(
+                            &thread.id,
+                            crate::audit::AuditAction::ThreadFork,
+                            &json!({
+                                "source_thread_id": thread.id,
+                                "title": title,
+                                "through_turn": cutoff,
+                                "native": native,
+                            }),
+                        )
+                    };
+                    let (forked, cutoff, _) =
+                        self.store.fork_thread_from_last_reply_with_audit_builder(
+                            &thread.id, &title, build,
+                        )?;
+                    transcript_turn = Some(cutoff);
+                    forked
+                };
                 if let Some((native_provider, native_id, model)) = native_session.as_ref() {
                     let profile = self
                         .store
@@ -1399,7 +1475,7 @@ impl McpServer {
                     "cwd": forked.cwd,
                     "provider": forked.provider_key.as_str(),
                     "model": forked.current_model,
-                    "through_turn": turn,
+                    "through_turn": transcript_turn,
                     "native": native,
                     "native_session_provider": native_session
                         .as_ref()
@@ -1908,14 +1984,14 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
         json!({
             "name": "baton_fork",
-            "description": "Create a new thread by copying a conversation, optionally only through a completed turn. The source thread is unchanged.",
+            "description": "Create a new thread through the latest answered turn, or through an explicit terminal turn. The source thread is unchanged.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread": { "type": "string", "description": "Source thread id or unique prefix. Omit for the newest thread in the server cwd." },
                     "title": { "type": "string", "description": "Title for the new thread." },
-                    "turn": { "type": "integer", "minimum": 1, "description": "Copy only messages and turns through this completed turn." },
-                    "native": { "type": "boolean", "description": "Fork the provider's native session when supported (currently Codex)." }
+                    "turn": { "type": "integer", "minimum": 1, "description": "Use this terminal turn instead of the latest answered turn." },
+                    "native": { "type": "boolean", "description": "Fork the provider's native session when supported (Codex and OpenCode)." }
                 },
                 "additionalProperties": false
             },
@@ -2424,11 +2500,7 @@ impl AuthSnapshot {
             }
             Self::OAuth(validator) => {
                 let token = bearer_value(header)?;
-                validator
-                    .validate(token)
-                    .await
-                    .ok()
-                    .map(Authorized::Grant)
+                validator.validate(token).await.ok().map(Authorized::Grant)
             }
         }
     }
@@ -6116,6 +6188,205 @@ mod tests {
                 .unwrap_or("")
                 .contains("no orchestration run"),
             "missing report error: {missing}"
+        );
+    }
+
+    #[test]
+    fn fork_without_a_turn_skips_an_unanswered_tail() {
+        let server = server();
+        let source = tool_json(&server, "baton_status", json!({}));
+        let source_id = source["thread_id"].as_str().unwrap().to_string();
+        server
+            .store
+            .add_message(
+                &source_id,
+                2,
+                "user",
+                Some("codex"),
+                Some("model-1"),
+                "failed tail prompt",
+            )
+            .unwrap();
+        server
+            .store
+            .start_turn_record(&source_id, 2, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(
+                &source_id,
+                2,
+                crate::types::TurnPhase::Failed,
+                Some("fixture failure"),
+            )
+            .unwrap();
+
+        let forked = tool_json(
+            &server,
+            "baton_fork",
+            json!({ "thread": source_id, "title": "mcp cutoff" }),
+        );
+        assert_eq!(forked["through_turn"], 1);
+        let messages = tool_json(
+            &server,
+            "baton_messages",
+            json!({ "thread": forked["thread_id"], "limit": 20 }),
+        );
+        let rows = messages["messages"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["text"] != "failed tail prompt"));
+        let expected_digest = crate::audit::payload_digest(&json!({
+            "source_thread_id": source_id,
+            "title": "mcp cutoff",
+            "through_turn": 1,
+            "native": false,
+        }))
+        .unwrap();
+        let audit = crate::audit::list(&server.store, 10).unwrap();
+        assert_eq!(audit[0].action, "thread.fork");
+        assert_eq!(audit[0].payload_digest, expected_digest);
+    }
+
+    #[test]
+    fn native_fork_refuses_an_opencode_tail_it_cannot_cut() {
+        let server = server();
+        let source = tool_json(&server, "baton_status", json!({}));
+        let source_id = source["thread_id"].as_str().unwrap().to_string();
+        server
+            .store
+            .set_thread_provider(
+                &source_id,
+                crate::types::ProviderKey::parse("opencode").unwrap(),
+                None,
+            )
+            .unwrap();
+        server
+            .store
+            .add_message(
+                &source_id,
+                2,
+                "user",
+                Some("opencode"),
+                None,
+                "failed tail prompt",
+            )
+            .unwrap();
+        server
+            .store
+            .start_turn_record(&source_id, 2, ProviderId::OpenCode, None)
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(
+                &source_id,
+                2,
+                crate::types::TurnPhase::Failed,
+                Some("fixture failure"),
+            )
+            .unwrap();
+
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_fork",
+            json!({ "thread": source_id, "title": "native cutoff", "native": true }),
+        );
+        assert!(is_error, "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("native fork keeps the whole session"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn native_fork_refuses_an_opencode_cutoff_from_another_provider() {
+        let server = server();
+        let source = tool_json(&server, "baton_status", json!({}));
+        let source_id = source["thread_id"].as_str().unwrap().to_string();
+        server
+            .store
+            .set_thread_provider(
+                &source_id,
+                crate::types::ProviderKey::parse("opencode").unwrap(),
+                None,
+            )
+            .unwrap();
+        server
+            .store
+            .upsert_provider_session(
+                &source_id,
+                ProviderId::OpenCode,
+                "fake-opencode-session",
+                Some("model-1".into()),
+                None,
+            )
+            .unwrap();
+
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_fork",
+            json!({ "thread": source_id, "title": "opencode mismatch", "native": true }),
+        );
+        assert!(is_error, "{error}");
+        let message = error["error"].as_str().unwrap_or("");
+        assert!(
+            message.contains("turn 1 ran on codex")
+                && message.contains("active provider is opencode"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn native_fork_does_not_apply_the_whole_session_guard_to_claude() {
+        let server = server();
+        let source = tool_json(&server, "baton_status", json!({}));
+        let source_id = source["thread_id"].as_str().unwrap().to_string();
+        server
+            .store
+            .set_thread_provider(
+                &source_id,
+                crate::types::ProviderKey::parse("claude").unwrap(),
+                None,
+            )
+            .unwrap();
+        server
+            .store
+            .add_message(
+                &source_id,
+                2,
+                "user",
+                Some("claude"),
+                None,
+                "failed tail prompt",
+            )
+            .unwrap();
+        server
+            .store
+            .start_turn_record(&source_id, 2, ProviderId::Claude, None)
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(
+                &source_id,
+                2,
+                crate::types::TurnPhase::Failed,
+                Some("fixture failure"),
+            )
+            .unwrap();
+
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_fork",
+            json!({ "thread": source_id, "title": "claude native", "native": true }),
+        );
+        assert!(is_error, "{error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("has no native fork"),
+            "{error}"
         );
     }
 

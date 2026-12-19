@@ -863,7 +863,7 @@ fn main_result(started: Instant) -> Result<()> {
             let (engine_event_sender, engine_event_receiver) = std::sync::mpsc::channel();
             let (turn_event_sender, turn_event_receiver) = std::sync::mpsc::channel();
 
-            let runtime_home = home.clone();
+            let runtime_home = home.to_path_buf();
             let engine_store = store.clone();
             let engine_task = std::thread::spawn(move || {
                 let rt = tokio::runtime::Builder::new_multi_thread()
@@ -5687,20 +5687,20 @@ fn print_policy_keymap(policy: &baton::policy::LoadedPolicy) {
 }
 
 fn command_requires_remote(command: &cli::Commands) -> bool {
-    match command {
+    matches!(
+        command,
         cli::Commands::Serve { .. }
-        | cli::Commands::Attach { .. }
-        | cli::Commands::Grant { .. } => true,
-        cli::Commands::Host {
-            command: cli::HostCommand::Start { .. },
-        } => true,
-        cli::Commands::Mcp { http: Some(_), .. } => true,
-        cli::Commands::Exec { ssh: Some(_), .. }
-        | cli::Commands::Spawn { ssh: Some(_), .. }
-        | cli::Commands::Chat { ssh: Some(_) }
-        | cli::Commands::Worktrees { ssh: Some(_), .. } => true,
-        _ => false,
-    }
+            | cli::Commands::Attach { .. }
+            | cli::Commands::Grant { .. }
+            | cli::Commands::Host {
+                command: cli::HostCommand::Start { .. },
+            }
+            | cli::Commands::Mcp { http: Some(_), .. }
+            | cli::Commands::Exec { ssh: Some(_), .. }
+            | cli::Commands::Spawn { ssh: Some(_), .. }
+            | cli::Commands::Chat { ssh: Some(_) }
+            | cli::Commands::Worktrees { ssh: Some(_), .. }
+    )
 }
 
 fn default_session_mode(home: &Path, policy: Option<&baton::policy::LoadedPolicy>) -> SessionMode {
@@ -6723,7 +6723,7 @@ fn search_snippet(text: &str, query: &str) -> String {
     snippet
 }
 
-fn default_provider_from_configs(home: &PathBuf, cwd: &PathBuf) -> ProviderId {
+fn default_provider_from_configs(home: &Path, cwd: &Path) -> ProviderId {
     let configured = config::get_default_provider(home);
     let resolved = resolve_config(home, cwd);
     let installed = ProviderId::all()
@@ -6753,8 +6753,8 @@ fn resolve_thread(store: &BatonStore, thread_id: &str) -> Result<store::ThreadRo
 
 fn run_chat(
     cli: cli::Cli,
-    home: &PathBuf,
-    cwd: &PathBuf,
+    home: &Path,
+    cwd: &Path,
     permission_override: Option<PermissionMode>,
     policy: Option<baton::policy::LoadedPolicy>,
     initial_prompt: Option<String>,
@@ -6905,7 +6905,7 @@ fn run_chat(
     let (engine_event_sender, engine_event_receiver) = std::sync::mpsc::channel();
     let (turn_event_sender, turn_event_receiver) = std::sync::mpsc::channel();
 
-    let runtime_home = home.clone();
+    let runtime_home = home.to_path_buf();
     let engine_store = store.clone();
     let engine_task = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -6927,7 +6927,7 @@ fn run_chat(
     let shutdown_owner = client_refusal.is_none().then(|| store.clone());
     let result = tui::run_tui(
         store,
-        home.clone(),
+        home.to_path_buf(),
         cursor_home,
         grok_home,
         thread,
@@ -6956,7 +6956,7 @@ fn guard_draft_thread(
     store: &Arc<Mutex<BatonStore>>,
     provider: ProviderId,
     model: Option<String>,
-    cwd: &PathBuf,
+    cwd: &Path,
 ) -> Result<store::ThreadRow> {
     let guard = store.lock().unwrap();
     Ok(guard.draft_thread(NewThread {

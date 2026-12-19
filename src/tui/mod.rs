@@ -28,8 +28,8 @@ use crate::mcp_secret;
 use crate::orchestrate::{self, IntegrateReport, OrchestrationProgress, RunReport, ShipReport};
 use crate::runtime::{ensure_persisted, EngineCommand, EngineEvent};
 use crate::store::{
-    ArchiveOutcome, BatonStore, MessageRow, NewThread, PinMoveOutcome, RunVerdict, ThreadOpenWork,
-    ThreadRow,
+    ArchiveOutcome, BatonStore, MessageRow, NewReviewNote, NewThread, PinMoveOutcome, RunVerdict,
+    ThreadOpenWork, ThreadRow,
 };
 use crate::sync;
 use crate::types::{
@@ -21937,11 +21937,13 @@ fn handle_review_key(
                     let saved = store.lock().unwrap().add_review_note(
                         &state.thread.id,
                         review.turn,
-                        &row.path,
-                        row.line_number,
-                        row.added,
-                        &body,
-                        &review.fingerprint,
+                        &NewReviewNote {
+                            path: &row.path,
+                            line: row.line_number,
+                            added: row.added,
+                            body: &body,
+                            diff_fingerprint: &review.fingerprint,
+                        },
                     );
                     match saved {
                         Ok(id) => review.notes.push(ReviewNote {
@@ -57855,11 +57857,13 @@ JSON
             .add_review_note(
                 &thread_id,
                 review.turn,
-                "src/lib.rs",
-                3,
-                true,
-                "tighten this",
-                &review.fingerprint,
+                &NewReviewNote {
+                    path: "src/lib.rs",
+                    line: 3,
+                    added: true,
+                    body: "tighten this",
+                    diff_fingerprint: &review.fingerprint,
+                },
             )
             .unwrap();
         review.notes.push(ReviewNote {

@@ -1,6 +1,8 @@
 use baton::handoff::{build_handoff, handoff_prompt, wrap_prompt_with_handoff, HandoffMessage};
 use baton::scanner::{parse_claude_transcript, parse_codex_transcript};
-use baton::store::{BatonStore, ImportedMessage, NativeForkCutoff, NewThread, PinMoveOutcome};
+use baton::store::{
+    BatonStore, ImportedMessage, NativeForkCutoff, NewReviewNote, NewThread, PinMoveOutcome,
+};
 use baton::types::{PermissionMode, ProviderId, SessionMode, TurnPhase, TurnUsage};
 use baton::usage::{cache_hit_rate, format_token_count, format_usage_line, sum_usage};
 use std::io::{BufRead, Write};
@@ -5204,17 +5206,29 @@ fn store_review_notes_track_sent_state_and_rewind() {
         .unwrap();
 
     let first = store
-        .add_review_note(&thread.id, 1, "src/lib.rs", 2, true, "fix this", "diff-a")
+        .add_review_note(
+            &thread.id,
+            1,
+            &NewReviewNote {
+                path: "src/lib.rs",
+                line: 2,
+                added: true,
+                body: "fix this",
+                diff_fingerprint: "diff-a",
+            },
+        )
         .unwrap();
     store
         .add_review_note(
             &thread.id,
             2,
-            "src/main.rs",
-            7,
-            false,
-            "remove this",
-            "diff-b",
+            &NewReviewNote {
+                path: "src/main.rs",
+                line: 7,
+                added: false,
+                body: "remove this",
+                diff_fingerprint: "diff-b",
+            },
         )
         .unwrap();
     assert_eq!(
@@ -5243,7 +5257,17 @@ fn store_review_notes_track_sent_state_and_rewind() {
     );
 
     let second = store
-        .add_review_note(&thread.id, 2, "src/main.rs", 8, true, "delete me", "diff-b")
+        .add_review_note(
+            &thread.id,
+            2,
+            &NewReviewNote {
+                path: "src/main.rs",
+                line: 8,
+                added: true,
+                body: "delete me",
+                diff_fingerprint: "diff-b",
+            },
+        )
         .unwrap();
     store.delete_review_notes(&thread.id, &[second]).unwrap();
     assert_eq!(
@@ -5256,10 +5280,30 @@ fn store_review_notes_track_sent_state_and_rewind() {
     );
 
     let turn_one = store
-        .add_review_note(&thread.id, 1, "src/lib.rs", 3, true, "keep", "diff-a")
+        .add_review_note(
+            &thread.id,
+            1,
+            &NewReviewNote {
+                path: "src/lib.rs",
+                line: 3,
+                added: true,
+                body: "keep",
+                diff_fingerprint: "diff-a",
+            },
+        )
         .unwrap();
     store
-        .add_review_note(&thread.id, 2, "src/main.rs", 9, true, "drop", "diff-b")
+        .add_review_note(
+            &thread.id,
+            2,
+            &NewReviewNote {
+                path: "src/main.rs",
+                line: 9,
+                added: true,
+                body: "drop",
+                diff_fingerprint: "diff-b",
+            },
+        )
         .unwrap();
     store.rewind_thread(&thread.id, 2).unwrap();
     let remaining = store

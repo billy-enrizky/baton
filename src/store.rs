@@ -668,6 +668,30 @@ impl<'a> NewOrchestrationRun<'a> {
     }
 }
 
+/// One orchestration task to insert, in column order.
+#[derive(Debug, Clone, Copy)]
+pub struct NewOrchestrationTask<'a> {
+    pub id: &'a str,
+    pub run_id: &'a str,
+    pub position: i64,
+    pub title: &'a str,
+    pub provider: &'a crate::types::ProviderKey,
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub worktree_path: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub commit_sha: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub status: &'a str,
+    pub text: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub created_at: &'a str,
+    pub finished_at: Option<&'a str>,
+    pub snapshot_base: Option<&'a str>,
+    pub snapshot_tree: Option<&'a str>,
+    pub reasoning_effort: Option<&'a str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderProcessRow {
     pub pid: u32,
@@ -6913,28 +6937,28 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn add_orchestration_task(
-        &self,
-        id: &str,
-        run_id: &str,
-        position: i64,
-        title: &str,
-        provider: &crate::types::ProviderKey,
-        model: &str,
-        prompt: &str,
-        worktree_path: Option<&str>,
-        branch: Option<&str>,
-        commit_sha: Option<&str>,
-        thread_id: Option<&str>,
-        status: &str,
-        text: Option<&str>,
-        error: Option<&str>,
-        created_at: &str,
-        finished_at: Option<&str>,
-        snapshot_base: Option<&str>,
-        snapshot_tree: Option<&str>,
-        reasoning_effort: Option<&str>,
-    ) -> Result<()> {
+    pub fn add_orchestration_task(&self, task: &NewOrchestrationTask<'_>) -> Result<()> {
+        let NewOrchestrationTask {
+            id,
+            run_id,
+            position,
+            title,
+            provider,
+            model,
+            prompt,
+            worktree_path,
+            branch,
+            commit_sha,
+            thread_id,
+            status,
+            text,
+            error,
+            created_at,
+            finished_at,
+            snapshot_base,
+            snapshot_tree,
+            reasoning_effort,
+        } = *task;
         self.write_execute(
             "INSERT INTO orchestration_tasks (id, run_id, position, title, provider, model, prompt, worktree_path, branch, commit_sha, thread_id, status, text, error, created_at, finished_at, snapshot_base, snapshot_tree, reasoning_effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -9427,27 +9451,27 @@ mod tests {
     ) {
         let now = now_iso();
         store
-            .add_orchestration_task(
+            .add_orchestration_task(&NewOrchestrationTask {
                 id,
                 run_id,
-                1,
-                id,
-                &ProviderId::Codex.into(),
-                "model",
-                "prompt",
-                None,
-                None,
-                None,
+                position: 1,
+                title: id,
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "prompt",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
                 thread_id,
                 status,
-                None,
-                None,
-                &now,
-                None,
-                None,
-                None,
-                None,
-            )
+                text: None,
+                error: None,
+                created_at: &now,
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
     }
 
@@ -9945,27 +9969,27 @@ mod tests {
             )
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-host",
-                "run-host",
-                1,
-                "host task",
-                &ProviderId::Codex.into(),
-                "model",
-                "do host",
-                Some("/tmp/host-worktree"),
-                None,
-                None,
-                Some(&host_thread.id),
-                "queued",
-                None,
-                None,
-                "2026-11-26T00:00:00.000Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-host",
+                run_id: "run-host",
+                position: 1,
+                title: "host task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "do host",
+                worktree_path: Some("/tmp/host-worktree"),
+                branch: None,
+                commit_sha: None,
+                thread_id: Some(&host_thread.id),
+                status: "queued",
+                text: None,
+                error: None,
+                created_at: "2026-11-26T00:00:00.000Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
         store
             .create_orchestration_run_owned(
@@ -9983,27 +10007,27 @@ mod tests {
             )
             .unwrap();
         store
-            .add_orchestration_task(
-                "task-other",
-                "run-other",
-                1,
-                "other task",
-                &ProviderId::Codex.into(),
-                "model",
-                "do other",
-                None,
-                None,
-                None,
-                None,
-                "queued",
-                None,
-                None,
-                "2026-11-26T00:00:00.000Z",
-                None,
-                None,
-                None,
-                None,
-            )
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-other",
+                run_id: "run-other",
+                position: 1,
+                title: "other task",
+                provider: &ProviderId::Codex.into(),
+                model: "model",
+                prompt: "do other",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                thread_id: None,
+                status: "queued",
+                text: None,
+                error: None,
+                created_at: "2026-11-26T00:00:00.000Z",
+                finished_at: None,
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
             .unwrap();
 
         let settlement = store

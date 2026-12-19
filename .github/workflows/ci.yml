@@ -179,29 +179,7 @@ jobs:
       - name: Baselines may only tighten
         run: |
           set -euo pipefail
-          fail() {
-            echo "::error::$*" >&2
-            exit 1
-          }
-          number() {
-            tr -dc '0-9' < "$1"
-          }
-          head_fmt=$(number ci/fmt-baseline.txt)
-          base_fmt=$(number base/ci/fmt-baseline.txt)
-          [ "$head_fmt" -le "$base_fmt" ] || fail "fmt baseline grew from $base_fmt to $head_fmt"
-          head_clippy=$(number ci/clippy-baseline.txt)
-          base_clippy=$(number base/ci/clippy-baseline.txt)
-          [ "$head_clippy" -le "$base_clippy" ] || fail "clippy baseline grew from $base_clippy to $head_clippy"
-          head_floor=$(number ci/test-inventory-floor.txt)
-          base_floor=$(number base/ci/test-inventory-floor.txt)
-          [ "$head_floor" -ge "$base_floor" ] || fail "test inventory floor fell from $base_floor to $head_floor"
-          for floor_file in test-inventory-floor-lib.txt test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-lib-3.txt test-inventory-floor-lib-4.txt test-inventory-floor-integration.txt; do
-            if [ -f "base/ci/$floor_file" ]; then
-              head_shard_floor=$(number "ci/$floor_file")
-              base_shard_floor=$(number "base/ci/$floor_file")
-              [ "$head_shard_floor" -ge "$base_shard_floor" ] || fail "$floor_file fell from $base_shard_floor to $head_shard_floor"
-            fi
-          done
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/baseline-guard.sh" . base
       - name: Recompute gates and guard commands
         run: |
           set -euo pipefail
@@ -334,12 +312,12 @@ jobs:
           logs="$RUNNER_TEMP/gates"
           mkdir -p "$logs"
           (
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "$RUNNER_TEMP/trusted-ci/clippy-baseline.txt"
+            "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "ci/clippy-baseline.txt"
           ) >"$logs/cargo.log" 2>&1 &
           cargo_pid=$!
           # rustfmt takes no cargo lock, so the format gate runs beside the
           # compiler pair instead of adding its own ten seconds.
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/fmt-debt.sh" . "$RUNNER_TEMP/trusted-ci/fmt-baseline.txt" >"$logs/fmt.log" 2>&1 &
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/fmt-debt.sh" . "ci/fmt-baseline.txt" >"$logs/fmt.log" 2>&1 &
           fmt_pid=$!
           cargo_status=0
           fmt_status=0

@@ -110,10 +110,23 @@ fn skip_string_sequence(chars: &[char], mut index: usize) -> usize {
     index
 }
 
+/// Strips complete terminal sequences, then replaces every remaining control
+/// character. Rendering the accumulated text, not each delta, means a sequence
+/// split across two provider updates is still removed.
+pub fn sanitize_for_terminal(input: &str) -> Cow<'_, str> {
+    match strip_terminal_sequences(input) {
+        Cow::Borrowed(text) => sanitize_terminal_text(text),
+        Cow::Owned(text) => match sanitize_terminal_text(&text) {
+            Cow::Borrowed(_) => Cow::Owned(text),
+            Cow::Owned(sanitized) => Cow::Owned(sanitized),
+        },
+    }
+}
+
 /// Replaces terminal controls and line breaks so text stays in one table
 /// cell or one notice line.
 pub fn sanitize_single_line(input: &str) -> String {
-    sanitize_terminal_text(input)
+    sanitize_for_terminal(input)
         .chars()
         .map(|ch| if ch == '\n' || ch == '\t' { ' ' } else { ch })
         .collect()
@@ -133,7 +146,8 @@ mod tests {
     #[test]
     fn single_line_text_replaces_line_breaks_and_controls() {
         assert_eq!(sanitize_single_line("a\nb\tc"), "a b c");
-        assert_eq!(sanitize_single_line("a\u{1b}[31mred"), "a\u{fffd}[31mred");
+        assert_eq!(sanitize_single_line("a\u{1b}[31mred"), "ared");
+        assert_eq!(sanitize_single_line("a\u{7}b"), "a\u{fffd}b");
     }
 
     #[test]
@@ -168,6 +182,23 @@ mod tests {
             strip_terminal_sequences("before\u{9b}1mred\u{9b}0m"),
             "beforered"
         );
+    }
+
+    #[test]
+    fn a_rendered_text_strips_a_sequence_split_across_updates() {
+        let mut streamed = String::new();
+        streamed.push_str("before\u{1b}");
+        streamed.push_str("[31m");
+        streamed.push_str("red");
+        assert_eq!(sanitize_for_terminal(&streamed), "beforered");
+        assert_eq!(sanitize_for_terminal("a\u{1b}]0;title\u{7}b"), "ab");
+        assert_eq!(sanitize_for_terminal("a\u{1b}Pq\u{9c}b"), "ab");
+    }
+
+    #[test]
+    fn a_rendered_text_still_replaces_a_lone_control() {
+        assert_eq!(sanitize_for_terminal("a\u{7}b"), "a\u{fffd}b");
+        assert_eq!(sanitize_for_terminal("a\u{1b}[31mred"), "ared");
     }
 
     #[test]

@@ -18,8 +18,8 @@ def git(root: Path, *args: str) -> str:
     ).strip()
 
 
-def make_repo(root: Path) -> tuple[str, str]:
-    """A repo with two commits: one adds docs/other.md, the tip adds docs/file.md."""
+def make_repo(root: Path) -> tuple[str, str, str]:
+    """Commits: add docs/other.md, add docs/old.md, rename old.md to new.md."""
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
     git(root, "config", "user.email", "ci@example.invalid")
@@ -27,11 +27,15 @@ def make_repo(root: Path) -> tuple[str, str]:
     (root / "docs").mkdir()
     (root / "docs" / "other.md").write_text("other\n")
     git(root, "add", "-A")
-    git(root, "commit", "-qm", "first")
-    (root / "docs" / "file.md").write_text("x\n")
+    git(root, "commit", "-qm", "other")
+    first = git(root, "rev-parse", "HEAD")
+    (root / "docs" / "old.md").write_text("old\n")
     git(root, "add", "-A")
-    git(root, "commit", "-qm", "second")
-    return git(root, "rev-parse", "HEAD~1"), git(root, "rev-parse", "HEAD")
+    git(root, "commit", "-qm", "old")
+    added = git(root, "rev-parse", "HEAD")
+    git(root, "mv", "docs/old.md", "docs/new.md")
+    git(root, "commit", "-qm", "rename")
+    return first, added, git(root, "rev-parse", "HEAD")
 
 
 def side_commit(root: Path) -> str:
@@ -44,10 +48,17 @@ def side_commit(root: Path) -> str:
     return sha
 
 
-def document(pins: tuple[str, str, str], commit: str, upstream: str, baton: str, cells: int = 5) -> str:
-    row = f"| T3 | `{commit[:10]}` | Equivalent: fixture. | {upstream} | {baton} |"
-    if cells == 4:
-        row = f"| T3 | `{commit[:10]}` | Equivalent: fixture. | {upstream} |"
+def row(
+    source: str = "T3",
+    commit: str = "",
+    disposition: str = "Equivalent: fixture.",
+    upstream: str = "T3: `docs/other.md`",
+    baton: str = "`src/lib.rs`",
+) -> str:
+    return f"| {source} | {commit} | {disposition} | {upstream} | {baton} |"
+
+
+def document(pins: tuple[str, str, str], refresh_row: str) -> str:
     return f"""# Parity fixture
 
 | Repository | URL | Checkout | Ref | Commit |
@@ -58,7 +69,7 @@ def document(pins: tuple[str, str, str], commit: str, upstream: str, baton: str,
 
 | Source | Commit | Disposition | Upstream evidence | Baton evidence |
 |---|---|---|---|---|
-{row}
+{refresh_row}
 """
 
 
@@ -75,9 +86,9 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="parity-selftest-") as temp:
         root = Path(temp)
         t3 = root / "t3"
-        first, tip = make_repo(t3)
+        first, added, tip = make_repo(t3)
         side = side_commit(t3)
-        pins = (tip, make_repo(root / "orca")[1], make_repo(root / "codex")[1])
+        pins = (tip, make_repo(root / "orca")[2], make_repo(root / "codex")[2])
         repo = root / "baton"
         (repo / "src").mkdir(parents=True)
         (repo / "src" / "lib.rs").write_text("x\n")
@@ -88,92 +99,116 @@ def main() -> int:
             "CODEX_CHECKOUT": str(root / "codex"),
         }
         cases = [
-            ("valid", tip, "T3: `docs/file.md`", "`src/lib.rs`", 5, 0, "0 bad commits"),
+            ("valid", row(commit=f"`{first[:10]}`"), 0, "0 bad refresh rows"),
+            (
+                "rename membership",
+                row(commit=f"`{added[:10]}`", upstream="T3: `docs/new.md`"),
+                0,
+                "0 bad commits",
+            ),
             (
                 "missing upstream",
-                tip,
-                "T3: `docs/missing.md`",
-                "`src/lib.rs`",
-                5,
+                row(commit=f"`{first[:10]}`", upstream="T3: `docs/missing.md`"),
                 1,
                 "missing T3 Code path docs/missing.md",
             ),
             (
                 "missing baton",
-                tip,
-                "T3: `docs/file.md`",
-                "`src/missing.rs`",
-                5,
+                row(commit=f"`{first[:10]}`", baton="`src/missing.rs`"),
                 1,
                 "missing Baton path src/missing.rs",
             ),
             (
                 "unprefixed upstream",
-                tip,
-                "`docs/file.md`",
-                "`src/lib.rs`",
-                5,
+                row(commit=f"`{first[:10]}`", upstream="`docs/other.md`"),
                 1,
                 "needs a T3:, Orca:, or Codex: prefix",
             ),
             (
                 "no backticked upstream path",
-                tip,
-                "T3: docs/file.md",
-                "`src/lib.rs`",
-                5,
+                row(commit=f"`{first[:10]}`", upstream="T3: docs/other.md"),
                 1,
                 "no backticked path",
             ),
             (
                 "unquoted upstream",
-                tip,
-                "T3: `docs/file.md`, docs/more.md",
-                "`src/lib.rs`",
-                5,
+                row(
+                    commit=f"`{first[:10]}`",
+                    upstream="T3: `docs/other.md`, docs/more.md",
+                ),
                 1,
                 "unquoted path",
             ),
             (
                 "unknown commit",
-                "deadbeef01",
-                "T3: `docs/file.md`",
-                "`src/lib.rs`",
-                5,
+                row(commit="`deadbeef01`"),
                 1,
                 "does not resolve in the checkout",
             ),
             (
                 "commit not an ancestor",
-                side,
-                "T3: `docs/file.md`",
-                "`src/lib.rs`",
-                5,
+                row(commit=f"`{side[:10]}`"),
                 1,
                 "is not an ancestor of the pin",
             ),
             (
                 "unchanged path",
-                tip,
-                "T3: `docs/other.md`",
-                "`src/lib.rs`",
-                5,
+                row(commit=f"`{tip[:10]}`"),
                 1,
                 "changed none of the cited upstream paths",
             ),
             (
+                "multi-commit unchanged",
+                row(commit=f"`{first[:10]}`, `{tip[:10]}`"),
+                1,
+                "changed none of the cited upstream paths",
+            ),
+            (
+                "no commit token",
+                row(commit="none"),
+                1,
+                "has no commit",
+            ),
+            (
+                "uppercase commit",
+                row(commit=f"`{tip[:10].upper()}`"),
+                1,
+                "has no commit",
+            ),
+            (
+                "unknown source",
+                row(source="T9", commit=f"`{first[:10]}`"),
+                1,
+                "unknown source 'T9'",
+            ),
+            (
+                "bare disposition",
+                row(commit=f"`{first[:10]}`", disposition="Equivalent"),
+                1,
+                "has an unrecognized disposition",
+            ),
+            (
+                "no baton path",
+                row(commit=f"`{first[:10]}`", baton="see code"),
+                1,
+                "has no Baton path",
+            ),
+            (
+                "wrong upstream source",
+                row(commit=f"`{first[:10]}`", upstream="Orca: `docs/other.md`"),
+                1,
+                "cites a different source",
+            ),
+            (
                 "malformed refresh row",
-                tip,
-                "T3: `docs/file.md`",
-                "`src/lib.rs`",
-                4,
+                f"| T3 | `{first[:10]}` | Equivalent: fixture. | T3: `docs/other.md` |",
                 1,
                 "refresh row has 4 cells, expected 5",
             ),
         ]
-        for name, commit, upstream, baton, cells, expected, needle in cases:
+        for name, refresh_row, expected, needle in cases:
             path = root / f"{name.replace(' ', '-')}.md"
-            path.write_text(document(pins, commit, upstream, baton, cells))
+            path.write_text(document(pins, refresh_row))
             result = check(path, repo, env)
             if result.returncode != expected:
                 print(
@@ -184,7 +219,25 @@ def main() -> int:
             if needle not in result.stderr:
                 print(f"{name}: stderr lacks {needle!r}\n{result.stderr}", file=sys.stderr)
                 return 1
-        assert first == git(t3, "rev-parse", "HEAD~1")
+
+        shallow = root / "shallow"
+        subprocess.check_call(
+            ["git", "clone", "-q", "--depth=1", f"file://{t3}", str(shallow)]
+        )
+        shallow_pin = git(shallow, "rev-parse", "HEAD")
+        shallow_pins = (shallow_pin, pins[1], pins[2])
+        shallow_env = {**env, "T3_CHECKOUT": str(shallow)}
+        path = root / "shallow-boundary.md"
+        path.write_text(
+            document(
+                shallow_pins,
+                row(commit=f"`{shallow_pin[:10]}`", upstream="T3: `docs/new.md`"),
+            )
+        )
+        result = check(path, repo, shallow_env)
+        if result.returncode != 1 or "is the shallow boundary" not in result.stderr:
+            print(f"shallow boundary: {result.stderr}", file=sys.stderr)
+            return 1
     print("parity checker selftest passed")
     return 0
 

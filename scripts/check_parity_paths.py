@@ -44,7 +44,6 @@ REFRESH_VERDICTS = {
     "Unmeasured",
     "Design decision",
     "N/A in a TUI",
-    "N/A",
 }
 
 
@@ -236,6 +235,47 @@ def iter_broken_refresh_rows(document: Path):
             yield line_number, len(cells)
 
 
+DISPOSITION_TEXT = re.compile(
+    r"^(?:Equivalent|Covered in another form|Partial|Missing|Unmeasured|Design decision|N/A in a TUI):\s+\S"
+)
+
+
+def refresh_row_problem(cells: list[str]) -> str | None:
+    source = cells[0]
+    if source not in REFRESH_LABELS:
+        return f"unknown source {source!r}"
+    commit_cell = cells[1]
+    if not COMMIT_TOKEN.findall(commit_cell):
+        return "has no commit"
+    leftover = re.sub(r"[,\s]+", "", COMMIT_TOKEN.sub("", commit_cell))
+    if leftover:
+        return f"has text outside commit tokens: {leftover!r}"
+    if not DISPOSITION_TEXT.match(cells[2]):
+        return f"has an unrecognized disposition: {cells[2]!r}"
+    upstream = cells[3]
+    if not PATH_TOKEN.findall(upstream):
+        return "has no upstream path"
+    for group in upstream.split(";"):
+        claim = group.strip()
+        match = re.match(r"(T3|Orca|Codex):", claim)
+        if not match:
+            return f"has unprefixed upstream evidence: {claim!r}"
+        if REFRESH_LABELS[match.group(1)] != REFRESH_LABELS[source]:
+            return f"cites a different source: {claim!r}"
+    if not any(BATON_PATH.match(path) for path in PATH_TOKEN.findall(cells[4])):
+        return "has no Baton path"
+    return None
+
+
+def iter_refresh_row_problems(document: Path):
+    for line_number, kind, cells in table_rows(document):
+        if kind != "refresh" or len(cells) != 5:
+            continue
+        problem = refresh_row_problem(cells)
+        if problem:
+            yield line_number, problem
+
+
 def refresh_row_paths(cells: list[str]) -> list[str]:
     paths: list[str] = []
     for group in cells[3].split(";"):
@@ -403,6 +443,10 @@ def main() -> int:
             cell_count,
         )
 
+    bad_refresh_rows = list(iter_refresh_row_problems(args.document))
+    for line_number, problem in bad_refresh_rows:
+        LOGGER.error("%s:%s refresh row %s", args.document, line_number, problem)
+
     broken_refresh = list(iter_broken_refresh_rows(args.document))
     for line_number, cell_count in broken_refresh:
         LOGGER.error(
@@ -415,7 +459,8 @@ def main() -> int:
     LOGGER.warning(
         "checked %s upstream paths, %s Baton paths, %s statuses, %s plan references, "
         "%s refresh commits; %s missing, %s unprefixed, %s bad upstream, %s bad commits, "
-        "%s broken rows, %s broken refresh rows, %s unknown statuses, %s undefined slices",
+        "%s bad refresh rows, %s broken rows, %s broken refresh rows, %s unknown statuses, "
+        "%s undefined slices",
         checked,
         baton_checked,
         len(statuses),
@@ -425,6 +470,7 @@ def main() -> int:
         len(unprefixed),
         len(bad_upstream),
         len(bad_commits),
+        len(bad_refresh_rows),
         len(broken_rows),
         len(broken_refresh),
         len(bad_status),
@@ -438,6 +484,7 @@ def main() -> int:
             or unprefixed
             or bad_upstream
             or bad_commits
+            or bad_refresh_rows
             or broken_rows
             or broken_refresh
             or bad_status

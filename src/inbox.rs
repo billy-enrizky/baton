@@ -144,7 +144,7 @@ fn attention_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{BatonStore, NewThread};
+    use crate::store::{BatonStore, NewOrchestrationRun, NewThread};
     use crate::types::ProviderId;
 
     fn thread(store: &BatonStore, title: &str) -> crate::store::ThreadRow {
@@ -337,7 +337,7 @@ mod tests {
         let waiting = thread(&store, "waiting worker");
         let completed = thread(&store, "completed worker");
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-inbox",
                 "goal",
                 ProviderId::Codex,
@@ -345,7 +345,7 @@ mod tests {
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         store
             .add_orchestration_task(
@@ -416,7 +416,7 @@ mod tests {
         let waiting = thread(&store, "waiting worker");
         let done = thread(&store, "done worker");
         store
-            .create_orchestration_run(
+            .create_orchestration_run(&NewOrchestrationRun::new(
                 "run-questions",
                 "goal",
                 ProviderId::Codex,
@@ -424,7 +424,7 @@ mod tests {
                 None,
                 "{}",
                 false,
-            )
+            ))
             .unwrap();
         fn add(
             store: &BatonStore,

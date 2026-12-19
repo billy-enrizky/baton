@@ -588,4 +588,111 @@ python3 "$repo_root/scripts/probe_majority.py" --self-test
 
 bash "$root/installer-selftest.sh" "$repo_root"
 
+
+guard_root=$(mktemp -d)
+mkdir -p "$guard_root/head/ci" "$guard_root/base/ci" "$guard_root/head/docs" "$guard_root/base/docs"
+
+guard_reset() {
+  printf '1\n' > "$guard_root/head/ci/fmt-baseline.txt"
+  printf '1\n' > "$guard_root/base/ci/fmt-baseline.txt"
+  printf '19\n' > "$guard_root/head/ci/clippy-baseline.txt"
+  printf '19\n' > "$guard_root/base/ci/clippy-baseline.txt"
+  printf 'same\n' > "$guard_root/head/ci/clippy-count.sh"
+  printf 'same\n' > "$guard_root/base/ci/clippy-count.sh"
+  printf 'same\n' > "$guard_root/head/ci/clippy-debt.sh"
+  printf 'same\n' > "$guard_root/base/ci/clippy-debt.sh"
+  printf 'same\n' > "$guard_root/head/ci/fmt-debt.sh"
+  printf 'same\n' > "$guard_root/base/ci/fmt-debt.sh"
+  printf 'record\n' > "$guard_root/head/docs/ci-acceptance.md"
+  printf 'record\n' > "$guard_root/base/docs/ci-acceptance.md"
+  rm -f "$guard_root/head/ci/test-inventory-floor.txt" "$guard_root/base/ci/test-inventory-floor.txt"
+  rm -f "$guard_root/head/ci/test-inventory-floor-lib-1.txt" "$guard_root/base/ci/test-inventory-floor-lib-1.txt"
+}
+
+guard_ok() {
+  local output
+  if ! output=$(bash "$root/baseline-guard.sh" "$guard_root/head" "$guard_root/base" 2>&1); then
+    echo "baseline guard refused an allowed change" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+}
+
+guard_refuses() {
+  local needle=$1 output code
+  set +e
+  output=$(bash "$root/baseline-guard.sh" "$guard_root/head" "$guard_root/base" 2>&1)
+  code=$?
+  set -e
+  if [[ $code -eq 0 ]] || ! grep -qF "$needle" <<< "$output"; then
+    echo "baseline guard missed: $needle" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+}
+
+guard_reset
+guard_ok
+printf '2\n' > "$guard_root/head/ci/fmt-baseline.txt"
+guard_refuses 'fmt-baseline.txt grew from 1 to 2'
+guard_reset
+printf '20\n' > "$guard_root/head/ci/clippy-baseline.txt"
+guard_refuses 'clippy baseline grew from 19 to 20'
+guard_reset
+printf '52\n' > "$guard_root/head/ci/clippy-baseline.txt"
+printf 'changed\n' > "$guard_root/head/ci/clippy-debt.sh"
+printf 'record with the full count\n' > "$guard_root/head/docs/ci-acceptance.md"
+guard_ok
+guard_reset
+printf '52\n' > "$guard_root/head/ci/clippy-baseline.txt"
+printf 'changed\n' > "$guard_root/head/ci/clippy-debt.sh"
+guard_refuses 'without updating docs/ci-acceptance.md'
+guard_reset
+printf '5\n' > "$guard_root/head/ci/test-inventory-floor.txt"
+printf '5\n' > "$guard_root/base/ci/test-inventory-floor.txt"
+printf '4\n' > "$guard_root/head/ci/test-inventory-floor.txt"
+guard_refuses 'test-inventory-floor.txt fell from 5 to 4'
+guard_reset
+printf '5\n' > "$guard_root/head/ci/test-inventory-floor-lib-1.txt"
+printf '5\n' > "$guard_root/base/ci/test-inventory-floor-lib-1.txt"
+printf '4\n' > "$guard_root/head/ci/test-inventory-floor-lib-1.txt"
+guard_refuses 'test-inventory-floor-lib-1.txt fell from 5 to 4'
+rm -rf "$guard_root"
+
+if ! bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/valid.yml" "$root/fixtures/check-ci/head-baselines-head.yml" >/dev/null; then
+  echo "a head baseline path was not admitted" >&2
+  exit 1
+fi
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/valid.yml" "$root/fixtures/check-ci/head-baselines-wrong.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013' <<< "$output"; then
+  echo "an unknown baseline path was admitted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+if ! bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/baseline-guard-base.yml" "$root/fixtures/check-ci/baseline-guard-head.yml" >/dev/null; then
+  echo "the baseline guard script call was not admitted" >&2
+  exit 1
+fi
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/baseline-guard-base.yml" "$root/fixtures/check-ci/baseline-guard-weakened.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013' <<< "$output"; then
+  echo "a weakened baseline guard step was admitted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/baseline-guard-base.yml" "$root/fixtures/check-ci/baseline-guard-unbudgeted.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI017' <<< "$output"; then
+  echo "an unbudgeted baseline guard call was admitted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 echo "ci selftest passed"

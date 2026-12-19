@@ -281,6 +281,9 @@ def main() -> int:
             )
         )
         result = check(capability, repo, env)
+        if result.returncode != 1:
+            print(f"malformed capability exit {result.returncode}: {result.stderr}", file=sys.stderr)
+            return 1
         if "capability row has 6 cells, expected 7" not in result.stderr:
             print(f"malformed capability: {result.stderr}", file=sys.stderr)
             return 1

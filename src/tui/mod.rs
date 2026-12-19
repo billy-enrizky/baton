@@ -43706,6 +43706,7 @@ impl TuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ProviderProcess;
 
     fn skill_choice(name: &str, source: &str) -> SkillChoice {
         SkillChoice {
@@ -59190,17 +59191,17 @@ JSON
         store
             .lock()
             .unwrap()
-            .record_provider_process(
+            .record_provider_process(&ProviderProcess {
                 pid,
-                ProviderId::Codex,
-                None,
-                "current-process",
-                None,
-                "/tmp",
-                pid,
-                None,
-                None,
-            )
+                provider: ProviderId::Codex,
+                port: None,
+                command: "current-process",
+                process_start: None,
+                cwd: "/tmp",
+                owner_pid: pid,
+                owner_start: None,
+                host_id: None,
+            })
             .unwrap();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/status");

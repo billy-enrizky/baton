@@ -29,7 +29,7 @@ An ACP agent can also list background terminals while it works. Baton remembers 
 - A durable record of each turn, its tool calls, its diff, and its usage.
 - Permission modes for the harnesses that accept them.
 - A model picker built from the harness's own model list, cached in `~/.baton/model-cache/`.
-- An approval and question overlay, so a request from the harness appears as rows you can answer with the arrow keys.
+- An approval and question overlay, so a request from the harness appears as rows you can answer with the arrow keys. If a turn finishes with a question still unanswered, the card stays and the answer starts a follow-up turn; Codex receives its tagged question-reply envelope, and other harnesses receive the readable question and answer.
 - Read-only ACP file access for the ACP harnesses: relative paths resolve against the thread working directory, symlinks and `..` paths cannot escape it, and Baton does not advertise file writes.
 
 ## What Baton does not add

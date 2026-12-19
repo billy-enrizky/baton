@@ -2175,6 +2175,9 @@ struct SubmitOptions {
     expected_provider: Option<crate::types::ProviderKey>,
     retry: bool,
     drain_queued: bool,
+    /// What prompt history and the transcript show instead of the text the
+    /// provider receives. A question follow-up uses it to mask a secret.
+    display_text: Option<String>,
 }
 
 /// One automatic retry queued for a provider limit reset. The reset stamp is
@@ -2666,6 +2669,11 @@ pub struct TuiState {
     /// stop is queued instead of starting a new turn.
     interrupted_threads: std::collections::HashSet<String>,
     questions: Vec<QuestionState>,
+    /// Question keys whose turn already completed successfully. Their
+    /// provider request is gone, so an answer starts a follow-up turn instead.
+    /// The key carries the thread: two threads can use the same provider
+    /// request id, and only the matching pair may take the follow-up branch.
+    follow_up_questions: std::collections::HashSet<(String, String)>,
     review: Option<ReviewState>,
     plans: std::collections::HashMap<
         String,
@@ -3043,6 +3051,7 @@ pub fn run_tui(
         approvals: Vec::new(),
         interrupted_threads: std::collections::HashSet::new(),
         questions: Vec::new(),
+        follow_up_questions: std::collections::HashSet::new(),
         review: None,
         plans: std::collections::HashMap::new(),
         plan_scroll_max: std::cell::Cell::new(0),
@@ -5145,7 +5154,11 @@ fn apply_engine_event(
             state
                 .approvals
                 .retain(|approval| approval.thread_id != thread_id);
-            cancel_pending_questions(state, &thread_id, "turnEnded");
+            if ok {
+                detach_pending_questions(state, &thread_id);
+            } else {
+                cancel_pending_questions(state, &thread_id, "turnEnded");
+            }
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
                 multi
                     .children
@@ -6448,6 +6461,18 @@ fn push_pending_user_message(state: &mut TuiState, text: &str) {
     state.scroll_offset = 0;
 }
 
+/// Drops the optimistic row when the engine never received the submit, so a
+/// restored question card is not paired with a message that did not run.
+fn remove_pending_user_message(state: &mut TuiState, text: &str) {
+    let pending = state.history.last().is_some_and(|row| {
+        row.turn == 0 && row.role == "user" && row.thread_id == state.thread.id && row.text == text
+    });
+    if pending {
+        state.history.pop();
+        state.scroll_offset = 0;
+    }
+}
+
 /// Replaces the pending row with the engine's own record so the send is not
 /// shown twice. Returns false when nothing is waiting for that text.
 fn adopt_pending_user_message(
@@ -7495,6 +7520,7 @@ fn background_queue_advance(
     run.pre_tool_blocks.clear();
     run.tool_lines.clear();
     let _ = engine_command_sender.send(EngineCommand::Submit {
+        display_text: None,
         thread_id: thread_id.to_string(),
         text,
         permission_mode: thread.permission_mode,
@@ -7603,7 +7629,11 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
         state
             .approvals
             .retain(|approval| approval.thread_id != thread_id);
-        cancel_pending_questions(state, &thread_id, "turnEnded");
+        if matches!(&event, TurnEvent::TurnCompleted { .. }) {
+            detach_pending_questions(state, &thread_id);
+        } else {
+            cancel_pending_questions(state, &thread_id, "turnEnded");
+        }
         if matches!(
             &event,
             TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. }
@@ -13016,7 +13046,7 @@ fn handle_key(
             question_key(question, key)
         };
         if let QuestionKey::Answer(answer) = outcome {
-            finish_question_answers(state, store, answer);
+            finish_question_answers(state, store, engine_command_sender, answer);
         }
         return;
     }
@@ -23040,7 +23070,7 @@ fn dispatch_submit(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     text: String,
     options: SubmitOptions,
-) {
+) -> bool {
     // Any real submission, including a manual retry, replaces a queued limit
     // retry for this thread.
     state
@@ -23050,21 +23080,23 @@ fn dispatch_submit(
         .lock()
         .unwrap()
         .remove_pending_resume(&state.thread.id);
-    remember_prompt(state, store, &text);
+    let display = options.display_text.clone().unwrap_or_else(|| text.clone());
+    remember_prompt(state, store, &display);
     let result = {
         let guard = store.lock().unwrap();
         ensure_persisted(&guard, &mut state.thread)
     };
     if let Err(error) = result {
         state.notice = Some(format!("cannot start turn: {error}"));
-        return;
+        return false;
     }
     let thread_id = state.thread.id.clone();
     let permission_mode = state.permission_mode;
     state.persist_thread_state(store);
     state.clear_plans_for(&state.thread.id.clone());
-    push_pending_user_message(state, &text);
+    push_pending_user_message(state, &display);
     let sent = engine_command_sender.send(EngineCommand::Submit {
+        display_text: options.display_text,
         thread_id,
         text,
         permission_mode,
@@ -23081,11 +23113,14 @@ fn dispatch_submit(
         state.streaming_text.clear();
         state.pre_tool_blocks.clear();
         state.tool_lines.clear();
+        true
     } else {
         state.running = false;
         state.provider_finished = false;
         state.submit_pending = false;
         state.notice = Some("cannot reach the engine".into());
+        remove_pending_user_message(state, &display);
+        false
     }
 }
 
@@ -23515,6 +23550,7 @@ fn fire_due_limit_resume(
             thread.title
         ));
         let sent = engine_command_sender.send(EngineCommand::Submit {
+            display_text: None,
             thread_id: thread.id.clone(),
             text: pending.prompt,
             permission_mode: thread.permission_mode,
@@ -24643,6 +24679,7 @@ fn handle_command(
                 .collect();
             for thread in &threads {
                 let _ = engine_command_sender.send(EngineCommand::Submit {
+                    display_text: None,
                     thread_id: thread.id.clone(),
                     text: prompt.clone(),
                     permission_mode: state.permission_mode,
@@ -39283,6 +39320,51 @@ fn wrap_plain_line(line: &str, width: usize) -> Vec<String> {
     rows
 }
 
+/// The readable parts of an async question-reply envelope: any text before it,
+/// the question/answer pairs, and any text after the closing tag.
+struct QuestionReplyDisplay {
+    prefix: String,
+    pairs: Vec<(String, String)>,
+    suffix: String,
+}
+
+/// Parses the async question-reply envelope. The renderer uses the readable
+/// form; the stored message keeps the exact text that was sent to the provider.
+fn question_reply_display(text: &str) -> Option<QuestionReplyDisplay> {
+    const START: &str = "<send_user_message_question_reply>";
+    const END: &str = "</send_user_message_question_reply>";
+    let start = text.find(START)?;
+    let end = text.rfind(END)?;
+    if end < start + START.len() {
+        return None;
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text[start + START.len()..end].trim()).ok()?;
+    let replies = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(_) => vec![value],
+        _ => return None,
+    };
+    let mut pairs = Vec::new();
+    for reply in replies {
+        let question = reply.get("question")?.as_str()?.to_string();
+        let answer = reply.get("answer")?.as_str()?.to_string();
+        if question.is_empty() || answer.is_empty() {
+            return None;
+        }
+        pairs.push((question, answer));
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let suffix = text[end + END.len()..].trim().to_string();
+    Some(QuestionReplyDisplay {
+        prefix: text[..start].trim().to_string(),
+        pairs,
+        suffix,
+    })
+}
+
 fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
     let text = crate::sanitize::sanitize_terminal_text(text);
     let limit = width.saturating_sub(2).max(1);
@@ -40058,6 +40140,21 @@ fn record_question_answers(
     Ok(())
 }
 
+/// Keeps a pending question after a successful turn. The provider request is
+/// gone, so a later answer starts a new turn with the question and answer in
+/// its prompt. A failed or interrupted turn still cancels and records why.
+fn detach_pending_questions(state: &mut TuiState, thread_id: &str) {
+    for question in state
+        .questions
+        .iter()
+        .filter(|question| question.thread_id == thread_id)
+    {
+        state
+            .follow_up_questions
+            .insert((question.thread_id.clone(), question.id.clone()));
+    }
+}
+
 /// Drops every pending question for a settled thread and records one cause for
 /// each. Both the engine's TurnFinished and the turn event's settle call this;
 /// whichever arrives first records, and the second finds nothing to record.
@@ -40072,6 +40169,9 @@ fn cancel_pending_questions(state: &mut TuiState, thread_id: &str, cause: &str) 
         }
     });
     for (request_id, prompts) in cancelled {
+        state
+            .follow_up_questions
+            .remove(&(thread_id.to_string(), request_id.clone()));
         record_question_cancel(state, thread_id, &request_id, prompts, cause);
     }
 }
@@ -40338,9 +40438,245 @@ fn question_selected_answers(question: &QuestionState) -> Vec<String> {
         .collect()
 }
 
+/// The prompt an answer sends after its turn already completed. Codex reads
+/// the tagged envelope as an async question reply; every other harness gets
+/// the readable question and answer.
+fn question_answer_labels(prompt: Option<&QuestionPrompt>, answers: &[String]) -> String {
+    answers
+        .iter()
+        .map(|answer| {
+            prompt
+                .and_then(|prompt| prompt.options.iter().find(|option| &option.id == answer))
+                .map(|option| option.label.clone())
+                .unwrap_or_else(|| answer.clone())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The display form of a question answer. A secret prompt keeps its option
+/// labels, because the provider wrote them, and hides every custom value.
+fn question_answer_display(prompt: Option<&QuestionPrompt>, answers: &[String]) -> String {
+    let Some(prompt) = prompt else {
+        return question_answer_labels(None, answers);
+    };
+    if !prompt.secret {
+        return question_answer_labels(Some(prompt), answers);
+    }
+    let labels = answers
+        .iter()
+        .map(|answer| {
+            prompt
+                .options
+                .iter()
+                .find(|option| &option.id == answer || &option.label == answer)
+                .map(|option| option.label.clone())
+        })
+        .collect::<Option<Vec<_>>>();
+    match labels {
+        Some(labels) if !labels.is_empty() => labels.join(", "),
+        _ => "***".to_string(),
+    }
+}
+
+/// The two forms of a follow-up prompt. The provider reads the real answer;
+/// prompt history, the queue, and the transcript read the display form.
+struct FollowUpPrompt {
+    provider_text: String,
+    display_text: String,
+}
+
+fn question_reply_prompt(question: &QuestionState, provider: ProviderId) -> FollowUpPrompt {
+    let line = |display: bool, answer: &QuestionAnswer| {
+        let prompt = question
+            .questions
+            .iter()
+            .find(|prompt| prompt.id == answer.id);
+        let value = if display {
+            question_answer_display(prompt, &answer.answers)
+        } else {
+            question_answer_labels(prompt, &answer.answers)
+        };
+        format!(
+            "> {}\n\n{}",
+            prompt.map(|prompt| prompt.question.as_str()).unwrap_or(""),
+            value
+        )
+    };
+    if provider != ProviderId::Codex {
+        return FollowUpPrompt {
+            provider_text: question
+                .answers
+                .iter()
+                .map(|answer| line(false, answer))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            display_text: question
+                .answers
+                .iter()
+                .map(|answer| line(true, answer))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        };
+    }
+    let envelope = |display: bool| {
+        let replies = question
+            .answers
+            .iter()
+            .map(|answer| {
+                let prompt = question
+                    .questions
+                    .iter()
+                    .find(|prompt| prompt.id == answer.id);
+                let text = prompt
+                    .map(|prompt| prompt.question.as_str())
+                    .unwrap_or("")
+                    .replace(['\n', '\r'], " ")
+                    .chars()
+                    .take(512)
+                    .collect::<String>();
+                let value = if display {
+                    question_answer_display(prompt, &answer.answers)
+                } else {
+                    question_answer_labels(prompt, &answer.answers)
+                };
+                serde_json::json!({
+                    "questionItemId": answer.id,
+                    "question": text,
+                    "answer": value,
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = serde_json::to_string(&replies).unwrap_or_else(|_| "[]".into());
+        format!("<send_user_message_question_reply>\n{body}\n</send_user_message_question_reply>")
+    };
+    FollowUpPrompt {
+        provider_text: envelope(false),
+        display_text: envelope(true),
+    }
+}
+
+/// Sends the answer to the thread that asked. A background thread can ask
+/// while another tab is active, so the active thread's run state is left
+/// alone and the thread's own stored permission mode applies.
+fn submit_question_follow_up(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    question: &QuestionState,
+    mut prompt: FollowUpPrompt,
+) -> bool {
+    // A new turn is refused while the thread still owns work. Refuse early so
+    // the card stays answerable instead of the masked text landing in a queue
+    // in place of the answer the provider needs.
+    match store.lock().unwrap().thread_open_work(&question.thread_id) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            state.notice = Some("that thread is still working; answer when it is idle".into());
+            return false;
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot check the question's thread: {error}"));
+            return false;
+        }
+    }
+    if question.thread_id == state.thread.id {
+        let prefix = follow_up_goal_prefix(state.goal.as_deref(), state.goal_paused);
+        prompt.provider_text = format!("{prefix}{}", prompt.provider_text);
+        prompt.display_text = format!("{prefix}{}", prompt.display_text);
+        return dispatch_submit(
+            state,
+            store,
+            engine_command_sender,
+            prompt.provider_text,
+            SubmitOptions {
+                display_text: Some(prompt.display_text),
+                ..Default::default()
+            },
+        );
+    }
+    let thread = {
+        let guard = store.lock().unwrap();
+        match guard.get_thread(&question.thread_id) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => {
+                state.notice = Some("the question's thread no longer exists".into());
+                return false;
+            }
+            Err(error) => {
+                state.notice = Some(format!("cannot read the question's thread: {error}"));
+                return false;
+            }
+        }
+    };
+    let prefix = follow_up_goal_prefix(thread.goal.as_deref(), thread.goal_paused);
+    prompt.provider_text = format!("{prefix}{}", prompt.provider_text);
+    prompt.display_text = format!("{prefix}{}", prompt.display_text);
+    if let Err(error) = store
+        .lock()
+        .unwrap()
+        .record_prompt(&thread.cwd, &prompt.display_text)
+    {
+        state.notice = Some(format!("cannot record prompt: {error}"));
+        return false;
+    }
+    if state.open_tabs.iter().any(|tab| tab.id() == thread.id) {
+        let run = state.background_runs.entry(thread.id.clone()).or_default();
+        run.running = true;
+        run.provider_finished = false;
+        run.queued_provider = None;
+        run.streaming_text.clear();
+        run.pre_tool_blocks.clear();
+        run.tool_lines.clear();
+    }
+    let sent = engine_command_sender.send(EngineCommand::Submit {
+        display_text: Some(prompt.display_text),
+        thread_id: thread.id.clone(),
+        text: prompt.provider_text,
+        permission_mode: thread.permission_mode,
+        skip_handoff: false,
+        expected_provider: None,
+        retry: false,
+        drain_queued: false,
+    });
+    if sent.is_err() {
+        if let Some(run) = state.background_runs.get_mut(&thread.id) {
+            run.running = false;
+            run.submit_pending = false;
+        }
+        state.notice = Some("cannot reach the engine".into());
+        return false;
+    }
+    true
+}
+
+/// The goal line a follow-up carries, matching an ordinary send.
+fn follow_up_goal_prefix(goal: Option<&str>, paused: bool) -> String {
+    match (goal, paused) {
+        (Some(goal), false) => format!("[goal: {goal}]\n"),
+        _ => String::new(),
+    }
+}
+
+/// Puts an undelivered follow-up card back. The last answer is dropped so the
+/// retry asks only for the page that was not delivered; earlier pages stay.
+fn restore_follow_up_question(state: &mut TuiState, mut question: QuestionState) {
+    question.answers.pop();
+    question.index = question.questions.len().saturating_sub(1);
+    question.page = 0;
+    question.selected = 0;
+    question.toggled.clear();
+    question.custom = None;
+    state
+        .follow_up_questions
+        .insert((question.thread_id.clone(), question.id.clone()));
+    state.questions.push(question);
+}
+
 fn finish_question_answers(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     answers: Vec<String>,
 ) {
     let Some(question) = state.questions.last_mut() else {
@@ -40361,6 +40697,42 @@ fn finish_question_answers(
     }
     let question = state.questions.pop().expect("question checked above");
     let count = question.answers.len();
+    let follow_up = state
+        .follow_up_questions
+        .remove(&(question.thread_id.clone(), question.id.clone()));
+    if follow_up {
+        match record_question_answers(store, &state.home, &question) {
+            Ok(()) => {
+                let provider = store
+                    .lock()
+                    .unwrap()
+                    .get_thread(&question.thread_id)
+                    .ok()
+                    .flatten()
+                    .map(|thread| thread.current_provider)
+                    .unwrap_or(ProviderId::Codex);
+                let prompt = question_reply_prompt(&question, provider);
+                if submit_question_follow_up(state, store, engine_command_sender, &question, prompt)
+                {
+                    if state.questions.is_empty() {
+                        state.notice = Some(format!("answered {count} question(s)"));
+                    } else {
+                        state.notice = Some(format!(
+                            "answered {count} question(s) | {} request(s) still waiting",
+                            state.questions.len()
+                        ));
+                    }
+                } else {
+                    restore_follow_up_question(state, question);
+                }
+            }
+            Err(error) => {
+                state.notice = Some(format!("question not recorded; answer not sent: {error}"));
+                restore_follow_up_question(state, question);
+            }
+        }
+        return;
+    }
     match record_question_answers(store, &state.home, &question) {
         Ok(()) => {
             if question.respond.send(question.answers).is_err() {
@@ -42577,8 +42949,61 @@ impl TuiState {
             }
             if message.role == "user" {
                 last_assistant_label = None;
-                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
                 let body_width = width.saturating_sub(2);
+                if let Some(reply) = question_reply_display(&message.text) {
+                    if !reply.prefix.is_empty() {
+                        for raw in reply.prefix.lines() {
+                            for wrapped in wrap_transcript_text(raw, body_width) {
+                                all_lines.push(Line::from(vec![
+                                    Span::styled(
+                                        "› ",
+                                        Style::default()
+                                            .fg(COLORS.accent)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                                ]));
+                            }
+                        }
+                    }
+                    for (question, answer) in reply.pairs {
+                        for wrapped in wrap_transcript_text(&question, body_width) {
+                            all_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "› ",
+                                    Style::default()
+                                        .fg(COLORS.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                            ]));
+                        }
+                        for wrapped in wrap_transcript_text(&answer, body_width) {
+                            all_lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                            ]));
+                        }
+                        all_lines.push(Line::from(vec![Span::raw(" ")]));
+                    }
+                    // Text after the closing tag is a real instruction to the
+                    // provider, so the readable form must keep it.
+                    for raw in reply.suffix.lines() {
+                        for wrapped in wrap_transcript_text(raw, body_width) {
+                            all_lines.push(Line::from(vec![
+                                Span::styled(
+                                    "› ",
+                                    Style::default()
+                                        .fg(COLORS.accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                            ]));
+                        }
+                    }
+                    continue;
+                }
+                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
                 let mut first = true;
                 for raw in sanitized.lines() {
                     let prefix = if first { "› " } else { "  " };
@@ -43688,6 +44113,7 @@ mod tests {
             approvals: Vec::new(),
             interrupted_threads: std::collections::HashSet::new(),
             questions: Vec::new(),
+            follow_up_questions: std::collections::HashSet::new(),
             review: None,
             plans: std::collections::HashMap::new(),
             plan_scroll_max: std::cell::Cell::new(0),
@@ -48298,7 +48724,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_turn_records_why_its_question_was_cancelled() {
+    fn a_successful_turn_keeps_its_question_for_a_follow_up() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -48335,7 +48761,54 @@ mod tests {
                 rollout_path: None,
             },
         );
+        assert_eq!(state.questions.len(), 1);
+        assert!(state
+            .follow_up_questions
+            .contains(&(thread_id.clone(), "question-request".to_string())));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(
+            !events.iter().any(|event| event.action == "question.cancel"),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_still_records_why_its_question_was_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (respond, _receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        state.questions.push(QuestionState {
+            thread_id: thread_id.clone(),
+            id: "question-request".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: String::new(),
+                question: "Which database?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond,
+        });
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::TurnFailed {
+                error: "agent exited".into(),
+            },
+        );
         assert!(state.questions.is_empty());
+        assert!(state.follow_up_questions.is_empty());
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         let event = events
             .iter()
@@ -48350,6 +48823,442 @@ mod tests {
         assert!(
             !events.iter().any(|event| event.action == "question.answer"),
             "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_kept_question_answers_as_a_codex_follow_up() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_provider(&thread_id, ProviderId::Codex, None)
+            .unwrap();
+        state.thread.current_provider = ProviderId::Codex;
+        let (respond, mut provider_answers) = tokio::sync::oneshot::channel();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::QuestionRequest {
+                id: "question-request".into(),
+                questions: vec![QuestionPrompt {
+                    id: "pick".into(),
+                    header: "Database".into(),
+                    question: "Which database?".into(),
+                    options: vec![QuestionOption {
+                        id: String::new(),
+                        label: "SQLite".into(),
+                        description: String::new(),
+                    }],
+                    allow_custom: false,
+                    multi_select: false,
+                    secret: false,
+                }],
+                source: None,
+                respond,
+            },
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "done".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        let (engine_command_sender, mut engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            vec!["SQLite".into()],
+        );
+        let command = engine_receiver
+            .try_recv()
+            .expect("the answer starts a follow-up");
+        match command {
+            EngineCommand::Submit {
+                display_text: Some(display),
+                thread_id: submitted,
+                text,
+                ..
+            } => {
+                assert_eq!(submitted, thread_id);
+                assert_eq!(display, text, "a public answer shows its provider text");
+                assert!(
+                    text.starts_with("<send_user_message_question_reply>"),
+                    "{text}"
+                );
+                assert!(
+                    text.ends_with("</send_user_message_question_reply>"),
+                    "{text}"
+                );
+                assert!(text.contains("\"questionItemId\":\"pick\""), "{text}");
+                assert!(text.contains("\"question\":\"Which database?\""), "{text}");
+                assert!(text.contains("\"answer\":\"SQLite\""), "{text}");
+            }
+            _ => panic!("expected a follow-up submit"),
+        }
+        assert!(
+            provider_answers.try_recv().is_err(),
+            "the expired provider request is not answered"
+        );
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(events.iter().any(|event| event.action == "question.answer"));
+        assert!(
+            !events.iter().any(|event| event.action == "question.cancel"),
+            "{events:?}"
+        );
+    }
+
+    fn question_with_channel(
+        thread_id: &str,
+        id: &str,
+        prompt: &str,
+        secret: bool,
+    ) -> (
+        QuestionState,
+        tokio::sync::oneshot::Receiver<Vec<QuestionAnswer>>,
+    ) {
+        let (respond, receiver) = tokio::sync::oneshot::channel();
+        (
+            QuestionState {
+                thread_id: thread_id.to_string(),
+                id: id.to_string(),
+                source: None,
+                questions: vec![QuestionPrompt {
+                    id: "pick".into(),
+                    header: String::new(),
+                    question: prompt.to_string(),
+                    options: Vec::new(),
+                    allow_custom: true,
+                    multi_select: false,
+                    secret,
+                }],
+                index: 0,
+                page: 0,
+                selected: 0,
+                toggled: Vec::new(),
+                custom: None,
+                answers: Vec::new(),
+                respond,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn a_background_question_answers_in_its_own_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let active = state.thread.id.clone();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "background".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (question, mut expired) = question_with_channel(&other.id, "q-bg", "Ship it?", false);
+        state.questions.push(question);
+        state
+            .follow_up_questions
+            .insert((other.id.clone(), "q-bg".to_string()));
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(&mut state, &store, &sender, vec!["yes".into()]);
+        match commands.try_recv().expect("follow-up submit") {
+            EngineCommand::Submit {
+                thread_id,
+                text,
+                display_text,
+                ..
+            } => {
+                assert_eq!(
+                    thread_id, other.id,
+                    "the answer targets the question thread"
+                );
+                assert_eq!(display_text.as_deref(), Some(text.as_str()));
+            }
+            _ => panic!("expected a follow-up submit"),
+        }
+        assert!(
+            !state.running,
+            "a background answer does not start the active thread"
+        );
+        assert_eq!(state.thread.id, active);
+        assert!(
+            state.history.is_empty(),
+            "the active transcript is untouched"
+        );
+        assert!(
+            expired.try_recv().is_err(),
+            "the expired request gets no answer"
+        );
+        let history = store
+            .lock()
+            .unwrap()
+            .list_prompt_history(&home.path().to_string_lossy())
+            .unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert!(history[0].contains("Ship it?"), "{history:?}");
+    }
+
+    #[test]
+    fn a_follow_up_carries_the_thread_goal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.thread.current_provider = ProviderId::Codex;
+        store
+            .lock()
+            .unwrap()
+            .set_thread_provider(&thread_id, ProviderId::Codex, None)
+            .unwrap();
+        state.goal = Some("ship it".into());
+        let (question, _expired) = question_with_channel(&thread_id, "q-goal", "Ship?", false);
+        state.questions.push(question);
+        state
+            .follow_up_questions
+            .insert((thread_id, "q-goal".to_string()));
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(&mut state, &store, &sender, vec!["yes".into()]);
+        match commands.try_recv().expect("follow-up submit") {
+            EngineCommand::Submit {
+                text, display_text, ..
+            } => {
+                assert!(text.starts_with("[goal: ship it]\n"), "{text}");
+                let display = display_text.expect("display text");
+                assert!(display.starts_with("[goal: ship it]\n"), "{display}");
+            }
+            _ => panic!("expected a follow-up submit"),
+        }
+    }
+
+    #[test]
+    fn a_secret_follow_up_masks_the_store_and_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.thread.current_provider = ProviderId::Codex;
+        store
+            .lock()
+            .unwrap()
+            .set_thread_provider(&thread_id, ProviderId::Codex, None)
+            .unwrap();
+        let (question, mut expired) =
+            question_with_channel(&thread_id, "q-secret", "API token?", true);
+        state.questions.push(question);
+        state
+            .follow_up_questions
+            .insert((thread_id.clone(), "q-secret".to_string()));
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(&mut state, &store, &sender, vec!["hunter2".into()]);
+        let (provider_text, display_text) = match commands.try_recv().expect("follow-up submit") {
+            EngineCommand::Submit {
+                text, display_text, ..
+            } => (text, display_text.expect("masked display text")),
+            _ => panic!("expected a follow-up submit"),
+        };
+        assert!(
+            provider_text.contains("hunter2"),
+            "the provider gets the answer"
+        );
+        assert!(!display_text.contains("hunter2"), "{display_text}");
+        assert!(display_text.contains("***"), "{display_text}");
+        let pending = state.history.last().expect("pending transcript row");
+        assert_eq!(pending.text, display_text);
+        assert!(!pending.text.contains("hunter2"));
+        let history = store
+            .lock()
+            .unwrap()
+            .list_prompt_history(&home.path().to_string_lossy())
+            .unwrap();
+        assert_eq!(history, vec![display_text.clone()]);
+        assert!(expired.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_unreachable_engine_restores_the_follow_up_card() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (question, _expired) = question_with_channel(&thread_id, "q-retry", "Again?", false);
+        state.questions.push(question);
+        state
+            .follow_up_questions
+            .insert((thread_id.clone(), "q-retry".to_string()));
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(receiver);
+        finish_question_answers(&mut state, &store, &sender, vec!["yes".into()]);
+        let question = state.questions.last().expect("the card is restored");
+        assert_eq!(question.id, "q-retry");
+        assert_eq!(question.index, 0);
+        assert!(question.answers.is_empty(), "the retry asks again");
+        assert!(state
+            .follow_up_questions
+            .contains(&(thread_id, "q-retry".to_string())));
+        assert!(state.history.is_empty(), "no message that did not run");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot reach the engine"));
+    }
+
+    #[test]
+    fn the_same_question_id_on_two_threads_keeps_separate_follow_up_markers() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.id.clone();
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "second".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for thread in [&first, &second.id] {
+            store
+                .lock()
+                .unwrap()
+                .set_thread_provider(thread, ProviderId::Codex, None)
+                .unwrap();
+        }
+        let (first_question, mut first_expired) =
+            question_with_channel(&first, "shared-id", "First?", false);
+        let (second_question, mut second_expired) =
+            question_with_channel(&second.id, "shared-id", "Second?", false);
+        state.questions.push(first_question);
+        state.questions.push(second_question);
+        state
+            .follow_up_questions
+            .insert((first.clone(), "shared-id".to_string()));
+        state
+            .follow_up_questions
+            .insert((second.id.clone(), "shared-id".to_string()));
+        let (sender, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(&mut state, &store, &sender, vec!["two".into()]);
+        match commands.try_recv().expect("second follow-up submit") {
+            EngineCommand::Submit { thread_id, .. } => assert_eq!(thread_id, second.id),
+            _ => panic!("expected a follow-up submit"),
+        }
+        assert!(
+            state
+                .follow_up_questions
+                .contains(&(first.clone(), "shared-id".to_string())),
+            "the first thread keeps its own marker"
+        );
+        assert_eq!(state.questions.len(), 1);
+        finish_question_answers(&mut state, &store, &sender, vec!["one".into()]);
+        match commands.try_recv().expect("first follow-up submit") {
+            EngineCommand::Submit { thread_id, .. } => assert_eq!(thread_id, first),
+            _ => panic!("expected a follow-up submit"),
+        }
+        assert!(state.follow_up_questions.is_empty());
+        assert!(state.questions.is_empty());
+        assert!(first_expired.try_recv().is_err());
+        assert!(second_expired.try_recv().is_err());
+    }
+
+    #[test]
+    fn question_answer_display_keeps_option_labels_and_hides_custom_values() {
+        let mut prompt = QuestionPrompt {
+            id: "pick".into(),
+            header: String::new(),
+            question: "Which one?".into(),
+            options: vec![QuestionOption {
+                id: String::new(),
+                label: "Rust".into(),
+                description: String::new(),
+            }],
+            allow_custom: true,
+            multi_select: false,
+            secret: true,
+        };
+        prompt.assign_option_ids();
+        assert_eq!(
+            question_answer_display(Some(&prompt), &["option-0".into()]),
+            "Rust"
+        );
+        assert_eq!(
+            question_answer_display(Some(&prompt), &["hunter2".into()]),
+            "***"
+        );
+        let mut public = prompt.clone();
+        public.secret = false;
+        assert_eq!(
+            question_answer_display(Some(&public), &["hunter2".into()]),
+            "hunter2"
+        );
+    }
+
+    #[test]
+    fn question_reply_display_parses_the_envelope() {
+        let text = "<send_user_message_question_reply>\n[{\"answer\":\"SQLite\",\"question\":\"Which database?\",\"questionItemId\":\"db\"}]\n</send_user_message_question_reply>";
+        let reply = question_reply_display(text).expect("envelope");
+        assert_eq!(reply.prefix, "");
+        assert_eq!(reply.suffix, "");
+        assert_eq!(
+            reply.pairs,
+            vec![("Which database?".to_string(), "SQLite".to_string())]
+        );
+        let prefixed = format!("[goal: ship it]\n{text}");
+        assert_eq!(
+            question_reply_display(&prefixed).unwrap().prefix,
+            "[goal: ship it]"
+        );
+        let trailing = format!("{text}\nAlso deploy it.");
+        assert_eq!(
+            question_reply_display(&trailing).unwrap().suffix,
+            "Also deploy it."
+        );
+        assert!(question_reply_display("plain text").is_none());
+        assert!(question_reply_display(
+            "<send_user_message_question_reply>\nnot json\n</send_user_message_question_reply>"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_question_reply_envelope_renders_as_question_and_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let text = "<send_user_message_question_reply>\n[{\"answer\":\"SQLite\",\"question\":\"Which database?\",\"questionItemId\":\"db\"}]\n</send_user_message_question_reply>";
+        let history = vec![MessageRow {
+            id: 1,
+            thread_id: String::new(),
+            turn: 1,
+            role: "user".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: text.into(),
+            created_at: String::new(),
+        }];
+        let state = test_state(home.path(), &store, history);
+        let screen = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(screen.contains("Which database?"), "{screen}");
+        assert!(screen.contains("SQLite"), "{screen}");
+        assert!(
+            !screen.contains("send_user_message_question_reply"),
+            "{screen}"
         );
     }
 
@@ -48476,7 +49385,13 @@ mod tests {
             },
         );
 
-        finish_question_answers(&mut state, &read_only, vec!["hunter2".into()]);
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        finish_question_answers(
+            &mut state,
+            &read_only,
+            &engine_command_sender,
+            vec!["hunter2".into()],
+        );
         let answers = receiver.try_recv().unwrap();
         assert_eq!(answers.len(), 1);
         assert!(

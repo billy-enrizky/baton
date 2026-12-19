@@ -507,6 +507,14 @@ pub struct QueuedMessage {
     pub text: String,
 }
 
+/// An in-progress `/queue edit` draft. `queue_id` is the stable queued row
+/// the edit started on, so a restore can refuse a draft whose target is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEditDraft {
+    pub queue_id: i64,
+    pub body: String,
+}
+
 /// The result of one remote per-follow-up delete. The delete, audit row, and
 /// idempotency claim commit together, so a retry can never delete twice or
 /// report success while the row is still present.
@@ -725,7 +733,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 27;
+pub const SCHEMA_VERSION: i64 = 28;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -872,6 +880,12 @@ CREATE TABLE IF NOT EXISTS queued_messages (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS queued_messages_thread_idx ON queued_messages (thread_id, id);
+CREATE TABLE IF NOT EXISTS queue_edit_drafts (
+  thread_id TEXT PRIMARY KEY,
+  queue_id INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS subagents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   thread_id TEXT NOT NULL,
@@ -1199,8 +1213,12 @@ SELECT
     live_replies.thread_id,
     live_replies.text,
     live_replies.updated_at,
+    queue_edit_drafts.thread_id,
+    queue_edit_drafts.queue_id,
+    queue_edit_drafts.body,
+    queue_edit_drafts.updated_at,
     subagents.effort
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -5829,6 +5847,10 @@ impl BatonStore {
     ) -> Result<()> {
         let tx = self.write()?;
         tx.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
             "DELETE FROM queued_messages WHERE id IN (
                 SELECT id FROM queued_messages WHERE thread_id = ? ORDER BY id LIMIT ?
              )",
@@ -5846,8 +5868,49 @@ impl BatonStore {
     }
 
     pub fn clear_queued_messages(&self, thread_id: &str) -> Result<()> {
-        self.write_execute(
+        let write = self.write()?;
+        write.execute(
             "DELETE FROM queued_messages WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        write.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Saves the in-progress `/queue edit` text for a thread. One draft exists
+    /// per thread, and a later save replaces it.
+    pub fn save_queue_edit_draft(&self, thread_id: &str, queue_id: i64, body: &str) -> Result<()> {
+        self.write_execute(
+            "INSERT INTO queue_edit_drafts (thread_id, queue_id, body, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(thread_id) DO UPDATE SET queue_id = excluded.queue_id, body = excluded.body, updated_at = excluded.updated_at",
+            params![thread_id, queue_id, body, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_queue_edit_draft(&self, thread_id: &str) -> Result<Option<QueueEditDraft>> {
+        self.db
+            .query_row(
+                "SELECT queue_id, body FROM queue_edit_drafts WHERE thread_id = ?",
+                params![thread_id],
+                |row| {
+                    Ok(QueueEditDraft {
+                        queue_id: row.get(0)?,
+                        body: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn clear_queue_edit_draft(&self, thread_id: &str) -> Result<()> {
+        self.write_execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
             params![thread_id],
         )?;
         Ok(())
@@ -5864,6 +5927,10 @@ impl BatonStore {
         let write = self.write()?;
         write.execute(
             "DELETE FROM queued_messages WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        write.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
             params![thread_id],
         )?;
         let id = Self::insert_audit_event_in(&write, event, &created_at)?;
@@ -6287,6 +6354,10 @@ impl BatonStore {
             params![thread_id],
         )?;
         tx.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
             "DELETE FROM review_notes WHERE thread_id = ?",
             params![thread_id],
         )?;
@@ -6351,6 +6422,10 @@ impl BatonStore {
         )?;
         tx.execute(
             "DELETE FROM queued_messages WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
             params![thread_id],
         )?;
         tx.execute(
@@ -10435,6 +10510,122 @@ CREATE TABLE audit_events (
             "{refused}"
         );
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queue_edit_drafts_round_trip_and_replace() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "draft".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.enqueue_message(&thread.id, "first").unwrap();
+        store.enqueue_message(&thread.id, "second").unwrap();
+        let entries = store.list_queued_message_entries(&thread.id).unwrap();
+        assert_eq!(store.load_queue_edit_draft(&thread.id).unwrap(), None);
+        store
+            .save_queue_edit_draft(&thread.id, entries[1].id, "draft one")
+            .unwrap();
+        assert_eq!(
+            store.load_queue_edit_draft(&thread.id).unwrap(),
+            Some(QueueEditDraft {
+                queue_id: entries[1].id,
+                body: "draft one".into(),
+            })
+        );
+        store
+            .save_queue_edit_draft(&thread.id, entries[0].id, "draft two")
+            .unwrap();
+        assert_eq!(
+            store.load_queue_edit_draft(&thread.id).unwrap(),
+            Some(QueueEditDraft {
+                queue_id: entries[0].id,
+                body: "draft two".into(),
+            })
+        );
+        store.clear_queue_edit_draft(&thread.id).unwrap();
+        assert_eq!(store.load_queue_edit_draft(&thread.id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_queue_rewrite_or_clear_discards_the_edit_draft() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "draft".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.enqueue_message(&thread.id, "first").unwrap();
+        let id = store.list_queued_message_entries(&thread.id).unwrap()[0].id;
+        store
+            .save_queue_edit_draft(&thread.id, id, "draft")
+            .unwrap();
+        store
+            .replace_queued_messages(&thread.id, &["rewritten".into()], 1)
+            .unwrap();
+        assert_eq!(store.load_queue_edit_draft(&thread.id).unwrap(), None);
+
+        store.enqueue_message(&thread.id, "second").unwrap();
+        let id = store.list_queued_message_entries(&thread.id).unwrap()[0].id;
+        store
+            .save_queue_edit_draft(&thread.id, id, "draft")
+            .unwrap();
+        store.clear_queued_messages(&thread.id).unwrap();
+        assert_eq!(store.load_queue_edit_draft(&thread.id).unwrap(), None);
+
+        store.enqueue_message(&thread.id, "third").unwrap();
+        let id = store.list_queued_message_entries(&thread.id).unwrap()[0].id;
+        store
+            .save_queue_edit_draft(&thread.id, id, "draft")
+            .unwrap();
+        let mut event = sample_audit_event("queue.clear");
+        event.thread_id = Some(thread.id.clone());
+        event.scope = "admin".into();
+        store
+            .clear_queued_messages_with_audit(&thread.id, &event)
+            .unwrap();
+        assert_eq!(store.load_queue_edit_draft(&thread.id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_schema_27_store_gains_the_queue_edit_draft_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(store.load_queue_edit_draft("none").unwrap().is_none());
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE queue_edit_drafts; PRAGMA user_version = 27;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.load_queue_edit_draft("none").unwrap().is_none());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let table: i64 = store
+            .db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'queue_edit_drafts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1);
     }
 
     #[test]

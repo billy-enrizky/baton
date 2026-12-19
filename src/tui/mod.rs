@@ -28603,12 +28603,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 draw_keymap_picker(
                     frame,
                     chunks[2],
-                    &state.keymap,
-                    state.keymap_error.as_deref(),
-                    *selected,
-                    *capturing,
-                    locked_by,
-                    state.held_modifiers,
+                    KeymapPickerView {
+                        keymap: &state.keymap,
+                        error: state.keymap_error.as_deref(),
+                        selected: *selected,
+                        capturing: *capturing,
+                        locked_by,
+                        held: state.held_modifiers,
+                    },
                 )
             }
             Overlay::RolesPicker { selected, roles } => {
@@ -28802,12 +28804,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_auth_value(
                 frame,
                 chunks[2],
-                *provider,
-                *source,
-                *field,
-                collected,
-                value,
-                error.as_deref(),
+                AuthValueView {
+                    provider: *provider,
+                    source: *source,
+                    field: *field,
+                    collected,
+                    value,
+                    error: error.as_deref(),
+                },
             ),
             Overlay::OrchestratePicker { selected } => {
                 draw_orchestrate_picker(frame, chunks[2], state, *selected)
@@ -28934,12 +28938,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_project_terminal_trust(
                 frame,
                 chunks[2],
-                name,
-                program,
-                program_args,
-                pane_cwd,
-                pane_env,
-                error.as_deref(),
+                ProjectTerminalTrustView {
+                    name,
+                    program,
+                    program_args,
+                    pane_cwd,
+                    pane_env,
+                    error: error.as_deref(),
+                },
             ),
             Overlay::ProjectSetup { scroll } => {
                 draw_project_setup(frame, chunks[2], state, *scroll)
@@ -29120,12 +29126,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_worktree_picker(
                 frame,
                 chunks[2],
-                entries,
-                shipped,
-                *selected,
-                worktree_project_scope(state).as_deref(),
-                state.worktree_project_only,
-                *loading,
+                WorktreePickerView {
+                    entries,
+                    shipped,
+                    selected: *selected,
+                    project: worktree_project_scope(state).as_deref(),
+                    project_only: state.worktree_project_only,
+                    loading: *loading,
+                },
             ),
             Overlay::PlanView { scroll } => draw_plan_view(frame, chunks[2], state, *scroll),
             Overlay::ChangesView { scroll, turn } => {
@@ -30869,16 +30877,24 @@ fn modifier_label(modifiers: KeyModifiers) -> String {
     parts.join("+")
 }
 
-fn draw_keymap_picker(
-    frame: &mut ratatui::Frame,
-    area: Rect,
-    keymap: &crate::keymap::Keymap,
-    error: Option<&str>,
+struct KeymapPickerView<'a> {
+    keymap: &'a crate::keymap::Keymap,
+    error: Option<&'a str>,
     selected: usize,
     capturing: bool,
-    locked_by: Option<&str>,
+    locked_by: Option<&'a str>,
     held: KeyModifiers,
-) {
+}
+
+fn draw_keymap_picker(frame: &mut ratatui::Frame, area: Rect, view: KeymapPickerView<'_>) {
+    let KeymapPickerView {
+        keymap,
+        error,
+        selected,
+        capturing,
+        locked_by,
+        held,
+    } = view;
     let count = KEYMAP_ACTIONS.len();
     let selected = selected.min(count.saturating_sub(1));
     let visible = count.min((area.height as usize).saturating_sub(4)).max(1);
@@ -35021,16 +35037,24 @@ fn auth_value_display(field: AuthField, value: &str) -> String {
     }
 }
 
-fn draw_auth_value(
-    frame: &mut ratatui::Frame,
-    area: Rect,
+struct AuthValueView<'a> {
     provider: ProviderId,
     source: crate::config::ApiSource,
     field: AuthField,
-    collected: &[String],
-    value: &str,
-    error: Option<&str>,
-) {
+    collected: &'a [String],
+    value: &'a str,
+    error: Option<&'a str>,
+}
+
+fn draw_auth_value(frame: &mut ratatui::Frame, area: Rect, view: AuthValueView<'_>) {
+    let AuthValueView {
+        provider,
+        source,
+        field,
+        collected,
+        value,
+        error,
+    } = view;
     let fields = auth_source_fields(source);
     let mut lines = vec![
         Line::styled(
@@ -37097,16 +37121,24 @@ fn worktree_state_labels(entry: &crate::worktree::ManagedWorktree, shipped: &[St
     labels.join(", ")
 }
 
-fn draw_worktree_picker(
-    frame: &mut ratatui::Frame,
-    area: Rect,
-    entries: &[crate::worktree::ManagedWorktree],
-    shipped: &[String],
+struct WorktreePickerView<'a> {
+    entries: &'a [crate::worktree::ManagedWorktree],
+    shipped: &'a [String],
     selected: usize,
-    project: Option<&str>,
+    project: Option<&'a str>,
     project_only: bool,
     loading: bool,
-) {
+}
+
+fn draw_worktree_picker(frame: &mut ratatui::Frame, area: Rect, view: WorktreePickerView<'_>) {
+    let WorktreePickerView {
+        entries,
+        shipped,
+        selected,
+        project,
+        project_only,
+        loading,
+    } = view;
     let width = area.width.saturating_sub(2) as usize;
     let scope = match (project, project_only) {
         (Some(project), true) => format!(
@@ -38966,16 +38998,28 @@ fn draw_project_setup_confirm(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+struct ProjectTerminalTrustView<'a> {
+    name: &'a str,
+    program: &'a str,
+    program_args: &'a [String],
+    pane_cwd: &'a std::path::Path,
+    pane_env: &'a [(String, String)],
+    error: Option<&'a str>,
+}
+
 fn draw_project_terminal_trust(
     frame: &mut ratatui::Frame,
     area: Rect,
-    name: &str,
-    program: &str,
-    program_args: &[String],
-    pane_cwd: &std::path::Path,
-    pane_env: &[(String, String)],
-    error: Option<&str>,
+    view: ProjectTerminalTrustView<'_>,
 ) {
+    let ProjectTerminalTrustView {
+        name,
+        program,
+        program_args,
+        pane_cwd,
+        pane_env,
+        error,
+    } = view;
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "trust project terminal | {}",

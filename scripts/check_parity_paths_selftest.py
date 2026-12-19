@@ -188,6 +188,12 @@ def main() -> int:
                 "has an unrecognized disposition",
             ),
             (
+                "bare na disposition",
+                row(commit=f"`{first[:10]}`", disposition="N/A: fixture."),
+                1,
+                "has an unrecognized disposition",
+            ),
+            (
                 "no baton path",
                 row(commit=f"`{first[:10]}`", baton="see code"),
                 1,
@@ -204,6 +210,27 @@ def main() -> int:
                 f"| T3 | `{first[:10]}` | Equivalent: fixture. | T3: `docs/other.md` |",
                 1,
                 "refresh row has 4 cells, expected 5",
+            ),
+            (
+                "short refresh row",
+                "| T3 |",
+                1,
+                "refresh row has 1 cells, expected 5",
+            ),
+            (
+                "two-cell refresh row",
+                "| T3 | `x` |",
+                1,
+                "refresh row has 2 cells, expected 5",
+            ),
+            (
+                "path changed by no commit",
+                row(
+                    commit=f"`{first[:10]}`",
+                    upstream="T3: `docs/other.md`, `docs/new.md`",
+                ),
+                1,
+                "cited path docs/new.md was changed by none of the listed commits",
             ),
         ]
         for name, refresh_row, expected, needle in cases:
@@ -237,6 +264,25 @@ def main() -> int:
         result = check(path, repo, shallow_env)
         if result.returncode != 1 or "is the shallow boundary" not in result.stderr:
             print(f"shallow boundary: {result.stderr}", file=sys.stderr)
+            return 1
+        capability = root / "capability.md"
+        placeholder = "| T3 | `x` | Equivalent: fixture. | T3: `docs/other.md` | `src/lib.rs` |"
+        capability.write_text(
+            document(pins, placeholder)
+            .replace(
+                "| Source | Commit | Disposition | Upstream evidence | Baton evidence |\n"
+                "|---|---|---|---|---|",
+                "| Capability | Upstream evidence | Baton status | Evidence | Terminal decision "
+                "| First slice | Plan |\n|---|---|---|---|---|---|---|",
+            )
+            .replace(
+                placeholder,
+                "| Capability | T3: `docs/other.md` | Equivalent | `src/lib.rs` | None. | D9a |",
+            )
+        )
+        result = check(capability, repo, env)
+        if "capability row has 6 cells, expected 7" not in result.stderr:
+            print(f"malformed capability: {result.stderr}", file=sys.stderr)
             return 1
     print("parity checker selftest passed")
     return 0

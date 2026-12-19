@@ -189,7 +189,7 @@ UPSTREAM_PATH = re.compile(
 
 def iter_plan_codes(document: Path):
     for line_number, kind, cells in table_rows(document):
-        if kind != "capability":
+        if kind != "capability" or len(cells) != 7:
             continue
         for code in PLAN_CODE.findall(cells[6]):
             yield line_number, code
@@ -213,9 +213,9 @@ def refresh_verdict(disposition: str) -> str:
 
 def iter_statuses(document: Path):
     for line_number, kind, cells in table_rows(document):
-        if kind == "capability":
+        if kind == "capability" and len(cells) == 7:
             status = cells[2]
-        elif kind == "refresh":
+        elif kind == "refresh" and len(cells) == 5:
             status = refresh_verdict(cells[2])
         else:
             continue
@@ -285,17 +285,15 @@ def refresh_row_paths(cells: list[str]) -> list[str]:
     return paths
 
 
-def iter_refresh_commits(document: Path):
-    """Yield (line_number, label, commit, cited upstream paths) per refresh row."""
+def iter_refresh_rows(document: Path):
+    """Yield (line_number, label, commits, cited upstream paths) per refresh row."""
     for line_number, kind, cells in table_rows(document):
         if kind != "refresh" or len(cells) != 5:
             continue
         label = REFRESH_LABELS.get(cells[0])
         if label is None:
             continue
-        paths = refresh_row_paths(cells)
-        for commit in COMMIT_TOKEN.findall(cells[1]):
-            yield line_number, label, commit, paths
+        yield line_number, label, COMMIT_TOKEN.findall(cells[1]), refresh_row_paths(cells)
 
 
 def git(checkout: Path, *args: str) -> subprocess.CompletedProcess:
@@ -336,6 +334,24 @@ def commit_problem(checkout: Path, pin: str, commit: str, paths: list[str]) -> s
         for path in paths
     ):
         return "changed none of the cited upstream paths"
+    return None
+
+
+def resolve_commit(checkout: Path, commit: str) -> str | None:
+    resolved = git(checkout, "rev-parse", "--verify", f"{commit}^{{commit}}")
+    if resolved.returncode != 0:
+        return None
+    return resolved.stdout.strip()
+
+
+def path_problem(checkout: Path, pin: str, commits: list[str], paths: list[str]) -> str | None:
+    fulls = {full for commit in commits if (full := resolve_commit(checkout, commit))}
+    for path in paths:
+        history = set(
+            git(checkout, "log", pin, "--format=%H", "--follow", "--", path).stdout.splitlines()
+        )
+        if not (history & fulls):
+            return f"cited path {path} was changed by none of the listed commits"
     return None
 
 
@@ -401,17 +417,24 @@ def main() -> int:
 
     refresh_commits = 0
     bad_commits: list[tuple[int, str, str, str]] = []
-    for line_number, label, commit, paths in iter_refresh_commits(args.document):
+    bad_paths: list[tuple[int, str]] = []
+    for line_number, label, commits, paths in iter_refresh_rows(args.document):
         checkout, pin = upstreams[label]
-        refresh_commits += 1
-        problem = commit_problem(checkout, pin, commit, paths)
+        refresh_commits += len(commits)
+        for commit in commits:
+            problem = commit_problem(checkout, pin, commit, paths)
+            if problem:
+                bad_commits.append((line_number, label, commit, problem))
+        problem = path_problem(checkout, pin, commits, paths)
         if problem:
-            bad_commits.append((line_number, label, commit, problem))
+            bad_paths.append((line_number, problem))
 
     for line_number, label, commit, problem in bad_commits:
         LOGGER.error(
             "%s:%s %s commit %s %s", args.document, line_number, label, commit, problem
         )
+    for line_number, problem in bad_paths:
+        LOGGER.error("%s:%s %s", args.document, line_number, problem)
 
     defined = delivery_codes(args.document)
     plan_refs = list(iter_plan_codes(args.document))
@@ -459,8 +482,8 @@ def main() -> int:
     LOGGER.warning(
         "checked %s upstream paths, %s Baton paths, %s statuses, %s plan references, "
         "%s refresh commits; %s missing, %s unprefixed, %s bad upstream, %s bad commits, "
-        "%s bad refresh rows, %s broken rows, %s broken refresh rows, %s unknown statuses, "
-        "%s undefined slices",
+        "%s bad paths, %s bad refresh rows, %s broken rows, %s broken refresh rows, "
+        "%s unknown statuses, %s undefined slices",
         checked,
         baton_checked,
         len(statuses),
@@ -470,6 +493,7 @@ def main() -> int:
         len(unprefixed),
         len(bad_upstream),
         len(bad_commits),
+        len(bad_paths),
         len(bad_refresh_rows),
         len(broken_rows),
         len(broken_refresh),
@@ -484,6 +508,7 @@ def main() -> int:
             or unprefixed
             or bad_upstream
             or bad_commits
+            or bad_paths
             or bad_refresh_rows
             or broken_rows
             or broken_refresh

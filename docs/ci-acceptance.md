@@ -48,6 +48,17 @@ The Check job now passes the head baseline files to the trusted counting scripts
 
 Cost: on the Linux Check job the debt step took 38 seconds, against 11 seconds for the cached subset on run 50520969177. The step stays inside its 300 second budget and the job inside its 10 minute timeout. The no-op replay on the maintainer host takes 32 seconds with a warm dependency cache.
 
+## 2026-12-19 CI window after the deterministic gate: 82.5 s median, 92 s p95
+
+The latest 30 successful pull-request runs after the deterministic Clippy gate (PRs 1900 to 1908) measure a p50 of 82.5 s and a p95 of 92.0 s (minimum 26 s, maximum 95 s). The Check job spends 46 to 59 s on the full-target Clippy count and runs in parallel with the Test shards. The critical path is still the slowest Test shard: the single-crate test compile plus the shard run, behind the toolchain and Cargo cache restores.
+
+The one-minute code median is still missed by about 23 s. The two remaining levers are unchanged and neither is enabled silently:
+
+- A workspace crate split so a change compiles a smaller crate and its dependents in parallel. No spend, a large refactor, unmeasured.
+- A larger hosted runner. A spend item, unmeasured. An 8-vCPU Linux runner is the smallest configuration expected to reach the target; it needs explicit approval before it is enabled.
+
+The full-target Clippy gate adds no critical-path time because it runs beside the tests, and it now counts 13 diagnostics on both macOS and Linux.
+
 ## 2026-12-19 CI window: 81.5 s median, 95 s p95
 
 The last 100 successful pull-request CI runs measure a p50 of 81.5 s and a p95 of 95.0 s (minimum 26 s, maximum 115 s). The 31 runs under 60 s are documentation-only selections. A representative code run (`50495678746`) spends 31.5 s in the shard listing compile, 6.7 s running 676 library tests, and the rest in checkout, toolchain restore, and Cargo cache restore. The single-crate test compile is the critical path, so the one-minute code median is still missed.

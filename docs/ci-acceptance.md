@@ -36,6 +36,15 @@ Release sections below this point use these terms.
   two picker cursors). "None forbidden" is not a command deny-list. Evidence
   lands in a `slash-sweep-<epoch>-<pid>` directory.
 
+## 2026-12-19 CI window: 81.5 s median, 95 s p95
+
+The last 100 successful pull-request CI runs measure a p50 of 81.5 s and a p95 of 95.0 s (minimum 26 s, maximum 115 s). The 31 runs under 60 s are documentation-only selections. A representative code run (`50495678746`) spends 31.5 s in the shard listing compile, 6.7 s running 676 library tests, and the rest in checkout, toolchain restore, and Cargo cache restore. The single-crate test compile is the critical path, so the one-minute code median is still missed.
+
+Two options remain, and neither is enabled silently:
+
+- A crate split into workspace crates so a change compiles the changed crate and its dependents in parallel. No spend, large refactor, unmeasured.
+- A larger hosted runner. Unmeasured and listed as the explicit spend item.
+
 ## 2026-12-19 v0.4.359 release
 
 v0.4.359 is released at `37e46915`, tag `v0.4.359`, release run `50496120353`, every target green. The tap commit is `6222175`; curl and Homebrew both report `baton 0.4.359 (37e469153610eef39260aba614ba8ed9676a952e)` with binary SHA-256 `cdad9f325d4ffd3dcd06d976354329cd2c8110e3c82409584f5d6ed0f8982d1b`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes: `queue_edit_draft_probe.py` 16/16 at `queue-edit-draft-1797689393`, `fork_cutoff_probe.py` 23/23 at `fork-cutoff-1797689403`, `acp_command_output_probe.py` 21/21 at `acp-command-output-1797689423`, `antigravity_model_level_probe.py` 8/8 at `antigravity-model-level-1797689436`, `terminal_crlf_paste_probe.py` 5/5 at `terminal-crlf-1797689439`, and a fresh 83-command slash sweep with zero missing and zero forbidden at `slash-sweep-1797689444-25581`. The release carries the durable queue edit draft from PR 1884 and schema 28.

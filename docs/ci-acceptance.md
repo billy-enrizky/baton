@@ -45,6 +45,28 @@ Two options remain, and neither is enabled silently:
 - A crate split into workspace crates so a change compiles the changed crate and its dependents in parallel. No spend, large refactor, unmeasured.
 - A larger hosted runner. Unmeasured and listed as the explicit spend item.
 
+## 2026-12-19 v0.4.362 release
+
+v0.4.362 is released at `1e135a69`, tag `v0.4.362`, release run `50515109808`, every target green. The tap commit is `d40479e`; curl and Homebrew both report `baton 0.4.362 (1e135a69452daee7c4eb977fbe203de30a00339e)` with binary SHA-256 `bc1d6aabbfbb1dabf3872b813409341acdfacfa1ec9436a8f254dd6efc790452`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes: `question_followup_probe.py` 20/20 at `question-followup-1797700584`, `claude_webfetch_probe.py` 5/5 at `claude-webfetch-1797700594`, `fork_cutoff_probe.py` 23/23 at `fork-cutoff-1797700604`, `queue_edit_draft_probe.py` 16/16 at `queue-edit-draft-1797700606`, `acp_command_output_probe.py` 21/21 at `acp-command-output-1797700621`, `antigravity_model_level_probe.py` 8/8 at `antigravity-model-level-1797700634`, and a fresh 83-command slash sweep with zero missing and zero forbidden at `slash-sweep-1797700641-91523`. The release carries PR 1896: provider deltas stay raw and the renderer strips complete terminal sequences from the accumulated text, so a sequence split across two updates is removed as a whole and its payload never appears.
+
+## 2026-12-19 CI measurement: incremental off cuts the Test step, the run stays above 60 s
+
+PR 1895 merged as `4c087025` and exported `CARGO_INCREMENTAL=0` before the shard build. Same shard (`Test (lib-3)`), same hosted runner class, full suite selected:
+
+| window | Test step | compile and list | test run |
+|---|---|---|---|
+| before, run `50510131329` | 55 s | 43.9 s | 10.0 s |
+| first candidate, run `50512977195` | 40 s | 31.6 s | 7.2 s |
+| warm cache, run `50514647646` | 39 s | 36.5 s | 8.8 s |
+| warm cache, run `50514895975` | 39 s | 32.2 s | 6.7 s |
+
+The Test step is down by 15 s, but the full code-PR runs measured 85 s and 86 s against the 81 s baseline because setup and Verify vary by more than the win. The remaining critical path is a 32-36 s single-crate compile, 21-24 s of job setup including a 9 s Cargo cache restore, about 10 s of workflow queue, and about 8 s before Verify reports. The one-minute median for code pull requests is still missed.
+
+Two structural options remain, and neither is enabled silently:
+
+- Split the crate into workspace crates so a change compiles a smaller unit and its dependents in parallel. No spend, large refactor, unmeasured.
+- A larger hosted runner. An eight-vCPU runner should roughly halve the compile, which is the only measured phase large enough to reach the target. This is the explicit spend item and needs approval before it is enabled.
+
 ## 2026-12-19 v0.4.361 release
 
 v0.4.361 is released at `b715153a`, tag `v0.4.361`, release run `50510676464`, every target green. The tap commit is `fe006c1`; curl and Homebrew both report `baton 0.4.361 (b715153a071a4790ec48455c011fb1fbab78201f)` with binary SHA-256 `c607a18dcd333fcce098025c52f217c458c67168c7304c65aff3acda162074ce`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes: `claude_webfetch_probe.py` 5/5 at `claude-webfetch-1797697894`, `question_followup_probe.py` 20/20 at `question-followup-1797697908`, `fork_cutoff_probe.py` 23/23 at `fork-cutoff-1797697918`, `queue_edit_draft_probe.py` 16/16 at `queue-edit-draft-1797697920`, `acp_command_output_probe.py` 21/21 at `acp-command-output-1797697935`, `antigravity_model_level_probe.py` 8/8 at `antigravity-model-level-1797697948`, and a fresh 83-command slash sweep with zero missing and zero forbidden at `slash-sweep-1797697960-24377`. The release carries PR 1892: a successful Claude WebFetch row shows the fetched summary from its tool result, bounded and sanitized, instead of only the URL.

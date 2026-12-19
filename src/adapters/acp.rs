@@ -3255,16 +3255,26 @@ impl AcpAdapter {
             return Ok(());
         }
         let set_model = json!({ "sessionId": session_id, "modelId": model });
-        if self
+        let refused = if self
             .request(runtime, "session/set_model", set_model)
             .await
-            .is_err()
+            .is_ok()
         {
+            false
+        } else {
             let set_config =
                 json!({ "sessionId": session_id, "configId": "model", "value": model });
-            let _ = self
-                .request(runtime, "session/set_config_option", set_config)
-                .await;
+            self.request(runtime, "session/set_config_option", set_config)
+                .await
+                .is_err()
+        };
+        if refused {
+            let _ = emit.send(TurnEvent::Notice {
+                text: format!(
+                    "{} refused the model {model}; this turn keeps the current model",
+                    self.key
+                ),
+            });
         }
         Ok(())
     }

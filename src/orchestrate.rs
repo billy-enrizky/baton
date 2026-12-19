@@ -1851,13 +1851,17 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+struct CoordinatorLaunch<'a> {
+    provider: ProviderId,
+    model: &'a str,
+    effort: Option<&'a str>,
+    permission_mode: PermissionMode,
+}
+
 fn run_coordinator(
     prompt: &str,
     cwd: &Path,
-    provider: ProviderId,
-    model: &str,
-    effort: Option<&str>,
-    permission_mode: PermissionMode,
+    launch: CoordinatorLaunch<'_>,
     cancel: Option<&OrchestrationCancel>,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<String> {
@@ -1868,7 +1872,14 @@ fn run_coordinator(
     let temp_home = std::env::temp_dir().join(format!("baton-planner-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_home)?;
     let binary = baton_binary();
-    let mut command = coordinator_command(&binary, cwd, provider, model, effort, permission_mode);
+    let mut command = coordinator_command(
+        &binary,
+        cwd,
+        launch.provider,
+        launch.model,
+        launch.effort,
+        launch.permission_mode,
+    );
     append_prompt(&mut command, prompt);
     command.env("BATON_HOME", &temp_home);
     let relay = |line: &str| {
@@ -2140,10 +2151,12 @@ fn run_planner(
         let text = match run_coordinator(
             &prompt,
             cwd,
-            provider,
-            model,
-            effort,
-            permission_mode,
+            CoordinatorLaunch {
+                provider,
+                model,
+                effort,
+                permission_mode,
+            },
             cancel,
             progress,
         ) {
@@ -5201,10 +5214,12 @@ fn run_with_worker_bin_and_progress(
                 run_coordinator(
                     prompt,
                     cwd,
-                    orchestrator.provider,
-                    &orchestrator_model,
-                    orchestrator.effort.as_deref(),
-                    PermissionMode::Plan,
+                    CoordinatorLaunch {
+                        provider: orchestrator.provider,
+                        model: &orchestrator_model,
+                        effort: orchestrator.effort.as_deref(),
+                        permission_mode: PermissionMode::Plan,
+                    },
                     cancel,
                     progress,
                 )

@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import pty
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -137,128 +138,196 @@ def queue_state(
     return queued, drafts, bool(table)
 
 
+def queued_rows(home: Path, thread_id: str) -> list[tuple[int, str]]:
+    conn = sqlite3.connect(home / "baton.sqlite")
+    rows = list(
+        conn.execute(
+            "SELECT id, text FROM queued_messages WHERE thread_id = ? ORDER BY id",
+            (thread_id,),
+        )
+    )
+    conn.close()
+    return rows
+
+
+def fail(evidence: Path, stage: str, message: str, transcript: bytearray) -> None:
+    (evidence / f"failure-{stage}.txt").write_text(screen_text(transcript) + "\n")
+    (evidence / "failure.json").write_text(
+        json.dumps({"stage": stage, "message": message}, indent=2) + "\n"
+    )
+    raise RuntimeError(f"{stage}: {message}")
+
+
 def run(binary: str, timeout: float, evidence: Path) -> dict:
     home = Path(tempfile.mkdtemp(prefix="baton-queue-edit-home-"))
     cwd = Path(tempfile.mkdtemp(prefix="baton-queue-edit-cwd-"))
-    subprocess.run(
-        ["git", "init", "-q"], cwd=cwd, capture_output=True, text=True, timeout=10, check=True
-    )
-    env = os.environ.copy()
-    env["BATON_HOME"] = str(home)
-    env["TERM"] = "xterm-256color"
-    env["VISUAL"] = "/bin/true"
-    env["EDITOR"] = "/bin/true"
-    thread_id = seed_thread(binary, env, cwd, home)
-
-    transcript = bytearray()
-    pid, master = start_tui(binary, env, cwd, thread_id)
-    first_screen = wait_screen(master, transcript, "Ask anything", timeout)
-    if first_screen is None:
-        (evidence / "first-screen.txt").write_text(screen_text(transcript) + "\n")
-        raise RuntimeError(
-            "the first TUI never became ready: " + screen_text(transcript)[-400:]
+    live_pid: int | None = None
+    try:
+        subprocess.run(
+            ["git", "init", "-q"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
         )
-    os.write(master, b"/queue\r")
-    if wait_screen(master, transcript, "queue | ", timeout) is None:
-        raise RuntimeError("the queue picker never opened")
-    os.write(master, b"e")
-    if wait_screen(master, transcript, "/queue edit 1 ", timeout) is None:
-        raise RuntimeError("the picker did not hand the edit to the composer")
-    type_text(master, transcript, "rewritten draft")
-    typed_screen = wait_screen(master, transcript, "rewritten draft", timeout)
-    if typed_screen is None:
-        raise RuntimeError("the typed draft never appeared")
-    (evidence / "typed-screen.txt").write_text(typed_screen + "\n")
-    first_exit = stop_tui(pid, master, transcript)
-    queued_before_restore, drafts_before_restore, drafts_table = queue_state(home, thread_id)
+        env = os.environ.copy()
+        env["BATON_HOME"] = str(home)
+        env["TERM"] = "xterm-256color"
+        env["VISUAL"] = "/bin/true"
+        env["EDITOR"] = "/bin/true"
+        thread_id = seed_thread(binary, env, cwd, home)
+        second_id = queued_rows(home, thread_id)[1][0]
 
-    transcript = bytearray()
-    pid, master = start_tui(binary, env, cwd, thread_id)
-    restored_screen = wait_screen(master, transcript, "rewritten draft", timeout)
-    if restored_screen is None:
-        restored_screen = screen_text(transcript)
-    (evidence / "restored-screen.txt").write_text(restored_screen + "\n")
-    applied_screen = ""
-    if "/queue edit 1 rewritten draft" in restored_screen:
-        os.write(master, b"\r")
-        applied = wait_screen(master, transcript, "edited queued item 1", timeout)
-        if applied is not None:
-            applied_screen = applied
-    (evidence / "applied-screen.txt").write_text(applied_screen + "\n")
-    second_exit = stop_tui(pid, master, transcript)
-    queued_after_apply, drafts_after_apply, _ = queue_state(home, thread_id)
+        transcript = bytearray()
+        pid, master = start_tui(binary, env, cwd, thread_id)
+        live_pid = pid
+        first_screen = wait_screen(master, transcript, "Ask anything", timeout)
+        if first_screen is None:
+            fail(evidence, "first-ready", "the first TUI never became ready", transcript)
+        os.write(master, b"/queue\r")
+        if wait_screen(master, transcript, "queue | ", timeout) is None:
+            fail(evidence, "first-picker", "the queue picker never opened", transcript)
+        os.write(master, b"e")
+        if wait_screen(master, transcript, "/queue edit 1 ", timeout) is None:
+            fail(evidence, "first-handoff", "the picker did not hand the edit over", transcript)
+        type_text(master, transcript, "rewritten draft")
+        typed_screen = wait_screen(master, transcript, "rewritten draft", timeout)
+        if typed_screen is None:
+            fail(evidence, "first-typing", "the typed draft never appeared", transcript)
+        (evidence / "typed-screen.txt").write_text(typed_screen + "\n")
 
-    transcript = bytearray()
-    pid, master = start_tui(binary, env, cwd, thread_id)
-    if wait_screen(master, transcript, "Ask anything", timeout) is None:
-        raise RuntimeError("the third TUI never became ready")
-    os.write(master, b"/queue\r")
-    if wait_screen(master, transcript, "queue | ", timeout) is None:
-        raise RuntimeError("the queue picker never reopened")
-    os.write(master, b"\x1b[B")
-    os.write(master, b"e")
-    if wait_screen(master, transcript, "/queue edit 2 ", timeout) is None:
-        raise RuntimeError("the picker did not hand the second edit to the composer")
-    type_text(master, transcript, "stale draft")
-    if wait_screen(master, transcript, "stale draft", timeout) is None:
-        raise RuntimeError("the stale draft never appeared")
-    third_exit = stop_tui(pid, master, transcript)
-    conn = sqlite3.connect(home / "baton.sqlite")
-    conn.execute(
-        "DELETE FROM queued_messages WHERE thread_id = ? AND text = 'second'",
-        (thread_id,),
-    )
-    conn.commit()
-    conn.close()
+        # Consume the head row behind the running TUI, then keep typing. The
+        # draft must stay bound to the original second row.
+        conn = sqlite3.connect(home / "baton.sqlite")
+        conn.execute(
+            "DELETE FROM queued_messages WHERE thread_id = ? AND text = 'first'",
+            (thread_id,),
+        )
+        conn.commit()
+        conn.close()
+        type_text(master, transcript, "!")
+        shifted_screen = wait_screen(master, transcript, "rewritten draft!", timeout)
+        if shifted_screen is None:
+            fail(evidence, "first-shift", "the draft did not survive a consumed head", transcript)
+        (evidence / "shifted-screen.txt").write_text(shifted_screen + "\n")
+        first_exit = stop_tui(pid, master, transcript)
+        live_pid = None
+        queued_before_restore, drafts_before_restore, drafts_table = queue_state(
+            home, thread_id
+        )
 
-    transcript = bytearray()
-    pid, master = start_tui(binary, env, cwd, thread_id)
-    if wait_screen(master, transcript, "Ask anything", timeout) is None:
-        raise RuntimeError("the fourth TUI never became ready")
-    probe.pump(master, 1.0, transcript)
-    stale_screen = screen_text(transcript)
-    (evidence / "stale-screen.txt").write_text(stale_screen + "\n")
-    fourth_exit = stop_tui(pid, master, transcript)
-    queued_after_stale, drafts_after_stale, _ = queue_state(home, thread_id)
+        transcript = bytearray()
+        pid, master = start_tui(binary, env, cwd, thread_id)
+        live_pid = pid
+        restored_screen = wait_screen(master, transcript, "rewritten draft!", timeout)
+        if restored_screen is None:
+            restored_screen = screen_text(transcript)
+        (evidence / "restored-screen.txt").write_text(restored_screen + "\n")
+        applied_screen = ""
+        if "/queue edit 1 rewritten draft!" in restored_screen:
+            os.write(master, b"\r")
+            applied = wait_screen(master, transcript, "edited queued item 1", timeout)
+            if applied is not None:
+                applied_screen = applied
+        (evidence / "applied-screen.txt").write_text(applied_screen + "\n")
+        second_exit = stop_tui(pid, master, transcript)
+        live_pid = None
+        queued_after_apply, drafts_after_apply, _ = queue_state(home, thread_id)
 
-    checks = {
-        "first TUI stops": first_exit in (0, -signal.SIGTERM),
-        "the store has the draft table": drafts_table,
-        "the draft row holds the typed text": bool(drafts_before_restore)
-        and drafts_before_restore[0][1] == "rewritten draft",
-        "the draft names the first queued row": bool(drafts_before_restore),
-        "the queue is unchanged before restore": queued_before_restore
-        == ["first", "second"],
-        "the restarted TUI shows the draft": "rewritten draft" in restored_screen,
-        "submitting shows the edit notice": "edited queued item 1" in applied_screen,
-        "the restored line carries the command": "/queue edit 1 rewritten draft"
-        in restored_screen,
-        "submitting edits the queued row": queued_after_apply
-        == ["rewritten draft", "second"],
-        "the applied draft row is gone": drafts_after_apply == [],
-        "the second TUI stops": second_exit in (0, -signal.SIGTERM),
-        "the third TUI stops": third_exit in (0, -signal.SIGTERM),
-        "the stale draft is not restored": "stale draft" not in stale_screen,
-        "the stale draft row is discarded": drafts_after_stale == [],
-        "the queue keeps the untouched item": queued_after_stale
-        == ["rewritten draft"],
-        "the fourth TUI stops": fourth_exit in (0, -signal.SIGTERM),
-    }
-    result = {
-        "passed": all(checks.values()),
-        "binary": probe.binary_identity(Path(binary)),
-        "thread_id": thread_id,
-        "checks": [{"name": name, "passed": ok} for name, ok in checks.items()],
-        "queued_before_restore": queued_before_restore,
-        "drafts_table": drafts_table,
-        "drafts_before_restore": drafts_before_restore,
-        "queued_after_apply": queued_after_apply,
-        "drafts_after_apply": drafts_after_apply,
-        "queued_after_stale": queued_after_stale,
-        "drafts_after_stale": drafts_after_stale,
-        "evidence": str(evidence),
-    }
-    return result
+        conn = sqlite3.connect(home / "baton.sqlite")
+        conn.execute(
+            "INSERT INTO queued_messages (thread_id, text, created_at) VALUES (?, 'third', ?)",
+            (thread_id, STAMP),
+        )
+        conn.commit()
+        conn.close()
+
+        transcript = bytearray()
+        pid, master = start_tui(binary, env, cwd, thread_id)
+        live_pid = pid
+        if wait_screen(master, transcript, "Ask anything", timeout) is None:
+            fail(evidence, "third-ready", "the third TUI never became ready", transcript)
+        os.write(master, b"/queue\r")
+        if wait_screen(master, transcript, "queue | ", timeout) is None:
+            fail(evidence, "third-picker", "the queue picker never reopened", transcript)
+        os.write(master, b"\x1b[B")
+        os.write(master, b"e")
+        if wait_screen(master, transcript, "/queue edit 2 ", timeout) is None:
+            fail(evidence, "third-handoff", "the second edit never reached the composer", transcript)
+        type_text(master, transcript, "stale draft")
+        if wait_screen(master, transcript, "stale draft", timeout) is None:
+            fail(evidence, "third-typing", "the stale draft never appeared", transcript)
+        third_exit = stop_tui(pid, master, transcript)
+        live_pid = None
+        conn = sqlite3.connect(home / "baton.sqlite")
+        conn.execute(
+            "DELETE FROM queued_messages WHERE thread_id = ? AND text = 'third'",
+            (thread_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        transcript = bytearray()
+        pid, master = start_tui(binary, env, cwd, thread_id)
+        live_pid = pid
+        if wait_screen(master, transcript, "Ask anything", timeout) is None:
+            fail(evidence, "fourth-ready", "the fourth TUI never became ready", transcript)
+        probe.pump(master, 1.0, transcript)
+        stale_screen = screen_text(transcript)
+        (evidence / "stale-screen.txt").write_text(stale_screen + "\n")
+        fourth_exit = stop_tui(pid, master, transcript)
+        live_pid = None
+        queued_after_stale, drafts_after_stale, _ = queue_state(home, thread_id)
+
+        checks = {
+            "first TUI stops": first_exit in (0, -signal.SIGTERM),
+            "the store has the draft table": drafts_table,
+            "the draft row holds the typed text": bool(drafts_before_restore)
+            and drafts_before_restore[0][1] == "rewritten draft!",
+            "the draft keeps the original row after the head was consumed": bool(
+                drafts_before_restore
+            )
+            and drafts_before_restore[0][0] == second_id,
+            "the queue has the surviving row": queued_before_restore == ["second"],
+            "the restarted TUI shows the draft": "rewritten draft!" in restored_screen,
+            "the restored line carries the command": "/queue edit 1 rewritten draft!"
+            in restored_screen,
+            "submitting shows the edit notice": "edited queued item 1" in applied_screen,
+            "submitting edits the queued row": queued_after_apply == ["rewritten draft!"],
+            "the applied draft row is gone": drafts_after_apply == [],
+            "the second TUI stops": second_exit in (0, -signal.SIGTERM),
+            "the third TUI stops": third_exit in (0, -signal.SIGTERM),
+            "the stale draft is not restored": "stale draft" not in stale_screen,
+            "the stale draft row is discarded": drafts_after_stale == [],
+            "the queue keeps the untouched item": queued_after_stale == ["rewritten draft!"],
+            "the fourth TUI stops": fourth_exit in (0, -signal.SIGTERM),
+        }
+        result = {
+            "passed": all(checks.values()),
+            "binary": probe.binary_identity(Path(binary)),
+            "thread_id": thread_id,
+            "checks": [{"name": name, "passed": ok} for name, ok in checks.items()],
+            "second_queue_id": second_id,
+            "queued_before_restore": queued_before_restore,
+            "drafts_table": drafts_table,
+            "drafts_before_restore": drafts_before_restore,
+            "queued_after_apply": queued_after_apply,
+            "drafts_after_apply": drafts_after_apply,
+            "queued_after_stale": queued_after_stale,
+            "drafts_after_stale": drafts_after_stale,
+            "evidence": str(evidence),
+        }
+        return result
+    finally:
+        if live_pid is not None:
+            try:
+                os.kill(live_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            probe.reap(live_pid, 5)
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(cwd, ignore_errors=True)
 
 
 def main() -> int:

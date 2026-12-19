@@ -17,7 +17,7 @@ While a turn runs, send a second message. On Codex, Claude, and OpenCode it is s
 
 `TuiState.queued_messages` mirrors the durable `queued_messages` table. The picker reads that list and writes through `replace_queued_messages`, `take_queued_message`, and `clear_queued_messages`, so a delete, move, send, or clear survives a restart. Sending removes the row before dispatching, which keeps a failed dispatch from duplicating the message. The picker closes when the last item is deleted.
 
-The picker's `e` hands `/queue edit <n> ` to the composer with the cursor at the end. While the composer holds that command, `sync_queue_edit_draft` saves the text and the stable queued row id in `queue_edit_drafts` on every change. A fresh process or a return to the thread restores the line only when the in-memory tab draft is empty; the restored index follows the row if earlier items were consumed, and a draft whose row is gone is discarded. A queue rewrite, clear, rewind, or compact deletes the draft in the same transaction.
+The picker's `e` hands `/queue edit <n> ` to the composer with the cursor at the end. While the composer holds that command, `sync_queue_edit_draft` saves the text and the stable queued row id in `queue_edit_drafts` after every terminal event that changed the composer, so keys, paste, and palette or terminal insertions all persist. The captured row id wins while the row exists, so a consumed head row cannot rebind the draft to the next item, and submit resolves the original row at its current position. A fresh process or a return to the thread restores the line only when the in-memory tab draft is empty; the restored index follows the row, and a draft whose row is gone is discarded. A queue rewrite, clear, rewind, or compact deletes the draft in the same transaction.
 
 ## Remote queue
 
@@ -43,7 +43,7 @@ A second action picker per item would add a level for four actions that fit in t
 - `store::tests::queue_edit_drafts_round_trip_and_replace`
 - `store::tests::a_queue_rewrite_or_clear_discards_the_edit_draft`
 - `store::tests::a_schema_27_store_gains_the_queue_edit_draft_table`
-- `queue_edit_draft_probe.py` against the real TUI, including the stale-target restart
+- `queue_edit_draft_probe.py` against the real TUI: a consumed head row keeps the draft on its original row, the restored line submits to that row, and a stale target is discarded
 - `queue_command_lists_and_clears_persisted_messages`
 - `queue_send_edit_and_move_control_the_durable_queue`
 - `queue_rejects_out_of_range_positions_and_keeps_the_queue`

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -238,9 +239,13 @@ def iter_broken_refresh_rows(document: Path):
 DISPOSITION_TEXT = re.compile(
     r"^(?:Equivalent|Covered in another form|Partial|Missing|Unmeasured|Design decision|N/A in a TUI):\s+\S"
 )
+NAMED_TEST = re.compile(r"`([A-Za-z0-9_:]+)`")
+DECLARED_TEST = re.compile(
+    r"#\[(?:tokio::)?test(?:\([^\]]*\))?\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)"
+)
 
 
-def refresh_row_problem(cells: list[str]) -> str | None:
+def refresh_row_problem(cells: list[str], repo: Path) -> str | None:
     source = cells[0]
     if source not in REFRESH_LABELS:
         return f"unknown source {source!r}"
@@ -264,14 +269,24 @@ def refresh_row_problem(cells: list[str]) -> str | None:
             return f"cites a different source: {claim!r}"
     if not any(BATON_PATH.match(path) for path in PATH_TOKEN.findall(cells[4])):
         return "has no Baton path"
+    if cells[2].startswith("Equivalent:"):
+        declared = set()
+        for path in PATH_TOKEN.findall(cells[4]):
+            if not path.endswith(".rs"):
+                continue
+            source = repo / path
+            if source.is_file():
+                declared.update(DECLARED_TEST.findall(source.read_text(errors="replace")))
+        if not any(token.split("::")[-1] in declared for token in NAMED_TEST.findall(cells[4])):
+            return "is Equivalent without a declared test"
     return None
 
 
-def iter_refresh_row_problems(document: Path):
+def iter_refresh_row_problems(document: Path, repo: Path):
     for line_number, kind, cells in table_rows(document):
         if kind != "refresh" or len(cells) != 5:
             continue
-        problem = refresh_row_problem(cells)
+        problem = refresh_row_problem(cells, repo)
         if problem:
             yield line_number, problem
 
@@ -305,15 +320,22 @@ def git(checkout: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+@lru_cache(maxsize=None)
 def exists(checkout: Path, commit: str, path: str) -> bool:
     return git(checkout, "cat-file", "-e", f"{commit}:{path}").returncode == 0
 
 
+@lru_cache(maxsize=None)
+def history(checkout: Path, pin: str, path: str) -> frozenset[str]:
+    return frozenset(
+        git(checkout, "log", pin, "--format=%H", "--follow", "--", path).stdout.splitlines()
+    )
+
+
 def commit_problem(checkout: Path, pin: str, commit: str, paths: list[str]) -> str | None:
-    resolved = git(checkout, "rev-parse", "--verify", f"{commit}^{{commit}}")
-    if resolved.returncode != 0:
+    full = resolve_commit(checkout, commit)
+    if full is None:
         return "does not resolve in the checkout"
-    full = resolved.stdout.strip()
     shallow = git(checkout, "rev-parse", "--git-path", "shallow")
     shallow_path = Path(shallow.stdout.strip()) if shallow.returncode == 0 else None
     if shallow_path is not None:
@@ -329,14 +351,12 @@ def commit_problem(checkout: Path, pin: str, commit: str, paths: list[str]) -> s
         return f"is not an ancestor of the pin"
     if not paths:
         return "has no cited upstream path"
-    if not any(
-        full in git(checkout, "log", pin, "--format=%H", "--follow", "--", path).stdout.splitlines()
-        for path in paths
-    ):
+    if not any(full in history(checkout, pin, path) for path in paths):
         return "changed none of the cited upstream paths"
     return None
 
 
+@lru_cache(maxsize=None)
 def resolve_commit(checkout: Path, commit: str) -> str | None:
     resolved = git(checkout, "rev-parse", "--verify", f"{commit}^{{commit}}")
     if resolved.returncode != 0:
@@ -347,10 +367,7 @@ def resolve_commit(checkout: Path, commit: str) -> str | None:
 def path_problem(checkout: Path, pin: str, commits: list[str], paths: list[str]) -> str | None:
     fulls = {full for commit in commits if (full := resolve_commit(checkout, commit))}
     for path in paths:
-        history = set(
-            git(checkout, "log", pin, "--format=%H", "--follow", "--", path).stdout.splitlines()
-        )
-        if not (history & fulls):
+        if not (history(checkout, pin, path) & fulls):
             return f"cited path {path} was changed by none of the listed commits"
     return None
 
@@ -466,7 +483,7 @@ def main() -> int:
             cell_count,
         )
 
-    bad_refresh_rows = list(iter_refresh_row_problems(args.document))
+    bad_refresh_rows = list(iter_refresh_row_problems(args.document, args.repo))
     for line_number, problem in bad_refresh_rows:
         LOGGER.error("%s:%s refresh row %s", args.document, line_number, problem)
 

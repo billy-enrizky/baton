@@ -10283,7 +10283,16 @@ CREATE TABLE audit_events (
         let copied = store.list_messages(&forked.id).unwrap();
         assert_eq!(copied.len(), 1);
         assert_eq!(copied[0].text, "hello");
-        store.archive_thread(&source.id).unwrap();
+        assert_eq!(
+            store.archive_thread(&source.id).unwrap(),
+            ArchiveOutcome::Archived
+        );
+        assert!(store
+            .get_thread(&source.id)
+            .unwrap()
+            .expect("source thread")
+            .archived_at
+            .is_some());
         assert_eq!(store.list_messages(&forked.id).unwrap().len(), 1);
         assert_eq!(store.list_messages(&source.id).unwrap().len(), 1);
     }

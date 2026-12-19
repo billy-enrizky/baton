@@ -53,7 +53,7 @@ def row(
     commit: str = "",
     disposition: str = "Equivalent: fixture.",
     upstream: str = "T3: `docs/other.md`",
-    baton: str = "`src/lib.rs`",
+    baton: str = "`src/lib.rs` `tests::fixture_test`",
 ) -> str:
     return f"| {source} | {commit} | {disposition} | {upstream} | {baton} |"
 
@@ -91,7 +91,7 @@ def main() -> int:
         pins = (tip, make_repo(root / "orca")[2], make_repo(root / "codex")[2])
         repo = root / "baton"
         (repo / "src").mkdir(parents=True)
-        (repo / "src" / "lib.rs").write_text("x\n")
+        (repo / "src" / "lib.rs").write_text("fn fixture_helper() {}\n\n#[test]\nfn fixture_test() {}\n")
         env = {
             **os.environ,
             "T3_CHECKOUT": str(t3),
@@ -171,7 +171,7 @@ def main() -> int:
             ),
             (
                 "uppercase commit",
-                row(commit=f"`{tip[:10].upper()}`"),
+                row(commit=f"`{tip[:9]}A`"),
                 1,
                 "has no commit",
             ),
@@ -198,6 +198,18 @@ def main() -> int:
                 row(commit=f"`{first[:10]}`", baton="see code"),
                 1,
                 "has no Baton path",
+            ),
+            (
+                "equivalent without a test",
+                row(commit=f"`{first[:10]}`", baton="`src/lib.rs`"),
+                1,
+                "is Equivalent without a declared test",
+            ),
+            (
+                "equivalent with a helper name",
+                row(commit=f"`{first[:10]}`", baton="`src/lib.rs` `fixture_helper`"),
+                1,
+                "is Equivalent without a declared test",
             ),
             (
                 "wrong upstream source",

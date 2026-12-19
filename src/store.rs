@@ -10260,6 +10260,44 @@ CREATE TABLE audit_events (
     }
 
     #[test]
+    fn a_fork_keeps_its_copied_messages_after_the_source_is_archived() {
+        let store = BatonStore::memory().unwrap();
+        let source = store
+            .create_thread(NewThread {
+                title: "source".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .submit_turn(&source.id, ProviderId::Codex, None, "hello", false)
+            .unwrap();
+        store
+            .finish_turn_record(&source.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        let forked = store
+            .fork_thread_through_turn(&source.id, "fork", Some(1))
+            .unwrap();
+        let copied = store.list_messages(&forked.id).unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].text, "hello");
+        assert_eq!(
+            store.archive_thread(&source.id).unwrap(),
+            ArchiveOutcome::Archived
+        );
+        assert!(store
+            .get_thread(&source.id)
+            .unwrap()
+            .expect("source thread")
+            .archived_at
+            .is_some());
+        assert_eq!(store.list_messages(&forked.id).unwrap().len(), 1);
+        assert_eq!(store.list_messages(&source.id).unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_side_chat_clears_a_persistent_effort_but_a_normal_fork_keeps_it() {
         let store = BatonStore::memory().unwrap();
         let source = store

@@ -2865,21 +2865,36 @@ pub struct TuiState {
     ship_run: Option<ShipRun>,
 }
 
-pub fn run_tui(
-    store: Arc<Mutex<BatonStore>>,
-    home: std::path::PathBuf,
-    cursor_home: std::path::PathBuf,
-    grok_home: std::path::PathBuf,
-    thread: ThreadRow,
-    adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
-    engine_command_sender: tokio::sync::mpsc::UnboundedSender<EngineCommand>,
-    engine_event_receiver: std::sync::mpsc::Receiver<EngineEvent>,
-    turn_event_receiver: std::sync::mpsc::Receiver<(String, TurnEvent)>,
-    initial_prompt: Option<String>,
-    permission_override: Option<PermissionMode>,
-    policy: Option<crate::policy::LoadedPolicy>,
-    client_refusal: Option<String>,
-) -> Result<()> {
+pub struct TuiLaunch {
+    pub home: std::path::PathBuf,
+    pub cursor_home: std::path::PathBuf,
+    pub grok_home: std::path::PathBuf,
+    pub thread: ThreadRow,
+    pub adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
+    pub engine_command_sender: tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    pub engine_event_receiver: std::sync::mpsc::Receiver<EngineEvent>,
+    pub turn_event_receiver: std::sync::mpsc::Receiver<(String, TurnEvent)>,
+    pub initial_prompt: Option<String>,
+    pub permission_override: Option<PermissionMode>,
+    pub policy: Option<crate::policy::LoadedPolicy>,
+    pub client_refusal: Option<String>,
+}
+
+pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
+    let TuiLaunch {
+        home,
+        cursor_home,
+        grok_home,
+        thread,
+        adapter_lifecycles,
+        engine_command_sender,
+        engine_event_receiver,
+        turn_event_receiver,
+        initial_prompt,
+        permission_override,
+        policy,
+        client_refusal,
+    } = launch;
     capability::require_interactive_terminal()?;
     let history = store.lock().unwrap().list_messages(&thread.id)?;
     let queued_messages = store

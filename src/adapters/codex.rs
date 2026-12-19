@@ -560,6 +560,13 @@ impl CodexUsageAccumulator {
     }
 }
 
+struct NotificationContext<'a> {
+    active_thread: &'a str,
+    active_turn: Option<&'a str>,
+    turn_usage: &'a mut CodexUsageAccumulator,
+    final_text: &'a mut String,
+}
+
 impl CodexAdapter {
     pub fn new(spawner: HalvesSpawner) -> Self {
         Self::with_identity(spawner, Arc::new(|| None))
@@ -690,10 +697,7 @@ impl CodexAdapter {
         method: &str,
         params: &Value,
         emit: &TurnEventSender,
-        active_thread: &str,
-        active_turn: Option<&str>,
-        turn_usage: &mut CodexUsageAccumulator,
-        final_text: &mut String,
+        context: &mut NotificationContext<'_>,
     ) {
         if method == "account/rateLimits/updated" {
             if let Some(info) = rate_limit_info(params.get("rateLimits")) {
@@ -712,11 +716,11 @@ impl CodexAdapter {
             let token_usage = params.get("tokenUsage").cloned().unwrap_or(Value::Null);
             let notification_turn = params.get("turnId").and_then(Value::as_str);
             let stale_turn = matches!(
-                (notification_turn, active_turn),
+                (notification_turn, context.active_turn),
                 (Some(notification), Some(active)) if notification != active
             );
-            if thread_id == active_thread && !stale_turn {
-                if let Some(usage) = turn_usage.record(&token_usage) {
+            if thread_id == context.active_thread && !stale_turn {
+                if let Some(usage) = context.turn_usage.record(&token_usage) {
                     let _ = emit.send(TurnEvent::Usage { usage });
                 }
                 if let Some(tokens) = token_usage
@@ -732,7 +736,7 @@ impl CodexAdapter {
             }
             return;
         }
-        if thread_id != active_thread {
+        if thread_id != context.active_thread {
             return;
         }
         if method == "hook/completed" {
@@ -805,7 +809,7 @@ impl CodexAdapter {
                     "agentMessage" => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
-                                *final_text = text.to_string();
+                                *context.final_text = text.to_string();
                                 if completed {
                                     let _ = emit.send(TurnEvent::AssistantText {
                                         text: text.to_string(),
@@ -1705,10 +1709,12 @@ impl BatonAdapter for CodexAdapter {
                         &method,
                         &params,
                         &emit,
-                        &thread_id,
-                        current_turn_id.as_deref(),
-                        &mut turn_usage,
-                        &mut final_text,
+                        &mut NotificationContext {
+                            active_thread: &thread_id,
+                            active_turn: current_turn_id.as_deref(),
+                            turn_usage: &mut turn_usage,
+                            final_text: &mut final_text,
+                        },
                     );
                 }
             }

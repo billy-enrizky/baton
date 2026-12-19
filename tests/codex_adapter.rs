@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+type SubagentStart = (Option<String>, String, Option<String>, Option<String>);
+
 async fn send(write: &mut tokio::io::DuplexStream, value: Value) {
     let mut serialized = serde_json::to_string(&value).unwrap();
     serialized.push('\n');
@@ -1058,7 +1060,6 @@ async fn codex_adapter_runs_a_full_turn() {
     .expect("turn completes within 10s")
     .expect("turn should complete");
 
-    ();
     let params = tokio::time::timeout(Duration::from_secs(2), params_receiver.recv())
         .await
         .expect("turn/start params arrive")
@@ -2297,7 +2298,7 @@ async fn codex_adapter_reports_collab_and_subagent_activity() {
     .unwrap();
 
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
-    let started: Vec<(Option<String>, String, Option<String>, Option<String>)> = events
+    let started: Vec<SubagentStart> = events
         .iter()
         .filter_map(|event| match event {
             baton::adapters::TurnEvent::SubagentStarted {

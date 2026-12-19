@@ -62,7 +62,7 @@ changes, update the file; never weaken a journey to make it pass.
 | Issue tasks | CLI and TUI | `/task [number]` or `baton task <number>` reads an open issue from `origin` and creates a linked worktree with any trusted setup; no number opens an issue picker |
 | Schedules | CLI, host, and TUI | `baton schedule add/list/pause/resume/remove` stores UTC cron schedules, and `baton serve` claims each due tick once, audits it, and posts into the thread; `/schedule` lists rows, toggles pause, removes after a second press, and adds one with a thread, cron, and prompt form; a long outage coalesces to one run, and an invalid expression is deferred an hour without a run record; the schedule CLI and serve tests plus the `schedule-claim-state-machine` gate with an `ignorepaused` mutant prove it |
 | Side chat | TUI | `/btw` forks the thread, marks it as a side chat of the source, opens it, and prefills an optional prompt; the source is unchanged |
-| Fork | CLI | `baton fork --json` creates a new thread without changing the source |
+| Fork | CLI | `baton fork --json` creates a new thread through the latest answered turn without changing the source; `--turn N` names a cutoff |
 | Native fork | CLI | `baton fork --native` attaches a Codex or OpenCode native session to the fork |
 | Native rewind | CLI | `baton rewind --native` truncates Codex or OpenCode history and keeps the session |
 | Archive | TUI | `/archive` hides a thread from the default lists and the inbox and starts a new thread when the open one is archived; a running turn blocks it; `/threads all` marks archived rows; opening one or `/unarchive` restores it; `baton threads --all` reports `archived_at` |

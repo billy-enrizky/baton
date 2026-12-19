@@ -200,7 +200,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/tab", "manage tabs: close or move left/right"),
     ("/move", "move this thread to a directory: /move <path>"),
     ("/rename", "rename the current thread"),
-    ("/fork", "branch this conversation into a new thread"),
+    ("/fork", "branch through the latest answered turn into a new thread"),
     (
         "/btw",
         "open a side chat from this thread; /btw <prompt> prefills it",
@@ -25875,23 +25875,6 @@ fn handle_command(
             } else {
                 None
             };
-            if through_turn.is_none() {
-                let latest_phase = store
-                    .lock()
-                    .unwrap()
-                    .list_turn_records(&state.thread.id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .last()
-                    .map(|turn| turn.phase);
-                if latest_phase
-                    .map(|phase| !phase.is_terminal())
-                    .unwrap_or(false)
-                {
-                    state.notice = Some("cannot fork while a turn is open".into());
-                    return;
-                }
-            }
             let title = if title_args.is_empty() {
                 match through_turn {
                     Some(turn) => format!("{} (fork at turn {turn})", state.thread.title),
@@ -25901,22 +25884,21 @@ fn handle_command(
                 title_args.join(" ")
             };
             let source_title = state.thread.title.clone();
-            let result = store.lock().unwrap().fork_thread_through_turn(
-                &state.thread.id,
-                &title,
-                through_turn,
-            );
+            let result = {
+                let guard = store.lock().unwrap();
+                match through_turn {
+                    Some(turn) => guard
+                        .fork_thread_through_turn(&state.thread.id, &title, Some(turn))
+                        .map(|thread| (thread, turn)),
+                    None => guard.fork_thread_from_last_reply(&state.thread.id, &title),
+                }
+            };
             match result {
-                Ok(thread) => {
+                Ok((thread, cutoff)) => {
                     load_thread_state(state, store, thread);
-                    state.notice = Some(match through_turn {
-                        Some(turn) => format!(
-                            "forked {source_title} through turn {turn}; both threads share this working tree"
-                        ),
-                        None => format!(
-                            "forked {source_title}; both threads share this working tree"
-                        ),
-                    });
+                    state.notice = Some(format!(
+                        "forked {source_title} through turn {cutoff}; both threads share this working tree"
+                    ));
                 }
                 Err(error) => state.notice = Some(format!("cannot fork: {error}")),
             }
@@ -75863,6 +75845,12 @@ exit 1
             guard
                 .add_message(&source_id, 1, "assistant", Some("claude"), None, "hi")
                 .unwrap();
+            guard
+                .start_turn_record(&source_id, 1, ProviderId::Claude, None)
+                .unwrap();
+            guard
+                .finish_turn_record(&source_id, 1, TurnPhase::Completed, None)
+                .unwrap();
         }
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
@@ -76148,6 +76136,66 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("through turn 1"));
+    }
+
+    #[test]
+    fn fork_command_skips_an_unanswered_failed_tail() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .add_message(
+                    &source_id,
+                    1,
+                    "user",
+                    Some("claude"),
+                    None,
+                    "answered prompt",
+                )
+                .unwrap();
+            guard
+                .add_message(&source_id, 1, "assistant", Some("claude"), None, "answer")
+                .unwrap();
+            guard
+                .start_turn_record(&source_id, 1, ProviderId::Claude, None)
+                .unwrap();
+            guard
+                .finish_turn_record(&source_id, 1, TurnPhase::Completed, None)
+                .unwrap();
+            guard
+                .add_message(
+                    &source_id,
+                    2,
+                    "user",
+                    Some("claude"),
+                    None,
+                    "failed tail prompt",
+                )
+                .unwrap();
+            guard
+                .start_turn_record(&source_id, 2, ProviderId::Claude, None)
+                .unwrap();
+            guard
+                .finish_turn_record(&source_id, 2, TurnPhase::Failed, Some("fixture failure"))
+                .unwrap();
+        }
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/fork cutoff");
+
+        assert_ne!(state.thread.id, source_id);
+        assert_eq!(state.thread.title, "cutoff");
+        assert_eq!(state.history.len(), 2);
+        assert!(state.history.iter().all(|message| message.turn == 1));
+        assert!(state
+            .history
+            .iter()
+            .all(|message| message.text != "failed tail prompt"));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("through turn 1"), "{notice}");
     }
 
     #[test]

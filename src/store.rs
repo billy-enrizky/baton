@@ -653,6 +653,39 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
     })
 }
 
+#[derive(Clone)]
+enum ForkBoundary {
+    Whole,
+    Turn(i64),
+    LatestReply,
+    VerifiedLatestReply { cutoff: i64, identity: String },
+    VerifiedWholeSessionCutoff { cutoff: i64, identity: String },
+}
+
+/// The cutoff a default fork resolved before a provider call, plus a digest
+/// over the source history and provider session it names. The commit compares
+/// the digest so a rewind that replaces answered turns is refused instead of
+/// attaching a transcript to a provider copy of different history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkCutoff {
+    pub turn: i64,
+    pub identity: String,
+}
+
+/// The boundary a native fork transcript uses. A resolved cutoff carries the
+/// identity to verify at commit; an explicit turn keeps its named cutoff.
+#[derive(Debug, Clone, Copy)]
+pub enum NativeForkCutoff<'a> {
+    Resolved(&'a ForkCutoff),
+    Turn(i64),
+}
+
+enum ForkAudit<'a> {
+    None,
+    Fixed(&'a NewAuditEvent),
+    LatestReply(&'a dyn Fn(i64) -> Result<NewAuditEvent>),
+}
+
 pub struct NewThread {
     pub title: String,
     pub cwd: String,
@@ -1910,41 +1943,221 @@ impl BatonStore {
     /// native provider sessions. The first turn in the fork therefore gets a
     /// transcript handoff rather than sharing a live provider session.
     pub fn fork_thread(&self, source_id: &str, title: &str) -> Result<ThreadRow> {
-        self.fork_thread_through_turn(source_id, title, None)
+        let (thread, _, _) =
+            self.fork_thread_inner(source_id, title, ForkBoundary::Whole, ForkAudit::None)?;
+        Ok(thread)
+    }
+
+    /// The latest turn that carries an assistant reply. A tail of failed or
+    /// interrupted turns with no reply is left out. An open turn blocks the
+    /// fork. Imported threads carry messages without turn rows, so their
+    /// replies count here.
+    pub fn latest_fork_turn(&self, source_id: &str) -> Result<i64> {
+        self.get_thread(source_id)?
+            .ok_or_else(|| anyhow::anyhow!("thread not found: {source_id}"))?;
+        let turns = self.list_turn_records(source_id)?;
+        let messages = self.list_messages(source_id)?;
+        Self::latest_reply_turn(&turns, &messages)
+    }
+
+    /// The latest replied cutoff plus the identity a native fork commit has to
+    /// match. Resolve this before the provider call and pass it back to
+    /// `fork_native_thread_at_cutoff`.
+    pub fn latest_fork_cutoff(&self, source_id: &str) -> Result<ForkCutoff> {
+        let source = self
+            .get_thread(source_id)?
+            .ok_or_else(|| anyhow::anyhow!("thread not found: {source_id}"))?;
+        let turns = self.list_turn_records(source_id)?;
+        let messages = self.list_messages(source_id)?;
+        let turn = Self::latest_reply_turn(&turns, &messages)?;
+        let session = self.get_provider_session(source_id, source.current_provider)?;
+        let identity = Self::fork_identity(
+            &messages,
+            turn,
+            session
+                .as_ref()
+                .map(|session| session.native_session_id.as_str()),
+        )?;
+        Ok(ForkCutoff { turn, identity })
+    }
+
+    /// Branch through the latest assistant reply and return the cutoff so the
+    /// caller can name what the fork kept. The cutoff, copy, and commit share
+    /// one write transaction.
+    pub fn fork_thread_from_last_reply(
+        &self,
+        source_id: &str,
+        title: &str,
+    ) -> Result<(ThreadRow, i64)> {
+        let (thread, _, cutoff) =
+            self.fork_thread_inner(source_id, title, ForkBoundary::LatestReply, ForkAudit::None)?;
+        let cutoff = cutoff.ok_or_else(|| anyhow::anyhow!("fork cutoff was not resolved"))?;
+        Ok((thread, cutoff))
+    }
+
+    /// A latest-reply fork and its audit event commit together.
+    pub fn fork_thread_from_last_reply_with_audit(
+        &self,
+        source_id: &str,
+        title: &str,
+        event: &NewAuditEvent,
+    ) -> Result<(ThreadRow, i64, AuditEventRow)> {
+        let (thread, audit, cutoff) = self.fork_thread_inner(
+            source_id,
+            title,
+            ForkBoundary::LatestReply,
+            ForkAudit::Fixed(event),
+        )?;
+        let audit = audit.ok_or_else(|| anyhow::anyhow!("fork audit event was not written"))?;
+        let cutoff = cutoff.ok_or_else(|| anyhow::anyhow!("fork cutoff was not resolved"))?;
+        Ok((thread, cutoff, audit))
+    }
+
+    /// Build the audit event after the latest-reply cutoff is resolved, so its
+    /// digest names the cutoff the transaction actually kept.
+    pub fn fork_thread_from_last_reply_with_audit_builder<F>(
+        &self,
+        source_id: &str,
+        title: &str,
+        build: F,
+    ) -> Result<(ThreadRow, i64, AuditEventRow)>
+    where
+        F: Fn(i64) -> Result<NewAuditEvent>,
+    {
+        let (thread, audit, cutoff) = self.fork_thread_inner(
+            source_id,
+            title,
+            ForkBoundary::LatestReply,
+            ForkAudit::LatestReply(&build),
+        )?;
+        let audit = audit.ok_or_else(|| anyhow::anyhow!("fork audit event was not written"))?;
+        let cutoff = cutoff.ok_or_else(|| anyhow::anyhow!("fork cutoff was not resolved"))?;
+        Ok((thread, cutoff, audit))
+    }
+
+    /// Create the transcript for a native fork. An explicit turn keeps the
+    /// caller's cutoff, while a default fork verifies the cutoff the provider
+    /// call used. A whole-session provider also verifies that no later message
+    /// exists. The recheck and copy share one write transaction.
+    pub fn fork_native_thread_at_cutoff(
+        &self,
+        source_id: &str,
+        title: &str,
+        cutoff: NativeForkCutoff<'_>,
+        whole_session: bool,
+    ) -> Result<ThreadRow> {
+        let boundary = Self::native_fork_boundary(cutoff, whole_session);
+        let (thread, _, _) = self.fork_thread_inner(source_id, title, boundary, ForkAudit::None)?;
+        Ok(thread)
+    }
+
+    /// The audited form of a native fork's transcript copy.
+    pub fn fork_native_thread_at_cutoff_with_audit(
+        &self,
+        source_id: &str,
+        title: &str,
+        cutoff: NativeForkCutoff<'_>,
+        whole_session: bool,
+        event: &NewAuditEvent,
+    ) -> Result<(ThreadRow, AuditEventRow)> {
+        let boundary = Self::native_fork_boundary(cutoff, whole_session);
+        let (thread, audit, _) =
+            self.fork_thread_inner(source_id, title, boundary, ForkAudit::Fixed(event))?;
+        let audit = audit.ok_or_else(|| anyhow::anyhow!("fork audit event was not written"))?;
+        Ok((thread, audit))
+    }
+
+    fn native_fork_boundary(cutoff: NativeForkCutoff<'_>, whole_session: bool) -> ForkBoundary {
+        match cutoff {
+            NativeForkCutoff::Turn(turn) => ForkBoundary::Turn(turn),
+            NativeForkCutoff::Resolved(cutoff) => {
+                let identity = cutoff.identity.clone();
+                if whole_session {
+                    ForkBoundary::VerifiedWholeSessionCutoff {
+                        cutoff: cutoff.turn,
+                        identity,
+                    }
+                } else {
+                    ForkBoundary::VerifiedLatestReply {
+                        cutoff: cutoff.turn,
+                        identity,
+                    }
+                }
+            }
+        }
+    }
+
+    /// A native cutoff must belong to the active provider. An imported thread
+    /// with no turn row has no recorded provider at the cutoff and is left to
+    /// the provider-specific fork path.
+    pub fn ensure_fork_turn_provider(
+        &self,
+        source_id: &str,
+        cutoff: i64,
+        provider: ProviderId,
+    ) -> Result<()> {
+        let turns = self.list_turn_records(source_id)?;
+        if let Some(turn) = turns.iter().find(|turn| turn.turn == cutoff) {
+            if turn.provider != provider {
+                anyhow::bail!(
+                    "turn {cutoff} ran on {}, but the active provider is {provider}; omit --native to fork the transcript",
+                    turn.provider
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Validates a fork cutoff and returns the provider turn id to use for a
-    /// native fork. A None result means the whole thread is eligible. The
-    /// caller can run the provider fork before creating the baton thread.
+    /// native fork. Without an explicit cutoff it follows the latest assistant
+    /// reply. The caller can run the provider fork before creating the thread.
     pub fn fork_provider_turn_id(
         &self,
         source_id: &str,
         through_turn: Option<i64>,
     ) -> Result<Option<String>> {
-        self.get_thread(source_id)?
+        let source = self
+            .get_thread(source_id)?
             .ok_or_else(|| anyhow::anyhow!("thread not found: {source_id}"))?;
         let turns = self.list_turn_records(source_id)?;
-        match through_turn {
-            Some(cutoff) => {
-                let turn = turns
-                    .iter()
-                    .find(|turn| turn.turn == cutoff)
-                    .ok_or_else(|| anyhow::anyhow!("turn {cutoff} not found in thread"))?;
-                if !turn.phase.is_terminal() {
-                    anyhow::bail!("turn {cutoff} is not terminal");
-                }
-                Ok(turn.provider_turn_id.clone())
+        let provider_turn = |turn: &TurnRow| -> Result<Option<String>> {
+            if turn.provider != source.current_provider {
+                anyhow::bail!(
+                    "turn {} ran on {}, but the active provider is {}; choose a turn from {} or omit --native",
+                    turn.turn,
+                    turn.provider,
+                    source.current_provider,
+                    source.current_provider
+                );
             }
-            None => {
-                if turns.iter().any(|turn| !turn.phase.is_terminal()) {
-                    anyhow::bail!("cannot fork while a turn is open");
+            Ok(turn.provider_turn_id.clone())
+        };
+        match through_turn {
+            Some(cutoff) => match turns.iter().find(|turn| turn.turn == cutoff) {
+                Some(turn) => {
+                    if !turn.phase.is_terminal() {
+                        anyhow::bail!("turn {cutoff} is not terminal");
+                    }
+                    provider_turn(turn)
                 }
-                Ok(None)
+                None => {
+                    let messages = self.list_messages(source_id)?;
+                    Self::check_fork_turn(&turns, &messages, cutoff)?;
+                    Ok(None)
+                }
+            },
+            None => {
+                let messages = self.list_messages(source_id)?;
+                let cutoff = Self::latest_reply_turn(&turns, &messages)?;
+                match turns.iter().find(|turn| turn.turn == cutoff) {
+                    Some(turn) => provider_turn(turn),
+                    None => Ok(None),
+                }
             }
         }
     }
 
-    /// Branches a thread through a specific completed turn. Later turns,
+    /// Branches a thread through a specific terminal turn. Later turns,
     /// including a currently open turn, are left in the source thread.
     pub fn fork_thread_through_turn(
         &self,
@@ -1952,8 +2165,11 @@ impl BatonStore {
         title: &str,
         through_turn: Option<i64>,
     ) -> Result<ThreadRow> {
-        let (thread, _) =
-            self.fork_thread_through_turn_inner(source_id, title, through_turn, None)?;
+        let boundary = match through_turn {
+            Some(turn) => ForkBoundary::Turn(turn),
+            None => ForkBoundary::Whole,
+        };
+        let (thread, _, _) = self.fork_thread_inner(source_id, title, boundary, ForkAudit::None)?;
         Ok(thread)
     }
 
@@ -1967,45 +2183,201 @@ impl BatonStore {
         through_turn: Option<i64>,
         event: &NewAuditEvent,
     ) -> Result<(ThreadRow, AuditEventRow)> {
-        let (thread, audit) =
-            self.fork_thread_through_turn_inner(source_id, title, through_turn, Some(event))?;
+        let boundary = match through_turn {
+            Some(turn) => ForkBoundary::Turn(turn),
+            None => ForkBoundary::Whole,
+        };
+        let (thread, audit, _) =
+            self.fork_thread_inner(source_id, title, boundary, ForkAudit::Fixed(event))?;
         let audit = audit.ok_or_else(|| anyhow::anyhow!("fork audit event was not written"))?;
         Ok((thread, audit))
     }
 
-    fn fork_thread_through_turn_inner(
+    fn latest_reply_turn(turns: &[TurnRow], messages: &[MessageRow]) -> Result<i64> {
+        if turns.iter().any(|turn| !turn.phase.is_terminal()) {
+            anyhow::bail!("cannot fork while a turn is open");
+        }
+        messages
+            .iter()
+            .filter(|message| message.turn > 0 && message.role == "assistant")
+            .map(|message| message.turn)
+            .max()
+            .ok_or_else(|| anyhow::anyhow!("no completed assistant reply to fork from"))
+    }
+
+    /// Terminal output and orchestration notes carry turn 0 with increasing
+    /// ids. Bound them by the last stored message at or before the cutoff so a
+    /// fork never shows output recorded after the turn it reports as its end.
+    fn bound_messages_to_cutoff(messages: &mut Vec<MessageRow>, cutoff: i64) {
+        let boundary = messages
+            .iter()
+            .filter(|message| message.turn > 0 && message.turn <= cutoff)
+            .map(|message| message.id)
+            .max()
+            .or_else(|| {
+                messages
+                    .iter()
+                    .filter(|message| message.turn > cutoff)
+                    .map(|message| message.id)
+                    .min()
+                    .and_then(|id| id.checked_sub(1))
+            });
+        messages.retain(|message| {
+            if message.turn > 0 {
+                message.turn <= cutoff
+            } else {
+                boundary.is_none_or(|boundary| message.id <= boundary)
+            }
+        });
+    }
+
+    /// A digest over the messages the provider copied and the provider session
+    /// they came from. Message ids are AUTOINCREMENT, so a rewind that deletes
+    /// and re-adds a turn produces a different digest even when the number and
+    /// text repeat.
+    fn fork_identity(
+        messages: &[MessageRow],
+        cutoff: i64,
+        session: Option<&str>,
+    ) -> Result<String> {
+        let history = messages
+            .iter()
+            .filter(|message| message.turn > 0 && message.turn <= cutoff)
+            .map(|message| serde_json::json!([message.id, message.turn, message.role]))
+            .collect::<Vec<_>>();
+        crate::audit::payload_digest(&serde_json::json!({
+            "native_session_id": session,
+            "messages": history,
+        }))
+    }
+
+    fn verify_fork_identity(
+        &self,
+        source: &ThreadRow,
+        messages: &[MessageRow],
+        cutoff: i64,
+        expected: &str,
+    ) -> Result<()> {
+        let session = self.get_provider_session(&source.id, source.current_provider)?;
+        let current = Self::fork_identity(
+            messages,
+            cutoff,
+            session
+                .as_ref()
+                .map(|session| session.native_session_id.as_str()),
+        )?;
+        if current != expected {
+            anyhow::bail!(
+                "source history changed after the native fork: the messages at or before turn {cutoff} were replaced"
+            );
+        }
+        Ok(())
+    }
+
+    fn check_fork_turn(turns: &[TurnRow], messages: &[MessageRow], cutoff: i64) -> Result<()> {
+        if cutoff <= 0 {
+            anyhow::bail!("turn {cutoff} not found in thread");
+        }
+        match turns.iter().find(|turn| turn.turn == cutoff) {
+            Some(turn) if !turn.phase.is_terminal() => {
+                anyhow::bail!("turn {cutoff} is not terminal")
+            }
+            Some(_) => Ok(()),
+            None if messages
+                .iter()
+                .any(|message| message.turn == cutoff && message.role == "assistant") =>
+            {
+                Ok(())
+            }
+            None => anyhow::bail!("turn {cutoff} not found in thread"),
+        }
+    }
+
+    fn fork_thread_inner(
         &self,
         source_id: &str,
         title: &str,
-        through_turn: Option<i64>,
-        event: Option<&NewAuditEvent>,
-    ) -> Result<(ThreadRow, Option<AuditEventRow>)> {
-        let source = self
-            .get_thread(source_id)?
+        boundary: ForkBoundary,
+        audit: ForkAudit<'_>,
+    ) -> Result<(ThreadRow, Option<AuditEventRow>, Option<i64>)> {
+        let tx = self.write()?;
+        let source = tx
+            .query_row(
+                &format!("SELECT {THREAD_COLUMNS} FROM threads WHERE id = ?"),
+                params![source_id],
+                map_thread,
+            )
+            .optional()?
             .ok_or_else(|| anyhow::anyhow!("thread not found: {source_id}"))?;
-        let mut messages = self.list_messages(source_id)?;
-        let mut turns = self.list_turn_records(source_id)?;
-        match through_turn {
-            Some(cutoff) => {
-                let turn = turns
-                    .iter()
-                    .find(|turn| turn.turn == cutoff)
-                    .ok_or_else(|| anyhow::anyhow!("turn {cutoff} not found in thread"))?;
-                if !turn.phase.is_terminal() {
-                    anyhow::bail!("turn {cutoff} is not terminal");
-                }
-                messages.retain(|message| message.turn <= cutoff);
-                turns.retain(|turn| turn.turn <= cutoff);
-            }
-            None => {
+        let mut messages = {
+            let mut statement = tx.prepare(
+                "SELECT id, thread_id, turn, role, provider, model, text, created_at FROM messages WHERE thread_id = ? ORDER BY id",
+            )?;
+            let rows = statement
+                .query_map(params![source_id], Self::map_message)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut turns = {
+            let mut statement = tx.prepare(
+                "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id, profile FROM turns WHERE thread_id = ? ORDER BY turn",
+            )?;
+            let rows = statement
+                .query_map(params![source_id], Self::map_turn)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let cutoff = match boundary {
+            ForkBoundary::Whole => {
                 if turns.iter().any(|turn| !turn.phase.is_terminal()) {
                     anyhow::bail!("cannot fork while a turn is open");
                 }
+                None
             }
-        }
+            ForkBoundary::Turn(cutoff) => {
+                Self::check_fork_turn(&turns, &messages, cutoff)?;
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
+                turns.retain(|turn| turn.turn <= cutoff);
+                Some(cutoff)
+            }
+            ForkBoundary::LatestReply => {
+                let cutoff = Self::latest_reply_turn(&turns, &messages)?;
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
+                turns.retain(|turn| turn.turn <= cutoff);
+                Some(cutoff)
+            }
+            ForkBoundary::VerifiedLatestReply { cutoff, identity } => {
+                let latest = Self::latest_reply_turn(&turns, &messages)?;
+                if latest != cutoff {
+                    anyhow::bail!(
+                        "source changed after the native fork: latest reply turn is {latest}, fork used turn {cutoff}"
+                    );
+                }
+                self.verify_fork_identity(&source, &messages, cutoff, &identity)?;
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
+                turns.retain(|turn| turn.turn <= cutoff);
+                Some(cutoff)
+            }
+            ForkBoundary::VerifiedWholeSessionCutoff { cutoff, identity } => {
+                let latest = Self::latest_reply_turn(&turns, &messages)?;
+                let last = messages
+                    .iter()
+                    .map(|message| message.turn)
+                    .max()
+                    .unwrap_or(0);
+                if latest != cutoff || last > cutoff {
+                    anyhow::bail!(
+                        "source changed after the native fork: latest reply turn is {latest}, latest message turn is {last}, fork used turn {cutoff}"
+                    );
+                }
+                self.verify_fork_identity(&source, &messages, cutoff, &identity)?;
+                Self::bound_messages_to_cutoff(&mut messages, cutoff);
+                turns.retain(|turn| turn.turn <= cutoff);
+                Some(cutoff)
+            }
+        };
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
-        let tx = self.write()?;
         tx.execute(
             "INSERT INTO threads (id, title, cwd, current_provider, current_model, reasoning_effort, permission_mode, goal, goal_paused, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -2058,8 +2430,16 @@ impl BatonStore {
                 ],
             )?;
         }
-        let audit = if let Some(event) = event {
-            let mut event = event.clone();
+        let event = match audit {
+            ForkAudit::None => None,
+            ForkAudit::Fixed(event) => Some(event.clone()),
+            ForkAudit::LatestReply(build) => {
+                let cutoff =
+                    cutoff.ok_or_else(|| anyhow::anyhow!("fork cutoff was not resolved"))?;
+                Some(build(cutoff)?)
+            }
+        };
+        let audit = if let Some(mut event) = event {
             event.thread_id = Some(id.clone());
             let created_at = now_iso();
             let audit_id = Self::insert_audit_event_in(&tx, &event, &created_at)?;
@@ -2071,7 +2451,7 @@ impl BatonStore {
         let thread = self
             .get_thread(&id)?
             .ok_or_else(|| anyhow::anyhow!("forked thread disappeared: {id}"))?;
-        Ok((thread, audit))
+        Ok((thread, audit, cutoff))
     }
 
     /// Marks a forked thread as a side chat without changing the source. A

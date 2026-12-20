@@ -12,7 +12,6 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-#[cfg(unix)]
 use std::process::Command;
 
 fn message(role: &str, text: &str) -> HandoffMessage {

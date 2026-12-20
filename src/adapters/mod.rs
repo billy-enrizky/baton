@@ -339,6 +339,150 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
     detail_with_output(detail, output)
 }
 
+/// A shell command as a one-row label: its first non-blank line, without a
+/// leading `cd <dir> &&` or `NAME=value` setup chain. Text that is only setup
+/// keeps its original first line, because those bytes are still what runs.
+pub fn tidy_command(command: &str) -> String {
+    let first_line = command
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(command)
+        .trim();
+    let mut text = first_line.trim_start();
+    loop {
+        let next = strip_leading_assignment(strip_leading_cd(text)).trim_start();
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    let tidied = text.trim();
+    if tidied.is_empty() || tidy_no_command_word(tidied) {
+        first_line.to_string()
+    } else {
+        tidied.to_string()
+    }
+}
+
+/// The byte length of one shell word: quotes keep whitespace and operators
+/// inside it, and a backslash escapes the next character outside single quotes.
+fn command_word_len(text: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut length = 0;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            length = index + ch.len_utf8();
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            length = index + 1;
+        } else if let Some(open) = quote {
+            length = index + ch.len_utf8();
+            if ch == open {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            length = index + 1;
+        } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>') {
+            break;
+        } else {
+            length = index + ch.len_utf8();
+        }
+    }
+    (length > 0).then_some(length)
+}
+
+fn strip_leading_cd(text: &str) -> &str {
+    let Some(after) = text.strip_prefix("cd") else {
+        return text;
+    };
+    if !after.starts_with(char::is_whitespace) {
+        return text;
+    }
+    let path = after.trim_start();
+    let Some(length) = command_word_len(path) else {
+        return text;
+    };
+    let after_path = path[length..].trim_start();
+    let Some(rest) = after_path
+        .strip_prefix("&&")
+        .or_else(|| after_path.strip_prefix(';'))
+    else {
+        return text;
+    };
+    rest.trim_start()
+}
+
+/// Drops one leading `NAME=value` (with an optional `export`), reading the
+/// value past quotes and nested `$(...)`, and any `;` or `&&` after it.
+fn strip_leading_assignment(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let body = match trimmed.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => trimmed,
+    };
+    let name_len = body
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '_')
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if name_len == 0 {
+        return text;
+    }
+    let starts_legal = body
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+    if !starts_legal {
+        return text;
+    }
+    let Some(value) = body[name_len..].strip_prefix('=') else {
+        return text;
+    };
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut end = value.len();
+    for (index, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && (ch.is_whitespace() || matches!(ch, ';' | '&' | '|')) {
+            end = index;
+            break;
+        }
+    }
+    let remainder = value[end..].trim_start();
+    remainder
+        .strip_prefix("&&")
+        .or_else(|| remainder.strip_prefix(';'))
+        .unwrap_or(remainder)
+        .trim_start()
+}
+
+fn tidy_no_command_word(text: &str) -> bool {
+    let text = text.trim();
+    text.is_empty()
+        || text.starts_with('#')
+        || text
+            .chars()
+            .all(|ch| ch.is_whitespace() || matches!(ch, '&' | ';' | '|' | '…'))
+}
+
 /// Why a harness is retrying a transient provider error. The TUI names the
 /// kind so a rate limit is not mistaken for a dropped connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -887,6 +1031,49 @@ mod tests {
                 Some("before\u{1b}]0;title\u{7}after\u{1b}Ppayload\u{1b}\\end")
             ),
             "run | beforeafterend"
+        );
+    }
+
+    #[test]
+    fn a_tidy_command_drops_a_leading_cd_and_assignments() {
+        assert_eq!(tidy_command("cd /repo && cargo test"), "cargo test");
+        assert_eq!(tidy_command("cd /repo; cargo test"), "cargo test");
+        assert_eq!(tidy_command("FOO=1 BAR=2 cargo test"), "cargo test");
+        assert_eq!(tidy_command("export FOO=1 && cargo test"), "cargo test");
+        assert_eq!(tidy_command("cd /repo && FOO=1 cargo test"), "cargo test");
+        assert_eq!(
+            tidy_command("  cd /repo   &&   FOO=1   cargo test  "),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn a_tidy_command_keeps_quoted_paths_and_values_whole() {
+        assert_eq!(tidy_command("cd \"/a b/c\" && echo hi"), "echo hi");
+        assert_eq!(
+            tidy_command("cd '/a b/c' && FOO=\"x y\" cargo test"),
+            "cargo test"
+        );
+        assert_eq!(
+            tidy_command("FOO=$(printf '%s' x) cargo test"),
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn a_tidy_command_returns_setup_only_text_unchanged() {
+        assert_eq!(tidy_command("cd /repo &&"), "cd /repo &&");
+        assert_eq!(tidy_command("FOO=1"), "FOO=1");
+        assert_eq!(tidy_command("cd /repo"), "cd /repo");
+        assert_eq!(tidy_command(""), "");
+    }
+
+    #[test]
+    fn a_tidy_command_keeps_only_the_first_non_blank_line() {
+        assert_eq!(tidy_command("\n\n  cargo test  \nnext"), "cargo test");
+        assert_eq!(
+            tidy_command("cd /repo &&\nFALSE=1 cargo test"),
+            "cd /repo &&"
         );
     }
 

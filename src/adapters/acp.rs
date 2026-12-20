@@ -417,7 +417,10 @@ fn acp_tool_command(tool_call: &Value) -> Option<String> {
         })
         .map(str::trim)
         .filter(|text| !text.is_empty())?;
-    Some(acp_sanitized_line(command, ACP_TOOL_COMMAND_MAX_CHARS))
+    Some(acp_sanitized_line(
+        &crate::adapters::tidy_command(command),
+        ACP_TOOL_COMMAND_MAX_CHARS,
+    ))
 }
 
 fn acp_output_tail(value: &Value) -> Option<String> {
@@ -5194,13 +5197,31 @@ mod tests {
     #[test]
     fn a_command_detail_sanitizes_and_caps_the_command() {
         let long = "x".repeat(400);
-        let command = format!("\u{1b}[31mecho\u{1b}[0m\n{long}");
+        let command = format!("\u{1b}[31mecho\u{1b}[0m {long}");
         let detail = acp_tool_command(&json!({ "rawInput": { "command": command } }))
             .expect("a command detail");
         assert!(!detail.contains('\u{1b}'), "{detail}");
         assert!(detail.starts_with("echo "), "{detail}");
         assert_eq!(detail.chars().count(), ACP_TOOL_COMMAND_MAX_CHARS + 1);
         assert!(detail.ends_with('…'), "{detail}");
+    }
+
+    #[test]
+    fn a_command_detail_drops_a_leading_cd_and_assignments() {
+        let detail = acp_tool_command(&json!({
+            "rawInput": { "command": "cd /repo && FOO=1 cargo test -q" }
+        }))
+        .expect("a command detail");
+        assert_eq!(detail, "cargo test -q");
+    }
+
+    #[test]
+    fn a_multiline_command_detail_keeps_its_first_line() {
+        let detail = acp_tool_command(&json!({
+            "rawInput": { "command": "cargo test\nprintf done" }
+        }))
+        .expect("a command detail");
+        assert_eq!(detail, "cargo test");
     }
 
     #[test]

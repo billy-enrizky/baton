@@ -180,7 +180,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/effort",
-        "set reasoning effort on codex or claude: /effort opens a picker or takes default|low|medium|high|xhigh|max, plus persistent on codex",
+        "set reasoning effort on a harness that advertises one: /effort opens a picker or takes default|low|medium|high|xhigh|max, plus persistent on codex",
     ),
     (
         "/mode",
@@ -26802,7 +26802,7 @@ fn handle_command(
             None => {
                 if !state.thread.provider_key.supports_effort() {
                     state.notice = Some(format!(
-                        "{} has no reasoning effort; switch to codex or claude",
+                        "{} has no reasoning effort setting; use a harness that advertises one",
                         state.thread.provider_key
                     ));
                     return;
@@ -26837,7 +26837,7 @@ fn handle_command(
             {
                 if !state.thread.provider_key.supports_effort() {
                     state.notice = Some(format!(
-                        "{} has no reasoning effort; switch to codex or claude",
+                        "{} has no reasoning effort setting; use a harness that advertises one",
                         state.thread.provider_key
                     ));
                     return;
@@ -26873,7 +26873,7 @@ fn handle_command(
                 }
                 Some(_) => {
                     state.notice = Some(format!(
-                        "{} has no reasoning effort; switch to codex or claude",
+                        "{} has no reasoning effort setting; use a harness that advertises one",
                         state.thread.provider_key
                     ));
                 }
@@ -43229,7 +43229,7 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             .map(|error| format!("file index unavailable: {error}"))
     } else if command == "/effort" && !state.thread.provider_key.supports_effort() {
         Some(format!(
-            "{} has no reasoning effort; switch to codex or claude",
+            "{} has no reasoning effort setting; use a harness that advertises one",
             state.thread.provider_key
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
@@ -53231,7 +53231,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_command_refuses_a_configured_agent() {
+    fn effort_command_sets_a_configured_agent() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -53239,18 +53239,15 @@ mod tests {
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/effort high");
-        assert_eq!(state.thread.reasoning_effort, None);
+        assert_eq!(state.thread.reasoning_effort.as_deref(), Some("high"));
         assert!(matches!(state.overlay, Overlay::None));
         let notice = state.notice.as_deref().unwrap_or("");
-        assert!(
-            notice.contains("my-agent has no reasoning effort"),
-            "{notice}"
-        );
+        assert!(notice.contains("reasoning effort set to high"), "{notice}");
 
         handle_command(&mut state, &store, &engine_command_sender, "/effort");
         assert!(
-            matches!(state.overlay, Overlay::None),
-            "a bare /effort must not open the picker for an agent"
+            matches!(state.overlay, Overlay::EffortPicker { .. }),
+            "a bare /effort opens the picker for a configured agent"
         );
         let persisted = store
             .lock()
@@ -53258,7 +53255,7 @@ mod tests {
             .get_thread(&state.thread.id)
             .unwrap()
             .unwrap();
-        assert_eq!(persisted.reasoning_effort, None);
+        assert_eq!(persisted.reasoning_effort.as_deref(), Some("high"));
     }
 
     #[test]
@@ -79133,8 +79130,8 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
 
-        state.thread.current_provider = ProviderId::Cursor;
-        state.thread.provider_key = ProviderId::Cursor.into();
+        state.thread.current_provider = ProviderId::Antigravity;
+        state.thread.provider_key = ProviderId::Antigravity.into();
         state.input = "/effort ".to_string();
         assert!(suggestions_for(&state).is_empty());
         let hint = composer_hint(&state).unwrap();

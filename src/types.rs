@@ -45,10 +45,18 @@ impl ProviderKey {
         ProviderId::parse(&self.0)
     }
 
-    /// Reasoning effort is a built-in harness setting. A configured agent has
-    /// none, whatever built-in fallback its thread row carries.
+    /// How this harness takes a reasoning effort. A configured agent runs
+    /// through the ACP adapter and may advertise a thinking level, whatever
+    /// built-in fallback its thread row carries.
+    pub fn effort_kind(&self) -> EffortKind {
+        match self.builtin() {
+            Some(provider) => provider.effort_kind(),
+            None => EffortKind::Acp,
+        }
+    }
+
     pub fn supports_effort(&self) -> bool {
-        self.builtin().is_some_and(ProviderId::supports_effort)
+        matches!(self.effort_kind(), EffortKind::Cli | EffortKind::Acp)
     }
 }
 
@@ -105,8 +113,17 @@ impl ProviderId {
         }
     }
 
+    pub fn effort_kind(self) -> EffortKind {
+        match self {
+            ProviderId::Codex | ProviderId::Claude => EffortKind::Cli,
+            ProviderId::Cursor | ProviderId::Grok => EffortKind::Acp,
+            ProviderId::Antigravity => EffortKind::ModelLevel,
+            ProviderId::OpenCode => EffortKind::None,
+        }
+    }
+
     pub fn supports_effort(self) -> bool {
-        matches!(self, ProviderId::Codex | ProviderId::Claude)
+        matches!(self.effort_kind(), EffortKind::Cli | EffortKind::Acp)
     }
 
     pub fn supports_native_rewind(self) -> bool {
@@ -129,6 +146,17 @@ impl fmt::Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Where a harness accepts a reasoning effort. A CLI harness takes it as a
+/// launch flag, an ACP harness as a thought_level config option, Antigravity
+/// encodes it in the model id, and OpenCode takes none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffortKind {
+    Cli,
+    Acp,
+    ModelLevel,
+    None,
 }
 
 /// Reasoning effort values are passed to provider CLIs as single tokens. Keep
@@ -764,15 +792,27 @@ mod tests {
         assert!(ProviderId::Codex.supports_effort());
         assert!(ProviderId::Claude.supports_effort());
         assert!(!ProviderId::OpenCode.supports_effort());
-        assert!(!ProviderId::Cursor.supports_effort());
+        assert!(ProviderId::Cursor.supports_effort());
+        assert!(ProviderId::Grok.supports_effort());
+        assert!(!ProviderId::Antigravity.supports_effort());
+        assert_eq!(ProviderId::Cursor.effort_kind(), EffortKind::Acp);
+        assert_eq!(
+            ProviderId::Antigravity.effort_kind(),
+            EffortKind::ModelLevel
+        );
     }
 
     #[test]
-    fn a_configured_agent_has_no_reasoning_effort() {
+    fn a_configured_agent_takes_effort_through_acp() {
         assert!(ProviderKey::parse("codex").unwrap().supports_effort());
         assert!(ProviderKey::parse("claude").unwrap().supports_effort());
         assert!(!ProviderKey::parse("opencode").unwrap().supports_effort());
-        assert!(!ProviderKey::parse("my-agent").unwrap().supports_effort());
+        assert!(ProviderKey::parse("my-agent").unwrap().supports_effort());
+        assert_eq!(
+            ProviderKey::parse("my-agent").unwrap().effort_kind(),
+            EffortKind::Acp
+        );
+        assert!(!ProviderKey::parse("antigravity").unwrap().supports_effort());
     }
 
     #[test]

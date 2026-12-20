@@ -49,6 +49,10 @@ pub struct HarnessUpdate {
     pub command: Option<Vec<String>>,
     /// Why no update command is known.
     pub note: Option<String>,
+    /// The newest release the install channel reports, when it was checked.
+    pub latest: Option<String>,
+    /// Why the newest release could not be read, when it was checked.
+    pub latest_note: Option<String>,
 }
 
 impl HarnessUpdate {
@@ -59,6 +63,8 @@ impl HarnessUpdate {
             package: None,
             command: None,
             note: Some("not installed".to_string()),
+            latest: None,
+            latest_note: None,
         }
     }
 
@@ -417,6 +423,8 @@ pub fn detect_harness_update(provider: ProviderId, executable: &Path) -> Harness
             package: Some(formula.clone()),
             command: Some(vec!["brew".into(), "upgrade".into(), formula]),
             note: None,
+            latest: None,
+            latest_note: None,
         };
     }
     if let Some(package) = node_package(&resolved) {
@@ -436,6 +444,8 @@ pub fn detect_harness_update(provider: ProviderId, executable: &Path) -> Harness
             package: Some(package),
             command: Some(command),
             note: None,
+            latest: None,
+            latest_note: None,
         };
     }
     if self_updates(provider) {
@@ -445,6 +455,8 @@ pub fn detect_harness_update(provider: ProviderId, executable: &Path) -> Harness
             package: None,
             command: Some(vec![executable.display().to_string(), "update".into()]),
             note: None,
+            latest: None,
+            latest_note: None,
         };
     }
     HarnessUpdate {
@@ -453,11 +465,131 @@ pub fn detect_harness_update(provider: ProviderId, executable: &Path) -> Harness
         package: None,
         command: None,
         note: Some("no known package manager; use the vendor installer".to_string()),
+        latest: None,
+        latest_note: None,
     }
 }
 
 fn self_updates(provider: ProviderId) -> bool {
     matches!(provider, ProviderId::Claude | ProviderId::Codex)
+}
+
+/// How long a registry or formula query may take before the check gives up.
+const LATEST_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Reads the newest release the install channel names. The update manager
+/// still runs its own command; this only decides whether an update is known
+/// to be available, and never changes the installed harness.
+fn probe_latest(update: &HarnessUpdate) -> (Option<String>, Option<String>) {
+    let Some(package) = update.package.as_deref() else {
+        let note = match update.manager {
+            UpdateManager::SelfUpdate => {
+                "the vendor CLI has no release query; run its update command".to_string()
+            }
+            _ => "no package name to check".to_string(),
+        };
+        return (None, Some(note));
+    };
+    match update.manager {
+        UpdateManager::Homebrew => {
+            match run_latest_command("brew", &["info", "--json=v2", package]) {
+                Ok(output) => match brew_stable(&output) {
+                    Some(version) => (Some(version), None),
+                    None => (None, Some("brew info named no stable version".to_string())),
+                },
+                Err(note) => (None, Some(note)),
+            }
+        }
+        UpdateManager::Npm | UpdateManager::Pnpm | UpdateManager::Yarn | UpdateManager::Bun => {
+            match run_latest_command("npm", &["view", package, "version"]) {
+                Ok(output) => match parse_version_line(&output) {
+                    Some(version) => (Some(version), None),
+                    None => (None, Some("npm view returned no version".to_string())),
+                },
+                Err(note) => (None, Some(note)),
+            }
+        }
+        UpdateManager::SelfUpdate | UpdateManager::Unknown => {
+            (None, Some("no release query for this channel".to_string()))
+        }
+    }
+}
+
+fn run_latest_command(program: &str, args: &[&str]) -> std::result::Result<String, String> {
+    let mut command = std::process::Command::new(program);
+    command.args(args).stdin(std::process::Stdio::null());
+    match crate::git_workflow::run_command_with_timeout(
+        command,
+        "latest release",
+        LATEST_PROBE_TIMEOUT,
+    ) {
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+        Ok(output) => Err(format!("{program} exited with {}", output.status)),
+        Err(error) => Err(format!("cannot run {program}: {error}")),
+    }
+}
+
+/// The stable version inside `brew info --json=v2` output.
+fn brew_stable(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    value
+        .pointer("/formulae/0/versions/stable")
+        .and_then(serde_json::Value::as_str)
+        .map(|version| version.trim().to_string())
+        .filter(|version| !version.is_empty())
+}
+
+/// Fills `latest` and `latest_note` for every installed harness in parallel.
+/// Build the report from a store snapshot before calling this, so no registry
+/// probe runs under the store lock.
+pub fn fill_latest(report: &mut DoctorReport) {
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = report
+            .providers
+            .iter()
+            .map(|check| {
+                let update = &check.update;
+                scope.spawn(move || probe_latest(update))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| (None, Some("the latest probe panicked".to_string())))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (check, (latest, note)) in report.providers.iter_mut().zip(results) {
+        check.update.latest = latest;
+        check.update.latest_note = note;
+    }
+}
+
+/// Whether an installed version matches the channel's newest release. A
+/// leading `v` is ignored; any other difference counts as an update.
+fn version_matches(installed: &str, latest: &str) -> bool {
+    let normalize = |version: &str| version.trim().trim_start_matches('v').to_string();
+    !installed.trim().is_empty() && normalize(installed) == normalize(latest)
+}
+
+/// The latest line for a report row, when a check ran.
+fn latest_line(update: &HarnessUpdate) -> Option<String> {
+    if let Some(latest) = update.latest.as_deref() {
+        let state = if version_matches(update.version.as_deref().unwrap_or(""), latest) {
+            "up to date"
+        } else {
+            "update available"
+        };
+        return Some(format!("latest: {latest} ({state})"));
+    }
+    update
+        .latest_note
+        .as_deref()
+        .map(|note| format!("latest: unknown ({note})"))
 }
 
 fn probe_version(executable: &Path) -> Option<String> {
@@ -625,9 +757,7 @@ pub fn run_harness_update(
                 .unwrap_or("the install location is unclassified")
         )
     })?;
-    let (program, args) = argv
-        .split_first()
-        .context("the update command is empty")?;
+    let (program, args) = argv.split_first().context("the update command is empty")?;
     let mut command = std::process::Command::new(program);
     command
         .args(args)
@@ -877,7 +1007,7 @@ fn describe_update(provider: &ProviderCheck) -> String {
     }
     let update = &provider.update;
     let version = update.version.as_deref().unwrap_or("unknown");
-    match update.command_line() {
+    let base = match update.command_line() {
         Some(command) => format!(
             "version={version} | {} | {command}",
             update.manager.as_str()
@@ -887,6 +1017,13 @@ fn describe_update(provider: &ProviderCheck) -> String {
             update.manager.as_str(),
             update.note.as_deref().unwrap_or("no update command known")
         ),
+    };
+    match update.latest.as_deref() {
+        Some(latest) if version_matches(version, latest) => {
+            format!("{base} | up to date ({latest})")
+        }
+        Some(latest) => format!("{base} | update available: {latest}"),
+        None => base,
     }
 }
 
@@ -922,6 +1059,9 @@ pub fn render_provider(report: &DoctorReport, provider: ProviderId) -> String {
                 .as_deref()
                 .unwrap_or("no update command known")
         )),
+    }
+    if let Some(latest) = latest_line(&check.update) {
+        lines.push(latest);
     }
     lines.push(format!("model: {}", check.model));
     lines.push(format!(
@@ -966,6 +1106,8 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
                     "command": provider.update.command,
                     "command_line": provider.update.command_line(),
                     "note": provider.update.note,
+                    "latest": provider.update.latest,
+                    "latest_note": provider.update.latest_note,
                 },
             })
         })
@@ -1180,6 +1322,8 @@ mod tests {
                         package: None,
                         command: Some(vec!["codex".into(), "update".into()]),
                         note: None,
+                        latest: None,
+                        latest_note: None,
                     },
                 },
                 ProviderCheck {
@@ -1603,6 +1747,8 @@ mod tests {
             package: None,
             command: None,
             note: Some("no known package manager".into()),
+            latest: None,
+            latest_note: None,
         };
         let error = run_harness_update(
             ProviderId::Cursor,
@@ -1647,6 +1793,72 @@ mod tests {
         assert!(
             text.contains("auth: subscription | mode: default"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn a_latest_release_names_an_update_or_up_to_date() {
+        let mut update = HarnessUpdate {
+            version: Some("8.8.8".into()),
+            manager: UpdateManager::Npm,
+            package: Some("@probe/codex".into()),
+            command: Some(vec![
+                "npm".into(),
+                "install".into(),
+                "-g".into(),
+                "@probe/codex@latest".into(),
+            ]),
+            note: None,
+            latest: Some("9.9.9".into()),
+            latest_note: None,
+        };
+        assert_eq!(
+            latest_line(&update).as_deref(),
+            Some("latest: 9.9.9 (update available)")
+        );
+        update.latest = Some("8.8.8".into());
+        assert_eq!(
+            latest_line(&update).as_deref(),
+            Some("latest: 8.8.8 (up to date)")
+        );
+        update.latest = Some("v8.8.8".into());
+        assert_eq!(
+            latest_line(&update).as_deref(),
+            Some("latest: v8.8.8 (up to date)")
+        );
+        update.latest = None;
+        update.latest_note = Some("npm not on PATH".into());
+        assert_eq!(
+            latest_line(&update).as_deref(),
+            Some("latest: unknown (npm not on PATH)")
+        );
+    }
+
+    #[test]
+    fn a_brew_formula_keeps_its_stable_version() {
+        let output = r#"{"formulae":[{"versions":{"stable":"0.4.370"}}]}"#;
+        assert_eq!(brew_stable(output).as_deref(), Some("0.4.370"));
+        assert!(brew_stable("{}").is_none());
+        assert!(brew_stable("not json").is_none());
+        assert!(brew_stable(r#"{"formulae":[{"versions":{"stable":"  "}}]}"#).is_none());
+    }
+
+    #[test]
+    fn a_self_update_names_why_latest_is_unknown() {
+        let update = HarnessUpdate {
+            version: Some("1.0.0".into()),
+            manager: UpdateManager::SelfUpdate,
+            package: None,
+            command: Some(vec!["codex".into(), "update".into()]),
+            note: None,
+            latest: None,
+            latest_note: None,
+        };
+        let (latest, note) = probe_latest(&update);
+        assert!(latest.is_none());
+        assert!(
+            note.unwrap_or_default().contains("vendor CLI"),
+            "the note must say why no release query exists"
         );
     }
 }

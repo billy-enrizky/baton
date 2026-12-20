@@ -997,6 +997,7 @@ enum WorktreePickerEvent {
 struct DoctorReportEvent {
     request: u64,
     focus: Option<ProviderId>,
+    latest: bool,
     result: Result<crate::doctor::DoctorReport, String>,
 }
 
@@ -1011,6 +1012,7 @@ struct DoctorUpdateEvent {
 enum DoctorAfterLoad {
     UpdatePicker,
     Update(ProviderId),
+    Latest,
 }
 
 #[derive(Clone)]
@@ -5620,9 +5622,9 @@ fn apply_engine_event(
         }
         EngineEvent::SteerDelivered { thread_id, text } => {
             state.delivered_steers.insert(thread_id.clone());
-            state
-                .steer_pending
-                .retain(|(pending_thread, pending)| pending_thread != &thread_id || pending != &text);
+            state.steer_pending.retain(|(pending_thread, pending)| {
+                pending_thread != &thread_id || pending != &text
+            });
             if thread_id == state.thread.id {
                 let preview: String = text.trim().chars().take(80).collect();
                 state.notice = Some(format!("steer delivered to the running turn: {preview}"));
@@ -5633,9 +5635,9 @@ fn apply_engine_event(
             text,
             reason,
         } => {
-            state
-                .steer_pending
-                .retain(|(pending_thread, pending)| pending_thread != &thread_id || pending != &text);
+            state.steer_pending.retain(|(pending_thread, pending)| {
+                pending_thread != &thread_id || pending != &text
+            });
             if thread_id == state.thread.id {
                 if state.running {
                     enqueue_message(state, store, text);
@@ -9157,7 +9159,9 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/profile", _) => Some("profile [<provider> [<name>|default]]"),
         ("/login", _) => Some("login [<provider>]"),
         ("/logout", _) => Some("logout [<provider>]"),
-        ("/doctor", _) => Some("doctor [<provider>] | doctor update [<provider>]"),
+        ("/doctor", _) => {
+            Some("doctor [<provider>] | doctor update [<provider>] | doctor latest [<provider>]")
+        }
         ("/new", _) => Some("new [title]"),
         ("/tab", _) => Some("tab close|move left|right"),
         ("/move", _) => Some("move <path>"),
@@ -9563,12 +9567,27 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         format!("run the {provider} update command"),
                     );
                 }
+            } else if state.input.starts_with("/doctor latest ") {
+                for provider in PROVIDERS {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("latest {}", provider.as_str()),
+                        format!("compare the {provider} version with its newest release"),
+                    );
+                }
             } else {
                 push_suggestion(
                     &mut suggestions,
                     command,
                     "update",
                     "pick an installed harness and run its update",
+                );
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "latest",
+                    "compare installed versions with the newest releases",
                 );
                 for provider in PROVIDERS {
                     push_suggestion(
@@ -13733,6 +13752,17 @@ fn handle_key(
                 KeyCode::Esc | KeyCode::Char('q') => {}
                 KeyCode::Char('r') if title == "doctor" => {
                     open_doctor_report(state, state.doctor_focus, None);
+                }
+                KeyCode::Char('l') if title == "doctor" => {
+                    // The match took the overlay out of state; restore it so
+                    // the report stays visible while the latest check runs.
+                    state.overlay = Overlay::UsageReport {
+                        title,
+                        lines,
+                        scroll,
+                    };
+                    let focus = state.doctor_focus;
+                    open_doctor_latest(state, focus);
                 }
                 KeyCode::Char('u') if title == "doctor" => {
                     open_doctor_update_picker(state);
@@ -24614,6 +24644,7 @@ fn open_doctor_report(
         let _ = sender.send(DoctorReportEvent {
             request,
             focus,
+            latest: false,
             result,
         });
     });
@@ -24647,8 +24678,71 @@ fn apply_doctor_report_event(state: &mut TuiState, event: DoctorReportEvent) {
         match after {
             DoctorAfterLoad::UpdatePicker => open_doctor_update_picker(state),
             DoctorAfterLoad::Update(provider) => start_doctor_update(state, provider),
+            DoctorAfterLoad::Latest => {
+                let focus = state.doctor_focus;
+                start_doctor_latest(state, focus);
+            }
         }
     }
+    if event.latest {
+        state.notice = Some("latest releases checked".to_string());
+    }
+}
+
+fn open_doctor_latest(state: &mut TuiState, focus: Option<ProviderId>) {
+    if doctor_report_is_loading(state) {
+        state.notice = Some("the doctor report is still loading".to_string());
+        return;
+    }
+    let report_open = matches!(
+        &state.overlay,
+        Overlay::UsageReport { title, .. } if title == "doctor"
+    );
+    if state.doctor_report.is_none() || !report_open {
+        open_doctor_report(state, focus, Some(DoctorAfterLoad::Latest));
+        return;
+    }
+    start_doctor_latest(state, focus);
+}
+
+fn start_doctor_latest(state: &mut TuiState, focus: Option<ProviderId>) {
+    if !matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "doctor") {
+        state.notice = Some("run /doctor first".to_string());
+        return;
+    }
+    if state.doctor_update_running.is_some() {
+        state.notice =
+            Some("an update is running; check the latest releases after it finishes".to_string());
+        return;
+    }
+    state.doctor_request = state.doctor_request.wrapping_add(1);
+    let request = state.doctor_request;
+    state.doctor_focus = focus;
+    if let Overlay::UsageReport { title, lines, .. } = &mut state.overlay {
+        if title == "doctor" {
+            lines.push("checking the latest releases...".to_string());
+        }
+    }
+    state.notice = Some("checking the latest releases...".to_string());
+    let home = state.home.clone();
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let store = Arc::clone(&state.store);
+    let sender = state.doctor_sender.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<crate::doctor::DoctorReport> {
+            let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
+            let mut report = crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)?;
+            crate::doctor::fill_latest(&mut report);
+            Ok(report)
+        })()
+        .map_err(|error| error.to_string());
+        let _ = sender.send(DoctorReportEvent {
+            request,
+            focus,
+            latest: true,
+            result,
+        });
+    });
 }
 
 fn open_doctor_update_picker(state: &mut TuiState) {
@@ -26601,6 +26695,11 @@ fn handle_command(
                         open_doctor_report(state, None, Some(DoctorAfterLoad::UpdatePicker));
                     }
                 }
+                (Some("latest"), None, 1) => open_doctor_latest(state, None),
+                (Some("latest"), Some(provider), 2) => match ProviderId::parse(provider) {
+                    Some(provider) => open_doctor_latest(state, Some(provider)),
+                    None => state.notice = Some(format!("usage: /{}", doctor_usage())),
+                },
                 (Some("update"), Some(provider), 2) => match ProviderId::parse(provider) {
                     Some(provider) => {
                         if state.doctor_report.is_some() {
@@ -43971,9 +44070,10 @@ impl TuiState {
                     ]));
                 }
                 if message.turn == 0
-                    && self.steer_pending.iter().any(|(thread, text)| {
-                        thread == &message.thread_id && text == &message.text
-                    })
+                    && self
+                        .steer_pending
+                        .iter()
+                        .any(|(thread, text)| thread == &message.thread_id && text == &message.text)
                 {
                     all_lines.push(Line::styled(
                         "  ↳ steer waiting for the harness to pick it up",
@@ -45035,7 +45135,7 @@ mod tests {
             approvals: Vec::new(),
             interrupted_threads: std::collections::HashSet::new(),
             delivered_steers: std::collections::HashSet::new(),
-        steer_pending: Vec::new(),
+            steer_pending: Vec::new(),
             questions: Vec::new(),
             follow_up_questions: std::collections::HashSet::new(),
             review: None,
@@ -65662,12 +65762,67 @@ exit 1
     }
 
     #[test]
+    fn doctor_l_key_keeps_the_report_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::UsageReport {
+            title: "doctor".to_string(),
+            lines: vec!["updates:".to_string()],
+            scroll: 0,
+        };
+        state.doctor_report = Some(
+            crate::doctor::snapshot(&store.lock().unwrap())
+                .and_then(|snapshot| {
+                    crate::doctor::build_from_snapshot(home.path(), home.path(), &snapshot)
+                })
+                .unwrap(),
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('l')));
+        assert!(
+            matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "doctor"),
+            "the report closed on l: {:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn doctor_latest_completion_lists_every_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/doctor latest ".to_string();
+        let suggestions = argument_suggestions(&state, "/doctor");
+        let inserts = suggestions
+            .iter()
+            .map(|suggestion| suggestion.insert.clone())
+            .collect::<Vec<_>>();
+        for provider in PROVIDERS {
+            assert!(
+                inserts.contains(&format!("/doctor latest {}", provider.as_str())),
+                "{provider} is missing from {inserts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn doctor_completion_lists_every_harness() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.input = "/doctor ".to_string();
         let suggestions = first_args(&argument_suggestions(&state, "/doctor"), "/doctor");
+        assert!(
+            suggestions.contains(&"latest".to_string()),
+            "latest is missing from {suggestions:?}"
+        );
         for provider in PROVIDERS {
             assert!(
                 suggestions.contains(&provider.as_str().to_string()),
@@ -89006,7 +89161,12 @@ exit 1
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(screen.contains("no match"), "{screen}");
 
-        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Esc));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
         search(&mut state, "(");
         handle_key(
             &mut state,
@@ -89032,7 +89192,12 @@ exit 1
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(screen.contains("invalid regex"), "{screen}");
 
-        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Esc));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
         search(&mut state, "zz1[0-9]");
         handle_key(
             &mut state,

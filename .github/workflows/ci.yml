@@ -335,12 +335,15 @@ jobs:
           set -euo pipefail
           (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
 
-  # The Windows cross-check runs as its own push-only job. Moving it out of
-  # Check keeps it off the pull-request critical path while still compiling
-  # the target on every main push and merge group.
+  # The Windows cross-check runs as its own job, in parallel with Check, so it
+  # adds no pull-request wall-clock time. A Rust diff selects it; a docs-only
+  # pull request skips it. Release 50661594129 failed the Windows archive on a
+  # Unix-only function that no pull-request gate compiled, so the gate now runs
+  # where that break can land.
   windows:
     name: Windows cross-check
-    if: github.event_name != 'pull_request'
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.build_needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -852,6 +855,7 @@ jobs:
           check_gate check '${{ needs.changes.outputs.check_needed }}' '${{ needs.check.result }}'
           check_gate build '${{ needs.changes.outputs.build_needed }}' '${{ needs.build.result }}'
           check_gate test '${{ needs.changes.outputs.test_needed }}' '${{ needs.test.result }}'
+          check_gate windows '${{ needs.changes.outputs.build_needed }}' '${{ needs.windows.result }}'
           if [ '${{ needs.changes.outputs.test_needed }}' = "true" ]; then
             [ '${{ needs.changes.outputs.has_tests }}' = "true" ] || fail "test was selected but the classifier reported no tests"
           fi

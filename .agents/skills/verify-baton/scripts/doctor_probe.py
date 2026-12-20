@@ -85,9 +85,20 @@ def main() -> int:
         fake_bin / "npm",
         "#!/bin/sh\n"
         f"echo \"$@\" >> {shlex.quote(str(npm_log))}\n"
+        "if [ \"$1\" = \"view\" ]; then echo '9.9.9'; exit 0; fi\n"
         f"cat > {shlex.quote(str(codex_bin))} <<'EOF'\n{upgraded}EOF\n"
         f"chmod +x {shlex.quote(str(codex_bin))}\n"
         "echo 'added 1 package'\n",
+    )
+    # A Homebrew query for the latest formula version.
+    write_executable(
+        fake_bin / "brew",
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"info\" ]; then\n"
+        "  echo '{\"formulae\":[{\"versions\":{\"stable\":\"9.9.9\"}}]}'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
     )
     # A standalone binary that updates itself, and one Baton cannot classify.
     write_executable(fake_bin / "claude", CLAUDE)
@@ -156,6 +167,18 @@ def main() -> int:
         missing = [needle for needle in expected if needle not in report]
         if missing:
             raise RuntimeError(f"the doctor report is missing: {missing}")
+        os.write(master, b"l")
+        if not wait_for("latest releases checked", args.timeout):
+            raise RuntimeError("l did not finish the latest check")
+        latest = read_screen()
+        (evidence / "doctor-latest.txt").write_text(latest + "\n")
+        latest_expected = [
+            "codex: version=8.8.8 | npm | npm install -g @probe/codex@latest | update available: 9.9.9",
+            "grok: version=9.9.9 | homebrew | brew upgrade grok | up to date (9.9.9)",
+        ]
+        missing = [needle for needle in latest_expected if needle not in latest]
+        if missing:
+            raise RuntimeError(f"the latest report is missing: {missing}")
         os.write(master, b"\x1b")
         time.sleep(0.2)
         type_command("/doctor codex")
@@ -208,6 +231,15 @@ def main() -> int:
         npm_argv = npm_log.read_text().strip()
         if "install -g @probe/codex@latest" not in npm_argv:
             raise RuntimeError(f"unexpected npm argv: {npm_argv}")
+        os.write(master, b"\x1b")
+        time.sleep(0.2)
+        type_command("/doctor latest claude")
+        if not wait_for("latest: unknown", args.timeout):
+            raise RuntimeError("/doctor latest claude did not explain the unknown release")
+        latest_focused = read_screen()
+        (evidence / "doctor-latest-claude.txt").write_text(latest_focused + "\n")
+        if "vendor CLI has no release query" not in latest_focused:
+            raise RuntimeError("the claude latest note is missing")
         summary = {
             "binary_sha256": binary_identity(binary),
             "report_ms": report_ms,

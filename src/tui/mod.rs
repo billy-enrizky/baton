@@ -192,6 +192,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/login", "sign in to a harness: /login [provider]"),
     ("/logout", "sign out of a harness: /logout [provider]"),
     (
+        "/doctor",
+        "harness versions and update commands: /doctor [provider]",
+    ),
+    (
         "/roles",
         "inspect orchestrator, planner, implementor, and reviewer roles",
     ),
@@ -981,6 +985,12 @@ enum WorktreePickerEvent {
         request: u64,
         result: Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>), String>,
     },
+}
+
+struct DoctorReportEvent {
+    request: u64,
+    focus: Option<ProviderId>,
+    result: Result<String, String>,
 }
 
 struct SessionsPickerEvent {
@@ -2776,6 +2786,10 @@ pub struct TuiState {
     worktree_picker_receiver: std::sync::mpsc::Receiver<WorktreePickerEvent>,
     worktree_picker_request: u64,
     worktree_picker_pending_keys: Vec<KeyEvent>,
+    doctor_sender: std::sync::mpsc::Sender<DoctorReportEvent>,
+    doctor_receiver: std::sync::mpsc::Receiver<DoctorReportEvent>,
+    doctor_request: u64,
+    doctor_focus: Option<ProviderId>,
     task_folder_sender: std::sync::mpsc::Sender<TaskFolderEvent>,
     task_folder_receiver: std::sync::mpsc::Receiver<TaskFolderEvent>,
     task_folder_request: u64,
@@ -2947,6 +2961,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (compact_sender, compact_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
+    let (doctor_sender, doctor_receiver) = std::sync::mpsc::channel();
     let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
@@ -3151,6 +3166,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         worktree_picker_receiver,
         worktree_picker_request: 0,
         worktree_picker_pending_keys: Vec::new(),
+        doctor_sender,
+        doctor_receiver,
+        doctor_request: 0,
+        doctor_focus: None,
         task_folder_sender,
         task_folder_receiver,
         task_folder_request: 0,
@@ -3435,6 +3454,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         while let Ok(event) = state.worktree_picker_receiver.try_recv() {
             apply_worktree_picker_event(&mut state, event);
             worktree_loaded = true;
+            redraw = true;
+        }
+        while let Ok(event) = state.doctor_receiver.try_recv() {
+            apply_doctor_report_event(&mut state, event);
             redraw = true;
         }
         if worktree_loaded {
@@ -8974,9 +8997,11 @@ fn is_complete_command(input: &str) -> bool {
     }
     let mut parts = input.split_whitespace();
     match (parts.next(), parts.next(), parts.next()) {
-        (Some("/auth" | "/profile" | "/switch" | "/login" | "/logout"), Some(value), None) => {
-            ProviderId::parse(value).is_some()
-        }
+        (
+            Some("/auth" | "/profile" | "/switch" | "/login" | "/logout" | "/doctor"),
+            Some(value),
+            None,
+        ) => ProviderId::parse(value).is_some(),
         (Some("/git"), Some("review" | "merge"), None) => true,
         (Some("/pane"), Some("close" | "focus"), None) => true,
         (Some("/pane"), Some("open"), Some(_)) => true,
@@ -9011,6 +9036,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/profile", _) => Some("profile [<provider> [<name>|default]]"),
         ("/login", _) => Some("login [<provider>]"),
         ("/logout", _) => Some("logout [<provider>]"),
+        ("/doctor", _) => Some("doctor [<provider>] (no argument opens the harness update report)"),
         ("/new", _) => Some("new [title]"),
         ("/tab", _) => Some("tab close|move left|right"),
         ("/move", _) => Some("move <path>"),
@@ -9403,6 +9429,16 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         Some(command) => format!("run {}", command.join(" ")),
                         None => "remove the isolated sign-in".to_string(),
                     },
+                );
+            }
+        }
+        "/doctor" => {
+            for provider in PROVIDERS {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    provider.as_str(),
+                    format!("{provider} version and update command"),
                 );
             }
         }
@@ -13521,6 +13557,9 @@ fn handle_key(
             let max = lines.len().saturating_sub(1);
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Char('r') if title == "doctor" => {
+                    open_doctor_report(state, state.doctor_focus);
+                }
                 KeyCode::Char('r') if title == "limits" => {
                     if let Some(provider) = state.limits_refreshing {
                         state.notice =
@@ -24205,6 +24244,69 @@ fn open_worktree_picker_async(state: &mut TuiState) {
     });
 }
 
+fn open_doctor_report(state: &mut TuiState, focus: Option<ProviderId>) {
+    if matches!(
+        &state.overlay,
+        Overlay::UsageReport { title, lines, .. }
+            if title == "doctor"
+                && lines.len() == 1
+                && lines[0] == "checking harness versions..."
+    ) {
+        return;
+    }
+    state.doctor_request = state.doctor_request.wrapping_add(1);
+    let request = state.doctor_request;
+    state.doctor_focus = focus;
+    state.overlay = Overlay::UsageReport {
+        title: "doctor".to_string(),
+        lines: vec!["checking harness versions...".to_string()],
+        scroll: 0,
+    };
+    let home = state.home.clone();
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let store = Arc::clone(&state.store);
+    let sender = state.doctor_sender.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<String> {
+            let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
+            let report = crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)?;
+            Ok(match focus {
+                Some(provider) => crate::doctor::render_provider(&report, provider),
+                None => crate::doctor::render(&report),
+            })
+        })()
+        .map_err(|error| error.to_string());
+        let _ = sender.send(DoctorReportEvent {
+            request,
+            focus,
+            result,
+        });
+    });
+}
+
+fn apply_doctor_report_event(state: &mut TuiState, event: DoctorReportEvent) {
+    if event.request != state.doctor_request {
+        return;
+    }
+    if !matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "doctor") {
+        return;
+    }
+    state.doctor_focus = event.focus;
+    match event.result {
+        Ok(text) => {
+            state.overlay = Overlay::UsageReport {
+                title: "doctor".to_string(),
+                lines: text.lines().map(str::to_string).collect(),
+                scroll: 0,
+            };
+        }
+        Err(error) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!("cannot build the doctor report: {error}"));
+        }
+    }
+}
+
 fn apply_task_folder_event(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -25991,6 +26093,23 @@ fn handle_command(
             },
             _ => state.notice = Some(format!("usage: /{}", logout_usage())),
         },
+        "/doctor" => {
+            if args.len() > 1 {
+                state.notice = Some(format!("usage: /{}", doctor_usage()));
+                return;
+            }
+            let focus = match args.first() {
+                Some(provider) => match ProviderId::parse(provider) {
+                    Some(provider) => Some(provider),
+                    None => {
+                        state.notice = Some(format!("usage: /{}", doctor_usage()));
+                        return;
+                    }
+                },
+                None => None,
+            };
+            open_doctor_report(state, focus);
+        }
         "/tab" => match args.first().map(String::as_str) {
             Some("close") => close_active_tab(state, store, engine_command_sender),
             Some("move") => match args.get(1).map(String::as_str) {
@@ -28209,6 +28328,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::Terminal { .. } => 0,
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
+            Overlay::UsageReport { title, lines, .. } if title == "doctor" => {
+                // The report answers a setup question, so show it whole; the
+                // update rows lead it.
+                let reserved = 3 + notice_rows + composer_rows as usize + 1;
+                (lines.len() + 3)
+                    .min(34)
+                    .min((area.height as usize).saturating_sub(reserved).max(6))
+            }
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
             Overlay::LimitsProviderPicker { .. } => PROVIDERS.len() + 4,
             Overlay::CompactPicker { .. } => 8,
@@ -33578,6 +33705,10 @@ fn auth_usage() -> String {
     format!("auth <{providers}> subscription|api")
 }
 
+fn doctor_usage() -> &'static str {
+    "doctor [<provider>] (no argument opens the harness update report)"
+}
+
 fn login_usage() -> String {
     let providers = PROVIDERS
         .iter()
@@ -37029,6 +37160,8 @@ fn draw_usage_report(
     };
     let header = if title == "limits" {
         "limits | ↑↓ scroll | r refresh a harness | esc close".to_string()
+    } else if title == "doctor" {
+        "doctor | ↑↓ scroll | r recheck | esc close".to_string()
     } else {
         format!("{title} | ↑↓ scroll | esc close")
     };
@@ -44098,6 +44231,7 @@ mod tests {
             .unwrap_or_default();
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
         let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
+        let (doctor_sender, doctor_receiver) = std::sync::mpsc::channel();
         let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
         let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
@@ -44308,6 +44442,10 @@ mod tests {
             worktree_picker_receiver,
             worktree_picker_request: 0,
             worktree_picker_pending_keys: Vec::new(),
+            doctor_sender,
+            doctor_receiver,
+            doctor_request: 0,
+            doctor_focus: None,
             task_folder_sender,
             task_folder_receiver,
             task_folder_request: 0,
@@ -64391,6 +64529,82 @@ exit 1
             .as_deref()
             .unwrap_or_default()
             .contains("usage: /limits"));
+    }
+
+    #[test]
+    fn doctor_opens_the_harness_update_report() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/doctor");
+        assert!(
+            matches!(&state.overlay, Overlay::UsageReport { title, lines, .. } if title == "doctor" && lines[0] == "checking harness versions..."),
+            "the report must open before the probe finishes"
+        );
+        let event = state
+            .doctor_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("doctor report event");
+        apply_doctor_report_event(&mut state, event);
+        let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
+            panic!("expected the doctor report");
+        };
+        assert_eq!(title, "doctor");
+        assert!(lines.iter().any(|line| line == "providers:"), "{lines:?}");
+        assert!(lines.iter().any(|line| line == "updates:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("version=")),
+            "{lines:?}"
+        );
+        let rendered = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(rendered.contains("updates:"), "{rendered}");
+        assert!(rendered.contains("codex: version="), "{rendered}");
+        assert!(rendered.contains("grok: version="), "{rendered}");
+        assert!(rendered.contains("opencode: version="), "{rendered}");
+        handle_command(&mut state, &store, &sender, "/doctor codex");
+        let event = state
+            .doctor_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("focused doctor report event");
+        apply_doctor_report_event(&mut state, event);
+        let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
+            panic!("expected the focused doctor report");
+        };
+        assert_eq!(title, "doctor");
+        assert!(lines[0].contains("baton doctor | codex"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("version: ")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.starts_with("update: ")), "{lines:?}");
+        handle_command(&mut state, &store, &sender, "/doctor codex extra");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("usage: /doctor"));
+        handle_command(&mut state, &store, &sender, "/doctor nope");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("usage: /doctor"));
+    }
+
+    #[test]
+    fn doctor_completion_lists_every_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/doctor ".to_string();
+        let suggestions = first_args(&argument_suggestions(&state, "/doctor"), "/doctor");
+        for provider in PROVIDERS {
+            assert!(
+                suggestions.contains(&provider.as_str().to_string()),
+                "{provider} is missing from {suggestions:?}"
+            );
+        }
     }
 
     #[test]

@@ -190,7 +190,8 @@ async fn fake_server_full_turn(
                             "threadId": "native-t1",
                             "item": {
                                 "type": "mcpToolCall", "id": "mcp-1", "server": "docs",
-                                "tool": "search", "status": "inProgress", "arguments": {}
+                                "tool": "search", "status": "inProgress",
+                                "arguments": { "query": "docs", "include": ["src/a.rs", "src/b.rs"] }
                             }
                         }
                     }),
@@ -205,7 +206,8 @@ async fn fake_server_full_turn(
                             "threadId": "native-t1",
                             "item": {
                                 "type": "mcpToolCall", "id": "mcp-1", "server": "docs",
-                                "tool": "search", "status": "completed", "arguments": {}
+                                "tool": "search", "status": "completed",
+                                "arguments": { "query": "docs", "include": ["src/a.rs", "src/b.rs"] }
                             }
                         }
                     }),
@@ -1126,15 +1128,36 @@ async fn codex_adapter_runs_a_full_turn() {
         event,
         baton::adapters::TurnEvent::ToolCompleted { tool, .. } if tool == "web search"
     )));
-    assert!(events.iter().any(|event| matches!(
-        event,
-        baton::adapters::TurnEvent::ToolStarted { tool, .. } if tool == "mcp docs/search"
-    )));
-    assert!(events.iter().any(|event| matches!(
-        event,
-        baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
-            if tool == "mcp docs/search" && *exit_code == Some(0)
-    )));
+    let mcp_started = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolStarted { tool, detail, .. }
+            if tool == "mcp docs/search" =>
+        {
+            Some(detail.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(
+        mcp_started,
+        Some(Some(
+            "include: [\"src/a.rs\",\"src/b.rs\"], query: docs".to_string()
+        ))
+    );
+    let mcp_completed = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolCompleted {
+            tool,
+            detail,
+            exit_code,
+            ..
+        } if tool == "mcp docs/search" => Some((detail.clone(), *exit_code)),
+        _ => None,
+    });
+    assert_eq!(
+        mcp_completed,
+        Some((
+            Some("include: [\"src/a.rs\",\"src/b.rs\"], query: docs".to_string()),
+            Some(0)
+        ))
+    );
     assert!(events.iter().any(|event| matches!(
         event,
         baton::adapters::TurnEvent::ToolStarted { tool, .. } if tool == "tool kb/lookup"

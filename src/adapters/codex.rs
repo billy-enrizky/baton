@@ -904,20 +904,23 @@ impl CodexAdapter {
                         } else {
                             format!("tool {namespace}/{name}")
                         };
+                        let detail = item
+                            .get("arguments")
+                            .and_then(|arguments| tool_arguments_detail(arguments, 160));
                         if completed {
                             let success = item.get("success").and_then(Value::as_bool);
                             let exit_code = Some(if success == Some(false) { 1 } else { 0 });
                             let _ = emit.send(TurnEvent::ToolCompleted {
                                 id: call_id,
                                 tool,
-                                detail: None,
+                                detail,
                                 exit_code,
                             });
                         } else {
                             let _ = emit.send(TurnEvent::ToolStarted {
                                 id: call_id,
                                 tool,
-                                detail: None,
+                                detail,
                             });
                         }
                     }
@@ -989,20 +992,23 @@ impl CodexAdapter {
                         } else {
                             format!("mcp {server}/{name}")
                         };
+                        let detail = item
+                            .get("arguments")
+                            .and_then(|arguments| tool_arguments_detail(arguments, 160));
                         if completed {
                             let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                             let exit_code = Some(if status == "failed" { 1 } else { 0 });
                             let _ = emit.send(TurnEvent::ToolCompleted {
                                 id: call_id,
                                 tool,
-                                detail: None,
+                                detail,
                                 exit_code,
                             });
                         } else {
                             let _ = emit.send(TurnEvent::ToolStarted {
                                 id: call_id,
                                 tool,
-                                detail: None,
+                                detail,
                             });
                         }
                     }
@@ -1253,6 +1259,64 @@ fn retry_activity(params: &Value) -> Option<(RetryKind, String)> {
         _ => RetryKind::Temporary,
     };
     Some((kind, message))
+}
+
+/// Renders tool call arguments as `key: value` parts for the tool row. A
+/// string keeps its text, an array of strings renders inline as JSON, and any
+/// other value renders as JSON. Arguments that are not an object have no
+/// keyed form, and the whole detail is capped so one call stays one row.
+fn tool_arguments_detail(arguments: &Value, limit: usize) -> Option<String> {
+    let object = arguments.as_object()?;
+    let mut detail = String::new();
+    let mut truncated = false;
+    for (key, value) in object {
+        if value.is_null() {
+            continue;
+        }
+        let text = value
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| value.to_string());
+        let separator = if detail.is_empty() { "" } else { ", " };
+        let projected = detail.chars().count()
+            + separator.chars().count()
+            + key.chars().count()
+            + 2
+            + text.chars().count();
+        if projected > limit {
+            truncated = true;
+            break;
+        }
+        detail.push_str(separator);
+        detail.push_str(key);
+        detail.push_str(": ");
+        detail.push_str(&text);
+    }
+    if detail.is_empty() {
+        // The first entry alone is longer than the cap. Keep a readable prefix
+        // instead of dropping every argument.
+        let (key, value) = object.iter().find(|(_, value)| !value.is_null())?;
+        let text = value
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| value.to_string());
+        let head = crate::sanitize::sanitize_single_line(&format!("{key}: {text}"));
+        let head: String = head.trim().chars().take(limit.saturating_sub(1)).collect();
+        return Some(format!("{head}…"));
+    }
+    let mut detail = crate::sanitize::sanitize_single_line(&detail)
+        .trim()
+        .to_string();
+    if detail.is_empty() {
+        return None;
+    }
+    if truncated {
+        if detail.chars().count() >= limit {
+            detail = detail.chars().take(limit.saturating_sub(1)).collect();
+        }
+        detail.push('…');
+    }
+    Some(detail)
 }
 
 fn item_reasoning_effort(item: &Value) -> Option<String> {
@@ -2632,5 +2696,36 @@ mod tests {
         let capped = crate::adapters::detail_with_failure("run", true, Some(&long));
         assert_eq!(capped.chars().count(), "run | ".chars().count() + 161);
         assert!(capped.ends_with('…'));
+    }
+
+    #[test]
+    fn tool_arguments_render_keys_and_string_arrays_inline() {
+        let detail = tool_arguments_detail(
+            &json!({"query": "docs", "include": ["src/a.rs", "src/b.rs"], "limit": 5}),
+            160,
+        )
+        .expect("detail");
+        assert_eq!(
+            detail,
+            "include: [\"src/a.rs\",\"src/b.rs\"], limit: 5, query: docs"
+        );
+    }
+
+    #[test]
+    fn tool_arguments_skip_null_and_cap_one_long_value() {
+        let long = format!("{}{}", "x".repeat(300), "");
+        let detail =
+            tool_arguments_detail(&json!({ "body": long, "empty": null }), 40).expect("detail");
+        assert!(detail.starts_with("body: xxx"), "{detail}");
+        assert!(detail.ends_with('…'), "{detail}");
+        assert!(detail.chars().count() <= 41, "{detail}");
+        assert!(!detail.contains("empty"), "{detail}");
+    }
+
+    #[test]
+    fn tool_arguments_without_an_object_have_no_keyed_detail() {
+        assert!(tool_arguments_detail(&json!({}), 160).is_none());
+        assert!(tool_arguments_detail(&json!("plain"), 160).is_none());
+        assert!(tool_arguments_detail(&json!({"only": null}), 160).is_none());
     }
 }

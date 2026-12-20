@@ -1,6 +1,6 @@
 //! Read-only environment and provider readiness report for humans and agents.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -367,6 +367,10 @@ fn build_with_installation(
 
 /// How long one `--version` probe may run.
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one harness update may run before it is stopped.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_UPDATE_OUTPUT_BYTES: usize = 8 * 1024;
+const MAX_UPDATE_OUTPUT_LINES: usize = 40;
 
 /// Probes every installed harness in parallel and records what it reports.
 /// The caller has already captured the store, so no probe runs under the
@@ -570,6 +574,101 @@ fn node_manager(path: &Path) -> UpdateManager {
     } else {
         UpdateManager::Npm
     }
+}
+
+/// What one update run did, for the TUI to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRunReport {
+    pub provider: ProviderId,
+    /// The command as a reader types it.
+    pub command: String,
+    pub status: Option<i32>,
+    pub success: bool,
+    /// The bounded, sanitized output tail.
+    pub output: String,
+    /// The version the binary reports after the run, when it answers.
+    pub version: Option<String>,
+}
+
+impl UpdateRunReport {
+    /// One line a notice or report header can use.
+    pub fn summary(&self) -> String {
+        let outcome = if self.success {
+            "updated"
+        } else {
+            match self.status {
+                Some(code) => return format!("update failed for {} (exit {code})", self.provider),
+                None => return format!("update failed for {} (no exit code)", self.provider),
+            }
+        };
+        match &self.version {
+            Some(version) => format!("{outcome} {} to {version}", self.provider),
+            None => format!("{outcome} {}", self.provider),
+        }
+    }
+}
+
+/// Runs the exact argv the report shows. The program is executed directly,
+/// never through a shell, so a package name cannot inject syntax.
+pub fn run_harness_update(
+    provider: ProviderId,
+    executable: &Path,
+    update: &HarnessUpdate,
+    cwd: &Path,
+) -> Result<UpdateRunReport> {
+    let argv = update.command.as_ref().with_context(|| {
+        format!(
+            "{provider} has no update command: {}",
+            update
+                .note
+                .as_deref()
+                .unwrap_or("the install location is unclassified")
+        )
+    })?;
+    let (program, args) = argv
+        .split_first()
+        .context("the update command is empty")?;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null());
+    let output = crate::git_workflow::run_command_with_timeout_cancel(
+        command,
+        "harness update",
+        UPDATE_TIMEOUT,
+        None,
+    )?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    let text = crate::sanitize::sanitize_terminal_text(&text).into_owned();
+    Ok(UpdateRunReport {
+        provider,
+        command: update.command_line().unwrap_or_default(),
+        status: output.status.code(),
+        success: output.status.success(),
+        output: bounded_tail(&text, MAX_UPDATE_OUTPUT_BYTES, MAX_UPDATE_OUTPUT_LINES),
+        version: probe_version(executable),
+    })
+}
+
+fn bounded_tail(text: &str, max_bytes: usize, max_lines: usize) -> String {
+    let lines = text.lines().collect::<Vec<_>>();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut tail = lines[start..].join("\n");
+    if tail.len() > max_bytes {
+        let mut cut = tail.len() - max_bytes;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = tail[cut..].to_string();
+    }
+    tail.trim_end().to_string()
 }
 
 /// One plain-language answer to "what should I do next?" for setup.
@@ -1457,6 +1556,75 @@ mod tests {
             .note
             .as_deref()
             .is_some_and(|note| note.contains("vendor installer")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_self_update_runs_its_command_and_reads_the_new_version() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("codex");
+        fake_binary(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then cat \"$0.version\" 2>/dev/null || echo 'codex-cli 1.0.0'; exit 0; fi\nif [ \"$1\" = \"update\" ]; then printf 'codex-cli 2.0.0\\n' > \"$0.version\"; echo 'updated codex'; exit 0; fi\nexit 3\n",
+        );
+        let update = detect_harness_update(ProviderId::Codex, &binary);
+        assert_eq!(update.version.as_deref(), Some("1.0.0"));
+        let run = run_harness_update(ProviderId::Codex, &binary, &update, root.path()).unwrap();
+        assert!(run.success, "{run:?}");
+        assert_eq!(run.status, Some(0));
+        assert!(run.output.contains("updated codex"), "{run:?}");
+        assert_eq!(run.version.as_deref(), Some("2.0.0"));
+        assert_eq!(run.summary(), "updated codex to 2.0.0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_update_keeps_its_exit_code_and_stderr() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("codex");
+        fake_binary(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 1.0.0'; exit 0; fi\nif [ \"$1\" = \"update\" ]; then echo 'permission denied' >&2; exit 7; fi\nexit 3\n",
+        );
+        let update = detect_harness_update(ProviderId::Codex, &binary);
+        let run = run_harness_update(ProviderId::Codex, &binary, &update, root.path()).unwrap();
+        assert!(!run.success, "{run:?}");
+        assert_eq!(run.status, Some(7));
+        assert!(run.output.contains("permission denied"), "{run:?}");
+        assert!(run.summary().contains("exit 7"), "{run:?}");
+    }
+
+    #[test]
+    fn an_update_without_a_command_names_the_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let update = HarnessUpdate {
+            version: None,
+            manager: UpdateManager::Unknown,
+            package: None,
+            command: None,
+            note: Some("no known package manager".into()),
+        };
+        let error = run_harness_update(
+            ProviderId::Cursor,
+            &root.path().join("cursor-agent"),
+            &update,
+            root.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no known package manager"), "{error}");
+    }
+
+    #[test]
+    fn a_long_update_output_keeps_its_tail() {
+        let text = (1..=100)
+            .map(|number| format!("line {number}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail = bounded_tail(&text, 4096, 5);
+        assert_eq!(tail, "line 96\nline 97\nline 98\nline 99\nline 100");
+        let small = bounded_tail("abcdef", 3, 10);
+        assert_eq!(small, "def");
     }
 
     #[cfg(unix)]

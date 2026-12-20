@@ -646,6 +646,10 @@ struct ToolLine {
     id: Option<String>,
     label: String,
     status: ToolStatus,
+    /// When this run started, so a completed row can show how long it took.
+    started: Option<Instant>,
+    duration: Option<Duration>,
+    exit_code: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -7202,6 +7206,9 @@ fn track_tool_started(
         id,
         label,
         status: ToolStatus::Running,
+        started: Some(Instant::now()),
+        duration: None,
+        exit_code: None,
     });
 }
 
@@ -7242,8 +7249,17 @@ fn track_tool_completed(
         line.id = id;
         line.label = label;
         line.status = status;
+        line.duration = line.started.map(|started| started.elapsed());
+        line.exit_code = exit_code;
     } else {
-        lines.push(ToolLine { id, label, status });
+        lines.push(ToolLine {
+            id,
+            label,
+            status,
+            started: None,
+            duration: None,
+            exit_code,
+        });
     }
 }
 
@@ -7370,6 +7386,9 @@ fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntr
         id: Some(PLAN_LINE_ID.to_string()),
         label,
         status,
+        started: None,
+        duration: None,
+        exit_code: None,
     });
 }
 
@@ -21502,6 +21521,7 @@ fn tool_row_lines(
     marker: &str,
     label: &str,
     status: ToolStatus,
+    meta: Option<&str>,
     width: usize,
 ) -> Vec<Line<'static>> {
     let (marker_color, name_color) = match status {
@@ -21549,7 +21569,40 @@ fn tool_row_lines(
             ));
         }
     }
+    if let Some(meta) = meta.filter(|meta| !meta.is_empty()) {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            meta.to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     markdown::wrap_spans_with_indent(spans, width.max(1), 2)
+}
+
+/// What a finished tool row adds after the command: a failed exit code and
+/// how long the call took. A successful `exit 0` stays hidden because it is
+/// the expected result; the duration is always shown for a finished row.
+fn tool_line_meta(line: &ToolLine) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(code) = line.exit_code.filter(|code| *code != 0) {
+        parts.push(format!("exit {code}"));
+    }
+    if let Some(duration) = line.duration {
+        parts.push(format_tool_duration(duration));
+    }
+    (!parts.is_empty()).then(|| parts.join(" | "))
+}
+
+fn format_tool_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < 1000 {
+        format!("{millis}ms")
+    } else if millis < 60_000 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else {
+        let seconds = duration.as_secs();
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    }
 }
 
 /// Harness shell tools wrap the real command in a shell launcher. Show the
@@ -40277,10 +40330,12 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             ToolStatus::Failed => "✗",
             ToolStatus::Stopped => "■",
         };
+        let meta = tool_line_meta(tool_line);
         live.extend(tool_row_lines(
             marker,
             &tool_line.label,
             tool_line.status,
+            meta.as_deref(),
             width,
         ));
     }
@@ -42910,7 +42965,7 @@ fn draw_secondary_body(
         match message.role.as_str() {
             "tool" => {
                 let (marker, label, status) = stored_tool_parts(&message.text);
-                lines.extend(tool_row_lines(marker, label, status, width));
+                lines.extend(tool_row_lines(marker, label, status, None, width));
             }
             "orchestration" => {
                 for line in wrap(&message.text) {
@@ -42993,10 +43048,12 @@ fn draw_secondary_body(
                 ToolStatus::Failed => "✗",
                 ToolStatus::Stopped => "■",
             };
+            let meta = tool_line_meta(tool_line);
             lines.extend(tool_row_lines(
                 marker,
                 &tool_line.label,
                 tool_line.status,
+                meta.as_deref(),
                 width,
             ));
         }
@@ -43467,7 +43524,7 @@ impl TuiState {
             message_lines.push((message.id, all_lines.len()));
             if message.role == "tool" {
                 let (marker, label, status) = stored_tool_parts(&message.text);
-                all_lines.extend(tool_row_lines(marker, label, status, width));
+                all_lines.extend(tool_row_lines(marker, label, status, None, width));
                 continue;
             }
             if message.role == "orchestration" {
@@ -52329,6 +52386,9 @@ mod tests {
             id: None,
             label: "shell cargo test".into(),
             status: ToolStatus::Running,
+            started: None,
+            duration: None,
+            exit_code: None,
         });
         state.streaming_text = "partial answer".into();
         let lines = buffer_lines(&render_state(&state, 100, 30));
@@ -53229,6 +53289,7 @@ mod tests {
             "✓",
             "shell /bin/zsh -lc 'cargo test --all'",
             ToolStatus::Done,
+            None,
             80,
         );
         let rendered = lines
@@ -53257,11 +53318,77 @@ mod tests {
     }
 
     #[test]
+    fn tool_durations_use_milliseconds_seconds_and_minutes() {
+        assert_eq!(format_tool_duration(Duration::from_millis(0)), "0ms");
+        assert_eq!(format_tool_duration(Duration::from_millis(999)), "999ms");
+        assert_eq!(format_tool_duration(Duration::from_millis(1200)), "1.2s");
+        assert_eq!(format_tool_duration(Duration::from_secs(65)), "1m 5s");
+    }
+
+    #[test]
+    fn a_completed_tool_row_shows_a_failed_exit_and_duration() {
+        let mut lines = vec![ToolLine {
+            id: Some("call-1".into()),
+            label: "shell false".into(),
+            status: ToolStatus::Running,
+            started: Some(Instant::now() - Duration::from_millis(1200)),
+            duration: None,
+            exit_code: None,
+        }];
+        track_tool_completed(
+            &mut lines,
+            Some("call-1".into()),
+            "shell".into(),
+            Some("false".into()),
+            Some(2),
+        );
+        assert_eq!(lines[0].status, ToolStatus::Failed);
+        assert_eq!(lines[0].exit_code, Some(2));
+        assert!(lines[0]
+            .duration
+            .is_some_and(|duration| duration >= Duration::from_millis(1200)));
+        let meta = tool_line_meta(&lines[0]).expect("meta");
+        assert!(meta.contains("exit 2"), "{meta}");
+        assert!(meta.ends_with('s'), "{meta}");
+        let rendered = tool_row_lines(
+            "✗",
+            &lines[0].label,
+            ToolStatus::Failed,
+            Some(&meta),
+            80,
+        )
+        .iter()
+        .map(line_plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(rendered.contains("exit 2"), "{rendered}");
+    }
+
+    #[test]
+    fn a_successful_tool_row_hides_exit_zero() {
+        let line = ToolLine {
+            id: None,
+            label: "read file".into(),
+            status: ToolStatus::Done,
+            started: None,
+            duration: Some(Duration::from_millis(1200)),
+            exit_code: Some(0),
+        };
+        assert_eq!(tool_line_meta(&line).as_deref(), Some("1.2s"));
+        let interrupted = ToolLine {
+            duration: None,
+            ..line
+        };
+        assert_eq!(tool_line_meta(&interrupted), None);
+    }
+
+    #[test]
     fn long_tool_details_wrap_with_a_hanging_indent() {
         let lines = tool_row_lines(
             "✓",
             "shell printf alpha beta gamma delta epsilon zeta eta theta iota",
             ToolStatus::Done,
+            None,
             30,
         );
         assert!(lines.len() > 1, "{lines:?}");
@@ -87174,6 +87301,9 @@ exit 1
             id: Some("live".to_string()),
             label: "Task Run tests".to_string(),
             status: ToolStatus::Running,
+            started: None,
+            duration: None,
+            exit_code: None,
         });
 
         handle_command(&mut state, &store, &sender, "/agents");
@@ -88282,7 +88412,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.json"),
-            r#"{"terminal":{"shell":"/bin/echo","args":["shell-ran"]}}"#,
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","printf shell-ran; sleep 30"]}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -88298,13 +88428,14 @@ exit 1
                 pane.pump().unwrap();
             }
             screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-            if screen.contains("shell-ran") && screen.contains("exited 0") {
+            // The shell stays alive so a fast exit cannot race the reader;
+            // the exit path has its own terminal tests. Ctrl+G below closes it.
+            if screen.contains("shell-ran") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(screen.contains("shell-ran"), "{screen}");
-        assert!(screen.contains("exited 0"), "{screen}");
         handle_key(
             &mut state,
             &store,

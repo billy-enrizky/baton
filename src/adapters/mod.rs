@@ -485,6 +485,16 @@ fn tidy_no_command_word(text: &str) -> bool {
 
 /// Why a harness is retrying a transient provider error. The TUI names the
 /// kind so a rate limit is not mistaken for a dropped connection.
+/// What a provider-native compaction did. `before` and `after` are the context
+/// sizes the provider reported around the compaction item, when it reports
+/// them, so the caller can show the exact drop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactOutcome {
+    pub compacted: bool,
+    pub before: Option<i64>,
+    pub after: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryKind {
     RateLimited,
@@ -987,10 +997,10 @@ pub trait BatonAdapter: Send {
     async fn revert_session(&mut self, _input: RevertSessionInput) -> Result<bool> {
         Ok(false)
     }
-    /// Provider-native context compaction. Returning false means the provider
-    /// cannot compact its own history.
-    async fn compact_session(&mut self, _input: CompactSessionInput) -> Result<bool> {
-        Ok(false)
+    /// Provider-native context compaction. An outcome with `compacted: false`
+    /// means the provider cannot compact its own history.
+    async fn compact_session(&mut self, _input: CompactSessionInput) -> Result<CompactOutcome> {
+        Ok(CompactOutcome::default())
     }
     /// Starts a runtime before the first turn. The default is a no-op for
     /// harnesses that spawn their transport per turn. A warm failure is

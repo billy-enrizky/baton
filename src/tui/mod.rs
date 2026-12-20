@@ -1115,7 +1115,7 @@ struct FileRefCache {
 enum CompactEvent {
     Finished {
         request: u64,
-        result: anyhow::Result<bool>,
+        result: anyhow::Result<crate::adapters::CompactOutcome>,
     },
 }
 
@@ -19996,7 +19996,7 @@ fn start_native_compact(state: &mut TuiState) {
     let source = state.thread.clone();
     let sender = state.compact_sender.clone();
     std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<bool> {
+        let result = (|| -> anyhow::Result<crate::adapters::CompactOutcome> {
             let store = BatonStore::open(&home.join("baton.sqlite"))?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -20019,8 +20019,15 @@ fn apply_compact_event(state: &mut TuiState, event: CompactEvent) {
     }
     state.compact_running = false;
     state.notice = Some(match result {
-        Ok(true) => "native compaction finished".into(),
-        Ok(false) => "this harness cannot compact natively".into(),
+        Ok(outcome) if !outcome.compacted => "this harness cannot compact natively".into(),
+        Ok(outcome) => match (outcome.before, outcome.after) {
+            (Some(before), Some(after)) if after < before => format!(
+                "native compaction finished | {} -> {} tokens",
+                crate::usage::format_token_count(before),
+                crate::usage::format_token_count(after)
+            ),
+            _ => "native compaction finished".into(),
+        },
         Err(error) => format!("native compaction failed: {error}"),
     });
 }
@@ -77764,6 +77771,54 @@ exit 1
     }
 
     #[test]
+    fn a_native_compact_notice_names_the_token_drop() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.compact_request = 7;
+        apply_compact_event(
+            &mut state,
+            CompactEvent::Finished {
+                request: 7,
+                result: Ok(crate::adapters::CompactOutcome {
+                    compacted: true,
+                    before: Some(175_000),
+                    after: Some(19_000),
+                }),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("native compaction finished | 175.0k -> 19.0k tokens")
+        );
+        assert!(!state.compact_running);
+        state.compact_request = 8;
+        apply_compact_event(
+            &mut state,
+            CompactEvent::Finished {
+                request: 8,
+                result: Ok(crate::adapters::CompactOutcome {
+                    compacted: true,
+                    ..Default::default()
+                }),
+            },
+        );
+        assert_eq!(state.notice.as_deref(), Some("native compaction finished"));
+        state.compact_request = 9;
+        apply_compact_event(
+            &mut state,
+            CompactEvent::Finished {
+                request: 9,
+                result: Ok(crate::adapters::CompactOutcome::default()),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("this harness cannot compact natively")
+        );
+    }
+
+    #[test]
     fn compact_keeps_usage_and_replaces_the_transcript() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -77852,7 +77907,10 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 1,
-                result: Ok(true),
+                result: Ok(crate::adapters::CompactOutcome {
+                    compacted: true,
+                    ..Default::default()
+                }),
             },
         );
         assert!(state.compact_running, "a stale result is ignored");
@@ -77860,7 +77918,10 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 2,
-                result: Ok(true),
+                result: Ok(crate::adapters::CompactOutcome {
+                    compacted: true,
+                    ..Default::default()
+                }),
             },
         );
         assert!(!state.compact_running);

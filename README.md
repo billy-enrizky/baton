@@ -806,6 +806,7 @@ The host accepts only the same uid. Every socket request except `ping` verifies 
 | `read` | `claim-info`, `status`, `messages`, `approvals`, `questions` |
 | `operate` | `submit` |
 | `approve` | `respond`, `answer` |
+| `trust` | `trust` |
 
 A missing grant answers `unauthenticated`. A refused grant answers `not_found`, `bad_secret`, `revoked`, or `expired`. A granted command without the scope answers `not_permitted`. The host closes a different uid with `peer_uid`. The host deletes the socket on shutdown.
 
@@ -821,6 +822,7 @@ The table rejects updates and deletes. A grant mint or revoke commits with its a
 | --- | --- |
 | `turn.submit` | Host engine. Scope `operate`. Thread id. Same transaction as the message and turn rows. The digest covers the thread, provider, model, and queue-drain flag, never the prompt. |
 | `turn.submit_request` | Grant id. Scope `operate`. Thread id. Written before the engine starts for a socket submit. |
+| `project.trust` | `local_cli` for the CLI, the TUI, or the grant id for a socket trust request. Scope `trust` for the socket. Project root. The digest covers the exact `baton.json` bytes. Same transaction as the trust row. |
 | `approval.decide` | `tui` or the grant id. Scope `approve`. Request id, kind, decision, and chosen label. Written before the provider receives the answer. If the row fails, the provider receives a denial. |
 | `question.answer` | `tui` or the grant id. Scope `approve`. Request id, prompt count, and chosen option labels. Baton counts free text but never commits it. If the row fails, the provider receives empty answers. |
 | `question.cancel` | `tui`. Scope `approve`. Request id and prompt count, with the cause in the result column as `turnEnded`. Written when a pending question is dropped because its turn settled. |
@@ -838,6 +840,8 @@ Follow-up and TUI `/worktree` run completion, abandonment, `baton default` and `
 ### 11.9 Attach from another terminal
 
 `baton attach --url <url> [--json]` sends one read-only `status` request over the socket. It prints the host scope, thread count, and running turn count. `--threads` lists the host's threads with their provider, working directory, and running turn count, filtered by the grant's project allowlist. `--retry <turn>` resends the stored prompt of one failed or unverified turn through the host engine with the operate scope, pinned to the thread's current harness, and refuses while the thread has open work, queued messages, or a native session that covers a later turn.
+
+`--trust <path>` asks the host to trust that project's `baton.json` for the exact bytes on disk. The grant needs the `trust` scope, and the project must be inside the grant's allowlist. The host re-reads the config, writes the trust row and a `project.trust` audit row named by the grant in one transaction, and answers `not_found` when there is no config. A changed file needs another request.
 
 `--thread <id>` reads that thread's status. `--messages` returns one page of its stored messages from a resume cursor. While a turn runs, the page also carries one optional `live` object with `streaming: true`, the provider, the model, the turn number, and the assistant text so far. The host publishes that partial text for standalone MCP readers too; the published copy is capped at 64 KiB, expires after two minutes without an update, and is cleared when the turn settles. The cursor is the last stored message id, so `--after <id>` resumes after a reconnect without repeating or skipping rows. `--follow` polls until the thread is idle and prints the live text when it changes, so a client can watch a turn without the TUI.
 

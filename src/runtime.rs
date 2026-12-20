@@ -6417,6 +6417,19 @@ mod tests {
         }
     }
 
+    /// A loaded test machine can take longer than a fixed sleep to start the
+    /// engine loop, so wait for the first warm before timing the burst.
+    async fn wait_for_warms(warms: &std::sync::atomic::AtomicUsize, expected: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while warms.load(std::sync::atomic::Ordering::SeqCst) < expected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the warm count never reached {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_warm_burst_bootstraps_each_harness_once() {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -6463,6 +6476,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        wait_for_warms(&warms, 1).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(
             warms.load(std::sync::atomic::Ordering::SeqCst),
@@ -6477,6 +6491,7 @@ mod tests {
                 cwd: "/tmp/warm".into(),
             })
             .unwrap();
+        wait_for_warms(&warms, 2).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(
             warms.load(std::sync::atomic::Ordering::SeqCst),

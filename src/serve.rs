@@ -1095,8 +1095,11 @@ pub async fn socket_loop(
                     Ok((stream, _address)) => {
                         let store = store.clone();
                         let engine = engine.clone();
+                        let home = home.to_path_buf();
                         clients.push(tokio::spawn(async move {
-                            if let Err(error) = serve_socket_client(store, stream, engine).await {
+                            if let Err(error) =
+                                serve_socket_client(store, stream, engine, home).await
+                            {
                                 eprintln!("baton: socket client ended: {error}");
                             }
                         }));
@@ -1682,6 +1685,7 @@ async fn serve_socket_client(
     store: Arc<Mutex<BatonStore>>,
     stream: UnixStream,
     engine: Option<EnginePool>,
+    home: std::path::PathBuf,
 ) -> Result<()> {
     let peer = socket_peer_uid(&stream)?;
     let host = unsafe { libc::getuid() };
@@ -1702,7 +1706,7 @@ async fn serve_socket_client(
     while let Some(line) = lines.next_line().await? {
         let response = {
             let store = store.lock().unwrap();
-            handle_socket_line(&store, &line, engine.as_ref())
+            handle_socket_line(&store, &home, &line, engine.as_ref())
         };
         let mut text = serde_json::to_string(&response)?;
         text.push('\n');
@@ -1713,7 +1717,12 @@ async fn serve_socket_client(
 
 /// Socket requests carry a grant id and secret. `ping` is the only request
 /// answered without one, so a readiness probe needs no credential.
-fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool>) -> Value {
+fn handle_socket_line(
+    store: &BatonStore,
+    home: &std::path::Path,
+    line: &str,
+    engine: Option<&EnginePool>,
+) -> Value {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return error_response(Value::Null, "malformed_line", "line is not JSON");
     };
@@ -1731,6 +1740,7 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
         let required = match command {
             "submit" | "retry" | "queue-delete" => "operate",
             "respond" | "answer" => "approve",
+            "trust" => "trust",
             _ => "read",
         };
         match crate::grants::verify(store, grant_id, secret) {
@@ -1755,6 +1765,10 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
     if command == "submit" {
         let grant = grant.expect("submit requires a verified grant");
         return submit_request(store, engine, &grant, id, &value);
+    }
+    if command == "trust" {
+        let grant = grant.expect("trust requires a verified grant");
+        return trust_request(store, home, &grant, id, &value);
     }
     if command == "retry" {
         let grant = grant.expect("retry requires a verified grant");
@@ -1904,6 +1918,85 @@ fn replay_response(id: Value, stored: &str) -> Value {
             "internal",
             format!("stored response is not JSON: {error}"),
         ),
+    }
+}
+
+/// Trusts a project's config hooks for the exact bytes on disk. The grant
+/// must carry the trust scope and the project must be inside its allowlist.
+/// The trust row and its audit event commit together.
+fn trust_request(
+    store: &BatonStore,
+    home: &std::path::Path,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(project) = value
+        .get("args")
+        .and_then(|args| args.get("project"))
+        .and_then(Value::as_str)
+        .filter(|project| !project.trim().is_empty())
+    else {
+        return error_response(id, "malformed_line", "args.project is required");
+    };
+    let root = std::fs::canonicalize(project).unwrap_or_else(|_| std::path::PathBuf::from(project));
+    if !root.is_dir() {
+        return error_response(
+            id,
+            "wrong_project",
+            format!("{} is not a directory", root.display()),
+        );
+    }
+    if !crate::grants::allows_project(&grant.project_allowlist, &root) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", root.display()),
+        );
+    }
+    let trust = match crate::project_config::read_trust(&root) {
+        Ok(Some(trust)) => trust,
+        Ok(None) => {
+            return error_response(
+                id,
+                "not_found",
+                format!(
+                    "no {} at {}",
+                    crate::project_config::CONFIG_FILE,
+                    crate::project_config::config_path(&root).display()
+                ),
+            )
+        }
+        Err(error) => return error_response(id, "wrong_project", error.to_string()),
+    };
+    let root_text = root.to_string_lossy().to_string();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let environment =
+        crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".to_string());
+    let payload = json!({ "config_sha256": trust.sha256 });
+    let event = match crate::audit::event(
+        &grant.grant_id,
+        &environment,
+        Some(&root_text),
+        None,
+        crate::audit::AuditAction::ProjectTrust,
+        &payload,
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    match store.set_project_trust(&root_text, Some(&trust.sha256), &now, &event) {
+        Ok(_) => response(
+            id,
+            json!({
+                "trusted": true,
+                "project": root_text,
+                "config_sha256": trust.sha256,
+                "setup": trust.setup,
+                "teardown": trust.teardown,
+            }),
+        ),
+        Err(error) => error_response(id, "internal", error.to_string()),
     }
 }
 
@@ -2957,8 +3050,10 @@ fn status(
                 ));
             };
             if let Some(grant) = grant {
-                if !crate::grants::allows_project(&grant.project_allowlist, std::path::Path::new(&row.cwd))
-                {
+                if !crate::grants::allows_project(
+                    &grant.project_allowlist,
+                    std::path::Path::new(&row.cwd),
+                ) {
                     return Ok(error_response(
                         Value::Null,
                         "not_permitted",
@@ -3063,10 +3158,8 @@ fn messages(
         ));
     };
     if let Some(grant) = grant {
-        if !crate::grants::allows_project(
-            &grant.project_allowlist,
-            std::path::Path::new(&row.cwd),
-        ) {
+        if !crate::grants::allows_project(&grant.project_allowlist, std::path::Path::new(&row.cwd))
+        {
             return Ok(error_response(
                 Value::Null,
                 "not_permitted",
@@ -4345,6 +4438,7 @@ mod tests {
 
         let denied_status = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &scoped,
                 1,
@@ -4356,6 +4450,7 @@ mod tests {
         assert_eq!(denied_status["error"]["code"], "not_permitted");
         let denied_messages = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &scoped,
                 2,
@@ -4368,6 +4463,7 @@ mod tests {
 
         let host_status = handle_socket_line(
             &store,
+            home.path(),
             &request(&scoped, 3, "status", r#"{"thread":null}"#.to_string()),
             None,
         );
@@ -4376,6 +4472,7 @@ mod tests {
 
         let allowed_status = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &scoped,
                 4,
@@ -4390,6 +4487,7 @@ mod tests {
         );
         let allowed_messages = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &scoped,
                 5,
@@ -4409,6 +4507,7 @@ mod tests {
 
         let scoped_threads = handle_socket_line(
             &store,
+            home.path(),
             &request(&scoped, 7, "threads", "null".to_string()),
             None,
         );
@@ -4418,6 +4517,7 @@ mod tests {
         assert_eq!(listed[0]["running_turns"], 1);
         let open_threads = handle_socket_line(
             &store,
+            home.path(),
             &request(&open, 8, "threads", "null".to_string()),
             None,
         );
@@ -4429,6 +4529,7 @@ mod tests {
 
         let open_messages = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &open,
                 6,
@@ -4595,13 +4696,13 @@ mod tests {
             r#"{{"v":1,"kind":"request","id":20,"command":"messages","grant_id":"{}","secret":"{}","args":{{"thread":"{}"}}}}"#,
             grant.summary.grant_id, grant.secret, thread.id
         );
-        let page = handle_socket_line(&store, &request, Some(&pool));
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert_eq!(page["result"]["live"]["text"], "partial answer");
         assert_eq!(page["result"]["live"]["streaming"], true);
         assert_eq!(page["result"]["live"]["provider"], "codex");
         assert_eq!(page["result"]["live"]["turn"], 1);
         link.live.lock().unwrap().clear(&thread.id);
-        let page = handle_socket_line(&store, &request, Some(&pool));
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert!(page["result"]["live"].is_null());
     }
 
@@ -4635,7 +4736,7 @@ mod tests {
             grant.summary.grant_id, grant.secret, thread.id
         );
 
-        let page = handle_socket_line(&store, &request, Some(&pool));
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
 
         assert!(page["error"].is_null(), "{page}");
         assert!(receiver.try_recv().is_ok(), "the submit reaches the engine");
@@ -4756,6 +4857,7 @@ mod tests {
 
         let denied = handle_socket_line(
             &store,
+            home.path(),
             &request(&read, &inside.id, 1, "k-denied"),
             Some(&engine),
         );
@@ -4764,6 +4866,7 @@ mod tests {
 
         let missing = handle_socket_line(
             &store,
+            home.path(),
             &request(&operate, "missing", 2, "k-missing"),
             Some(&engine),
         );
@@ -4771,6 +4874,7 @@ mod tests {
 
         let elsewhere = handle_socket_line(
             &store,
+            home.path(),
             &request(&operate, &outside.id, 3, "k-elsewhere"),
             Some(&engine),
         );
@@ -4778,6 +4882,7 @@ mod tests {
 
         let malformed = handle_socket_line(
             &store,
+            home.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":4,"command":"submit","grant_id":"{}","secret":"{}","args":{{}}}}"#,
                 operate.summary.grant_id, operate.secret
@@ -4788,6 +4893,7 @@ mod tests {
 
         let missing_key = handle_socket_line(
             &store,
+            home.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":5,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"remote hello"}}}}"#,
                 operate.summary.grant_id, operate.secret, inside.id
@@ -4799,6 +4905,7 @@ mod tests {
         let long_key = "x".repeat(129);
         let long = handle_socket_line(
             &store,
+            home.path(),
             &request(&operate, &inside.id, 6, &long_key),
             Some(&engine),
         );
@@ -4806,6 +4913,7 @@ mod tests {
 
         let accepted = handle_socket_line(
             &store,
+            home.path(),
             &request(&operate, &inside.id, 7, "k-accepted"),
             Some(&engine),
         );
@@ -4824,6 +4932,7 @@ mod tests {
         }
         let replay = handle_socket_line(
             &store,
+            home.path(),
             &request(&operate, &inside.id, 8, "k-accepted"),
             Some(&engine),
         );
@@ -4903,6 +5012,7 @@ mod tests {
 
         let listed = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &read,
                 1,
@@ -4918,6 +5028,7 @@ mod tests {
 
         let denied_scope = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &read,
                 2,
@@ -4933,6 +5044,7 @@ mod tests {
 
         let denied_project = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &outside,
                 3,
@@ -4945,6 +5057,7 @@ mod tests {
 
         let malformed = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &operate,
                 4,
@@ -4960,6 +5073,7 @@ mod tests {
 
         let deleted = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &operate,
                 5,
@@ -4978,6 +5092,7 @@ mod tests {
 
         let replay = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &operate,
                 6,
@@ -4994,6 +5109,7 @@ mod tests {
 
         let missing = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &operate,
                 7,
@@ -5024,6 +5140,7 @@ mod tests {
 
         let replayed_other = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &operate,
                 8,
@@ -5082,6 +5199,7 @@ mod tests {
         let engine = EnginePool::from_link(link.clone());
         let refused = handle_socket_line(
             &store,
+            home.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":1,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"run","idempotency_key":"k-bypass"}}}}"#,
                 operate.summary.grant_id, operate.secret, thread.id
@@ -5153,6 +5271,7 @@ mod tests {
 
         let above = handle_socket_line(
             &store,
+            home.path(),
             &request(&default_grant, &accepted_thread.id, 1),
             Some(&engine),
         );
@@ -5161,6 +5280,7 @@ mod tests {
 
         let below = handle_socket_line(
             &store,
+            home.path(),
             &request(&plan_grant, &default_thread.id, 2),
             Some(&engine),
         );
@@ -5169,6 +5289,7 @@ mod tests {
 
         let accepted = handle_socket_line(
             &store,
+            home.path(),
             &request(&accept_grant, &accepted_thread.id, 3),
             Some(&engine),
         );
@@ -5256,12 +5377,14 @@ mod tests {
 
         let denied_list = handle_socket_line(
             &store,
+            home.path(),
             &request(&wrong, 1, "approvals", "{}"),
             Some(&engine),
         );
         assert_eq!(denied_list["error"]["code"], "not_permitted");
         let denied_answer = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &wrong,
                 2,
@@ -5272,8 +5395,12 @@ mod tests {
         );
         assert_eq!(denied_answer["error"]["code"], "not_permitted");
 
-        let listed =
-            handle_socket_line(&store, &request(&read, 1, "approvals", "{}"), Some(&engine));
+        let listed = handle_socket_line(
+            &store,
+            home.path(),
+            &request(&read, 1, "approvals", "{}"),
+            Some(&engine),
+        );
         assert_eq!(listed["ok"], true, "{listed}");
         assert_eq!(listed["result"]["approvals"][0]["request_id"], "req-1");
         assert_eq!(
@@ -5283,6 +5410,7 @@ mod tests {
 
         let denied = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &read,
                 2,
@@ -5295,6 +5423,7 @@ mod tests {
 
         let wrong = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 3,
@@ -5308,6 +5437,7 @@ mod tests {
 
         let accepted = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 4,
@@ -5327,6 +5457,7 @@ mod tests {
 
         let replay = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 5,
@@ -5340,6 +5471,7 @@ mod tests {
 
         let again = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 6,
@@ -5470,7 +5602,7 @@ mod tests {
             r#"{{"v":1,"kind":"request","id":1,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"blue","idempotency_key":"submit-answer"}}}}"#,
             grant.summary.grant_id, grant.secret, thread.id
         );
-        let response = handle_socket_line(&store, &request, Some(&engine));
+        let response = handle_socket_line(&store, home.path(), &request, Some(&engine));
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["result"]["answered"], true);
         assert_eq!(response["result"]["accepted"], true);
@@ -5514,7 +5646,7 @@ mod tests {
             r#"{{"v":1,"kind":"request","id":2,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"private","idempotency_key":"submit-denied"}}}}"#,
             operate.summary.grant_id, operate.secret, thread.id
         );
-        let denied = handle_socket_line(&store, &denied, Some(&engine));
+        let denied = handle_socket_line(&store, home.path(), &denied, Some(&engine));
         assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
         assert_eq!(engine.list_questions(&[], None).len(), 1);
     }
@@ -5601,12 +5733,14 @@ mod tests {
 
         let denied_list = handle_socket_line(
             &store,
+            home.path(),
             &request(&wrong, 1, "questions", "{}"),
             Some(&engine),
         );
         assert_eq!(denied_list["error"]["code"], "not_permitted");
         let denied_answer = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &wrong,
                 2,
@@ -5617,8 +5751,12 @@ mod tests {
         );
         assert_eq!(denied_answer["error"]["code"], "not_permitted");
 
-        let listed =
-            handle_socket_line(&store, &request(&read, 1, "questions", "{}"), Some(&engine));
+        let listed = handle_socket_line(
+            &store,
+            home.path(),
+            &request(&read, 1, "questions", "{}"),
+            Some(&engine),
+        );
         assert_eq!(listed["ok"], true, "{listed}");
         assert_eq!(listed["result"]["questions"][0]["request_id"], "q-1");
         assert_eq!(
@@ -5628,6 +5766,7 @@ mod tests {
 
         let denied = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &read,
                 2,
@@ -5640,6 +5779,7 @@ mod tests {
 
         let missing = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 3,
@@ -5652,6 +5792,7 @@ mod tests {
 
         let unknown = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 4,
@@ -5664,6 +5805,7 @@ mod tests {
 
         let accepted = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 5,
@@ -5693,6 +5835,7 @@ mod tests {
 
         let replay = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 6,
@@ -5706,6 +5849,7 @@ mod tests {
 
         let again = handle_socket_line(
             &store,
+            home.path(),
             &request(
                 &approve,
                 7,
@@ -5802,11 +5946,11 @@ mod tests {
             )
         };
 
-        let refused = handle_socket_line(&store, &request(&wrong, 1), Some(&engine));
+        let refused = handle_socket_line(&store, home.path(), &request(&wrong, 1), Some(&engine));
         assert_eq!(refused["error"]["code"], "not_permitted");
         assert!(receiver.try_recv().is_err());
 
-        let accepted = handle_socket_line(&store, &request(&right, 2), Some(&engine));
+        let accepted = handle_socket_line(&store, home.path(), &request(&right, 2), Some(&engine));
         assert_eq!(accepted["ok"], true, "{accepted}");
         assert!(receiver.try_recv().is_ok());
     }
@@ -5867,7 +6011,12 @@ mod tests {
             )
         };
 
-        let first = handle_socket_line(&store, &request(1, "r-1", &thread.id, 1), Some(&engine));
+        let first = handle_socket_line(
+            &store,
+            home.path(),
+            &request(1, "r-1", &thread.id, 1),
+            Some(&engine),
+        );
         assert_eq!(first["ok"], true, "{first}");
         match receiver.try_recv().expect("the retry reaches the engine") {
             crate::runtime::EngineCommand::Submit {
@@ -5887,18 +6036,33 @@ mod tests {
             }
             _ => panic!("expected a submit command"),
         }
-        let replay = handle_socket_line(&store, &request(2, "r-1", &thread.id, 1), Some(&engine));
+        let replay = handle_socket_line(
+            &store,
+            home.path(),
+            &request(2, "r-1", &thread.id, 1),
+            Some(&engine),
+        );
         assert_eq!(replay["result"]["replayed"], true, "{replay}");
         assert!(
             receiver.try_recv().is_err(),
             "a replay starts no second turn"
         );
 
-        let missing = handle_socket_line(&store, &request(3, "r-2", &thread.id, 2), Some(&engine));
+        let missing = handle_socket_line(
+            &store,
+            home.path(),
+            &request(3, "r-2", &thread.id, 2),
+            Some(&engine),
+        );
         assert_eq!(missing["error"]["code"], "not_retryable", "{missing}");
 
         store.enqueue_message(&thread.id, "queued").unwrap();
-        let queued = handle_socket_line(&store, &request(4, "r-3", &thread.id, 1), Some(&engine));
+        let queued = handle_socket_line(
+            &store,
+            home.path(),
+            &request(4, "r-3", &thread.id, 1),
+            Some(&engine),
+        );
         assert_eq!(queued["error"]["code"], "queue", "{queued}");
 
         let covered = store
@@ -5930,7 +6094,12 @@ mod tests {
         store
             .mark_provider_session_covered(&covered.id, ProviderId::Codex, 2)
             .unwrap();
-        let refused = handle_socket_line(&store, &request(5, "r-4", &covered.id, 1), Some(&engine));
+        let refused = handle_socket_line(
+            &store,
+            home.path(),
+            &request(5, "r-4", &covered.id, 1),
+            Some(&engine),
+        );
         assert_eq!(refused["error"]["code"], "session_coverage", "{refused}");
     }
 
@@ -6051,6 +6220,73 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn trust_needs_the_trust_scope_and_writes_the_digest_with_an_audit_row() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"worktree":{"setup":["echo setup"]}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let mut request = GrantRequest::new(vec![Scope::Trust]);
+        request.project_allowlist = vec![project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()];
+        let trust = mint(&store, home.path(), &request).unwrap();
+        let body = |grant: &crate::grants::MintedGrant, id: u64| {
+            let project = project.path().canonicalize().unwrap();
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"trust","grant_id":"{}","secret":"{}","args":{{"project":{}}}}}"#,
+                grant.summary.grant_id,
+                grant.secret,
+                serde_json::to_string(&project.to_string_lossy().to_string()).unwrap()
+            )
+        };
+        let denied = handle_socket_line(&store, home.path(), &body(&read, 1), None);
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+
+        let allowed = handle_socket_line(&store, home.path(), &body(&trust, 2), None);
+        assert_eq!(allowed["result"]["trusted"], true, "{allowed}");
+        let root = project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let stored = store
+            .project_trust_digest(&root)
+            .unwrap()
+            .expect("the trust row is stored");
+        assert_eq!(
+            Some(stored.as_str()),
+            allowed["result"]["config_sha256"].as_str()
+        );
+        let audit = store.list_audit_events(10).unwrap();
+        let row = audit
+            .iter()
+            .find(|event| event.action == "project.trust")
+            .expect("the trust write is audited");
+        assert_eq!(row.actor, trust.summary.grant_id);
+        assert_eq!(row.target.as_deref(), Some(root.as_str()));
+
+        let outside = tempfile::tempdir().unwrap();
+        let elsewhere = format!(
+            r#"{{"v":1,"kind":"request","id":3,"command":"trust","grant_id":"{}","secret":"{}","args":{{"project":{}}}}}"#,
+            trust.summary.grant_id,
+            trust.secret,
+            serde_json::to_string(&outside.path().to_string_lossy().to_string()).unwrap()
+        );
+        let refused = handle_socket_line(&store, home.path(), &elsewhere, None);
+        assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn socket_lines_require_a_live_read_grant() {
         use crate::grants::{mint, revoke, GrantRequest, Scope};
 
@@ -6061,6 +6297,7 @@ mod tests {
 
         let ping = handle_socket_line(
             &store,
+            dir.path(),
             r#"{"v":1,"kind":"request","id":1,"command":"ping"}"#,
             None,
         );
@@ -6068,6 +6305,7 @@ mod tests {
 
         let bare = handle_socket_line(
             &store,
+            dir.path(),
             r#"{"v":1,"kind":"request","id":2,"command":"status"}"#,
             None,
         );
@@ -6075,6 +6313,7 @@ mod tests {
 
         let with = handle_socket_line(
             &store,
+            dir.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":3,"command":"status","grant_id":"{}","secret":"{}"}}"#,
                 read.summary.grant_id, read.secret
@@ -6086,6 +6325,7 @@ mod tests {
 
         let wrong = handle_socket_line(
             &store,
+            dir.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":4,"command":"status","grant_id":"{}","secret":"wrong"}}"#,
                 read.summary.grant_id
@@ -6096,6 +6336,7 @@ mod tests {
 
         let narrow = handle_socket_line(
             &store,
+            dir.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":5,"command":"status","grant_id":"{}","secret":"{}"}}"#,
                 operate.summary.grant_id, operate.secret
@@ -6107,6 +6348,7 @@ mod tests {
         revoke(&store, dir.path(), &read.summary.grant_id).unwrap();
         let revoked = handle_socket_line(
             &store,
+            dir.path(),
             &format!(
                 r#"{{"v":1,"kind":"request","id":6,"command":"status","grant_id":"{}","secret":"{}"}}"#,
                 read.summary.grant_id, read.secret

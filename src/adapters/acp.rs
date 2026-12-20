@@ -2934,11 +2934,15 @@ impl AcpAdapter {
         acp_debug(&format!("request {method}"));
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
-        register_pending(runtime, id, sender)?;
+        register_pending(runtime, id, sender)
+            .map_err(|error| self.stopped_accepting(method, error))?;
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         {
             let mut writer = runtime.writer.lock().await;
-            writer.write_line(&serde_json::to_string(&frame)?).await?;
+            writer
+                .write_line(&serde_json::to_string(&frame)?)
+                .await
+                .map_err(|error| self.stopped_accepting(method, error))?;
         }
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(Ok(value))) => {
@@ -2955,6 +2959,16 @@ impl AcpAdapter {
                 anyhow::bail!("acp request timed out: {method}")
             }
         }
+    }
+
+    /// A harness that exits before the ACP handshake produces a broken pipe
+    /// or a closed runtime. Name the harness and the two checks that explain
+    /// the usual causes instead of leaking the io error alone.
+    fn stopped_accepting(&self, method: &str, error: anyhow::Error) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{} stopped accepting {method}; check the installed CLI with /doctor or sign in with /auth ({error})",
+            self.key
+        )
     }
 
     async fn ensure_initialized(

@@ -362,6 +362,27 @@ pub struct RateLimitInfo {
     pub reported_at: String,
 }
 
+/// Account-level usage a harness reports for its signed-in member. Codex
+/// answers `account/usage/read`; other harnesses keep the explicit unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountUsageInfo {
+    pub lifetime_tokens: Option<i64>,
+    pub peak_daily_tokens: Option<i64>,
+    pub longest_turn_secs: Option<i64>,
+    pub current_streak_days: Option<i64>,
+    pub longest_streak_days: Option<i64>,
+    /// One row per active day, oldest or newest first as the provider sent it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub daily: Vec<AccountUsageDay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountUsageDay {
+    /// The provider's own date label, such as `2026-12-19`.
+    pub date: String,
+    pub tokens: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalUsage {
     pub sessions: u64,

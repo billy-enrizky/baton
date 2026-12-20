@@ -323,6 +323,13 @@ pub enum EngineCommand {
         provider: ProviderId,
         request_id: u64,
     },
+    /// Reads the signed-in member's account usage without starting a turn.
+    ReadAccountUsage {
+        thread_id: String,
+        cwd: String,
+        provider: ProviderId,
+        request_id: u64,
+    },
     Interrupt {
         thread_id: String,
     },
@@ -385,6 +392,12 @@ pub enum EngineEvent {
         /// later selection change cannot misattribute the result.
         profile: Option<String>,
         info: Option<Box<RateLimitInfo>>,
+        error: Option<String>,
+    },
+    AccountUsageLoaded {
+        provider: ProviderId,
+        request_id: u64,
+        info: Option<Box<crate::types::AccountUsageInfo>>,
         error: Option<String>,
     },
     TurnRejected {
@@ -897,7 +910,9 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
         | TurnEvent::AssistantText { text } => scrub(text, secrets),
         TurnEvent::Notice { text } => scrub(text, secrets),
         TurnEvent::RetryActivity { message, .. } => scrub(message, secrets),
-        TurnEvent::ThreadGoal { goal: Some(goal), .. } => scrub(goal, secrets),
+        TurnEvent::ThreadGoal {
+            goal: Some(goal), ..
+        } => scrub(goal, secrets),
         TurnEvent::ToolStarted { tool, detail, .. }
         | TurnEvent::ToolCompleted { tool, detail, .. } => {
             scrub(tool, secrets);
@@ -1460,6 +1475,51 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                     });
                 });
             }
+            EngineCommand::ReadAccountUsage {
+                thread_id,
+                cwd,
+                provider,
+                request_id,
+            } => {
+                let profile = {
+                    let store = store.lock().unwrap();
+                    match store
+                        .get_thread_profile(&thread_id, provider)
+                        .ok()
+                        .flatten()
+                    {
+                        Some(pin) if pin.is_empty() => None,
+                        Some(pin) => Some(pin),
+                        None => crate::config::load_config_file(&home)
+                            .and_then(|file| crate::config::active_profile_name(&file, provider)),
+                    }
+                };
+                let home = home.clone();
+                let adapters = adapters.clone();
+                let adapter_indices = adapter_indices.clone();
+                let sender = engine_event_sender.clone();
+                tokio::spawn(async move {
+                    let result = load_provider_account_usage(
+                        &home,
+                        &adapters,
+                        &adapter_indices,
+                        &cwd,
+                        provider,
+                        profile.as_deref(),
+                    )
+                    .await;
+                    let (info, error) = match result {
+                        Ok(info) => (info, None),
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                    let _ = sender.send(EngineEvent::AccountUsageLoaded {
+                        provider,
+                        request_id,
+                        info: info.map(Box::new),
+                        error,
+                    });
+                });
+            }
             EngineCommand::Warm {
                 thread_id,
                 provider,
@@ -1918,6 +1978,41 @@ async fn load_provider_rate_limits(
     )
     .await
     .map_err(|_| anyhow::anyhow!("{provider} rate-limit read timed out"))?
+}
+
+/// Reads the member usage summary while the harness is idle. It shares the
+/// rate-limit resolver so a named profile and its auth environment apply.
+async fn load_provider_account_usage(
+    home: &std::path::Path,
+    adapters: &[SharedAdapter],
+    adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
+    cwd: &str,
+    provider: ProviderId,
+    profile: Option<&str>,
+) -> Result<Option<crate::types::AccountUsageInfo>> {
+    let config = crate::config::resolve_provider_config_pinned(
+        provider,
+        home,
+        std::path::Path::new(cwd),
+        None,
+        None,
+        None,
+        profile,
+    );
+    let auth_env = provider_auth_env(&config);
+    let index = adapter_indices
+        .get(&crate::types::ProviderKey::from(provider))
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("{provider} is not available"))?;
+    let mut adapter = adapters[index]
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("{provider} is busy; try again when the harness is idle"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        adapter.read_account_usage(&auth_env),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{provider} account-usage read timed out"))?
 }
 
 /// A shorter live list does not replace a fuller cached one, so a degraded
@@ -5202,6 +5297,23 @@ mod tests {
             Ok(())
         }
 
+        async fn read_account_usage(
+            &mut self,
+            _auth_env: &[(String, String)],
+        ) -> Result<Option<crate::types::AccountUsageInfo>> {
+            Ok(Some(crate::types::AccountUsageInfo {
+                lifetime_tokens: Some(1_234_567),
+                peak_daily_tokens: Some(45_678),
+                longest_turn_secs: Some(754),
+                current_streak_days: Some(3),
+                longest_streak_days: Some(12),
+                daily: vec![crate::types::AccountUsageDay {
+                    date: "2026-12-20".into(),
+                    tokens: 900,
+                }],
+            }))
+        }
+
         async fn dispose(&mut self) -> Result<()> {
             Ok(())
         }
@@ -6687,6 +6799,80 @@ mod tests {
                 let info = info.expect("adapter returned a snapshot");
                 assert_eq!(info.plan_type.as_deref(), Some("plus"));
                 assert_eq!(info.primary.expect("primary").used_percent, 12);
+            }
+            _ => unreachable!(),
+        }
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn engine_reads_account_usage_without_a_turn() {
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "account usage".into(),
+                cwd: "/tmp/account-usage".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            IdleAdapter,
+        )
+            as Box<dyn BatonAdapter>))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store,
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        command_sender
+            .send(EngineCommand::ReadAccountUsage {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 4,
+            })
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event @ EngineEvent::AccountUsageLoaded { .. }) =
+                    event_receiver.try_recv()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("account usage event arrives");
+        match event {
+            EngineEvent::AccountUsageLoaded {
+                provider,
+                request_id,
+                info,
+                error,
+            } => {
+                assert_eq!(provider, ProviderId::Codex);
+                assert_eq!(request_id, 4);
+                assert!(error.is_none());
+                let info = info.expect("adapter returned account usage");
+                assert_eq!(info.lifetime_tokens, Some(1_234_567));
+                assert_eq!(info.current_streak_days, Some(3));
+                assert_eq!(info.daily.len(), 1);
             }
             _ => unreachable!(),
         }

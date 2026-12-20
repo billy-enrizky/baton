@@ -1030,3 +1030,202 @@ async fn opencode_adapter_answers_a_global_elicitation_form() {
         "a global MCP elicitation replies on the global form route"
     );
 }
+
+/// A server that accepts the prompt and then stays silent on the event
+/// stream, the way opencode does when the selected model is missing from its
+/// catalog. `messages` is the body served for the session message list.
+fn serve_silent_opencode(
+    listener: std::net::TcpListener,
+    messages: &'static str,
+    requests: Requests,
+) {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { break };
+        let requests = requests.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            let mut head = Vec::new();
+            let header_end = loop {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                head.extend_from_slice(&buffer[..read]);
+                if let Some(end) = find_header_end(&head) {
+                    break end;
+                }
+            };
+            let mut body = head.split_off(header_end);
+            let head_text = String::from_utf8_lossy(&head).to_string();
+            let content_length = head_text
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                .unwrap_or(0);
+            while body.len() < content_length {
+                let read = match stream.read(&mut buffer) {
+                    Ok(0) | Err(_) => return,
+                    Ok(read) => read,
+                };
+                body.extend_from_slice(&buffer[..read]);
+            }
+            let path = head_text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split(' ')
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            requests.lock().unwrap().push((path.clone(), String::new()));
+            let respond_json = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            };
+            match path.as_str() {
+                "/api/info" => respond_json(&mut stream, "200 OK", r#"{"version":"fake"}"#),
+                "/api/session" => {
+                    respond_json(&mut stream, "200 OK", r#"{"data":{"id":"ses_test"}}"#)
+                }
+                "/api/session/ses_test/model" => respond_json(&mut stream, "204 No Content", ""),
+                "/api/session/ses_test/revert/clear" => respond_json(&mut stream, "200 OK", ""),
+                "/api/session/ses_test/prompt" => {
+                    respond_json(&mut stream, "200 OK", r#"{"data":{"id":"msg_1"}}"#)
+                }
+                "/api/session/ses_test/message" => respond_json(&mut stream, "200 OK", messages),
+                "/api/event" => {
+                    let headers = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: keep-alive\r\n\r\n";
+                    if stream.write_all(headers.as_bytes()).is_err() {
+                        return;
+                    }
+                    let frame = json!({"type": "server.connected", "data": {}});
+                    let payload = format!("data: {}\n\n", serde_json::to_string(&frame).unwrap());
+                    let _ = stream.write_all(payload.as_bytes());
+                    let _ = stream.flush();
+                    // Hold the stream open so the reader never reconnects.
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                _ => respond_json(&mut stream, "404 Not Found", "{}"),
+            }
+        });
+    }
+}
+
+fn silent_opencode_adapter(messages: &'static str) -> (OpenCodeAdapter, Requests) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_for_server = requests.clone();
+    std::thread::spawn(move || serve_silent_opencode(listener, messages, requests_for_server));
+    let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        Ok(OpenCodeChild {
+            port,
+            password: "pw".to_string(),
+            child,
+        })
+    });
+    (
+        OpenCodeAdapter::new(spawner).with_start_grace(Duration::from_millis(300)),
+        requests,
+    )
+}
+
+fn silent_turn_input() -> baton::adapters::TurnStartInput {
+    baton::adapters::TurnStartInput {
+        turn: 1,
+        thread_id: "baton-thread".into(),
+        cwd: "/work".into(),
+        model: "anthropic/claude-sonnet-4-5".into(),
+        effort: None,
+        prompt: "hello".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+    }
+}
+
+#[tokio::test]
+async fn opencode_fails_fast_with_the_recorded_provider_error() {
+    let (mut adapter, requests) = silent_opencode_adapter(
+        r#"{"data":[{"type":"assistant","time":{"created":1,"completed":2},"finish":"error","content":[],"error":{"type":"unknown","message":"Provider request failed with HTTP 401: invalid x-api-key"}},{"type":"user","text":"hi"}]}"#,
+    );
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let error = adapter
+        .start_turn(silent_turn_input(), None, event_sender)
+        .await
+        .expect_err("a recorded provider error fails the turn");
+    assert!(
+        error.to_string().contains("invalid x-api-key"),
+        "the turn carries the provider message: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the turn fails at the start grace, not the idle stop: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/api/session/ses_test/message"),
+        "the adapter reads the session back: {:?}",
+        requests.lock().unwrap()
+    );
+    let failed = event_receiver
+        .try_iter()
+        .any(|event| matches!(event, baton::adapters::TurnEvent::TurnFailed { error } if error.contains("invalid x-api-key")));
+    assert!(failed, "a TurnFailed event carries the provider message");
+}
+
+#[tokio::test]
+async fn opencode_names_a_silent_start_after_the_grace() {
+    let (mut adapter, _requests) = silent_opencode_adapter(r#"{"data":[]}"#);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let error = adapter
+        .start_turn(silent_turn_input(), None, event_sender)
+        .await
+        .expect_err("a silent start fails the turn");
+    let message = error.to_string();
+    assert!(
+        message.contains("started no step") && message.contains("/model"),
+        "the error names the cause and the way out: {message}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the silent start fails at the grace: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn opencode_recovers_a_finished_answer_when_events_are_lost() {
+    let (mut adapter, _requests) = silent_opencode_adapter(
+        r#"{"data":[{"type":"assistant","time":{"created":1,"completed":2},"finish":"stop","content":[{"type":"text","text":"recovered answer"}]}]}"#,
+    );
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(silent_turn_input(), None, event_sender)
+        .await
+        .expect("a completed answer settles the turn");
+    let completed = event_receiver.try_iter().any(|event| {
+        matches!(
+            event,
+            baton::adapters::TurnEvent::TurnCompleted { final_text, .. } if final_text == "recovered answer"
+        )
+    });
+    assert!(
+        completed,
+        "the finished answer is read back from the session"
+    );
+}

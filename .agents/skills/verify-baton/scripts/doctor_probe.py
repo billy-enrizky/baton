@@ -15,6 +15,7 @@ import codecs
 import json
 import os
 import pty
+import shlex
 import shutil
 import sys
 import tempfile
@@ -72,9 +73,22 @@ def main() -> int:
     (fake_bin / "grok").symlink_to(root / "Cellar/grok/9.9.9/bin/grok")
     # A scoped npm package carries its name in package.json.
     package = root / "lib/node_modules/@probe/codex"
-    write_executable(package / "bin/codex", CODEX)
+    codex_bin = package / "bin/codex"
+    write_executable(codex_bin, CODEX)
     (package / "package.json").write_text('{"name":"@probe/codex","version":"8.8.8"}\n')
-    (fake_bin / "codex").symlink_to(package / "bin/codex")
+    (fake_bin / "codex").symlink_to(codex_bin)
+    # The update command runs this npm, which records its argv and installs the
+    # next version at the same path.
+    npm_log = root / "npm.log"
+    upgraded = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 9.9.9'; exit 0; fi\nexit 0\n"
+    write_executable(
+        fake_bin / "npm",
+        "#!/bin/sh\n"
+        f"echo \"$@\" >> {shlex.quote(str(npm_log))}\n"
+        f"cat > {shlex.quote(str(codex_bin))} <<'EOF'\n{upgraded}EOF\n"
+        f"chmod +x {shlex.quote(str(codex_bin))}\n"
+        "echo 'added 1 package'\n",
+    )
     # A standalone binary that updates itself, and one Baton cannot classify.
     write_executable(fake_bin / "claude", CLAUDE)
     write_executable(fake_bin / "opencode", OPENCODE)
@@ -160,12 +174,53 @@ def main() -> int:
         missing = [needle for needle in focused_expected if needle not in focused]
         if missing:
             raise RuntimeError(f"the focused report is missing: {missing}")
+        os.write(master, b"\x1b")
+        time.sleep(0.2)
+        type_command("/doctor")
+        if not wait_for("updates:", args.timeout):
+            raise RuntimeError("the full report did not reopen")
+        os.write(master, b"u")
+        if not wait_for("update a harness", args.timeout):
+            raise RuntimeError("u did not open the update picker")
+        picker = read_screen()
+        (evidence / "doctor-update-picker.txt").write_text(picker + "\n")
+        if "npm install -g @probe/codex@latest" not in picker:
+            raise RuntimeError("the picker does not name the codex update command")
+        os.write(master, b"\x1b[B")
+        time.sleep(0.2)
+        os.write(master, b"\r")
+        if not wait_for("updated codex", args.timeout):
+            raise RuntimeError("the codex update did not finish")
+        if not wait_for("version: 9.9.9", args.timeout):
+            raise RuntimeError("the report did not show the new codex version")
+        updated = read_screen()
+        (evidence / "doctor-codex-updated.txt").write_text(updated + "\n")
+        updated_expected = [
+            "updated codex",
+            "version: 9.9.9",
+            "added 1 package",
+        ]
+        missing = [needle for needle in updated_expected if needle not in updated]
+        if missing:
+            raise RuntimeError(f"the updated report is missing: {missing}")
+        if not npm_log.is_file():
+            raise RuntimeError("the npm update command never ran")
+        npm_argv = npm_log.read_text().strip()
+        if "install -g @probe/codex@latest" not in npm_argv:
+            raise RuntimeError(f"unexpected npm argv: {npm_argv}")
         summary = {
             "binary_sha256": binary_identity(binary),
             "report_ms": report_ms,
             "rows": expected,
             "focused_rows": focused_expected,
-            "screens": ["doctor-report.txt", "doctor-codex.txt"],
+            "updated_rows": updated_expected,
+            "npm_argv": npm_argv,
+            "screens": [
+                "doctor-report.txt",
+                "doctor-codex.txt",
+                "doctor-update-picker.txt",
+                "doctor-codex-updated.txt",
+            ],
         }
         passed = True
     except Exception as exc:  # noqa: BLE001

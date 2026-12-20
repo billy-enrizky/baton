@@ -692,6 +692,7 @@ struct ReviewState {
     rows: Vec<diff_render::DiffRowRef>,
     selected: usize,
     notes: Vec<ReviewNote>,
+    viewed: std::collections::HashSet<String>,
     note_input: Option<String>,
     search_input: Option<String>,
     search: Option<ReviewSearch>,
@@ -13781,8 +13782,7 @@ fn handle_key(
                         let provider = row.provider;
                         start_doctor_update(state, provider);
                     } else {
-                        state.notice =
-                            Some(format!("{} has no update command", row.provider));
+                        state.notice = Some(format!("{} has no update command", row.provider));
                         state.overlay = Overlay::DoctorUpdatePicker { selected, rows };
                     }
                 }
@@ -22339,6 +22339,42 @@ fn handle_review_key(
                 review.selected = index;
             }
         }
+        KeyCode::Char('v') => {
+            if let Some(row) = review.rows.get(review.selected) {
+                let path = row.path.clone();
+                let viewed = !review.viewed.contains(&path);
+                let saved = store.lock().unwrap().set_review_viewed(
+                    &state.thread.id,
+                    review.turn,
+                    &path,
+                    &review.fingerprint,
+                    viewed,
+                );
+                match saved {
+                    Ok(()) => {
+                        if viewed {
+                            review.viewed.insert(path.clone());
+                        } else {
+                            review.viewed.remove(&path);
+                        }
+                        let total: std::collections::HashSet<&str> =
+                            review.rows.iter().map(|row| row.path.as_str()).collect();
+                        let count = total
+                            .iter()
+                            .filter(|path| review.viewed.contains(**path))
+                            .count();
+                        state.notice = Some(if viewed {
+                            format!("marked {path} viewed ({count}/{} files)", total.len())
+                        } else {
+                            format!("cleared viewed mark for {path}")
+                        });
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot save viewed mark: {error}"));
+                    }
+                }
+            }
+        }
         KeyCode::Char('d') => {
             if let Some(row) = review.rows.get(review.selected) {
                 let ids: Vec<i64> = review
@@ -27568,11 +27604,23 @@ fn handle_command(
                         state.notice = Some("this turn has no changed lines to review".into());
                     } else {
                         let fingerprint = diff_render::fingerprint(&message.text);
-                        let saved = store.lock().unwrap().list_unsent_review_notes(
-                            &state.thread.id,
-                            message.turn,
-                            &fingerprint,
-                        );
+                        let (saved, viewed) = {
+                            let guard = store.lock().unwrap();
+                            (
+                                guard.list_unsent_review_notes(
+                                    &state.thread.id,
+                                    message.turn,
+                                    &fingerprint,
+                                ),
+                                guard.list_review_viewed(
+                                    &state.thread.id,
+                                    message.turn,
+                                    &fingerprint,
+                                ),
+                            )
+                        };
+                        let viewed: std::collections::HashSet<String> =
+                            viewed.unwrap_or_default().into_iter().collect();
                         let (notes, load_error) = match saved {
                             Ok(rows) => (
                                 rows.into_iter()
@@ -27598,6 +27646,7 @@ fn handle_command(
                             rows,
                             selected,
                             notes,
+                            viewed,
                             note_input: None,
                             search_input: None,
                             search: None,
@@ -27928,6 +27977,8 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
         };
         let marker = if selected { "›" } else { " " };
         let note_marker = if noted { "•" } else { " " };
+        let viewed = review.viewed.contains(&row.path);
+        let viewed_marker = if viewed { "✓" } else { " " };
         let (sign, row_color) = if row.added {
             ("+", COLORS.success)
         } else if row.removed {
@@ -27935,7 +27986,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
         } else {
             (" ", COLORS.muted)
         };
-        let used = path_label.chars().count() + 4;
+        let used = path_label.chars().count() + 5;
         let text_width = (inner.width as usize).saturating_sub(used).max(1);
         let text_value = crate::sanitize::sanitize_terminal_text(&row.text);
         let text: String = text_value.chars().take(text_width).collect();
@@ -27949,7 +28000,15 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::from(vec![
-            Span::styled(format!("{marker}{note_marker} "), prefix_style),
+            Span::styled(format!("{marker}{note_marker}"), prefix_style),
+            Span::styled(
+                format!("{viewed_marker} "),
+                if viewed && !selected {
+                    Style::default().fg(COLORS.success)
+                } else {
+                    prefix_style
+                },
+            ),
             Span::styled(path_label, prefix_style),
             Span::styled(format!(" {sign} "), style),
             Span::styled(text, style),
@@ -27986,14 +28045,21 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             Span::styled("█", Style::default().fg(COLORS.accent)),
         ]));
     } else {
+        let files: std::collections::HashSet<&str> =
+            review.rows.iter().map(|row| row.path.as_str()).collect();
+        let viewed_files = files
+            .iter()
+            .filter(|path| review.viewed.contains(**path))
+            .count();
         lines.push(Line::styled(
             format!(
-                "notes: {} | {}",
+                "notes: {} | viewed: {viewed_files}/{} files | {}",
                 review.notes.len(),
+                files.len(),
                 if review.notes.is_empty() {
-                    "press n on a changed line to add one"
+                    "n adds a note | v marks this file viewed"
                 } else {
-                    "press s to send them to the agent"
+                    "s sends the notes | v marks this file viewed"
                 }
             ),
             Style::default().fg(COLORS.muted),
@@ -37617,8 +37683,11 @@ fn draw_doctor_update_picker(
         ),
         Style::default().fg(COLORS.muted),
     )];
-    let (start, visible) =
-        picker_window(rows.len(), selected, inner.height.saturating_sub(1) as usize);
+    let (start, visible) = picker_window(
+        rows.len(),
+        selected,
+        inner.height.saturating_sub(1) as usize,
+    );
     for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
             Style::default()
@@ -53450,17 +53519,11 @@ mod tests {
         let meta = tool_line_meta(&lines[0]).expect("meta");
         assert!(meta.contains("exit 2"), "{meta}");
         assert!(meta.ends_with('s'), "{meta}");
-        let rendered = tool_row_lines(
-            "✗",
-            &lines[0].label,
-            ToolStatus::Failed,
-            Some(&meta),
-            80,
-        )
-        .iter()
-        .map(line_plain_text)
-        .collect::<Vec<_>>()
-        .join("\n");
+        let rendered = tool_row_lines("✗", &lines[0].label, ToolStatus::Failed, Some(&meta), 80)
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(rendered.contains("exit 2"), "{rendered}");
     }
 
@@ -58496,6 +58559,76 @@ JSON
     }
 
     #[test]
+    fn review_viewed_marks_toggle_and_survive_a_reopen() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.history = vec![MessageRow {
+            id: 92,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "diff".into(),
+            provider: None,
+            model: None,
+            text: "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old a\n+new a\ndiff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-old b\n+new b\n".into(),
+            created_at: String::new(),
+        }];
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/review");
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('v')),
+        );
+        let fingerprint = state.review.as_ref().unwrap().fingerprint.clone();
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_review_viewed(&state.thread.id, 1, &fingerprint)
+                .unwrap(),
+            vec!["src/a.rs".to_string()]
+        );
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("viewed: 1/2 files"), "{text}");
+        assert!(text.contains("✓ src/a.rs"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(']')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('v')),
+        );
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("viewed: 2/2 files"), "{text}");
+        assert!(text.contains("✓ src/b.rs"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('v')),
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/review");
+        let review = state.review.as_ref().unwrap();
+        assert!(review.viewed.contains("src/a.rs"));
+        assert!(!review.viewed.contains("src/b.rs"));
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("viewed: 1/2 files"), "{text}");
+    }
+
+    #[test]
     fn review_notes_stay_anchored_to_changed_lines() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -58729,7 +58862,8 @@ JSON
         assert!(text.contains("review turn 1"), "header: {text}");
         assert!(text.contains("src/lib.rs:2"), "anchored row: {text}");
         assert!(text.contains("new line"));
-        assert!(text.contains("press n on a changed line"));
+        assert!(text.contains("n adds a note"), "{text}");
+        assert!(text.contains("viewed: 0/1 files"), "{text}");
     }
 
     #[test]
@@ -58930,6 +59064,7 @@ JSON
             rows: Vec::new(),
             selected: 0,
             notes: Vec::new(),
+            viewed: Default::default(),
             note_input: Some(String::new()),
             search_input: None,
             search: None,
@@ -65153,7 +65288,10 @@ exit 1
             lines.iter().any(|line| line.starts_with("version: ")),
             "{lines:?}"
         );
-        assert!(lines.iter().any(|line| line.starts_with("update: ")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("update: ")),
+            "{lines:?}"
+        );
         handle_command(&mut state, &store, &sender, "/doctor codex extra");
         assert!(state
             .notice
@@ -65211,7 +65349,9 @@ exit 1
         };
         assert_eq!(title, "doctor");
         assert!(
-            lines.iter().any(|line| line.contains("baton doctor | claude")),
+            lines
+                .iter()
+                .any(|line| line.contains("baton doctor | claude")),
             "{lines:?}"
         );
     }
@@ -69081,6 +69221,7 @@ exit 1
             }],
             selected: 0,
             notes: Vec::new(),
+            viewed: Default::default(),
             note_input: Some("ab".into()),
             search_input: None,
             search: None,
@@ -69139,6 +69280,7 @@ exit 1
             }],
             selected: 0,
             notes: Vec::new(),
+            viewed: Default::default(),
             note_input: None,
             search_input: None,
             search: None,
@@ -69167,6 +69309,7 @@ exit 1
             rows: vec![row(1, "alpha"), row(2, "needle one"), row(3, "beta needle")],
             selected: 0,
             notes: Vec::new(),
+            viewed: Default::default(),
             note_input: None,
             search_input: None,
             search: None,

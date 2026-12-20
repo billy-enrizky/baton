@@ -111,11 +111,32 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         joined2 = "\n".join(screen2.lines())
         (evidence / "review-note-screen.txt").write_text(joined2 + "\n")
 
+        os.write(master, b"\x1b")
+        probe.pump(master, 0.4, transcript)
+        os.write(master, b"/review\r")
+        probe.pump(master, 1.0, transcript)
+        os.write(master, b"v")
+        probe.pump(master, 0.6, transcript)
+        screen3 = probe.Screen(120, 34)
+        screen3.feed(bytes(transcript).decode("utf-8", "replace"))
+        joined3 = "\n".join(screen3.lines())
+        (evidence / "review-viewed-screen.txt").write_text(joined3 + "\n")
+        os.write(master, b"\x1b")
+        probe.pump(master, 0.4, transcript)
+        os.write(master, b"/review\r")
+        probe.pump(master, 1.0, transcript)
+        screen4 = probe.Screen(120, 34)
+        screen4.feed(bytes(transcript).decode("utf-8", "replace"))
+        joined4 = "\n".join(screen4.lines())
+        (evidence / "review-viewed-reopen-screen.txt").write_text(joined4 + "\n")
+
         result = {
             "review_opened": "review turn 1" in joined1,
             "diff_shown": "beta changed" in joined1,
             "note_saved": "notes: 1" in joined2,
-            "note_prompt_gone": "press s to send them to the agent" in joined2,
+            "note_prompt_gone": "s sends the notes" in joined2,
+            "viewed_marked": "viewed: 1/1 files" in joined3 and "✓ app.txt" in joined3,
+            "viewed_survives_reopen": "viewed: 1/1 files" in joined4,
         }
         os.write(master, b"\x1b")
         probe.pump(master, 0.4, transcript)
@@ -125,14 +146,31 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
 
         conn = sqlite3.connect(home / "baton.sqlite")
         rows = list(conn.execute("SELECT path, line, body, sent_at FROM review_notes"))
+        viewed = list(
+            conn.execute("SELECT path, diff_fingerprint FROM review_viewed")
+        )
         conn.close()
         result["stored_notes"] = rows
+        result["stored_viewed"] = viewed
         passed = (
-            all(result[key] for key in ["review_opened", "diff_shown", "note_saved", "note_prompt_gone"])
+            all(
+                result[key]
+                for key in [
+                    "review_opened",
+                    "diff_shown",
+                    "note_saved",
+                    "note_prompt_gone",
+                    "viewed_marked",
+                    "viewed_survives_reopen",
+                ]
+            )
             and result["exit_code"] == 0
             and len(rows) == 1
             and rows[0][2] == "keep this wording"
             and rows[0][3] is None
+            and len(viewed) == 1
+            and viewed[0][0] == "app.txt"
+            and bool(viewed[0][1])
         )
         result["passed"] = passed
         (evidence / "summary.json").write_text(json.dumps(result, indent=2) + "\n")

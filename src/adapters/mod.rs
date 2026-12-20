@@ -1015,6 +1015,14 @@ pub trait BatonAdapter: Send {
     ) -> Result<Option<crate::types::RateLimitInfo>> {
         Ok(None)
     }
+    /// Reads account-level usage for the signed-in member without starting a
+    /// turn. Providers with no such endpoint keep the explicit unknown.
+    async fn read_account_usage(
+        &mut self,
+        _auth_env: &[(String, String)],
+    ) -> Result<Option<crate::types::AccountUsageInfo>> {
+        Ok(None)
+    }
     /// Provider-native conversation fork. Returning None means this provider
     /// has no native fork and the caller must keep the transcript fallback.
     async fn fork_session(&mut self, _input: ForkSessionInput) -> Result<Option<String>> {

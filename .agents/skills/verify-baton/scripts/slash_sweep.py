@@ -565,6 +565,11 @@ def main() -> int:
                     os.write(master, b"\x07")
                 else:
                     os.write(master, b"\x1b")
+                    if command.startswith("/skills"):
+                        # A filtered picker clears its filter on the first Esc
+                        # and stays open, so close it before the next command
+                        # is typed into its filter.
+                        os.write(master, b"\x1b")
                 pump(master, 0.4, transcript)
             pump(master, 1.0, transcript)
             deadline = time.time() + 3.0

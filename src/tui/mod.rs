@@ -41917,9 +41917,14 @@ fn question_rows(question: &QuestionState, width: u16) -> usize {
     )
     .rows
     .len();
-    let visible_options = prompt.options.len().min(6);
-    let custom_row = usize::from(prompt.allow_custom);
-    let custom_input = usize::from(question.custom.is_some());
+    let typing = question.custom.is_some();
+    let visible_options = if typing {
+        0
+    } else {
+        prompt.options.len().min(6)
+    };
+    let custom_row = usize::from(prompt.allow_custom && !typing);
+    let custom_input = usize::from(typing);
     let description_rows = usize::from(
         question.custom.is_none()
             && prompt
@@ -42005,6 +42010,9 @@ fn draw_question(
     for row in &text.rows {
         lines.push(Line::styled(row.clone(), Style::default().fg(COLORS.text)));
     }
+    // While the answer is being typed, the options yield the pane so the
+    // typed text and its footer stay visible in a short terminal.
+    let typing = question.custom.is_some();
     let visible = 6usize;
     let start = if prompt.options.len() <= visible {
         0
@@ -42014,7 +42022,13 @@ fn draw_question(
             .saturating_sub(visible / 2)
             .min(prompt.options.len() - visible)
     };
-    for (index, option) in prompt.options.iter().enumerate().skip(start).take(visible) {
+    for (index, option) in prompt
+        .options
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(if typing { 0 } else { visible })
+    {
         let marker = if index == question.selected {
             "❯"
         } else {
@@ -42044,7 +42058,7 @@ fn draw_question(
             style,
         ));
     }
-    if prompt.allow_custom {
+    if prompt.allow_custom && !typing {
         let selected = question.selected == prompt.options.len();
         let marker = if selected { "❯" } else { " " };
         let style = if selected {
@@ -49851,6 +49865,47 @@ mod tests {
                 .any(|line| line.contains("Latin") && !line.ends_with("Latin│")),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn a_typed_answer_stays_visible_in_a_short_pane() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let options = (0..6)
+            .map(|index| QuestionOption {
+                id: String::new(),
+                label: format!("Option {index}"),
+                description: String::new(),
+            })
+            .collect();
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "question".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: "Question".into(),
+                question: "Pick one".into(),
+                options,
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: Some("typing".into()),
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        let screen = buffer_lines(&render_state(&state, 60, 14)).join("\n");
+        assert!(screen.contains("answer: typing_"), "{screen}");
+        assert!(!screen.contains("Option 0"), "{screen}");
+        let taller = buffer_lines(&render_state(&state, 60, 24)).join("\n");
+        assert!(taller.contains("answer: typing_"), "{taller}");
+        assert!(taller.contains("enter submit"), "{taller}");
     }
 
     #[test]

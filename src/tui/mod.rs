@@ -7555,11 +7555,14 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             state.thread.goal = state.goal.clone();
             state.thread.goal_paused = paused;
             if let Ok(store) = state.store.lock() {
-                let _ = store.set_thread_goal(
+                if let Ok(clock) = store.set_thread_goal(
                     &state.thread.id,
                     state.goal.as_deref(),
                     state.goal_paused,
-                );
+                ) {
+                    state.thread.goal_started_at = clock.started_at;
+                    state.thread.goal_paused_at = clock.paused_at;
+                }
             }
         }
         TurnEvent::ToolStarted { id, tool, detail } => {
@@ -25748,7 +25751,19 @@ fn handle_command(
             }
             match &state.goal {
                 Some(goal) => {
-                    let suffix = if state.goal_paused { " (paused)" } else { "" };
+                    let clock = crate::store::GoalClock {
+                        started_at: state.thread.goal_started_at.clone(),
+                        paused_at: state.thread.goal_paused_at.clone(),
+                    };
+                    let elapsed = clock
+                        .elapsed_seconds(chrono::Utc::now())
+                        .map(format_goal_elapsed);
+                    let suffix = match (state.goal_paused, elapsed) {
+                        (true, Some(elapsed)) => format!(" (paused, {elapsed})"),
+                        (true, None) => " (paused)".to_string(),
+                        (false, Some(elapsed)) => format!(" ({elapsed})"),
+                        (false, None) => String::new(),
+                    };
                     text.push_str(&format!("\ngoal: {goal}{suffix}"));
                 }
                 None => text.push_str("\ngoal: none"),
@@ -36495,10 +36510,19 @@ fn draw_orchestrate_picker(
 }
 
 fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let current = match (&state.goal, state.goal_paused) {
-        (Some(goal), true) => format!("{goal} (paused)"),
-        (Some(goal), false) => goal.clone(),
-        (None, _) => "none".to_string(),
+    let clock = crate::store::GoalClock {
+        started_at: state.thread.goal_started_at.clone(),
+        paused_at: state.thread.goal_paused_at.clone(),
+    };
+    let elapsed = clock
+        .elapsed_seconds(chrono::Utc::now())
+        .map(format_goal_elapsed);
+    let current = match (&state.goal, state.goal_paused, elapsed) {
+        (Some(goal), true, Some(elapsed)) => format!("{goal} (paused, {elapsed})"),
+        (Some(goal), true, None) => format!("{goal} (paused)"),
+        (Some(goal), false, Some(elapsed)) => format!("{goal} ({elapsed})"),
+        (Some(goal), false, None) => goal.clone(),
+        (None, _, _) => "none".to_string(),
     };
     let rows = [
         (
@@ -44023,6 +44047,55 @@ fn compact_path(path: &str, max: usize) -> String {
     format!("{prefix}/…/{parent}/{leaf}")
 }
 
+/// Compact elapsed text for the status bar, matching the goal indicator
+/// scale: seconds, minutes, hours with minutes, then days.
+fn format_goal_elapsed(seconds: i64) -> String {
+    let seconds = seconds.max(0) as u64;
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = minutes / 60;
+    let remaining_minutes = minutes % 60;
+    if hours >= 24 {
+        let days = hours / 24;
+        let remaining_hours = hours % 24;
+        return format!("{days}d {remaining_hours}h {remaining_minutes}m");
+    }
+    if remaining_minutes == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h {remaining_minutes}m")
+    }
+}
+
+/// The goal indicator for the status bar. A goal set before the clock existed
+/// shows its name without a time rather than a made-up number.
+fn goal_status_label(state: &TuiState) -> Option<(String, ratatui::style::Color)> {
+    state.goal.as_ref()?;
+    let clock = crate::store::GoalClock {
+        started_at: state.thread.goal_started_at.clone(),
+        paused_at: state.thread.goal_paused_at.clone(),
+    };
+    let elapsed = clock.elapsed_seconds(chrono::Utc::now()).map(format_goal_elapsed);
+    if state.goal_paused {
+        let label = match elapsed {
+            Some(elapsed) => format!("goal paused {elapsed}"),
+            None => "goal paused".to_string(),
+        };
+        Some((label, COLORS.warning))
+    } else {
+        let label = match elapsed {
+            Some(elapsed) => format!("goal {elapsed}"),
+            None => "goal".to_string(),
+        };
+        Some((label, COLORS.secondary))
+    }
+}
+
 fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     let divider = u16::from(area.width >= 40);
     let left_width = (area.width as usize * 59 / 100).max(1);
@@ -44054,6 +44127,13 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             mode_label,
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         )];
+        let goal = goal_status_label(state);
+        if let Some((label, color)) = &goal {
+            spans.push(Span::styled(
+                format!(" | {label}"),
+                Style::default().fg(*color).add_modifier(Modifier::BOLD),
+            ));
+        }
         let background = background_label(&state.background_tasks);
         if let Some(label) = &background {
             let color = if background_needs_input(&state.background_tasks) {
@@ -44086,7 +44166,11 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             .as_ref()
             .map(|label| label.chars().count() + 3)
             .unwrap_or(0);
-        let fixed = mode_width + pressure_len + background_len + 6;
+        let goal_len = goal
+            .as_ref()
+            .map(|(label, _)| label.chars().count() + 3)
+            .unwrap_or(0);
+        let fixed = mode_width + pressure_len + background_len + goal_len + 6;
         let available = left_width.saturating_sub(fixed);
         if available >= 6 {
             let path_cap = (available * 3 / 5).max(1);
@@ -44795,11 +44879,20 @@ impl TuiState {
         goal: Option<String>,
         paused: bool,
     ) {
+        // A draft thread has no row yet, so the clock stays in memory until
+        // the first turn persists the goal.
+        if let Ok(clock) = store
+            .lock()
+            .unwrap()
+            .set_thread_goal(&self.thread.id, goal.as_deref(), paused)
+        {
+            self.thread.goal_started_at = clock.started_at;
+            self.thread.goal_paused_at = clock.paused_at;
+        }
         self.goal = goal;
         self.goal_paused = paused;
         self.thread.goal = self.goal.clone();
         self.thread.goal_paused = paused;
-        self.persist_thread_state(store);
         self.sync_active_tab();
     }
 
@@ -44821,7 +44914,10 @@ impl TuiState {
             }
             tab.thread.goal = goal.clone();
             tab.thread.goal_paused = paused;
-            let _ = guard.set_thread_goal(&tab.thread.id, goal.as_deref(), paused);
+            if let Ok(clock) = guard.set_thread_goal(&tab.thread.id, goal.as_deref(), paused) {
+                tab.thread.goal_started_at = clock.started_at;
+                tab.thread.goal_paused_at = clock.paused_at;
+            }
         }
     }
 
@@ -61725,6 +61821,43 @@ JSON
     }
 
     #[test]
+    fn goal_elapsed_text_stays_compact_at_every_scale() {
+        assert_eq!(format_goal_elapsed(0), "0s");
+        assert_eq!(format_goal_elapsed(59), "59s");
+        assert_eq!(format_goal_elapsed(60), "1m");
+        assert_eq!(format_goal_elapsed(30 * 60), "30m");
+        assert_eq!(format_goal_elapsed(90 * 60), "1h 30m");
+        assert_eq!(format_goal_elapsed(2 * 60 * 60), "2h");
+        let just_before_one_day = 24 * 60 * 60 - 60;
+        assert_eq!(format_goal_elapsed(just_before_one_day), "23h 59m");
+        assert_eq!(format_goal_elapsed(24 * 60 * 60), "1d 0h 0m");
+        assert_eq!(
+            format_goal_elapsed((2 * 24 + 23) * 60 * 60 + 42 * 60),
+            "2d 23h 42m"
+        );
+        assert_eq!(format_goal_elapsed(-5), "0s");
+    }
+
+    #[test]
+    fn the_status_bar_names_the_goal_clock_on_every_surface() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        assert!(goal_status_label(&state).is_none());
+        state.set_goal_state(&store, Some("ship".into()), false);
+        let (label, _) = goal_status_label(&state).expect("an active goal has a label");
+        assert_eq!(label, "goal 0s");
+        state.set_goal_state(&store, Some("ship".into()), true);
+        let (label, _) = goal_status_label(&state).expect("a paused goal has a label");
+        assert_eq!(label, "goal paused 0s");
+        // A goal stored before the clock existed shows no invented time.
+        state.thread.goal_started_at = None;
+        state.thread.goal_paused_at = None;
+        let (label, _) = goal_status_label(&state).expect("a legacy goal still has a label");
+        assert_eq!(label, "goal paused");
+    }
+
+    #[test]
     fn status_command_summarizes_phase_goal_and_queue() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -61758,7 +61891,10 @@ JSON
         assert!(notice.contains("provider: claude"));
         assert!(notice.contains("permissions: plan | selected plan | provider default default"));
         assert!(notice.contains("limits: no snapshot for claude; /limits refreshes"));
-        assert!(notice.contains("goal: ship (paused)"));
+        assert!(
+            notice.contains("goal: ship (paused"),
+            "status must name the paused goal: {notice}"
+        );
         assert!(notice.contains("turns: 1"));
         assert!(notice.contains("turn: 1 failed"));
         assert!(notice.contains("error: boom"));

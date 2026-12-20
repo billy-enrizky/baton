@@ -48,6 +48,7 @@ COMMANDS = [
     ("/agents", ["no subagent tool calls in this thread"]),
     ("/find zzz", ["no matches for"]),
     ("/files", ["files |"]),
+    ("/links", ["links | enter open"]),
     ("/grep zzz", ['grep: no matches for "zzz"']),
     ("/skills demo", ["skills", "claude-demo", "codex-demo", "type to filter", "esc clear"]),
     # These commands only read the empty store, so they run before any

@@ -20,6 +20,7 @@ pub mod doctor;
 pub mod egress;
 pub mod env_file;
 pub mod exec_events;
+pub mod file_links;
 pub mod files;
 pub mod frontmatter;
 pub mod git_workflow;

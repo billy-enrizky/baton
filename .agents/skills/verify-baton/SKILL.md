@@ -267,18 +267,14 @@ Model-turn policy:
 
 ## State-machine gates
 
-Run every formal gate from the repository root. Put a JDK 21 on `PATH` first; the Homebrew path on macOS is shown. The loop stops at the first failing gate so a red model cannot be mistaken for a pass.
+Run every formal gate from the repository root. Put a JDK 21 on `PATH` first; the Homebrew path on macOS is shown. The runner bounds each gate, keeps one log per gate under `local_docs/verification/.state-machine-runs`, reports every failure instead of stopping at the first, and exits non-zero when any gate failed.
 
 ```sh
 export PATH="/opt/homebrew/opt/openjdk@21/bin:$PATH"
-for d in local_docs/verification/*/; do
-  if [ -f "$d/run.sh" ]; then
-    bash "$d/run.sh" || exit 1
-  fi
-done
+bash scripts/run_state_machines.sh
 ```
 
-Keep the log under `local_docs/verification/evidence/formal-<sha>-<timestamp>.log`. A gate has a real config that must pass and at least one mutation that must fail. Read its `SKILL.md` before changing the flow it models.
+Use `--only <substring>` for a focused run, and `BATON_STATE_MACHINE_BUDGET=<seconds>` to change the per-gate budget. Keep the summary log under `local_docs/verification/evidence/formal-<sha>-<timestamp>.log`. A gate has a real config that must pass and at least one mutation that must fail. Read its `SKILL.md` before changing the flow it models.
 
 ## After merge
 

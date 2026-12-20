@@ -47,6 +47,13 @@ struct OpenCodeRuntime {
     /// Published only after the prompt request was accepted, as one value, so
     /// a steer is scoped to the turn and session it was typed against.
     active_turn: AsyncMutex<Option<ActiveTurn>>,
+    /// The server's model catalog, read once per runtime. Respawned runtimes
+    /// start empty because a new auth profile can change the catalog.
+    catalog: AsyncMutex<Option<Vec<String>>>,
+    /// Providers whose event route admitted a prompt without starting its
+    /// loop. Later turns for that provider go straight to the synchronous
+    /// message route instead of paying the start grace again.
+    sync_providers: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Drop for OpenCodeRuntime {
@@ -221,6 +228,8 @@ impl OpenCodeAdapter {
                 current_emit: AsyncMutex::new(None),
                 active_session: AsyncMutex::new(None),
                 active_turn: AsyncMutex::new(None),
+                catalog: AsyncMutex::new(None),
+                sync_providers: Mutex::new(std::collections::HashSet::new()),
             });
             spawn_sse_reader(http, runtime_base_url.clone(), auth_header, event_sender);
             *slot = Some(runtime.clone());
@@ -610,6 +619,230 @@ async fn read_session_outcome(
     }
     let body: Value = response.json().await.ok()?;
     Some(session_outcome(&body))
+}
+
+/// Models from the server's provider list. `/config/providers` answers with
+/// the same catalog whether or not the server runs with a password, while
+/// `/api/model` returns an empty list in secure mode.
+fn parse_provider_catalog(frame: &Value) -> Vec<String> {
+    let mut models = Vec::new();
+    let Some(providers) = frame.get("providers").and_then(Value::as_array) else {
+        return models;
+    };
+    for provider in providers {
+        let Some(provider_id) = provider
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(entries) = provider.get("models").and_then(Value::as_object) else {
+            continue;
+        };
+        for id in entries.keys() {
+            if id.is_empty() || id.chars().any(char::is_control) {
+                continue;
+            }
+            let slug = format!("{provider_id}/{id}");
+            if !models.contains(&slug) {
+                models.push(slug);
+            }
+        }
+    }
+    models
+}
+
+async fn catalog_request(runtime: &OpenCodeRuntime, path: &str, cwd: &str) -> Option<Value> {
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime
+            .http
+            .get(format!("{}{}", runtime.base_url, path))
+            .header("Authorization", &runtime.auth_header)
+            .query(&[("location[directory]", cwd)])
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+async fn provider_catalog(runtime: &OpenCodeRuntime, cwd: &str) -> Vec<String> {
+    if let Some(cached) = runtime.catalog.lock().await.clone() {
+        return cached;
+    }
+    let Some(body) = catalog_request(runtime, "/config/providers", cwd).await else {
+        return Vec::new();
+    };
+    let models = parse_provider_catalog(&body);
+    if !models.is_empty() {
+        *runtime.catalog.lock().await = Some(models.clone());
+    }
+    models
+}
+
+/// The model a turn should use. When the requested model is not in the
+/// server's catalog, OpenCode admits the prompt and starts nothing, so the
+/// turn uses a catalog model and says so. The harness's own hosted models win
+/// the fallback because they need no provider credentials.
+async fn resolve_turn_model(
+    runtime: &OpenCodeRuntime,
+    cwd: &str,
+    requested: &str,
+    emit: &TurnEventSender,
+) -> String {
+    let requested = if requested.is_empty() {
+        "default"
+    } else {
+        requested
+    };
+    let catalog = provider_catalog(runtime, cwd).await;
+    if std::env::var("BATON_DEBUG_EVENTS").is_ok() {
+        eprintln!("[opencode] catalog={} requested={requested}", catalog.len());
+    }
+    if catalog.is_empty() || catalog.iter().any(|model| model == requested) {
+        return requested.to_string();
+    }
+    let fallback = catalog
+        .iter()
+        .find(|model| model.starts_with("opencode/"))
+        .cloned()
+        .unwrap_or_else(|| catalog[0].clone());
+    let text = if requested == "default" {
+        format!("opencode defaulted to {fallback}; /model changes it")
+    } else {
+        format!("opencode has no model {requested}; using {fallback}; /model changes it")
+    };
+    if std::env::var("BATON_DEBUG_EVENTS").is_ok() {
+        eprintln!("[opencode] fallback={fallback}");
+    }
+    let _ = emit.send(TurnEvent::Notice { text });
+    fallback
+}
+
+/// One settled assistant message from the synchronous v1 message route. The
+/// event-driven route admits a prompt on a v1 server without starting the
+/// agent loop, while this route runs the turn and returns the answer.
+struct SyncTurn {
+    text: String,
+    usage: Option<TurnUsage>,
+    tools: Vec<(Option<String>, String, Option<String>)>,
+}
+
+enum SyncTurnOutcome {
+    Completed(SyncTurn),
+    Failed(String),
+}
+
+fn sync_turn_outcome(frame: &Value) -> SyncTurnOutcome {
+    let info = frame.get("info").unwrap_or(&Value::Null);
+    if let Some(error) = info
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+    {
+        return SyncTurnOutcome::Failed(error.to_string());
+    }
+    let parts = frame
+        .get("parts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut text = String::new();
+    let mut tools = Vec::new();
+    for part in &parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(piece) = part.get("text").and_then(Value::as_str) {
+                    text.push_str(piece);
+                }
+            }
+            Some("tool") => {
+                let id = part
+                    .get("callID")
+                    .or_else(|| part.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let tool = part
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let detail = part.get("state").and_then(summarize_tool_input);
+                tools.push((id, tool, detail));
+            }
+            _ => {}
+        }
+    }
+    let tokens = info.get("tokens");
+    let usage = tokens.map(|tokens| TurnUsage {
+        input_tokens: tokens.get("input").and_then(Value::as_i64).unwrap_or(0),
+        output_tokens: tokens.get("output").and_then(Value::as_i64).unwrap_or(0),
+        cache_read_tokens: tokens
+            .pointer("/cache/read")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cache_creation_tokens: tokens
+            .pointer("/cache/write")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cost_usd: None,
+    });
+    SyncTurnOutcome::Completed(SyncTurn { text, usage, tools })
+}
+
+async fn run_sync_turn(
+    runtime: &OpenCodeRuntime,
+    session_id: &str,
+    model: &str,
+    prompt: &str,
+) -> Result<SyncTurn> {
+    let (provider_id, model_id) = parse_model_slug(model)?;
+    let body = json!({
+        "model": { "providerID": provider_id, "modelID": model_id },
+        "parts": [ { "type": "text", "text": prompt } ]
+    });
+    let response = runtime
+        .http
+        .post(format!("{}/session/{session_id}/message", runtime.base_url))
+        .header("Authorization", &runtime.auth_header)
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    if !status.is_success() {
+        anyhow::bail!("opencode message route failed ({status}): {text}");
+    }
+    let frame: Value = serde_json::from_str(&text)?;
+    match sync_turn_outcome(&frame) {
+        SyncTurnOutcome::Failed(error) => anyhow::bail!("{error}"),
+        SyncTurnOutcome::Completed(turn) => Ok(turn),
+    }
+}
+
+fn emit_sync_turn(emit: &TurnEventSender, turn: &SyncTurn) {
+    for (id, tool, detail) in &turn.tools {
+        let _ = emit.send(TurnEvent::ToolStarted {
+            id: id.clone(),
+            tool: tool.clone(),
+            detail: detail.clone(),
+        });
+        let _ = emit.send(TurnEvent::ToolCompleted {
+            id: id.clone(),
+            tool: tool.clone(),
+            detail: detail.clone(),
+            exit_code: None,
+        });
+    }
+    let _ = emit.send(TurnEvent::AssistantText {
+        text: turn.text.clone(),
+    });
 }
 
 async fn fetch_tool_output(
@@ -1401,6 +1634,10 @@ impl BatonAdapter for OpenCodeAdapter {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("model-list");
         let runtime = self.ensure_runtime(&input.auth_env).await?;
+        let models = provider_catalog(&runtime, &input.cwd).await;
+        if !models.is_empty() {
+            return Ok(models);
+        }
         if runtime.version != OpenCodeVersion::V2 {
             return Ok(Vec::new());
         }
@@ -1459,12 +1696,19 @@ impl BatonAdapter for OpenCodeAdapter {
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         *runtime.current_emit.lock().await = Some(emit.clone());
         let _ = &self.current_model;
+        let model = resolve_turn_model(&runtime, &input.cwd, &input.model, &emit).await;
+        let (model_provider, _) = parse_model_slug(&model)?;
+        let sync_first = runtime
+            .sync_providers
+            .lock()
+            .unwrap()
+            .contains(&model_provider);
 
         let session_id = match session {
             Some(session) => session.native_session_id,
             None => match runtime.version {
                 OpenCodeVersion::V2 => {
-                    let (provider_id, model_id) = parse_model_slug(&input.model)?;
+                    let (provider_id, model_id) = parse_model_slug(&model)?;
                     let body = json!({
                         "location": { "directory": input.cwd },
                         "model": { "providerID": provider_id, "id": model_id }
@@ -1516,10 +1760,38 @@ impl BatonAdapter for OpenCodeAdapter {
                 .await;
         }
 
+        if sync_first {
+            // This provider already showed that the event route admits a
+            // prompt without running it. The synchronous route is the one
+            // that executes, so use it directly and keep the turn fast.
+            self.lifecycle.turn_running(&input.thread_id);
+            let result = run_sync_turn(&runtime, &session_id, &model, &input.prompt).await;
+            *runtime.active_session.lock().await = None;
+            *runtime.current_emit.lock().await = None;
+            return match result {
+                Ok(turn) => {
+                    emit_sync_turn(&emit, &turn);
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: turn.text,
+                        usage: turn.usage,
+                        native_session_id: Some(session_id),
+                        rollout_path: None,
+                    });
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = emit.send(TurnEvent::TurnFailed {
+                        error: error.to_string(),
+                    });
+                    Err(error)
+                }
+            };
+        }
+
         let mut native_turn_id = None;
         match runtime.version {
             OpenCodeVersion::V2 => {
-                let (provider_id, model_id) = parse_model_slug(&input.model)?;
+                let (provider_id, model_id) = parse_model_slug(&model)?;
                 let body = json!({ "model": { "providerID": provider_id, "id": model_id } });
                 let _ = self
                     .post(&runtime, &format!("/api/session/{session_id}/model"), body)
@@ -1555,7 +1827,7 @@ impl BatonAdapter for OpenCodeAdapter {
                 {
                     anyhow::bail!("opencode 2 or newer is required for file attachments");
                 }
-                let (provider_id, model_id) = parse_model_slug(&input.model)?;
+                let (provider_id, model_id) = parse_model_slug(&model)?;
                 let body = json!({
                     "model": { "providerID": provider_id, "modelID": model_id },
                     "parts": [ { "type": "text", "text": input.prompt } ]
@@ -1615,10 +1887,31 @@ impl BatonAdapter for OpenCodeAdapter {
                                 continue;
                             }
                             Some(SessionOutcome::NotStarted) => {
-                                break Err(anyhow::anyhow!(
-                                    "opencode admitted the prompt but started no step within {} seconds; the selected model may be missing from this install, so run /model to pick one",
-                                    grace.as_secs().max(1)
-                                ));
+                                // A v1 server admits a prompt on the event route
+                                // without starting its agent loop. The
+                                // synchronous message route runs the turn, so
+                                // settle from it instead of failing the prompt.
+                                match run_sync_turn(&runtime, &session_id, &model, &input.prompt)
+                                    .await
+                                {
+                                    Ok(turn) => {
+                                        runtime
+                                            .sync_providers
+                                            .lock()
+                                            .unwrap()
+                                            .insert(model_provider.clone());
+                                        emit_sync_turn(&emit, &turn);
+                                        final_text = turn.text;
+                                        usage = turn.usage;
+                                        break Ok(());
+                                    }
+                                    Err(error) => {
+                                        break Err(anyhow::anyhow!(
+                                            "opencode admitted the prompt but started no step within {} seconds; the model may be missing or its provider is not signed in; run /model or sign in with /auth ({error})",
+                                            grace.as_secs().max(1)
+                                        ));
+                                    }
+                                }
                             }
                             None => {}
                         }
@@ -1928,6 +2221,71 @@ mod tests {
         drop(sender);
         let wait = wait_for_event(&mut receiver, std::time::Duration::from_secs(5)).await;
         assert!(matches!(wait, EventWait::Closed));
+    }
+
+    #[test]
+    fn a_synchronous_message_settles_with_text_usage_and_tools() {
+        let frame = json!({
+            "info": {
+                "role": "assistant",
+                "finish": "stop",
+                "tokens": {"input": 219, "output": 3, "cache": {"read": 7, "write": 1}}
+            },
+            "parts": [
+                {"type": "step-start"},
+                {"type": "reasoning", "text": "thinking"},
+                {"type": "text", "text": "OC_OK"},
+                {"type": "tool", "callID": "call-1", "tool": "bash", "state": {"input": {"command": "echo hello"}}},
+                {"type": "step-finish"}
+            ]
+        });
+        match sync_turn_outcome(&frame) {
+            SyncTurnOutcome::Completed(turn) => {
+                assert_eq!(turn.text, "OC_OK");
+                let usage = turn.usage.expect("usage is reported");
+                assert_eq!(usage.input_tokens, 219);
+                assert_eq!(usage.output_tokens, 3);
+                assert_eq!(usage.cache_read_tokens, 7);
+                assert_eq!(usage.cache_creation_tokens, 1);
+                assert_eq!(turn.tools.len(), 1);
+                assert_eq!(turn.tools[0].1, "bash");
+                assert!(turn.tools[0]
+                    .2
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("echo hello"));
+            }
+            _ => panic!("a message with parts completes"),
+        }
+    }
+
+    #[test]
+    fn a_synchronous_message_error_is_the_turn_error() {
+        let frame = json!({
+            "info": {"error": {"message": "Provider request failed with HTTP 401"}},
+            "parts": []
+        });
+        match sync_turn_outcome(&frame) {
+            SyncTurnOutcome::Failed(message) => assert!(message.contains("401")),
+            _ => panic!("an error finishes the turn"),
+        }
+    }
+
+    #[test]
+    fn the_provider_list_is_a_flat_model_catalog() {
+        let frame = json!({
+            "providers": [
+                {"id": "anthropic", "models": {"claude-x": {}, "claude-y": {}}},
+                {"id": "opencode", "models": {"free": {}}},
+                {"id": "", "models": {"skipped": {}}},
+                {"id": "empty", "models": {}}
+            ]
+        });
+        assert_eq!(
+            parse_provider_catalog(&frame),
+            vec!["anthropic/claude-x", "anthropic/claude-y", "opencode/free"]
+        );
+        assert!(parse_provider_catalog(&json!({"providers": "bad"})).is_empty());
     }
 
     #[test]

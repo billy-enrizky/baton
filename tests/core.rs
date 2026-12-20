@@ -3379,6 +3379,80 @@ fn agents_json_reports_subagent_rows_for_a_thread() {
 }
 
 #[test]
+fn agents_all_reports_every_thread_with_titles() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let mut threads = Vec::new();
+    for title in ["first project", "second project"] {
+        let thread = store
+            .create_thread(NewThread {
+                title: title.to_string(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_subagent(
+                &thread.id,
+                1,
+                "claude",
+                Some("toolu_1"),
+                "Explore",
+                Some("Find the parser"),
+                None,
+                "done",
+                "2026-01-01T00:00:00Z",
+                None,
+            )
+            .unwrap();
+        threads.push(thread);
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["agents", "--all", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = value["subagents"].as_array().expect("subagent rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["thread_title"], "second project");
+    assert_eq!(rows[0]["thread_id"], threads[1].id);
+    assert_eq!(rows[1]["thread_title"], "first project");
+
+    let text = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["agents", "--all"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("2 subagent(s) across every thread"), "{text}");
+    assert!(text.contains("second project"), "{text}");
+    assert!(text.contains("first project"), "{text}");
+
+    let conflict = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["-t", &threads[0].id, "agents", "--all"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("cannot be combined"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+}
+
+#[test]
 fn thread_pin_survives_store_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("baton.sqlite");

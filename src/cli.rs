@@ -431,9 +431,7 @@ pub enum Commands {
         shell: clap_complete::Shell,
     },
     /// Start a new thread with a title
-    New {
-        title: Vec<String>,
-    },
+    New { title: Vec<String> },
     /// List, add, remove, or clear governed project and global memories
     Memories {
         #[command(subcommand)]
@@ -554,9 +552,7 @@ pub enum Commands {
     /// Import recent native provider sessions as threads
     Import,
     /// List checkpoints for a thread
-    Checkpoints {
-        thread_id: String,
-    },
+    Checkpoints { thread_id: String },
     /// Show a checkpoint diff against the working tree
     Diff {
         thread_id: String,
@@ -611,9 +607,7 @@ pub enum Commands {
         command: PolicyCommand,
     },
     /// Set the default provider (used by exec and new threads)
-    Default {
-        provider: String,
-    },
+    Default { provider: String },
     /// Open this thread in the provider's native CLI
     Resume {
         /// Fork the native session instead of resuming it in place
@@ -730,6 +724,9 @@ pub enum Commands {
     },
     /// List subagent calls recorded for a thread
     Agents {
+        /// Every thread, newest first, with the thread title
+        #[arg(long)]
+        all: bool,
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
@@ -1496,13 +1493,7 @@ mod tests {
             }) => assert_eq!(path, PathBuf::from("tokens.json")),
             _ => panic!("expected the MCP token registry"),
         }
-        assert!(Cli::try_parse_from([
-            "baton",
-            "mcp",
-            "--token-registry",
-            "tokens.json",
-        ])
-        .is_err());
+        assert!(Cli::try_parse_from(["baton", "mcp", "--token-registry", "tokens.json",]).is_err());
         for extra in [
             vec!["--token-file", "token"],
             vec!["--scope", "read"],
@@ -1833,15 +1824,25 @@ mod tests {
 
     #[test]
     fn memories_use_the_global_cwd_and_json_flag() {
-        let cli = Cli::try_parse_from(["baton", "-C", "/tmp/project", "memories", "--json"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["baton", "-C", "/tmp/project", "memories", "--json"]).unwrap();
         assert_eq!(cli.cwd.as_deref(), Some("/tmp/project"));
         match cli.command {
-            Some(Commands::Memories { action: None, json: true }) => {}
+            Some(Commands::Memories {
+                action: None,
+                json: true,
+            }) => {}
             _ => panic!("expected memories list"),
         }
-        let cli = Cli::try_parse_from(["baton", "memories", "add", "--global", "Use", "tabs", "--json"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "baton", "memories", "add", "--global", "Use", "tabs", "--json",
+        ])
+        .unwrap();
         match cli.command {
-            Some(Commands::Memories { action: Some(MemoriesCommand::Add { global: true, text }), json: true }) => {
+            Some(Commands::Memories {
+                action: Some(MemoriesCommand::Add { global: true, text }),
+                json: true,
+            }) => {
                 assert_eq!(text, vec!["Use", "tabs"]);
             }
             _ => panic!("expected memories add"),
@@ -1968,7 +1969,9 @@ mod tests {
     fn exec_accepts_stream_json_alone() {
         let cli = Cli::try_parse_from(["baton", "exec", "--stream-json", "hi"]).unwrap();
         match cli.command {
-            Some(Commands::Exec { json, stream_json, .. }) => {
+            Some(Commands::Exec {
+                json, stream_json, ..
+            }) => {
                 assert!(stream_json);
                 assert!(!json);
             }

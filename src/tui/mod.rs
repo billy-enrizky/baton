@@ -12408,9 +12408,16 @@ fn terminal_key(
         match key.code {
             KeyCode::Esc => pane.clear_search(),
             KeyCode::Backspace => pane.search_backspace(),
+            KeyCode::Tab => pane.toggle_search_case(),
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                pane.toggle_search_regex();
+            }
             KeyCode::Enter => {
                 if !pane.find_next() {
-                    state.notice = Some(format!("no match for \"{input}\""));
+                    state.notice = Some(match pane.search_error() {
+                        Some(error) => format!("invalid regex: {error}"),
+                        None => format!("no match for \"{input}\""),
+                    });
                 }
             }
             KeyCode::Char(character) if is_text_input_key(key) => {
@@ -12427,7 +12434,36 @@ fn terminal_key(
             KeyCode::Char('n') => {
                 if pane.search_query().is_some() {
                     if !pane.find_next() {
-                        state.notice = Some("no more matches".into());
+                        state.notice = Some(match pane.search_error() {
+                            Some(error) => format!("invalid regex: {error}"),
+                            None => "no more matches".into(),
+                        });
+                    }
+                } else {
+                    state.notice = Some("press / to search the scrollback".into());
+                }
+            }
+            KeyCode::Tab => {
+                if pane.search_query().is_some() {
+                    pane.toggle_search_case();
+                    if !pane.find_next() {
+                        state.notice = Some(match pane.search_error() {
+                            Some(error) => format!("invalid regex: {error}"),
+                            None => "no match with this case setting".into(),
+                        });
+                    }
+                } else {
+                    state.notice = Some("press / to search the scrollback".into());
+                }
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if pane.search_query().is_some() {
+                    pane.toggle_search_regex();
+                    if !pane.find_next() {
+                        state.notice = Some(match pane.search_error() {
+                            Some(error) => format!("invalid regex: {error}"),
+                            None => "no match with this pattern".into(),
+                        });
                     }
                 } else {
                     state.notice = Some("press / to search the scrollback".into());
@@ -41926,6 +41962,13 @@ fn draw_terminal(
     // A full-screen pane covers the composer and the notice area, so its
     // footer carries the latest notice. A split pane leaves the notice row
     // visible, so it shows only its own hints instead of repeating that row.
+    let search_note = if let Some(error) = pane.search_error() {
+        format!(" | invalid regex: {error}")
+    } else if pane.search_missed() {
+        " | no match".to_string()
+    } else {
+        String::new()
+    };
     let hint = match pane.copy_mode() {
         Some(cursor) => {
             let position = format!(
@@ -41934,9 +41977,25 @@ fn draw_terminal(
                 cursor.col.saturating_add(1)
             );
             if let Some(input) = pane.search_input() {
-                format!("search: {input}▏ | enter find older | esc cancel")
+                format!(
+                    "search: {input}▏ | case: {} | regex: {}{search_note} | tab case | ctrl+r regex | enter find older | esc cancel",
+                    if pane.search_case_sensitive() {
+                        "sensitive"
+                    } else {
+                        "insensitive"
+                    },
+                    if pane.search_regex() { "on" } else { "off" }
+                )
             } else if let Some(query) = pane.search_query() {
-                format!("copy | {position} | /{query} | n next | v select | y copy | esc exit")
+                format!(
+                    "copy | {position} | /{query} | case: {} | regex: {}{search_note} | n next | tab case | ctrl+r regex | y copy | esc exit",
+                    if pane.search_case_sensitive() {
+                        "sensitive"
+                    } else {
+                        "insensitive"
+                    },
+                    if pane.search_regex() { "on" } else { "off" }
+                )
             } else {
                 format!("copy | {position} | / search | v select | y copy | esc exit")
             }
@@ -88641,6 +88700,158 @@ exit 1
         };
         assert_eq!(pane.search_query(), Some("zz10"));
         assert!(pane.scroll_offset() > 0, "search did not move into history");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn terminal_search_toggles_case_and_regex() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term /bin/sh");
+        handle_paste(&mut state, "for i in $(seq 1 120); do echo zz$i; done\n");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("zz120") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::F(6)),
+        );
+
+        let search = |state: &mut TuiState, text: &str| {
+            handle_key(
+                state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char('/')),
+            );
+            for character in text.chars() {
+                handle_key(
+                    state,
+                    &store,
+                    &engine_command_sender,
+                    key(KeyCode::Char(character)),
+                );
+            }
+        };
+
+        search(&mut state, "ZZ10");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed while searching");
+        };
+        assert_eq!(pane.search_query(), Some("ZZ10"));
+        assert!(!pane.search_case_sensitive());
+        assert!(pane.scroll_offset() > 0, "insensitive search did not match");
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("case: insensitive"), "{screen}");
+        assert!(screen.contains("regex: off"), "{screen}");
+
+        search(&mut state, "ZZ10");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Tab),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed while searching");
+        };
+        assert!(pane.search_case_sensitive());
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("case: sensitive"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("no match"),
+            "notice: {:?}",
+            state.notice
+        );
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("no match"), "{screen}");
+
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Esc));
+        search(&mut state, "(");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid regex"),
+            "notice: {:?}",
+            state.notice
+        );
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("invalid regex"), "{screen}");
+
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Esc));
+        search(&mut state, "zz1[0-9]");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed while searching");
+        };
+        assert!(pane.search_regex());
+        assert_eq!(pane.search_query(), Some("zz1[0-9]"));
+        assert!(pane.search_error().is_none());
+        assert!(pane.scroll_offset() > 0, "regex search did not match");
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("regex: on"), "{screen}");
 
         handle_key(
             &mut state,

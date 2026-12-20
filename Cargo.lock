@@ -186,6 +186,7 @@ dependencies = [
  "portable-pty",
  "rand",
  "ratatui",
+ "regex",
  "reqwest",
  "rsa",
  "rusqlite",

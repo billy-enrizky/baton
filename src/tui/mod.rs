@@ -268,6 +268,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/preview",
         "preview a project file without leaving the TUI: /preview <path>",
     ),
+    (
+        "/links",
+        "open a file the transcript named with its line: /links [query]",
+    ),
     ("/grep", "search project contents and insert path:line"),
     ("/usage", "token usage and cache hit rate; pick a scope and grouping"),
     ("/plan", "show the plan the harness reported"),
@@ -1556,6 +1560,10 @@ enum Overlay {
     },
     CompactPicker {
         selected: usize,
+    },
+    FileLinkPicker {
+        selected: usize,
+        links: Vec<crate::file_links::FileLink>,
     },
     WorktreePicker {
         selected: usize,
@@ -9176,6 +9184,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/task", _) => Some("task [issue number] | task linear [identifier]"),
         ("/open", _) => Some("open <thread id prefix>"),
         ("/files", _) => Some("files [--ignored] [query] [:<line>]"),
+        ("/links", _) => Some("links [query]"),
         ("/preview", _) => Some("preview <path>"),
         ("/grep", _) => Some("grep [--case|--case-sensitive] [--word] [--regex] <query>"),
         ("/pin", "move") => Some("pin move <id> up or down"),
@@ -13938,6 +13947,29 @@ fn handle_key(
                 }
             }
             _ => state.overlay = Overlay::CompactPicker { selected },
+        },
+        Overlay::FileLinkPicker {
+            mut selected,
+            links,
+        } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                selected = selected.saturating_sub(1);
+                state.overlay = Overlay::FileLinkPicker { selected, links };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1).min(links.len().saturating_sub(1));
+                state.overlay = Overlay::FileLinkPicker { selected, links };
+            }
+            KeyCode::Enter => {
+                if let Some(link) = links.get(selected).cloned() {
+                    state.overlay = Overlay::None;
+                    launch_picker_editor(state, store, "links", &link.path, link.line);
+                } else {
+                    state.overlay = Overlay::FileLinkPicker { selected, links };
+                }
+            }
+            _ => state.overlay = Overlay::FileLinkPicker { selected, links },
         },
         Overlay::PlanView { mut scroll } => {
             let max = state.plan_scroll_max.get();
@@ -27546,6 +27578,17 @@ fn handle_command(
         "/files" => {
             open_files_picker(state, store, &args, false);
         }
+        "/links" => {
+            let query = args.join(" ").to_lowercase();
+            let mut texts: Vec<&str> = state.history.iter().map(|m| m.text.as_str()).collect();
+            texts.extend(state.tool_lines.iter().map(|line| line.label.as_str()));
+            let mut links =
+                crate::file_links::scan(texts, std::path::Path::new(&state.thread.cwd));
+            if !query.is_empty() {
+                links.retain(|link| link.path.to_lowercase().contains(&query));
+            }
+            state.overlay = Overlay::FileLinkPicker { selected: 0, links };
+        }
         "/preview" => {
             if args.is_empty() {
                 open_files_picker(state, store, &[], false);
@@ -29099,6 +29142,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::DoctorUpdatePicker { rows, .. } => rows.len() + 6,
             Overlay::LimitsProviderPicker { .. } => PROVIDERS.len() + 4,
             Overlay::CompactPicker { .. } => 8,
+            Overlay::FileLinkPicker { links, .. } => links.len().min(10) + 6,
             Overlay::WorktreePicker {
                 entries, loading, ..
             } => {
@@ -29435,6 +29479,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::CompactPicker { selected } => {
                 draw_compact_picker(frame, chunks[2], state, *selected)
+            }
+            Overlay::FileLinkPicker { selected, links } => {
+                draw_file_link_picker(frame, chunks[2], *selected, links)
             }
             Overlay::CodeConfirm { turn, .. } => draw_code_confirm(frame, chunks[2], *turn),
             Overlay::SwitchPicker { selected } => {
@@ -42407,6 +42454,66 @@ fn draw_compact_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState,
             format!("native unavailable: {reason}"),
             Style::default().fg(COLORS.warning),
         ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn file_link_label(link: &crate::file_links::FileLink) -> String {
+    match (link.line, link.column) {
+        (Some(line), Some(column)) => format!("{}:{line}:{column}", link.path),
+        (Some(line), None) => format!("{}:{line}", link.path),
+        _ => link.path.clone(),
+    }
+}
+
+fn draw_file_link_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    selected: usize,
+    links: &[crate::file_links::FileLink],
+) {
+    let mut lines = vec![Line::styled(
+        format!(
+            "links | enter open | {}/{} | esc close",
+            selected.saturating_add(1),
+            links.len().max(1)
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    if links.is_empty() {
+        lines.push(Line::styled(
+            "no file links in this thread",
+            Style::default().fg(COLORS.muted),
+        ));
+        lines.push(Line::styled(
+            "a path:line a turn printed appears here",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        let visible = 10usize;
+        let start = if links.len() <= visible {
+            0
+        } else {
+            selected
+                .saturating_sub(visible / 2)
+                .min(links.len() - visible)
+        };
+        for (index, link) in links.iter().enumerate().skip(start).take(visible) {
+            let style = if index == selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.muted)
+            };
+            let cursor = if index == selected { "❯" } else { " " };
+            let label = file_link_label(link);
+            let context = truncate_chars(&link.context, 70);
+            lines.push(Line::styled(format!("{cursor} {label}  {context}"), style));
+        }
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -67208,6 +67315,66 @@ exit 1
                 .unwrap(),
             vec!["src/main.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn links_picker_opens_a_transcript_path_at_its_line() {
+        let _editor_env = EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[("src/parser.rs", "fn parse() {}\n")]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        state.history.push(MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "assistant".into(),
+            provider: None,
+            model: None,
+            text: "failed at src/parser.rs:7:3: bad token".into(),
+            created_at: String::new(),
+        });
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/links");
+        let rendered = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(rendered.contains("links | enter open"), "{rendered}");
+        assert!(rendered.contains("src/parser.rs:7:3"), "{rendered}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        let open = state
+            .pending_editor_open
+            .as_ref()
+            .expect("prepared editor launch");
+        assert_eq!(open.label, "src/parser.rs:7");
+        let target = std::fs::canonicalize(project.path().join("src/parser.rs")).unwrap();
+        assert_eq!(
+            open.command.args.last().map(String::as_str),
+            Some(format!("{}:7", target.display()).as_str())
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn links_picker_names_an_empty_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/links");
+        let rendered = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(
+            rendered.contains("no file links in this thread"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("esc close"), "{rendered}");
     }
 
     #[test]

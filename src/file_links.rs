@@ -1,0 +1,190 @@
+//! File references a transcript already contains.
+//!
+//! A terminal cannot click a link, so Baton turns the common `path:line`
+//! shapes a harness prints into a picker a person can open at the exact line.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use regex::Regex;
+
+/// One file reference found in transcript text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLink {
+    /// The path as written, so the picker shows what the harness printed.
+    pub path: String,
+    pub line: Option<u64>,
+    pub column: Option<u64>,
+    /// The trimmed source line, capped so one long line cannot fill the row.
+    pub context: String,
+}
+
+const MAX_LINKS: usize = 50;
+const MAX_CONTEXT_CHARS: usize = 120;
+
+fn suffix_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r"(?P<path>[A-Za-z0-9_.~@+/-]+\.[A-Za-z0-9_+-]+)(?::(?P<line>[0-9]+)(?::(?P<column>[0-9]+))?|#L(?P<hash_line>[0-9]+))",
+        )
+        .expect("file link suffix regex")
+    })
+}
+
+fn quoted_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r#"["'](?P<path>[^"'\n]+)["'],?[ ]+lines?[ ]+(?P<line>[0-9]+)(?::(?P<column>[0-9]+)|,[ ]*col(?:umn)?[ ]+(?P<word_column>[0-9]+))?"#,
+        )
+        .expect("quoted file link regex")
+    })
+}
+
+/// Links from the newest text first. A candidate must resolve to an existing
+/// regular file under `cwd`, so a version number or a URL cannot become one.
+pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<FileLink> {
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    let texts: Vec<&str> = texts.into_iter().collect();
+    for text in texts.into_iter().rev() {
+        for line in text.lines().rev() {
+            for link in line_links(line, cwd) {
+                let key = (link.path.clone(), link.line, link.column);
+                if seen.insert(key) {
+                    links.push(link);
+                    if links.len() >= MAX_LINKS {
+                        return links;
+                    }
+                }
+            }
+        }
+    }
+    links
+}
+
+fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
+    let mut links = Vec::new();
+    for caps in suffix_regex().captures_iter(line) {
+        let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
+        let line_number = caps
+            .name("line")
+            .or_else(|| caps.name("hash_line"))
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        let column = caps
+            .name("column")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = resolved(path, line_number, column, cwd, line) {
+            links.push(link);
+        }
+    }
+    for caps in quoted_regex().captures_iter(line) {
+        let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        let column = caps
+            .name("column")
+            .or_else(|| caps.name("word_column"))
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        if let Some(link) = resolved(path, line_number, column, cwd, line) {
+            links.push(link);
+        }
+    }
+    links
+}
+
+fn resolved(
+    raw: &str,
+    line: Option<u64>,
+    column: Option<u64>,
+    cwd: &Path,
+    source: &str,
+) -> Option<FileLink> {
+    let path = raw.trim();
+    if path.is_empty() || path.contains("://") || path.starts_with("http") {
+        return None;
+    }
+    let target = PathBuf::from(path);
+    let target = if target.is_absolute() {
+        target
+    } else {
+        cwd.join(target.strip_prefix("./").unwrap_or(&target))
+    };
+    if !target.is_file() {
+        return None;
+    }
+    let context: String = source.trim().chars().take(MAX_CONTEXT_CHARS).collect();
+    Some(FileLink {
+        path: path.to_string(),
+        line,
+        column,
+        context,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "fn main() {}\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn a_line_and_column_suffix_becomes_a_link() {
+        let root = project();
+        let links = scan(["failed at src/a.rs:12:4: bad token"], root.path());
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "src/a.rs");
+        assert_eq!(links[0].line, Some(12));
+        assert_eq!(links[0].column, Some(4));
+    }
+
+    #[test]
+    fn a_hash_l_suffix_and_a_quoted_line_become_links() {
+        let root = project();
+        let links = scan(
+            [
+                "src/a.rs#L7",
+                "warning: \"src/a.rs\", line 9, column 2: unused",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(links[0].path, "src/a.rs");
+        assert_eq!((links[0].line, links[0].column), (Some(9), Some(2)));
+        assert_eq!((links[1].line, links[1].column), (Some(7), None));
+    }
+
+    #[test]
+    fn a_missing_file_and_a_url_are_not_links() {
+        let root = project();
+        let links = scan(
+            [
+                "src/missing.rs:4",
+                "http://example.com/a.rs:4",
+                "version 1.2.3:4",
+            ],
+            root.path(),
+        );
+        assert!(links.is_empty(), "{links:?}");
+    }
+
+    #[test]
+    fn the_newest_reference_comes_first_and_repeats_collapse() {
+        let root = project();
+        let links = scan(
+            ["older src/a.rs:1", "newer src/a.rs:2", "again src/a.rs:2"],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert_eq!(links[0].line, Some(2));
+        assert_eq!(links[1].line, Some(1));
+    }
+}

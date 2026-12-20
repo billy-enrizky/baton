@@ -3219,6 +3219,7 @@ mod tests {
                     description: Some("sign in with sk-live-abcdef123456".into()),
                     awaited: true,
                     needs_user_action: true,
+                    outcome: None,
                 }],
             },
             TurnEvent::TurnCompleted {

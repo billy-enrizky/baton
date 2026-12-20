@@ -2197,6 +2197,7 @@ struct TranscriptCacheKey {
     history_len: usize,
     last_id: i64,
     expand_diffs: bool,
+    steer_pending: usize,
     banner: String,
 }
 
@@ -2720,6 +2721,10 @@ pub struct TuiState {
     /// interrupt notice tells the user to send a follow-up when the steer
     /// landed first, so the stop is not mistaken for a lost steer.
     delivered_steers: std::collections::HashSet<String>,
+    /// Steers handed to the engine whose turn has not acknowledged them yet.
+    /// Each `(thread id, text)` pair keeps its optimistic transcript row
+    /// marked as waiting until delivery, rejection, or turn end.
+    steer_pending: Vec<(String, String)>,
     questions: Vec<QuestionState>,
     /// Question keys whose turn already completed successfully. Their
     /// provider request is gone, so an answer starts a follow-up turn instead.
@@ -3131,6 +3136,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         approvals: Vec::new(),
         interrupted_threads: std::collections::HashSet::new(),
         delivered_steers: std::collections::HashSet::new(),
+        steer_pending: Vec::new(),
         questions: Vec::new(),
         follow_up_questions: std::collections::HashSet::new(),
         review: None,
@@ -5332,6 +5338,10 @@ fn apply_engine_event(
             state.submit_pending = false;
             state.running = false;
             let steer_landed = state.delivered_steers.remove(&state.thread.id);
+            let active_thread = state.thread.id.clone();
+            state
+                .steer_pending
+                .retain(|(thread, _)| thread != &active_thread);
             state.provider_finished = false;
             state.queued_provider = None;
             state.streaming_text.clear();
@@ -5610,6 +5620,9 @@ fn apply_engine_event(
         }
         EngineEvent::SteerDelivered { thread_id, text } => {
             state.delivered_steers.insert(thread_id.clone());
+            state
+                .steer_pending
+                .retain(|(pending_thread, pending)| pending_thread != &thread_id || pending != &text);
             if thread_id == state.thread.id {
                 let preview: String = text.trim().chars().take(80).collect();
                 state.notice = Some(format!("steer delivered to the running turn: {preview}"));
@@ -5620,6 +5633,9 @@ fn apply_engine_event(
             text,
             reason,
         } => {
+            state
+                .steer_pending
+                .retain(|(pending_thread, pending)| pending_thread != &thread_id || pending != &text);
             if thread_id == state.thread.id {
                 if state.running {
                     enqueue_message(state, store, text);
@@ -22036,6 +22052,9 @@ fn dispatch_message_with_drain(
             // messages are queued below.
             remember_prompt(state, store, &text);
             push_pending_user_message(state, &text);
+            state
+                .steer_pending
+                .push((state.thread.id.clone(), text.clone()));
             let _ = engine_command_sender.send(EngineCommand::Steer {
                 thread_id: state.thread.id.clone(),
                 text,
@@ -22077,6 +22096,9 @@ fn dispatch_message_with_drain(
     } else if state.running {
         remember_prompt(state, store, &text);
         push_pending_user_message(state, &text);
+        state
+            .steer_pending
+            .push((state.thread.id.clone(), text.clone()));
         let _ = engine_command_sender.send(EngineCommand::Steer {
             thread_id: state.thread.id.clone(),
             text,
@@ -40488,6 +40510,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         history_len: state.history.len(),
         last_id: state.history.last().map(|message| message.id).unwrap_or(0),
         expand_diffs: state.expand_diffs,
+        steer_pending: state.steer_pending.len(),
         banner: format!("{banner:?}"),
     };
     let spinner = SPINNER_FRAMES[spinner_frame];
@@ -43947,6 +43970,16 @@ impl TuiState {
                         Span::styled(String::new(), Style::default().fg(COLORS.text)),
                     ]));
                 }
+                if message.turn == 0
+                    && self.steer_pending.iter().any(|(thread, text)| {
+                        thread == &message.thread_id && text == &message.text
+                    })
+                {
+                    all_lines.push(Line::styled(
+                        "  ↳ steer waiting for the harness to pick it up",
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
             } else {
                 let label = assistant_label(message.provider.as_deref(), message.model.as_deref());
                 if let Some(label) = label {
@@ -45002,6 +45035,7 @@ mod tests {
             approvals: Vec::new(),
             interrupted_threads: std::collections::HashSet::new(),
             delivered_steers: std::collections::HashSet::new(),
+        steer_pending: Vec::new(),
             questions: Vec::new(),
             follow_up_questions: std::collections::HashSet::new(),
             review: None,
@@ -59129,6 +59163,88 @@ JSON
         assert!(
             state.queued_messages.is_empty(),
             "a steer is not a queued turn"
+        );
+        assert_eq!(
+            state.steer_pending,
+            vec![(state.thread.id.clone(), "change direction".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_pending_steer_is_marked_until_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.set_input("change direction".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::empty(),
+                kind: KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::empty(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("steer waiting for the harness to pick it up"),
+            "{text}"
+        );
+
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::SteerDelivered {
+                thread_id: thread_id.clone(),
+                text: "change direction".into(),
+            },
+            &engine_command_sender,
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            !text.contains("steer waiting for the harness to pick it up"),
+            "{text}"
+        );
+        assert!(state.steer_pending.is_empty());
+    }
+
+    #[test]
+    fn rejecting_one_steer_keeps_another_marked() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        for text in ["first steer", "second steer"] {
+            push_pending_user_message(&mut state, text);
+            state
+                .steer_pending
+                .push((state.thread.id.clone(), text.to_string()));
+        }
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::SteerRejected {
+                thread_id: thread_id.clone(),
+                text: "first steer".into(),
+                reason: "no hook".into(),
+            },
+            &engine_command_sender,
+        );
+        assert_eq!(
+            state.steer_pending,
+            vec![(state.thread.id.clone(), "second steer".to_string())]
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("steer waiting for the harness to pick it up"),
+            "{text}"
         );
     }
 

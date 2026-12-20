@@ -143,6 +143,24 @@ def main() -> int:
             time.sleep(0.002)
         os.write(master, b"\r")
 
+    def wait_for_all(needles: list[str], timeout: float) -> list[str]:
+        """Wait until every row is on screen, not just the first one.
+
+        A slow frame can paint the report header before its rows land, so
+        asserting straight after the header reads a partial frame.
+        """
+        deadline = time.time() + timeout
+        missing = needles
+        while True:
+            data = read_available(master)
+            if data:
+                transcript.extend(data)
+            screen_text = read_screen()
+            missing = [needle for needle in needles if needle not in screen_text]
+            if not missing or time.time() >= deadline:
+                return missing
+            time.sleep(0.002)
+
     summary: dict[str, object] = {}
     passed = False
     error = None
@@ -155,28 +173,28 @@ def main() -> int:
             raise RuntimeError("/doctor did not open before the probe ran")
         if not wait_for("updates:", args.timeout):
             raise RuntimeError("the doctor report never finished")
-        report_ms = int((time.time() - opened) * 1000)
-        report = read_screen()
-        (evidence / "doctor-report.txt").write_text(report + "\n")
         expected = [
             "codex: version=8.8.8 | npm | npm install -g @probe/codex@latest",
             "grok: version=9.9.9 | homebrew | brew upgrade grok",
             "claude: version=2.1.999 | self-update",
             "opencode: version=9.9.9-probe | unknown",
         ]
-        missing = [needle for needle in expected if needle not in report]
+        missing = wait_for_all(expected, args.timeout)
+        report_ms = int((time.time() - opened) * 1000)
+        report = read_screen()
+        (evidence / "doctor-report.txt").write_text(report + "\n")
         if missing:
             raise RuntimeError(f"the doctor report is missing: {missing}")
         os.write(master, b"l")
         if not wait_for("latest releases checked", args.timeout):
             raise RuntimeError("l did not finish the latest check")
-        latest = read_screen()
-        (evidence / "doctor-latest.txt").write_text(latest + "\n")
         latest_expected = [
             "codex: version=8.8.8 | npm | npm install -g @probe/codex@latest | update available: 9.9.9",
             "grok: version=9.9.9 | homebrew | brew upgrade grok | up to date (9.9.9)",
         ]
-        missing = [needle for needle in latest_expected if needle not in latest]
+        missing = wait_for_all(latest_expected, args.timeout)
+        latest = read_screen()
+        (evidence / "doctor-latest.txt").write_text(latest + "\n")
         if missing:
             raise RuntimeError(f"the latest report is missing: {missing}")
         os.write(master, b"\x1b")
@@ -184,17 +202,15 @@ def main() -> int:
         type_command("/doctor codex")
         if not wait_for("baton doctor | codex", args.timeout):
             raise RuntimeError("/doctor codex did not open the focused report")
-        if not wait_for("package: @probe/codex", args.timeout):
-            raise RuntimeError("the focused report never finished")
-        focused = read_screen()
-        (evidence / "doctor-codex.txt").write_text(focused + "\n")
         focused_expected = [
             "version: 8.8.8",
             "install: npm",
             "package: @probe/codex",
             "update: npm install -g @probe/codex@latest",
         ]
-        missing = [needle for needle in focused_expected if needle not in focused]
+        missing = wait_for_all(focused_expected, args.timeout)
+        focused = read_screen()
+        (evidence / "doctor-codex.txt").write_text(focused + "\n")
         if missing:
             raise RuntimeError(f"the focused report is missing: {missing}")
         os.write(master, b"\x1b")
@@ -214,16 +230,14 @@ def main() -> int:
         os.write(master, b"\r")
         if not wait_for("updated codex", args.timeout):
             raise RuntimeError("the codex update did not finish")
-        if not wait_for("version: 9.9.9", args.timeout):
-            raise RuntimeError("the report did not show the new codex version")
-        updated = read_screen()
-        (evidence / "doctor-codex-updated.txt").write_text(updated + "\n")
         updated_expected = [
             "updated codex",
             "version: 9.9.9",
             "added 1 package",
         ]
-        missing = [needle for needle in updated_expected if needle not in updated]
+        missing = wait_for_all(updated_expected, args.timeout)
+        updated = read_screen()
+        (evidence / "doctor-codex-updated.txt").write_text(updated + "\n")
         if missing:
             raise RuntimeError(f"the updated report is missing: {missing}")
         if not npm_log.is_file():

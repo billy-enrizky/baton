@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::{get_default_provider, load_config_file, resolve_config};
 use crate::process::probe;
@@ -9,6 +10,74 @@ use crate::store::BatonStore;
 use crate::types::ProviderId;
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// How a harness CLI was installed, and which manager updates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateManager {
+    Homebrew,
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+    SelfUpdate,
+    Unknown,
+}
+
+impl UpdateManager {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateManager::Homebrew => "homebrew",
+            UpdateManager::Npm => "npm",
+            UpdateManager::Pnpm => "pnpm",
+            UpdateManager::Yarn => "yarn",
+            UpdateManager::Bun => "bun",
+            UpdateManager::SelfUpdate => "self-update",
+            UpdateManager::Unknown => "unknown",
+        }
+    }
+}
+
+/// What the installed harness reports about itself, and how to update it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessUpdate {
+    /// The version the installed binary reported, when it answered.
+    pub version: Option<String>,
+    pub manager: UpdateManager,
+    /// The formula or package name the manager needs.
+    pub package: Option<String>,
+    /// The exact argv that updates the harness.
+    pub command: Option<Vec<String>>,
+    /// Why no update command is known.
+    pub note: Option<String>,
+}
+
+impl HarnessUpdate {
+    fn missing() -> HarnessUpdate {
+        HarnessUpdate {
+            version: None,
+            manager: UpdateManager::Unknown,
+            package: None,
+            command: None,
+            note: Some("not installed".to_string()),
+        }
+    }
+
+    /// The command as a reader types it, quoting parts that contain spaces.
+    pub fn command_line(&self) -> Option<String> {
+        self.command.as_ref().map(|argv| {
+            argv.iter()
+                .map(|part| {
+                    if part.contains(char::is_whitespace) {
+                        format!("\"{part}\"")
+                    } else {
+                        part.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ProviderCheck {
@@ -20,6 +89,8 @@ pub struct ProviderCheck {
     pub auth_mode: String,
     pub permission_mode: String,
     pub config_file: Option<PathBuf>,
+    /// The installed version and the command that updates it.
+    pub update: HarnessUpdate,
 }
 
 /// A configured agent as doctor reports it.
@@ -100,11 +171,34 @@ pub struct DoctorReport {
     pub warnings: Vec<String>,
 }
 
+/// The store fields doctor reads, captured under the caller's lock so a
+/// version probe never runs while the store is held.
+pub struct StoreSnapshot {
+    pub thread_count: usize,
+    pub processes: Vec<crate::store::ProviderProcessRow>,
+}
+
+pub fn snapshot(store: &BatonStore) -> Result<StoreSnapshot> {
+    Ok(StoreSnapshot {
+        thread_count: store.list_threads(None)?.len(),
+        processes: store.list_provider_processes()?,
+    })
+}
+
 pub fn build(home: &Path, cwd: &Path, store: &BatonStore) -> Result<DoctorReport> {
+    let snapshot = snapshot(store)?;
+    build_from_snapshot(home, cwd, &snapshot)
+}
+
+pub fn build_from_snapshot(
+    home: &Path,
+    cwd: &Path,
+    snapshot: &StoreSnapshot,
+) -> Result<DoctorReport> {
     build_with_installation(
         home,
         cwd,
-        store,
+        snapshot,
         find_executable,
         std::env::current_exe().ok(),
         find_executable("baton"),
@@ -118,13 +212,14 @@ fn build_with_lookup(
     store: &BatonStore,
     lookup: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<DoctorReport> {
-    build_with_installation(home, cwd, store, lookup, None, None)
+    let snapshot = snapshot(store)?;
+    build_with_installation(home, cwd, &snapshot, lookup, None, None)
 }
 
 fn build_with_installation(
     home: &Path,
     cwd: &Path,
-    store: &BatonStore,
+    snapshot: &StoreSnapshot,
     lookup: impl Fn(&str) -> Option<PathBuf>,
     install_executable: Option<PathBuf>,
     install_on_path: Option<PathBuf>,
@@ -142,20 +237,24 @@ fn build_with_installation(
             auth_mode: effective.mode.as_str().to_string(),
             permission_mode: effective.permission_mode.as_str().to_string(),
             config_file: provider_config_file(*provider),
+            update: HarnessUpdate::missing(),
         });
     }
+    fill_updates(&mut providers);
 
     let db_path = home.join("baton.sqlite");
-    let db_bytes = std::fs::metadata(&db_path).map(|meta| meta.len()).unwrap_or(0);
-    let thread_count = store.list_threads(None)?.len();
+    let db_bytes = std::fs::metadata(&db_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let thread_count = snapshot.thread_count;
     let config_file = home.join("config.json");
     let config_exists = config_file.is_file();
     let default_provider = get_default_provider(home);
-    let processes = store
-        .list_provider_processes()?
-        .into_iter()
+    let processes = snapshot
+        .processes
+        .iter()
         .map(|row| {
-            let state = probe(&row);
+            let state = probe(row);
             ProcessCheck {
                 pid: row.pid,
                 provider: row.provider,
@@ -266,6 +365,213 @@ fn build_with_installation(
     })
 }
 
+/// How long one `--version` probe may run.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Probes every installed harness in parallel and records what it reports.
+/// The caller has already captured the store, so no probe runs under the
+/// store lock.
+fn fill_updates(providers: &mut [ProviderCheck]) {
+    let inputs = providers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, check)| {
+            let executable = check.executable.as_ref()?;
+            executable
+                .is_file()
+                .then(|| (index, check.provider, executable.clone()))
+        })
+        .collect::<Vec<_>>();
+    let updates = std::thread::scope(|scope| {
+        let handles = inputs
+            .into_iter()
+            .map(|(index, provider, executable)| {
+                scope.spawn(move || (index, detect_harness_update(provider, &executable)))
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect::<Vec<_>>()
+    });
+    for (index, update) in updates {
+        providers[index].update = update;
+    }
+}
+
+/// Reads the installed version and the update path from the binary itself.
+/// The install location decides the manager: a Cellar path belongs to
+/// Homebrew, a `node_modules` path to its Node package manager, and a known
+/// standalone CLI updates itself.
+pub fn detect_harness_update(provider: ProviderId, executable: &Path) -> HarnessUpdate {
+    let resolved = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+    let version = probe_version(executable);
+    if let Some(formula) = cellar_formula(&resolved) {
+        return HarnessUpdate {
+            version,
+            manager: UpdateManager::Homebrew,
+            package: Some(formula.clone()),
+            command: Some(vec!["brew".into(), "upgrade".into(), formula]),
+            note: None,
+        };
+    }
+    if let Some(package) = node_package(&resolved) {
+        let manager = node_manager(&resolved);
+        let latest = format!("{package}@latest");
+        let command = match manager {
+            UpdateManager::Pnpm => vec!["pnpm".to_string(), "add".into(), "-g".into(), latest],
+            UpdateManager::Yarn => {
+                vec!["yarn".to_string(), "global".into(), "add".into(), latest]
+            }
+            UpdateManager::Bun => vec!["bun".to_string(), "add".into(), "-g".into(), latest],
+            _ => vec!["npm".to_string(), "install".into(), "-g".into(), latest],
+        };
+        return HarnessUpdate {
+            version,
+            manager,
+            package: Some(package),
+            command: Some(command),
+            note: None,
+        };
+    }
+    if self_updates(provider) {
+        return HarnessUpdate {
+            version,
+            manager: UpdateManager::SelfUpdate,
+            package: None,
+            command: Some(vec![executable.display().to_string(), "update".into()]),
+            note: None,
+        };
+    }
+    HarnessUpdate {
+        version,
+        manager: UpdateManager::Unknown,
+        package: None,
+        command: None,
+        note: Some("no known package manager; use the vendor installer".to_string()),
+    }
+}
+
+fn self_updates(provider: ProviderId) -> bool {
+    matches!(provider, ProviderId::Claude | ProviderId::Codex)
+}
+
+fn probe_version(executable: &Path) -> Option<String> {
+    let mut command = std::process::Command::new(executable);
+    command.arg("--version").stdin(std::process::Stdio::null());
+    let output = crate::git_workflow::run_command_with_timeout(
+        command,
+        "harness --version",
+        VERSION_PROBE_TIMEOUT,
+    )
+    .ok()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text.trim().is_empty() {
+        text = String::from_utf8_lossy(&output.stderr).into_owned();
+    }
+    parse_version_line(&text)
+}
+
+/// Takes the first token that looks like a dotted version, or the first line
+/// when the output carries no version token.
+fn parse_version_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.chars().take(120).collect::<String>();
+    for token in line.split_whitespace() {
+        let token = token.trim_matches(|ch: char| matches!(ch, '(' | ')' | ',' | ':' | ';'));
+        let bare = token.strip_prefix('v').unwrap_or(token);
+        if looks_like_version(bare) {
+            return Some(bare.chars().take(64).collect());
+        }
+    }
+    Some(line)
+}
+
+fn looks_like_version(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    let mut count = 1;
+    for part in parts {
+        if !part.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+fn cellar_formula(path: &Path) -> Option<String> {
+    let parts = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>();
+    let index = parts.iter().position(|part| part == "Cellar")?;
+    let formula = parts.get(index + 1)?;
+    (!formula.is_empty()).then(|| formula.clone())
+}
+
+/// The package name from the nearest `package.json` inside a `node_modules`
+/// tree, scoped packages included.
+fn node_package(executable: &Path) -> Option<String> {
+    let parts = executable
+        .components()
+        .map(|part| part.as_os_str().to_os_string())
+        .collect::<Vec<_>>();
+    let index = parts
+        .iter()
+        .rposition(|part| part == std::ffi::OsStr::new("node_modules"))?;
+    let first = parts.get(index + 1)?;
+    let end = if first.to_string_lossy().starts_with('@') {
+        index + 2
+    } else {
+        index + 1
+    };
+    if end >= parts.len() {
+        return None;
+    }
+    let mut package_dir = PathBuf::new();
+    for part in &parts[..=end] {
+        package_dir.push(part);
+    }
+    package_name(&package_dir)
+}
+
+fn package_name(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    if text.len() > 256 * 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let name = value.get("name")?.as_str()?.trim();
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '@' | '/' | '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn node_manager(path: &Path) -> UpdateManager {
+    let text = path.to_string_lossy();
+    if text.contains("/.pnpm/") || text.contains("/pnpm/global/") {
+        UpdateManager::Pnpm
+    } else if text.contains("/.bun/install/global/") || text.contains("/bun/install/global/") {
+        UpdateManager::Bun
+    } else if text.contains("/yarn/global/") {
+        UpdateManager::Yarn
+    } else {
+        UpdateManager::Npm
+    }
+}
+
 /// One plain-language answer to "what should I do next?" for setup.
 pub fn next_action(report: &DoctorReport) -> String {
     let ready = report
@@ -277,7 +583,11 @@ pub fn next_action(report: &DoctorReport) -> String {
         return "install at least one harness, then run `baton doctor` again".to_string();
     }
     if let Some(default) = report.default_provider {
-        if let Some(provider) = report.providers.iter().find(|provider| provider.provider == default) {
+        if let Some(provider) = report
+            .providers
+            .iter()
+            .find(|provider| provider.provider == default)
+        {
             if !provider.installed() {
                 let suggestion = ready[0].provider;
                 return format!(
@@ -300,6 +610,16 @@ pub fn render(report: &DoctorReport) -> String {
     let mut lines = vec![
         "baton doctor".to_string(),
         format!("now: {}", next_action(report)),
+    ];
+    lines.push("updates:".to_string());
+    for provider in &report.providers {
+        lines.push(format!(
+            "  {}: {}",
+            provider.provider,
+            describe_update(provider)
+        ));
+    }
+    lines.extend([
         format!("home: {}", report.home.display()),
         format!("cwd: {}", report.cwd.display()),
         format!(
@@ -311,7 +631,11 @@ pub fn render(report: &DoctorReport) -> String {
         format!(
             "config: {} ({})",
             report.config_file.display(),
-            if report.config_exists { "present" } else { "missing" }
+            if report.config_exists {
+                "present"
+            } else {
+                "missing"
+            }
         ),
         format!(
             "default provider: {}",
@@ -343,7 +667,7 @@ pub fn render(report: &DoctorReport) -> String {
                 "current"
             }
         ),
-    ];
+    ]);
     let ready = report
         .providers
         .iter()
@@ -411,7 +735,10 @@ pub fn render(report: &DoctorReport) -> String {
                 "  {} pid={} port={} alive={} owner={} command={} start={}",
                 process.provider,
                 process.pid,
-                process.port.map(|port| port.to_string()).unwrap_or_else(|| "-".to_string()),
+                process
+                    .port
+                    .map(|port| port.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
                 process.process_alive,
                 process.owner_running,
                 process.command_matches,
@@ -444,6 +771,80 @@ pub fn render(report: &DoctorReport) -> String {
     lines.join("\n")
 }
 
+/// One harness's update row: version, install manager, and the command.
+fn describe_update(provider: &ProviderCheck) -> String {
+    if !provider.installed() {
+        return "missing".to_string();
+    }
+    let update = &provider.update;
+    let version = update.version.as_deref().unwrap_or("unknown");
+    match update.command_line() {
+        Some(command) => format!(
+            "version={version} | {} | {command}",
+            update.manager.as_str()
+        ),
+        None => format!(
+            "version={version} | {} | {}",
+            update.manager.as_str(),
+            update.note.as_deref().unwrap_or("no update command known")
+        ),
+    }
+}
+
+/// A focused report for one harness, used by `/doctor <provider>`.
+pub fn render_provider(report: &DoctorReport, provider: ProviderId) -> String {
+    let Some(check) = report
+        .providers
+        .iter()
+        .find(|check| check.provider == provider)
+    else {
+        return format!("baton doctor | {provider}\n{provider} is not configured");
+    };
+    let mut lines = vec![format!("baton doctor | {provider}")];
+    lines.push(match &check.executable {
+        Some(path) => format!("executable: {}", path.display()),
+        None => "executable: missing; install the CLI, then run /doctor again".to_string(),
+    });
+    lines.push(format!(
+        "version: {}",
+        check.update.version.as_deref().unwrap_or("unknown")
+    ));
+    lines.push(format!("install: {}", check.update.manager.as_str()));
+    if let Some(package) = &check.update.package {
+        lines.push(format!("package: {package}"));
+    }
+    match check.update.command_line() {
+        Some(command) => lines.push(format!("update: {command}")),
+        None => lines.push(format!(
+            "update: {}",
+            check
+                .update
+                .note
+                .as_deref()
+                .unwrap_or("no update command known")
+        )),
+    }
+    lines.push(format!("model: {}", check.model));
+    lines.push(format!(
+        "profile: {}",
+        check.profile.as_deref().unwrap_or("default")
+    ));
+    lines.push(format!(
+        "auth: {} | mode: {}",
+        check.auth_mode, check.permission_mode
+    ));
+    lines.push(format!(
+        "config: {} ({})",
+        check
+            .config_file
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "n/a".to_string()),
+        check.config_state()
+    ));
+    lines.join("\n")
+}
+
 pub fn to_json(report: &DoctorReport) -> serde_json::Value {
     let providers = report
         .providers
@@ -459,6 +860,14 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
                 "permission_mode": provider.permission_mode,
                 "config_file": provider.config_file.as_ref().map(|path| path.display().to_string()),
                 "config_exists": provider.config_file.as_ref().map(|path| path.is_file()).unwrap_or(false),
+                "update": {
+                    "version": provider.update.version,
+                    "manager": provider.update.manager.as_str(),
+                    "package": provider.update.package,
+                    "command": provider.update.command,
+                    "command_line": provider.update.command_line(),
+                    "note": provider.update.note,
+                },
             })
         })
         .collect::<Vec<_>>();
@@ -549,7 +958,9 @@ fn provider_executable(provider: ProviderId) -> &'static str {
 
 fn provider_config_file(provider: ProviderId) -> Option<PathBuf> {
     match provider {
-        ProviderId::Claude => Some(crate::paths::claude_global_settings_dir().join("settings.json")),
+        ProviderId::Claude => {
+            Some(crate::paths::claude_global_settings_dir().join("settings.json"))
+        }
         ProviderId::Codex => Some(crate::paths::codex_global_home().join("config.toml")),
         ProviderId::OpenCode => {
             let dir = crate::paths::opencode_global_config_dir();
@@ -664,6 +1075,13 @@ mod tests {
                     auth_mode: "subscription".into(),
                     permission_mode: "default".into(),
                     config_file: Some(PathBuf::from("/home/billy/.codex/config.toml")),
+                    update: HarnessUpdate {
+                        version: Some("0.179.0".into()),
+                        manager: UpdateManager::SelfUpdate,
+                        package: None,
+                        command: Some(vec!["codex".into(), "update".into()]),
+                        note: None,
+                    },
                 },
                 ProviderCheck {
                     provider: ProviderId::Antigravity,
@@ -673,6 +1091,7 @@ mod tests {
                     auth_mode: "subscription".into(),
                     permission_mode: "default".into(),
                     config_file: None,
+                    update: HarnessUpdate::missing(),
                 },
             ],
             processes: vec![ProcessCheck {
@@ -710,6 +1129,12 @@ mod tests {
         assert!(text.contains("profile=work"), "{text}");
         assert!(text.contains("antigravity: missing"));
         assert!(text.contains("profile=default"), "{text}");
+        assert!(text.contains("updates:"), "{text}");
+        assert!(
+            text.contains("codex: version=0.179.0 | self-update | codex update"),
+            "{text}"
+        );
+        assert!(text.contains("antigravity: missing"), "{text}");
         assert!(text.contains("processes: 1 tracked"));
         assert!(
             text.contains("resources: memory 16.0 GiB free of 32.0 GiB"),
@@ -748,10 +1173,11 @@ mod tests {
         std::fs::write(&current, "current").unwrap();
         std::fs::write(&shadow, "shadow").unwrap();
         let store = crate::store::BatonStore::memory().unwrap();
+        let snapshot = snapshot(&store).unwrap();
         let report = build_with_installation(
             home.path(),
             home.path(),
-            &store,
+            &snapshot,
             |_| None,
             Some(current.clone()),
             Some(shadow.clone()),
@@ -780,10 +1206,11 @@ mod tests {
         let current = home.path().join("baton");
         std::fs::write(&current, "current").unwrap();
         let store = crate::store::BatonStore::memory().unwrap();
+        let snapshot = snapshot(&store).unwrap();
         let report = build_with_installation(
             home.path(),
             home.path(),
-            &store,
+            &snapshot,
             |_| None,
             Some(current.clone()),
             Some(current.clone()),
@@ -807,10 +1234,11 @@ mod tests {
         std::fs::write(&current, "current").unwrap();
         std::os::unix::fs::symlink(&current, &link).unwrap();
         let store = crate::store::BatonStore::memory().unwrap();
+        let snapshot = snapshot(&store).unwrap();
         let report = build_with_installation(
             home.path(),
             home.path(),
-            &store,
+            &snapshot,
             |_| None,
             Some(current),
             Some(link),
@@ -833,7 +1261,17 @@ mod tests {
         assert_eq!(value["providers"][0]["profile"], "work");
         assert_eq!(value["providers"][1]["installed"], false);
         assert_eq!(value["providers"][1]["profile"], serde_json::Value::Null);
-        assert_eq!(value["next_action"], "ready; start with `baton` or `baton exec`");
+        assert_eq!(value["providers"][0]["update"]["version"], "0.179.0");
+        assert_eq!(value["providers"][0]["update"]["manager"], "self-update");
+        assert_eq!(
+            value["providers"][0]["update"]["command_line"],
+            "codex update"
+        );
+        assert_eq!(value["providers"][1]["update"]["note"], "not installed");
+        assert_eq!(
+            value["next_action"],
+            "ready; start with `baton` or `baton exec`"
+        );
         assert_eq!(value["ready"], serde_json::json!(["codex"]));
         assert_eq!(value["missing"], serde_json::json!(["antigravity"]));
         assert_eq!(value["processes"][0]["pid"], 42);
@@ -886,5 +1324,161 @@ mod tests {
         let hint = provider_install_hint(ProviderId::Cursor);
         assert!(hint.contains("cursor-agent"), "{hint}");
         assert!(hint.contains("baton doctor"), "{hint}");
+    }
+
+    #[test]
+    fn version_lines_parse_the_first_version_token() {
+        assert_eq!(
+            parse_version_line("2.1.352 (Claude Code)").as_deref(),
+            Some("2.1.352")
+        );
+        assert_eq!(
+            parse_version_line("codex-cli 0.179.0").as_deref(),
+            Some("0.179.0")
+        );
+        assert_eq!(
+            parse_version_line("grok 1.20260912.1").as_deref(),
+            Some("1.20260912.1")
+        );
+        assert_eq!(parse_version_line("1.19.6").as_deref(), Some("1.19.6"));
+        assert_eq!(
+            parse_version_line("v2.0.0-beta.1").as_deref(),
+            Some("2.0.0-beta.1")
+        );
+        assert_eq!(
+            parse_version_line("tool has no version").as_deref(),
+            Some("tool has no version")
+        );
+        assert_eq!(parse_version_line("   "), None);
+    }
+
+    #[test]
+    fn a_cellar_path_names_its_formula() {
+        assert_eq!(
+            cellar_formula(Path::new("/opt/homebrew/Cellar/grok/0.9.2_2/bin/grok")).as_deref(),
+            Some("grok")
+        );
+        assert_eq!(
+            cellar_formula(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/opencode/1.0/bin/opencode"
+            ))
+            .as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(cellar_formula(Path::new("/usr/local/bin/codex")), None);
+    }
+
+    #[cfg(unix)]
+    fn fake_binary(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_package_is_named_from_its_package_json() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("lib/node_modules/@openai/codex");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"@openai/codex","version":"9.9.9"}"#,
+        )
+        .unwrap();
+        let binary = package.join("bin/codex");
+        fake_binary(&binary, "#!/bin/sh\nprintf 'codex-cli 9.9.9\\n'\n");
+        let update = detect_harness_update(ProviderId::Codex, &binary);
+        assert_eq!(update.version.as_deref(), Some("9.9.9"));
+        assert_eq!(update.manager, UpdateManager::Npm);
+        assert_eq!(update.package.as_deref(), Some("@openai/codex"));
+        assert_eq!(
+            update.command_line().as_deref(),
+            Some("npm install -g @openai/codex@latest")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pnpm_package_plans_the_pnpm_command() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join(".pnpm/global/5/node_modules/open-code");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"name":"open-code"}"#).unwrap();
+        let binary = package.join("bin/open-code");
+        fake_binary(&binary, "#!/bin/sh\nprintf 'open-code 1.2.3\\n'\n");
+        let update = detect_harness_update(ProviderId::OpenCode, &binary);
+        assert_eq!(update.manager, UpdateManager::Pnpm);
+        assert_eq!(
+            update.command_line().as_deref(),
+            Some("pnpm add -g open-code@latest")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_homebrew_harness_plans_brew_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let formula = root.path().join("Cellar/grok/0.9.2_2/bin");
+        std::fs::create_dir_all(&formula).unwrap();
+        let binary = formula.join("grok");
+        fake_binary(&binary, "#!/bin/sh\nprintf 'grok 1.20260912.1\\n'\n");
+        let update = detect_harness_update(ProviderId::Grok, &binary);
+        assert_eq!(update.version.as_deref(), Some("1.20260912.1"));
+        assert_eq!(update.manager, UpdateManager::Homebrew);
+        assert_eq!(update.package.as_deref(), Some("grok"));
+        assert_eq!(update.command_line().as_deref(), Some("brew upgrade grok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_standalone_codex_updates_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("codex");
+        fake_binary(&binary, "#!/bin/sh\nprintf 'codex-cli 0.179.0\\n'\n");
+        let update = detect_harness_update(ProviderId::Codex, &binary);
+        assert_eq!(update.version.as_deref(), Some("0.179.0"));
+        assert_eq!(update.manager, UpdateManager::SelfUpdate);
+        assert_eq!(
+            update.command_line(),
+            Some(format!("{} update", binary.display()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unrecognized_install_names_its_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("cursor-agent");
+        fake_binary(&binary, "#!/bin/sh\nprintf 'cursor-agent 1.2.3\\n'\n");
+        let update = detect_harness_update(ProviderId::Cursor, &binary);
+        assert_eq!(update.manager, UpdateManager::Unknown);
+        assert!(update
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("vendor installer")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_focused_report_names_the_version_and_update_command() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("codex");
+        fake_binary(&binary, "#!/bin/sh\nprintf 'codex-cli 0.179.0\\n'\n");
+        let mut fixture = report();
+        fixture.providers[0].executable = Some(binary);
+        fixture.providers[0].update = detect_harness_update(
+            ProviderId::Codex,
+            &fixture.providers[0].executable.clone().unwrap(),
+        );
+        let text = render_provider(&fixture, ProviderId::Codex);
+        assert!(text.contains("baton doctor | codex"), "{text}");
+        assert!(text.contains("version: 0.179.0"), "{text}");
+        assert!(text.contains("install: self-update"), "{text}");
+        assert!(text.contains("update: "), "{text}");
+        assert!(
+            text.contains("auth: subscription | mode: default"),
+            "{text}"
+        );
     }
 }

@@ -27946,6 +27946,47 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// What a live thought shows while it streams: a leading bold heading when
+/// the thought opens with one, otherwise its first sentence, otherwise the
+/// whole text while no terminator has arrived yet. Streaming thoughts grow
+/// without bound, so this bounds the text each frame renders and wraps.
+fn reasoning_preview(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("**") {
+        if let Some(end) = rest.find("**") {
+            let heading = rest[..end].trim();
+            let after = rest[end + 2..].trim_start_matches([' ', '\t', '\r']);
+            if !heading.is_empty() && (after.is_empty() || after.starts_with('\n')) {
+                return heading.to_string();
+            }
+        }
+    }
+    let characters: Vec<(usize, char)> = text.char_indices().collect();
+    let closes = ['"', '\'', '”', '’', ')', ']', '」', '』', '）'];
+    for (position, (_, character)) in characters.iter().enumerate() {
+        let wide = matches!(character, '。' | '！' | '？');
+        let ascii = matches!(character, '.' | '!' | '?') && {
+            let mut next = position + 1;
+            while next < characters.len() && closes.contains(&characters[next].1) {
+                next += 1;
+            }
+            next == characters.len() || characters[next].1.is_whitespace()
+        };
+        if wide || ascii {
+            let mut next = position + 1;
+            while next < characters.len() && closes.contains(&characters[next].1) {
+                next += 1;
+            }
+            let end = characters
+                .get(next)
+                .map(|(index, _)| *index)
+                .unwrap_or(text.len());
+            return text[..end].trim_end().to_string();
+        }
+    }
+    text.to_string()
+}
+
 fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review: &ReviewState) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -40532,7 +40573,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 .add_modifier(Modifier::BOLD),
         ));
         live.extend(
-            wrap_transcript_text(&state.reasoning_text, width)
+            wrap_transcript_text(&reasoning_preview(&state.reasoning_text), width)
                 .into_iter()
                 .map(|line| Line::styled(format!("  {line}"), Style::default().fg(COLORS.muted))),
         );
@@ -43221,7 +43262,7 @@ fn draw_secondary_body(
                         .fg(COLORS.muted)
                         .add_modifier(Modifier::BOLD),
                 ));
-                for line in wrap_transcript_text(&run.reasoning_text, width) {
+                for line in wrap_transcript_text(&reasoning_preview(&run.reasoning_text), width) {
                     lines.push(Line::styled(
                         format!("  {line}"),
                         Style::default().fg(COLORS.muted),
@@ -53184,6 +53225,48 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(!text.contains("input needed"), "{text}");
         assert!(state.background_tasks.is_empty());
+    }
+
+    #[test]
+    fn reasoning_preview_stops_at_the_first_sentence() {
+        assert_eq!(
+            reasoning_preview("I should read the file. Then edit it."),
+            "I should read the file."
+        );
+        assert_eq!(reasoning_preview("Wait! What?"), "Wait!");
+        assert_eq!(reasoning_preview("no terminator yet"), "no terminator yet");
+        assert_eq!(reasoning_preview("\"Done.\" Next"), "\"Done.\"");
+        assert_eq!(reasoning_preview("完了。次"), "完了。");
+        assert_eq!(reasoning_preview("v1.2 is out. Next"), "v1.2 is out.");
+    }
+
+    #[test]
+    fn reasoning_preview_shows_a_leading_heading() {
+        assert_eq!(
+            reasoning_preview("**Planning the change**\nRead the file"),
+            "Planning the change"
+        );
+        assert_eq!(
+            reasoning_preview("**Not a heading** inline"),
+            "**Not a heading** inline"
+        );
+    }
+
+    #[test]
+    fn a_reasoning_delta_renders_only_the_first_sentence() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ReasoningDelta {
+                text: "First thought. Second thought.".into(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("First thought."), "{text}");
+        assert!(!text.contains("Second thought."), "{text}");
     }
 
     #[test]
@@ -88582,6 +88665,10 @@ exit 1
 
     #[test]
     fn f6_copy_mode_copies_the_line_with_y() {
+        // Another clipboard test can temporarily clear the pinned command
+        // while this test copies, so hold the same lock and pin it here.
+        let _env = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("BATON_CLIPBOARD_COMMAND", "cat");
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());

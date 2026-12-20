@@ -10,9 +10,10 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
-    standard_approval_choices, AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundTask,
-    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, TransportHalves,
-    TurnEvent, TurnEventSender, TurnStartInput,
+    running_background_tasks, standard_approval_choices, AdapterLifecycle, AdapterState,
+    AdapterTurnGuard, BackgroundOutcome, BackgroundTask, BackgroundTaskKind, BatonAdapter,
+    LineReader, LineWriter, ModelListInput, TransportHalves, TurnEvent, TurnEventSender,
+    TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::types::{
@@ -2544,6 +2545,7 @@ fn acp_background_roster(
                     description: terminals.get(id).cloned(),
                     awaited: false,
                     needs_user_action: false,
+                    outcome: None,
                 })
             })
             .collect(),
@@ -2566,13 +2568,52 @@ fn acp_terminal_exited(update: &Value) -> Option<&str> {
     update.get("terminalId").and_then(Value::as_str)
 }
 
+/// The exit status a terminal reported. ACP sends `{exitCode, signal}` and an
+/// older shape sends `{code}`. An exit status without either is kept as a
+/// signal so the row survives instead of vanishing.
+fn acp_terminal_outcome(update: &Value) -> Option<BackgroundOutcome> {
+    let status = update.get("exitStatus")?;
+    if status.is_null() {
+        return None;
+    }
+    if let Some(code) = status
+        .get("exitCode")
+        .or_else(|| status.get("code"))
+        .and_then(Value::as_i64)
+    {
+        return Some(BackgroundOutcome::Exited(code));
+    }
+    Some(BackgroundOutcome::Signaled)
+}
+
 fn update_acp_background(
     update: &Value,
     terminals: &mut HashMap<String, String>,
+    exited: &mut std::collections::HashSet<String>,
     tasks: &mut Vec<BackgroundTask>,
     emit: &TurnEventSender,
 ) {
     if let Some(id) = acp_terminal_exited(update) {
+        exited.insert(id.to_string());
+        let outcome = acp_terminal_outcome(update);
+        let failed = match &outcome {
+            Some(BackgroundOutcome::Exited(code)) => *code != 0,
+            Some(BackgroundOutcome::Signaled) => true,
+            None => false,
+        };
+        let running = tasks.iter().any(|task| task.id == id);
+        if failed && running {
+            if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
+                task.outcome = outcome;
+                task.awaited = false;
+                task.needs_user_action = false;
+            }
+            terminals.remove(id);
+            let _ = emit.send(TurnEvent::BackgroundTasks {
+                tasks: tasks.clone(),
+            });
+            return;
+        }
         let removed = tasks
             .iter()
             .position(|task| task.id == id)
@@ -2602,9 +2643,21 @@ fn update_acp_background(
             });
         }
     }
-    let Some(next) = acp_background_roster(update, terminals) else {
+    let Some(mut next) = acp_background_roster(update, terminals) else {
         return;
     };
+    // A stale roster can still list a terminal that just exited. Drop it so
+    // the row cannot come back, then keep the failed receipt as the record.
+    next.retain(|task| !exited.contains(&task.id));
+    for task in tasks.iter().filter(|task| task.outcome.is_some()) {
+        match next.iter_mut().find(|candidate| candidate.id == task.id) {
+            Some(candidate) => {
+                candidate.outcome = task.outcome.clone();
+                candidate.needs_user_action = task.needs_user_action;
+            }
+            None => next.push(task.clone()),
+        }
+    }
     if *tasks != next {
         *tasks = next;
         let _ = emit.send(TurnEvent::BackgroundTasks {
@@ -3613,6 +3666,7 @@ impl BatonAdapter for AcpAdapter {
         let mut silent_recovered = false;
         let mut prompt_open = true;
         let mut background_terminals = HashMap::new();
+        let mut background_exited = std::collections::HashSet::new();
         let mut background_tasks = Vec::new();
         let hold_grace = background_hold_grace(self.background_hold_grace);
         let mut background_hold_deadline: Option<tokio::time::Instant> = None;
@@ -3636,6 +3690,7 @@ impl BatonAdapter for AcpAdapter {
                     update_acp_background(
                         &update,
                         &mut background_terminals,
+                        &mut background_exited,
                         &mut background_tasks,
                         &emit,
                     );
@@ -3674,7 +3729,7 @@ impl BatonAdapter for AcpAdapter {
                                 if stop_reason.as_deref() == Some("cancelled") {
                                     break Ok(());
                                 }
-                                if background_tasks.is_empty() {
+                                if running_background_tasks(&background_tasks) == 0 {
                                     break Ok(());
                                 }
                                 if background_hold_deadline.is_none() {
@@ -3707,13 +3762,13 @@ impl BatonAdapter for AcpAdapter {
                         std::future::pending::<()>().await;
                     }
                 }, if background_hold_deadline.is_some() => {
-                    if background_tasks.is_empty() {
+                    let running = running_background_tasks(&background_tasks);
+                    if running == 0 {
                         break Ok(());
                     }
                     let _ = emit.send(TurnEvent::Notice {
                         text: format!(
-                            "turn settled; {} background task(s) still running; their rows stay under this thread",
-                            background_tasks.len()
+                            "turn settled; {running} background task(s) still running; their rows stay under this thread",
                         ),
                     });
                     break Ok(());
@@ -3724,7 +3779,7 @@ impl BatonAdapter for AcpAdapter {
                     } else {
                         std::future::pending::<()>().await;
                     }
-                }, if settle_deadline.is_some() && background_tasks.is_empty() => {
+                }, if settle_deadline.is_some() && running_background_tasks(&background_tasks) == 0 => {
                     settle_deadline = None;
                     if let (Some(profile), Some(baseline)) =
                         (self.antigravity_profile.clone(), antigravity_baseline)
@@ -3772,6 +3827,7 @@ impl BatonAdapter for AcpAdapter {
                                 update_acp_background(
                                     &update,
                                     &mut background_terminals,
+                                    &mut background_exited,
                                     &mut background_tasks,
                                     &emit,
                                 );
@@ -3809,7 +3865,7 @@ impl BatonAdapter for AcpAdapter {
                             if stop_reason.as_deref() == Some("cancelled") {
                                 break Ok(());
                             }
-                            if background_tasks.is_empty() {
+                            if running_background_tasks(&background_tasks) == 0 {
                                 break Ok(());
                             }
                             if background_hold_deadline.is_none() {
@@ -4777,6 +4833,7 @@ mod tests {
     fn a_terminal_command_updates_a_roster_that_arrived_first() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut terminals = HashMap::new();
+        let mut exited = std::collections::HashSet::new();
         let mut tasks = Vec::new();
         update_acp_background(
             &json!({
@@ -4784,6 +4841,7 @@ mod tests {
                 "background": [{ "type": "terminal", "terminalId": "term-1" }]
             }),
             &mut terminals,
+            &mut exited,
             &mut tasks,
             &sender,
         );
@@ -4795,6 +4853,7 @@ mod tests {
                 "command": "sleep 60"
             }),
             &mut terminals,
+            &mut exited,
             &mut tasks,
             &sender,
         );
@@ -5544,6 +5603,7 @@ mod tests {
     fn a_background_terminal_exit_drops_its_row_before_the_next_roster() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut terminals = HashMap::new();
+        let mut exited = std::collections::HashSet::new();
         let mut tasks = Vec::new();
 
         update_acp_background(
@@ -5553,6 +5613,7 @@ mod tests {
                 "background": [{ "type": "terminal", "terminalId": "term-1" }]
             }),
             &mut terminals,
+            &mut exited,
             &mut tasks,
             &sender,
         );
@@ -5566,6 +5627,7 @@ mod tests {
                 "exitStatus": { "code": 0 }
             }),
             &mut terminals,
+            &mut exited,
             &mut tasks,
             &sender,
         );
@@ -5583,6 +5645,7 @@ mod tests {
                 "background": []
             }),
             &mut terminals,
+            &mut exited,
             &mut tasks,
             &sender,
         );

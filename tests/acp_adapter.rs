@@ -1,6 +1,7 @@
 use baton::adapters::acp::{AcpAdapter, HalvesSpawner};
 use baton::adapters::{
-    duplex_halves, BatonAdapter, ModelListInput, TransportHalves, TurnEvent, WarmInput,
+    duplex_halves, BackgroundOutcome, BatonAdapter, ModelListInput, TransportHalves, TurnEvent,
+    WarmInput,
 };
 use baton::types::{
     ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
@@ -4243,5 +4244,209 @@ async fn a_roster_change_restarts_the_hold_clock() {
             TurnEvent::Notice { text } if text.contains("2 background task")
         )),
         "the settled notice names the current count: {events:?}"
+    );
+}
+
+async fn fake_acp_agent_background_exit(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    exit_status: Value,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        let update = |value: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "exit-session", "update": value }
+            })
+        };
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "exit-session" } }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term-1",
+                        "command": "build"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "running",
+                        "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term-1",
+                        "exitStatus": exit_status
+                    })),
+                )
+                .await;
+                // A stale roster still naming the exited terminal must not
+                // flip a failed receipt back to running.
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                        "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {
+                if let Some(id) = id {
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn background_exit_events(exit_status: Value) -> Vec<TurnEvent> {
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_background_exit(
+            server_read,
+            server_write,
+            exit_status.clone(),
+        ));
+        Ok(halves)
+    });
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "thread".into(),
+                cwd: "/work".into(),
+                model: "model".into(),
+                effort: None,
+                prompt: "build".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("a failed background row must not hold the turn")
+    .expect("the turn itself is not failed");
+    event_receiver.try_iter().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_background_command_keeps_its_row_with_the_exit_code() {
+    let events = background_exit_events(json!({ "exitCode": 7 })).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks }
+                if tasks.len() == 1
+                    && tasks[0].id == "term-1"
+                    && tasks[0].description.as_deref() == Some("build")
+                    && tasks[0].outcome == Some(BackgroundOutcome::Exited(7))
+        )),
+        "the failed command stays as a receipt: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "a failed receipt does not hold the turn open: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signaled_background_command_keeps_its_row() {
+    let events = background_exit_events(json!({ "signal": "SIGTERM" })).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks }
+                if tasks.len() == 1
+                    && tasks[0].outcome == Some(BackgroundOutcome::Signaled)
+        )),
+        "a signal is a failure receipt too: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_background_exit_drops_its_row() {
+    let events = background_exit_events(json!({ "exitCode": 0 })).await;
+    let last_roster = events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            TurnEvent::BackgroundTasks { tasks } => Some(tasks.clone()),
+            _ => None,
+        })
+        .expect("the roster was announced");
+    assert!(
+        last_roster.is_empty(),
+        "a zero exit leaves no live row: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the turn completes: {events:?}"
     );
 }

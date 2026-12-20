@@ -280,9 +280,28 @@ impl BackgroundTaskKind {
     }
 }
 
+/// How a background task finished. A zero exit removes the live row; a
+/// nonzero exit or a signal keeps the row as a receipt under the thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundOutcome {
+    Exited(i64),
+    Signaled,
+}
+
+impl BackgroundOutcome {
+    /// The one-line reason a finished row shows after its command.
+    pub fn label(&self) -> String {
+        match self {
+            BackgroundOutcome::Exited(code) => format!("exit {code}"),
+            BackgroundOutcome::Signaled => "signal".to_string(),
+        }
+    }
+}
+
 /// A command or monitor the harness is running outside the visible tool row.
 /// `needs_user_action` is set only when the harness asks Baton to surface the
-/// wait, such as a sign-in that only the person can finish.
+/// wait, such as a sign-in that only the person can finish. `outcome` is set
+/// only after a failed exit, and a task with an outcome is no longer running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundTask {
     pub id: String,
@@ -290,6 +309,13 @@ pub struct BackgroundTask {
     pub description: Option<String>,
     pub awaited: bool,
     pub needs_user_action: bool,
+    pub outcome: Option<BackgroundOutcome>,
+}
+
+/// Tasks whose process is still running. A failed receipt is kept for the
+/// transcript but must not hold a turn open or keep the machine awake.
+pub fn running_background_tasks(tasks: &[BackgroundTask]) -> usize {
+    tasks.iter().filter(|task| task.outcome.is_none()).count()
 }
 
 /// Appends the last painted output line to a tool's detail. The output runs

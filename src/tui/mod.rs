@@ -81132,6 +81132,17 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &sender, "/projects");
+        // Two projects created in the same second tie on last_opened_at, so the
+        // root tie-break can put the home project first. Select this project by
+        // its path instead of trusting the default cursor.
+        if let Overlay::ProjectsPicker { selected, projects } = &mut state.overlay {
+            *selected = projects
+                .iter()
+                .position(|project| project.root == root)
+                .expect("the temp project is listed");
+        } else {
+            panic!("projects picker did not open");
+        }
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('t')));
         assert!(matches!(state.overlay, Overlay::ProjectTrustConfirm { .. }));
         std::fs::write(

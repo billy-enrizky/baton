@@ -102,6 +102,13 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: target/${{ matrix.target }}/release/baton.exe --version
+      - name: Windows runtime tests
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        # The cross-check compiles the Windows target; this links and runs the
+        # small Windows-only integration test on a Windows session so a
+        # runtime API misuse cannot ship.
+        run: cargo test --locked --release --target ${{ matrix.target }} --test windows_runtime
       - name: Package Unix
         if: matrix.archive == 'tar.gz'
         run: tar -C target/${{ matrix.target }}/release -czf baton-${{ matrix.target }}.tar.gz baton

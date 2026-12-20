@@ -1385,6 +1385,16 @@ pub fn submit(
 }
 
 #[cfg(not(unix))]
+pub fn trust(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _project: &str,
+    _timeout: Duration,
+) -> Result<serde_json::Value> {
+    anyhow::bail!("attach is supported only on Unix")
+}
+
+#[cfg(not(unix))]
 pub fn query_approvals(
     _home: &Path,
     _credential: &PairingCredential,
@@ -1523,6 +1533,57 @@ fn validate_response(value: &Value, expected_id: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_platform_gated_attach_function_has_both_definitions() {
+        // attach.rs is the local-socket client and main.rs compiles it on every
+        // target. A #[cfg(unix)] function without a #[cfg(not(unix))] stub is
+        // E0425 on Windows, which failed release 50661594129 after a push-only
+        // gate let the call merge.
+        let mut unix = std::collections::BTreeSet::new();
+        let mut non_unix = std::collections::BTreeSet::new();
+        let mut pending: Option<bool> = None;
+        for line in include_str!("attach.rs").lines() {
+            let trimmed = line.trim();
+            match trimmed {
+                "#[cfg(unix)]" => {
+                    pending = Some(true);
+                    continue;
+                }
+                "#[cfg(not(unix))]" => {
+                    pending = Some(false);
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+                let name = rest
+                    .split(['(', '<'])
+                    .next()
+                    .unwrap_or(rest)
+                    .trim()
+                    .to_string();
+                match pending.take() {
+                    Some(true) => {
+                        unix.insert(name);
+                    }
+                    Some(false) => {
+                        non_unix.insert(name);
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with("#[") && !trimmed.starts_with("//") {
+                pending = None;
+            }
+        }
+        assert_eq!(
+            unix, non_unix,
+            "an attach function gated for one platform needs a stub for the other"
+        );
+        assert!(!unix.is_empty());
+    }
 
     fn url(secret: &str) -> String {
         format!("baton://local#grant=00000000-0000-4000-8000-000000000000&secret={secret}")

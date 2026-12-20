@@ -1580,6 +1580,20 @@ impl BatonAdapter for CodexAdapter {
         Ok(rate_limit_response_info(&response))
     }
 
+    async fn read_account_usage(
+        &mut self,
+        auth_env: &[(String, String)],
+    ) -> Result<Option<crate::types::AccountUsageInfo>> {
+        let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
+        self.lifecycle.starting("account-usage");
+        let runtime = self.ensure_runtime(auth_env).await?;
+        self.ensure_initialized(&runtime).await?;
+        let response = self
+            .request(&runtime, "account/usage/read", Value::Null)
+            .await?;
+        Ok(account_usage_response_info(&response))
+    }
+
     async fn fork_session(&mut self, input: ForkSessionInput) -> Result<Option<String>> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("native-fork");
@@ -2104,6 +2118,50 @@ fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo>
     .then_some(info)
 }
 
+/// Reads the member usage summary and daily buckets. A response with no
+/// value in either place reads as None so the caller can say the account
+/// reports nothing instead of painting zeros.
+fn account_usage_response_info(response: &Value) -> Option<crate::types::AccountUsageInfo> {
+    let summary = response.get("summary");
+    let value = |key: &str| {
+        summary
+            .and_then(|summary| summary.get(key))
+            .and_then(Value::as_i64)
+    };
+    let daily = response
+        .get("dailyUsageBuckets")
+        .and_then(Value::as_array)
+        .map(|buckets| {
+            buckets
+                .iter()
+                .filter_map(|bucket| {
+                    let date = bucket.get("startDate").and_then(Value::as_str)?;
+                    let tokens = bucket.get("tokens").and_then(Value::as_i64)?;
+                    Some(crate::types::AccountUsageDay {
+                        date: date.to_string(),
+                        tokens,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let info = crate::types::AccountUsageInfo {
+        lifetime_tokens: value("lifetimeTokens"),
+        peak_daily_tokens: value("peakDailyTokens"),
+        longest_turn_secs: value("longestRunningTurnSec"),
+        current_streak_days: value("currentStreakDays"),
+        longest_streak_days: value("longestStreakDays"),
+        daily,
+    };
+    (info.lifetime_tokens.is_some()
+        || info.peak_daily_tokens.is_some()
+        || info.longest_turn_secs.is_some()
+        || info.current_streak_days.is_some()
+        || info.longest_streak_days.is_some()
+        || !info.daily.is_empty())
+    .then_some(info)
+}
+
 /// The read response carries both a default snapshot and per-limit snapshots.
 /// Prefer the `codex` limit when present, then fall back to the default.
 fn rate_limit_response_info(response: &Value) -> Option<crate::types::RateLimitInfo> {
@@ -2265,6 +2323,51 @@ mod rate_limit_tests {
         assert_eq!(spend.used, "12");
         assert_eq!(spend.resets_at, None);
         assert_eq!(spend.reached, None);
+    }
+
+    #[test]
+    fn account_usage_reads_the_summary_and_daily_buckets() {
+        let response = serde_json::json!({
+            "summary": {
+                "lifetimeTokens": 1_234_567,
+                "peakDailyTokens": 45_678,
+                "longestRunningTurnSec": 754,
+                "currentStreakDays": 3,
+                "longestStreakDays": 12
+            },
+            "dailyUsageBuckets": [
+                {"startDate": "2026-12-18", "tokens": 12_345},
+                {"startDate": "2026-12-19", "tokens": 0},
+                {"startDate": "2026-12-20", "tokens": 900}
+            ]
+        });
+        let info = account_usage_response_info(&response).expect("parsed");
+        assert_eq!(info.lifetime_tokens, Some(1_234_567));
+        assert_eq!(info.peak_daily_tokens, Some(45_678));
+        assert_eq!(info.longest_turn_secs, Some(754));
+        assert_eq!(info.current_streak_days, Some(3));
+        assert_eq!(info.longest_streak_days, Some(12));
+        assert_eq!(info.daily.len(), 3);
+        assert_eq!(info.daily[0].date, "2026-12-18");
+        assert_eq!(info.daily[0].tokens, 12_345);
+        assert_eq!(info.daily[2].tokens, 900);
+    }
+
+    #[test]
+    fn empty_account_usage_payloads_are_ignored() {
+        assert!(account_usage_response_info(&serde_json::json!({})).is_none());
+        assert!(account_usage_response_info(&serde_json::json!({"summary": {}})).is_none());
+        assert!(account_usage_response_info(&serde_json::json!(null)).is_none());
+        let skips_bad_buckets = serde_json::json!({
+            "dailyUsageBuckets": [
+                {"startDate": "2026-12-20"},
+                {"tokens": 5},
+                {"startDate": "2026-12-19", "tokens": 7}
+            ]
+        });
+        let info = account_usage_response_info(&skips_bad_buckets).expect("one good bucket");
+        assert_eq!(info.daily.len(), 1);
+        assert_eq!(info.daily[0].date, "2026-12-19");
     }
 
     #[test]

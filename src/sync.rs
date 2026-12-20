@@ -424,9 +424,13 @@ pub fn remove_project_mcp_server(cwd: &Path, name: &str) -> Result<PathBuf> {
 }
 
 fn write_project_mcp_value(path: &Path, value: &Value) -> Result<()> {
+    let contents = format!("{}\n", serde_json::to_string_pretty(value)?);
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(());
+    }
     let temp = path.with_file_name(format!(".mcp.json.{}.tmp", std::process::id()));
     let result = (|| -> Result<()> {
-        std::fs::write(&temp, format!("{}\n", serde_json::to_string_pretty(value)?))
+        std::fs::write(&temp, &contents)
             .with_context(|| format!("cannot write {}", temp.display()))?;
         std::fs::rename(&temp, path)
             .with_context(|| format!("cannot replace {}", path.display()))?;
@@ -471,6 +475,95 @@ pub fn save_mcp_registry(home: &Path, registry: &BatonMcpRegistry) -> Result<()>
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+/// What a pre-edit backup did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupOutcome {
+    /// The config was absent or blank, so there was nothing to keep.
+    NothingToKeep,
+    /// The config already holds the bytes the sync would write.
+    Unchanged,
+    /// The previous bytes now sit in `<name>.bak`.
+    Saved,
+}
+
+/// Keeps one pre-edit copy beside an agent config before a sync replaces it.
+/// A missing or blank file has nothing to keep; a config that already holds
+/// the next bytes is left alone; a symlinked config or backup is refused so
+/// the write never follows a link outside the intended path.
+fn backup_agent_config(path: &Path, next: &[u8]) -> Result<BackupOutcome> {
+    use std::io::Write;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BackupOutcome::NothingToKeep)
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        bail!("refusing to edit {}: it is a symlink", path.display());
+    }
+    if !metadata.is_file() {
+        bail!(
+            "refusing to edit {}: it is not a regular file",
+            path.display()
+        );
+    }
+    let current = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    if current.iter().all(u8::is_ascii_whitespace) {
+        return Ok(BackupOutcome::NothingToKeep);
+    }
+    if current == next {
+        return Ok(BackupOutcome::Unchanged);
+    }
+    let backup = backup_path(path);
+    if let Ok(metadata) = std::fs::symlink_metadata(&backup) {
+        if metadata.file_type().is_symlink() {
+            bail!("refusing to replace symlinked backup {}", backup.display());
+        }
+    }
+    let temp = backup.with_file_name(format!(
+        ".{}.{}.tmp",
+        backup.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&temp)
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        handle.write_all(&current)?;
+        handle.sync_all()?;
+        std::fs::set_permissions(&temp, metadata.permissions())
+            .with_context(|| format!("cannot set permissions on {}", temp.display()))?;
+        std::fs::rename(&temp, &backup)
+            .with_context(|| format!("cannot replace {}", backup.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = backup.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result?;
+    Ok(BackupOutcome::Saved)
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".bak");
+    path.with_file_name(name)
 }
 
 fn write_text_atomic(path: &Path, contents: &str) -> Result<()> {
@@ -648,9 +741,16 @@ pub fn sync_mcp_to_claude(
     registry: &BatonMcpRegistry,
     preserve: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let path = claude_global_state_path();
+    sync_mcp_to_claude_at(&claude_global_state_path(), registry, preserve)
+}
+
+fn sync_mcp_to_claude_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
     let mut state: Value = if path.is_file() {
-        std::fs::read_to_string(&path)
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|contents| serde_json::from_str(&contents).ok())
             .unwrap_or_else(|| serde_json::json!({}))
@@ -664,8 +764,13 @@ pub fn sync_mcp_to_claude(
     if let Value::Object(map) = &mut state {
         map.insert("mcpServers".to_string(), serde_json::to_value(mcp_json)?);
     }
-    write_json_mode_0600(&path, &state)?;
-    Ok(registry.servers.keys().cloned().collect())
+    let names = registry.servers.keys().cloned().collect::<Vec<_>>();
+    let contents = format!("{}\n", serde_json::to_string_pretty(&state)?);
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(names);
+    }
+    write_json_mode_0600(path, &state)?;
+    Ok(names)
 }
 
 /// `DocumentMut` inherits `Table::remove`, which matches one literal key, while
@@ -778,7 +883,11 @@ fn sync_mcp_to_codex_at(
             }
         }
     }
-    write_text_atomic(path, &document.to_string())?;
+    let contents = document.to_string();
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(server_names);
+    }
+    write_text_atomic(path, &contents)?;
     Ok(server_names)
 }
 
@@ -869,8 +978,13 @@ fn sync_mcp_to_opencode_at(
     if let Value::Object(map) = &mut config {
         map.insert("mcp".to_string(), Value::Object(next));
     }
+    let names = registry.servers.keys().cloned().collect::<Vec<_>>();
+    let contents = format!("{}\n", serde_json::to_string_pretty(&config)?);
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(names);
+    }
     write_json_mode_0600(path, &config)?;
-    Ok(registry.servers.keys().cloned().collect())
+    Ok(names)
 }
 
 pub fn sync_mcp_to_all(registry: &BatonMcpRegistry) -> Result<McpSyncReport> {
@@ -1971,6 +2085,118 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_sync_keeps_one_rolling_backup_of_the_agent_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "model = \"keep\"\n";
+        std::fs::write(&path, original).unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("demo".to_string(), server("/bin/echo"));
+        let backup = dir.path().join("config.toml.bak");
+        sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains("[mcp_servers.demo]"), "{first}");
+        // A no-op sync leaves the original pre-edit backup alone.
+        sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+        // A real edit rolls the one backup to the bytes it replaced.
+        registry
+            .servers
+            .insert("second".to_string(), server("/bin/echo"));
+        sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
+    }
+
+    #[test]
+    fn a_missing_or_blank_agent_config_keeps_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("demo".to_string(), server("/bin/echo"));
+        let missing = dir.path().join("missing.toml");
+        sync_mcp_to_codex_at(&missing, &registry, &BTreeSet::new()).unwrap();
+        assert!(!dir.path().join("missing.toml.bak").exists());
+        let blank = dir.path().join("blank.toml");
+        std::fs::write(&blank, "\n\n").unwrap();
+        sync_mcp_to_codex_at(&blank, &registry, &BTreeSet::new()).unwrap();
+        assert!(!dir.path().join("blank.toml.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_agent_config_is_refused_before_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "keep = true\n").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("demo".to_string(), server("/bin/echo"));
+        let error = sync_mcp_to_codex_at(&link, &registry, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep = true\n");
+        assert!(!dir.path().join("config.toml.bak").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_backup_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "keep = true\n").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "other\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("config.toml.bak")).unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("demo".to_string(), server("/bin/echo"));
+        let error = sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlinked backup"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep = true\n");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "other\n");
+    }
+
+    #[test]
+    fn the_claude_and_project_syncs_keep_a_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("demo".to_string(), server("/bin/echo"));
+        let claude = dir.path().join(".claude.json");
+        let claude_original = "{\"keep\":true}\n";
+        std::fs::write(&claude, claude_original).unwrap();
+        sync_mcp_to_claude_at(&claude, &registry, &BTreeSet::new()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".claude.json.bak")).unwrap(),
+            claude_original
+        );
+        let project = dir.path().join(".mcp.json");
+        let project_original = "{\"mcpServers\":{}}\n";
+        std::fs::write(&project, project_original).unwrap();
+        write_project_mcp_value(
+            &project,
+            &serde_json::json!({"mcpServers": {"demo": {"command": "/bin/echo"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".mcp.json.bak")).unwrap(),
+            project_original
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_failed_atomic_text_write_preserves_the_config() {
@@ -2618,10 +2844,7 @@ mod tests {
             "SKILL.md",
         );
         skill(
-            &cwd.path()
-                .join(".prime")
-                .join("agent")
-                .join("skills"),
+            &cwd.path().join(".prime").join("agent").join("skills"),
             "prime-project",
             "SKILL.md",
         );

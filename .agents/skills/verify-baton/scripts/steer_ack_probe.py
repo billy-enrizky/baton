@@ -27,6 +27,7 @@ FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
 import os
 import sys
+import time
 
 if "app-server" not in sys.argv:
     print("codex 0.0.0")
@@ -67,6 +68,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": native_id, "turn": {"id": turn_id}}})
     elif method == "turn/steer":
         log("steer")
+        # Hold the acknowledgement so the waiting row is observable.
+        time.sleep(1.0)
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "turn/interrupt":
         log("interrupt")
@@ -180,6 +183,16 @@ def main() -> int:
 
         os.write(master, b"try this\r")
         deadline = time.time() + args.timeout
+        waiting = wait_for(
+            master,
+            transcript,
+            args.width,
+            args.height,
+            "steer waiting for the harness to pick it up",
+            deadline,
+        )
+        checks.append(("steer waiting row", waiting))
+        deadline = time.time() + args.timeout
         delivered = wait_for(
             master,
             transcript,
@@ -189,6 +202,13 @@ def main() -> int:
             deadline,
         )
         checks.append(("delivered notice", delivered))
+        frame = screen_text(transcript, args.width, args.height)
+        checks.append(
+            (
+                "waiting row cleared",
+                "steer waiting for the harness to pick it up" not in frame,
+            )
+        )
 
         os.write(master, b"\x1b")
         deadline = time.time() + args.timeout

@@ -319,8 +319,9 @@ pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
     };
     let cleaned = crate::sanitize::strip_terminal_sequences(line);
     let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
-    let mut capped: String = sanitized.chars().take(160).collect();
-    if sanitized.chars().count() > 160 {
+    let expanded = expand_tabs(&sanitized, 8);
+    let mut capped: String = expanded.chars().take(160).collect();
+    if expanded.chars().count() > 160 {
         capped.push('…');
     }
     if detail.is_empty() {
@@ -328,6 +329,27 @@ pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
     } else {
         format!("{detail} | {capped}")
     }
+}
+
+/// A terminal tab advances to the next stop, not one space. Expanding it
+/// before the one-line cap keeps columns of tabbed output readable.
+fn expand_tabs(text: &str, tab: usize) -> String {
+    if !text.contains('\t') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut column = 0;
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = tab - (column % tab);
+            out.extend(std::iter::repeat_n(' ', spaces));
+            column += spaces;
+        } else {
+            out.push(ch);
+            column += 1;
+        }
+    }
+    out
 }
 
 /// A failed tool row includes its output tail so the row explains itself. A
@@ -1090,6 +1112,15 @@ mod tests {
         assert_eq!(
             tidy_command("cd /repo &&\nFALSE=1 cargo test"),
             "cd /repo &&"
+        );
+    }
+
+    #[test]
+    fn output_tail_expands_tabs_to_the_next_stop() {
+        assert_eq!(detail_with_output("run", Some("a\tb")), "run | a       b");
+        assert_eq!(
+            detail_with_output("", Some("12345678\tb")),
+            "12345678        b"
         );
     }
 

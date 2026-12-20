@@ -273,7 +273,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "open a file the transcript named with its line: /links [query]",
     ),
     ("/grep", "search project contents and insert path:line"),
-    ("/usage", "token usage and cache hit rate; pick a scope and grouping"),
+    (
+        "/usage",
+        "token usage, account totals, and cache hit rate; pick a scope",
+    ),
     ("/plan", "show the plan the harness reported"),
     ("/checkpoints", "list checkpoints for this thread"),
     ("/review", "review the latest turn diff with line notes"),
@@ -389,7 +392,7 @@ fn effort_values(provider: &crate::types::ProviderKey) -> &'static [&'static str
 }
 
 const PERMISSION_MODE_VALUES: [&str; 4] = ["default", "acceptEdits", "bypassPermissions", "plan"];
-const USAGE_CHOICES: [(&str, &str); 8] = [
+const USAGE_CHOICES: [(&str, &str); 9] = [
     ("This thread", "token, cache, and cost totals"),
     ("All threads", "totals across every thread"),
     ("This thread by day", "newest days first"),
@@ -398,6 +401,7 @@ const USAGE_CHOICES: [(&str, &str); 8] = [
     ("All threads by day", "newest days first"),
     ("All threads by model", "alphabetical model totals"),
     ("All threads by provider", "alphabetical provider totals"),
+    ("Codex account", "member tokens, streak, and daily buckets"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2759,6 +2763,8 @@ pub struct TuiState {
     limits_request_id: u64,
     limits_refreshing: Option<ProviderId>,
     limits_error: Option<(ProviderId, String)>,
+    /// The latest account-usage read; a stale reply is dropped.
+    usage_request_id: u64,
     changes_scroll_max: std::cell::Cell<usize>,
     changes_offsets: std::cell::RefCell<Vec<usize>>,
     activity: Option<ActivityView>,
@@ -3158,6 +3164,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         pending_resumes,
         fired_resumes: Vec::new(),
         limits_request_id: 0,
+        usage_request_id: 0,
         limits_refreshing: None,
         limits_error: None,
         changes_scroll_max: std::cell::Cell::new(0),
@@ -5567,6 +5574,38 @@ fn apply_engine_event(
                     *current = lines;
                 }
             }
+        }
+        EngineEvent::AccountUsageLoaded {
+            provider,
+            request_id,
+            info,
+            error,
+        } => {
+            if request_id != state.usage_request_id {
+                return;
+            }
+            if !matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "usage | account")
+            {
+                return;
+            }
+            let lines = match (info, error) {
+                (Some(info), _) => {
+                    state.notice = None;
+                    account_usage_lines(provider, &info)
+                }
+                (None, Some(error)) => {
+                    let mut lines = vec![format!("{provider} account usage failed: {error}")];
+                    lines.push(String::new());
+                    lines.extend(account_usage_missing_lines(provider));
+                    lines
+                }
+                (None, None) => account_usage_missing_lines(provider),
+            };
+            state.overlay = Overlay::UsageReport {
+                title: "usage | account".into(),
+                lines,
+                scroll: 0,
+            };
         }
         EngineEvent::TurnRejected {
             thread_id,
@@ -9258,7 +9297,9 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/projects", _) => Some("projects [add <path> | clone <url> [path]]"),
         ("/inbox", _) => Some("inbox (no arguments)"),
         ("/questions", _) => Some("questions (no arguments)"),
-        ("/usage", _) => Some("usage [this|all] [day|model|provider] (no argument opens the picker)"),
+        ("/usage", _) => Some(
+            "usage [this|all] [day|model|provider] | account (no argument opens the picker)",
+        ),
         ("/plan", _) => Some("plan (no arguments)"),
         ("/checkpoints", _) => Some("checkpoints (no arguments)"),
         ("/turns", _) => Some("turns (no arguments)"),
@@ -10140,6 +10181,12 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     command,
                     "all",
                     "usage across every thread",
+                );
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "account",
+                    "Codex member tokens, streak, and daily buckets",
                 );
             } else if words.len() == 2 && matches!(words[1], "this" | "all") {
                 // The insert must keep the scope the user already chose. A
@@ -13560,7 +13607,11 @@ fn handle_key(
                 state.overlay = Overlay::UsagePicker { selected };
             }
             KeyCode::Enter => {
-                open_usage_report(state, store, selected);
+                if selected + 1 == USAGE_CHOICES.len() {
+                    open_account_usage(state, engine_command_sender);
+                } else {
+                    open_usage_report(state, store, selected);
+                }
             }
             _ => {
                 state.overlay = Overlay::UsagePicker { selected };
@@ -27686,6 +27737,10 @@ fn handle_command(
             });
         }
         "/usage" => {
+            if args.len() == 1 && args[0] == "account" {
+                open_account_usage(state, engine_command_sender);
+                return;
+            }
             let mut scope_all = None;
             let mut group = None;
             for arg in &args {
@@ -27696,8 +27751,9 @@ fn handle_command(
                         group = Some(arg.clone())
                     }
                     _ => {
-                        state.notice =
-                            Some("usage: /usage [this|all] [day|model|provider]".into());
+                        state.notice = Some(
+                            "usage: /usage [this|all] [day|model|provider] | account".into(),
+                        );
                         return;
                     }
                 }
@@ -27717,7 +27773,9 @@ fn handle_command(
                 (true, Some("model")) => 6,
                 (true, Some("provider")) => 7,
                 _ => {
-                    state.notice = Some("usage: /usage [this|all] [day|model|provider]".into());
+                    state.notice = Some(
+                        "usage: /usage [this|all] [day|model|provider] | account".into(),
+                    );
                     return;
                 }
             };
@@ -36138,6 +36196,103 @@ fn open_usage_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, choic
         lines,
         scroll: 0,
     };
+}
+
+fn open_account_usage(
+    state: &mut TuiState,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+) {
+    let provider = state.thread.current_provider;
+    state.usage_request_id = state.usage_request_id.wrapping_add(1);
+    let _ = engine_command_sender.send(EngineCommand::ReadAccountUsage {
+        thread_id: state.thread.id.clone(),
+        cwd: state.thread.cwd.clone(),
+        provider,
+        request_id: state.usage_request_id,
+    });
+    state.overlay = Overlay::UsageReport {
+        title: "usage | account".into(),
+        lines: vec![format!("reading {provider} account usage...")],
+        scroll: 0,
+    };
+}
+
+/// The lines a signed-in member sees: the provider's own summary, then the
+/// most recent daily buckets with a bar scaled to the busiest day shown.
+fn account_usage_lines(provider: ProviderId, info: &crate::types::AccountUsageInfo) -> Vec<String> {
+    let mut lines = vec![format!("{provider} account usage")];
+    if let Some(tokens) = info.lifetime_tokens {
+        lines.push(format!(
+            "lifetime tokens   {}",
+            crate::usage::format_token_count(tokens)
+        ));
+    }
+    if let Some(tokens) = info.peak_daily_tokens {
+        lines.push(format!(
+            "peak day          {}",
+            crate::usage::format_token_count(tokens)
+        ));
+    }
+    if let Some(seconds) = info.longest_turn_secs {
+        let minutes = seconds / 60;
+        let rest = seconds % 60;
+        let shown = if minutes > 0 {
+            format!("{minutes}m {rest}s")
+        } else {
+            format!("{rest}s")
+        };
+        lines.push(format!("longest turn      {shown}"));
+    }
+    if let Some(current) = info.current_streak_days {
+        let longest = info
+            .longest_streak_days
+            .map(|longest| format!(" (longest {longest})"))
+            .unwrap_or_default();
+        lines.push(format!("streak            {current} days{longest}"));
+    } else if let Some(longest) = info.longest_streak_days {
+        lines.push(format!("longest streak    {longest} days"));
+    }
+    if !info.daily.is_empty() {
+        lines.push(String::new());
+        lines.push("recent days (newest first)".to_string());
+        let recent: Vec<&crate::types::AccountUsageDay> =
+            info.daily.iter().rev().take(14).collect();
+        let peak = recent
+            .iter()
+            .map(|day| day.tokens)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        for day in recent {
+            let width = if day.tokens <= 0 {
+                0
+            } else {
+                ((day.tokens.saturating_mul(20) / peak).max(1)) as usize
+            };
+            lines.push(format!(
+                "{}  {:<20} {}",
+                day.date,
+                "█".repeat(width),
+                crate::usage::format_token_count(day.tokens)
+            ));
+        }
+    }
+    lines
+}
+
+fn account_usage_missing_lines(provider: ProviderId) -> Vec<String> {
+    if provider == ProviderId::Codex {
+        vec![
+            "codex reports member usage only for a signed-in account".to_string(),
+            "sign in with `codex login`, then run /usage account again".to_string(),
+            "/limits shows the live rate-limit window".to_string(),
+        ]
+    } else {
+        vec![
+            format!("{provider} has no account usage endpoint"),
+            "run /usage account on a Codex thread, or /limits for a live window".to_string(),
+        ]
+    }
 }
 
 fn open_runs_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, include_archived: bool) {
@@ -45364,6 +45519,7 @@ mod tests {
             pending_resumes,
             fired_resumes: Vec::new(),
             limits_request_id: 0,
+            usage_request_id: 0,
             limits_refreshing: None,
             limits_error: None,
             changes_scroll_max: std::cell::Cell::new(0),
@@ -80685,6 +80841,7 @@ exit 1
             "All threads",
             "This thread by model",
             "All threads by provider",
+            "Codex account",
         ] {
             assert!(text.contains(label), "{label} missing: {text}");
         }
@@ -80752,6 +80909,85 @@ exit 1
     }
 
     #[test]
+    fn usage_account_reads_the_thread_provider_and_shows_a_loading_report() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/usage account");
+        let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
+            panic!("expected the account usage report");
+        };
+        assert_eq!(title, "usage | account");
+        assert!(
+            lines[0].contains("reading codex account usage"),
+            "{lines:?}"
+        );
+        match receiver.try_recv().expect("engine command") {
+            EngineCommand::ReadAccountUsage {
+                provider,
+                request_id,
+                ..
+            } => {
+                assert_eq!(provider, ProviderId::Codex);
+                assert_eq!(request_id, state.usage_request_id);
+            }
+            _ => panic!("expected ReadAccountUsage"),
+        }
+    }
+
+    #[test]
+    fn account_usage_lines_show_the_summary_and_recent_days() {
+        let info = crate::types::AccountUsageInfo {
+            lifetime_tokens: Some(1_234_567),
+            peak_daily_tokens: Some(45_678),
+            longest_turn_secs: Some(754),
+            current_streak_days: Some(3),
+            longest_streak_days: Some(12),
+            daily: vec![
+                crate::types::AccountUsageDay {
+                    date: "2026-12-18".into(),
+                    tokens: 12_345,
+                },
+                crate::types::AccountUsageDay {
+                    date: "2026-12-19".into(),
+                    tokens: 0,
+                },
+                crate::types::AccountUsageDay {
+                    date: "2026-12-20".into(),
+                    tokens: 900,
+                },
+            ],
+        };
+        let lines = account_usage_lines(ProviderId::Codex, &info).join("\n");
+        assert!(lines.contains("lifetime tokens   1.2M"), "{lines}");
+        assert!(lines.contains("peak day          45.7k"), "{lines}");
+        assert!(lines.contains("longest turn      12m 34s"), "{lines}");
+        assert!(
+            lines.contains("streak            3 days (longest 12)"),
+            "{lines}"
+        );
+        let recent = lines
+            .split("recent days (newest first)")
+            .nth(1)
+            .expect("daily section");
+        assert!(
+            recent.trim_start().starts_with("2026-12-20"),
+            "newest day first: {lines}"
+        );
+        assert!(recent.contains("2026-12-19"), "{lines}");
+    }
+
+    #[test]
+    fn account_usage_missing_names_the_login_for_codex() {
+        let lines = account_usage_missing_lines(ProviderId::Codex).join("\n");
+        assert!(lines.contains("codex login"), "{lines}");
+        let other = account_usage_missing_lines(ProviderId::Claude).join("\n");
+        assert!(other.contains("no account usage endpoint"), "{other}");
+    }
+
+    #[test]
     fn usage_completions_match_the_scope_and_group_arguments() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -80765,7 +81001,7 @@ exit 1
             .map(|suggestion| suggestion.insert.clone())
             .collect::<Vec<_>>();
         offered.sort();
-        assert_eq!(offered, ["/usage all", "/usage this"]);
+        assert_eq!(offered, ["/usage account", "/usage all", "/usage this"]);
 
         state.input = "/usage all ".into();
         let mut offered = argument_suggestions(&state, "/usage")

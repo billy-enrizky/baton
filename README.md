@@ -366,7 +366,7 @@ Each harness keeps its own native session per Baton thread. Later turns send onl
 
 ### 6.1 Status bar
 
-The top of the screen shows the Baton version, working directory, session mode, current harness and model, reasoning effort when set, permission mode, and billing source. A queue, goal, or stale-turn warning appears when relevant. A live background command adds `1 background` or `2 background` beside the mode, and a wait that needs you adds `Input`.
+The top of the screen shows the Baton version, working directory, session mode, current harness and model, reasoning effort when set, permission mode, and billing source. A queue, goal, or stale-turn warning appears when relevant. A goal adds a clock beside the mode (`goal 12m`), which freezes while the goal is paused (`goal paused 3m`) and continues from the same value on resume; the clock is stored with the thread, so a tab switch, a restart, or another harness in the same project shows the same elapsed time. A live background command adds `1 background` or `2 background` beside the mode, and a wait that needs you adds `Input`.
 
 An idle session does not repaint on a timer. Baton draws on input and background events, keeps 32 ms frames while a spinner or loading picker is active, and checks idle background work four times a second. An open terminal pane wakes the loop only when its child writes, so a quiet shell costs no frames and no 32 ms polling. This keeps an empty terminal near zero CPU and avoids unnecessary terminal and GPU work.
 
@@ -444,7 +444,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/login` | Sign in to a harness with the same browser flows; pick one from the list or run `/login codex`. This writes no billing mode |
 | `/logout` | Sign out of a harness with its own logout command; pick one from the list or run `/logout codex`. Antigravity removes its isolated token files. A successful sign-out clears every stored native session for that provider across threads, and other providers keep theirs. This writes no billing mode |
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
-| `/goal` | Set, pause, resume, or clear the goal on every open harness thread in this project; new threads inherit it |
+| `/goal` | Set, pause, resume, or clear the goal on every open harness thread in this project; the status bar shows elapsed active time, and new threads inherit the goal |
 | `/settings` | Change the global default session mode, terminal bell, missed-run policy, and theme, and inspect harness settings |
 | `/theme` | Choose `auto`, `light`, or `dark`; bare `/theme` opens the settings theme row |
 | `/keymap` | Rebind the global diff, palette, terminal, model, switch, thread, and new-thread keys with a key-capture picker |

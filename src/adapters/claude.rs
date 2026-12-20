@@ -904,7 +904,10 @@ impl BatonAdapter for ClaudeAdapter {
         }))
     }
 
-    async fn compact_session(&mut self, input: CompactSessionInput) -> Result<bool> {
+    async fn compact_session(
+        &mut self,
+        input: CompactSessionInput,
+    ) -> Result<crate::adapters::CompactOutcome> {
         let session = NativeSessionRef {
             native_session_id: input.native_session_id.clone(),
             rollout_path: None,
@@ -974,7 +977,10 @@ impl BatonAdapter for ClaudeAdapter {
                     continue;
                 }
                 break if compacted {
-                    Ok(true)
+                    Ok(crate::adapters::CompactOutcome {
+                        compacted: true,
+                        ..Default::default()
+                    })
                 } else if let Some(reason) = failure.take() {
                     Err(anyhow::anyhow!("claude compaction failed: {reason}"))
                 } else if let Some(text) = value

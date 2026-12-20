@@ -543,7 +543,7 @@ pub async fn compact_codex_session(
     home: &Path,
     source: &ThreadRow,
     recorder: ProcessRecorder,
-) -> Result<bool> {
+) -> Result<crate::adapters::CompactOutcome> {
     if source.current_provider != ProviderId::Codex {
         anyhow::bail!("native compaction is implemented for codex only");
     }
@@ -579,7 +579,7 @@ pub async fn compact_claude_session(
     home: &Path,
     source: &ThreadRow,
     recorder: ProcessRecorder,
-) -> Result<bool> {
+) -> Result<crate::adapters::CompactOutcome> {
     if source.current_provider != ProviderId::Claude {
         anyhow::bail!("native claude compaction needs a claude thread");
     }
@@ -614,7 +614,7 @@ pub async fn compact_native_session(
     home: &Path,
     source: &ThreadRow,
     recorder: ProcessRecorder,
-) -> Result<bool> {
+) -> Result<crate::adapters::CompactOutcome> {
     match source.current_provider {
         ProviderId::Codex => compact_codex_session(store, home, source, recorder).await,
         ProviderId::Claude => compact_claude_session(store, home, source, recorder).await,

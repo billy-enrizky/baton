@@ -896,6 +896,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
         | TurnEvent::ReasoningDelta { text }
         | TurnEvent::AssistantText { text } => scrub(text, secrets),
         TurnEvent::Notice { text } => scrub(text, secrets),
+        TurnEvent::RetryActivity { message, .. } => scrub(message, secrets),
         TurnEvent::ThreadGoal { goal: Some(goal), .. } => scrub(goal, secrets),
         TurnEvent::ToolStarted { tool, detail, .. }
         | TurnEvent::ToolCompleted { tool, detail, .. } => {

@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::adapters::{standard_approval_choices, AdapterLifecycle, BackgroundTask, TurnEvent};
+use crate::adapters::{
+    standard_approval_choices, AdapterLifecycle, BackgroundTask, RetryKind, TurnEvent,
+};
 use crate::checkpoints::{
     diff_checkpoint_against_worktree, restore_thread_checkpoint, RestoreConsent,
 };
@@ -2424,6 +2426,12 @@ impl OpenThreadTab {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetryActivity {
+    kind: RetryKind,
+    message: String,
+}
+
 /// Live turn buffers for a tab that is not active. A tab switch moves these
 /// aside so the background turn keeps streaming and can be restored intact.
 #[derive(Default)]
@@ -2614,6 +2622,9 @@ pub struct TuiState {
     open_tabs: Vec<OpenThreadTab>,
     tab_hits: std::cell::RefCell<Vec<TabHit>>,
     background_runs: std::collections::HashMap<String, ThreadRunState>,
+    /// A transient provider retry per thread. Any new output or the turn end
+    /// clears it.
+    retry_by_thread: std::collections::HashMap<String, RetryActivity>,
     secondary_tab: Option<String>,
     /// The secondary pane and split each thread last used, so a tab switch
     /// restores that worktree's layout instead of carrying one pane around.
@@ -3065,6 +3076,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         open_tabs,
         tab_hits: std::cell::RefCell::new(Vec::new()),
         background_runs: std::collections::HashMap::new(),
+        retry_by_thread: std::collections::HashMap::new(),
         secondary_tab: None,
         pane_layouts: std::collections::HashMap::new(),
         nested_split: 50,
@@ -7439,14 +7451,21 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         }
         TurnEvent::TextDelta { text } => {
             state.provider_finished = false;
+            state.retry_by_thread.remove(&state.thread.id);
             push_text_delta(&mut state.streaming_text, &text);
         }
         TurnEvent::ReasoningDelta { text } => {
             state.provider_finished = false;
+            state.retry_by_thread.remove(&state.thread.id);
             push_text_delta(&mut state.reasoning_text, &text);
         }
         TurnEvent::AssistantText { .. } => {}
         TurnEvent::Notice { text } => state.notice = Some(text),
+        TurnEvent::RetryActivity { kind, message } => {
+            state
+                .retry_by_thread
+                .insert(state.thread.id.clone(), RetryActivity { kind, message });
+        }
         TurnEvent::ThreadGoal { goal, paused } => {
             state.goal = goal;
             state.goal_paused = paused;
@@ -7462,6 +7481,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         }
         TurnEvent::ToolStarted { id, tool, detail } => {
             state.provider_finished = false;
+            state.retry_by_thread.remove(&state.thread.id);
             let tool_count = state.tool_lines.len();
             flush_pre_tool_block(
                 &mut state.pre_tool_blocks,
@@ -7537,6 +7557,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         TurnEvent::ApprovalRequest { .. } => {}
         TurnEvent::QuestionRequest { .. } => {}
         TurnEvent::TurnCompleted { final_text, .. } => {
+            state.retry_by_thread.remove(&state.thread.id);
             if state.running {
                 set_terminal_text(&mut state.streaming_text, final_text);
                 state.provider_finished = true;
@@ -7546,6 +7567,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             state.reasoning_text.clear();
         }
         TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
+            state.retry_by_thread.remove(&state.thread.id);
             if state.running {
                 state.provider_finished = true;
             }
@@ -7658,6 +7680,22 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
     if !state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
         return;
     }
+    if let TurnEvent::RetryActivity { kind, message } = &event {
+        state.retry_by_thread.insert(
+            thread_id.to_string(),
+            RetryActivity {
+                kind: *kind,
+                message: message.clone(),
+            },
+        );
+        return;
+    }
+    let clears_retry = matches!(
+        &event,
+        TurnEvent::TextDelta { .. }
+            | TurnEvent::ReasoningDelta { .. }
+            | TurnEvent::ToolStarted { .. }
+    );
     let terminal = matches!(
         &event,
         TurnEvent::TurnCompleted { .. }
@@ -7671,6 +7709,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         if !run.running {
             return;
         }
+        state.retry_by_thread.remove(thread_id);
         run
     } else {
         state
@@ -7733,6 +7772,9 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         }
         TurnEvent::Notice { .. } => {}
         _ => {}
+    }
+    if clears_retry {
+        state.retry_by_thread.remove(thread_id);
     }
 }
 
@@ -21605,8 +21647,33 @@ fn format_tool_duration(duration: Duration) -> String {
     }
 }
 
+/// A transient provider retry: the kind leads, the harness text follows.
+fn retry_activity_lines(retry: &RetryActivity, width: usize) -> Vec<Line<'static>> {
+    let mut spans = vec![
+        Span::styled(
+            "↻",
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("{}; retrying", retry.kind.label()),
+            Style::default().fg(COLORS.warning),
+        ),
+    ];
+    if !retry.message.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            retry.message.clone(),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    markdown::wrap_spans_with_indent(spans, width.max(1), 2)
+}
+
 /// Harness shell tools wrap the real command in a shell launcher. Show the
-/// command the model asked to run, not the launcher that carries it.
+/// command the model asked for, not the launcher that carries it.
 fn shell_detail_text(detail: &str) -> &str {
     const PREFIXES: [&str; 7] = [
         "/bin/zsh -lc ",
@@ -40319,6 +40386,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 Span::styled("Thinking", Style::default().fg(COLORS.accent)),
             ]));
         }
+        if let Some(retry) = state.retry_by_thread.get(&state.thread.id) {
+            live.extend(retry_activity_lines(retry, width));
+        }
     }
     for (index, tool_line) in state.tool_lines.iter().enumerate() {
         for (_, text) in state.pre_tool_blocks.iter().filter(|(at, _)| *at == index) {
@@ -43041,6 +43111,9 @@ fn draw_secondary_body(
                 ));
             }
         }
+        if let Some(retry) = state.retry_by_thread.get(&tab.thread.id) {
+            lines.extend(retry_activity_lines(retry, width));
+        }
         for tool_line in &run.tool_lines {
             let marker = match tool_line.status {
                 ToolStatus::Running => spinner,
@@ -44706,6 +44779,7 @@ mod tests {
             open_tabs,
             tab_hits: std::cell::RefCell::new(Vec::new()),
             background_runs: std::collections::HashMap::new(),
+            retry_by_thread: std::collections::HashMap::new(),
             secondary_tab: None,
             pane_layouts: std::collections::HashMap::new(),
             nested_split: 50,
@@ -53119,6 +53193,32 @@ mod tests {
             text.contains("grok refused auto-accept edits; this turn runs in default mode"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_retrying_harness_shows_its_kind_and_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RetryActivity {
+                kind: RetryKind::RateLimited,
+                message: "Rate limit exceeded".into(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("rate limited; retrying"), "{text}");
+        assert!(text.contains("Rate limit exceeded"), "{text}");
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TextDelta {
+                text: "hello".into(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(!text.contains("rate limited; retrying"), "{text}");
     }
 
     #[test]

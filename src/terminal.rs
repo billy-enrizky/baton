@@ -105,6 +105,31 @@ fn split_synchronized_output(bytes: &[u8]) -> (&[u8], &[u8]) {
     (bytes, &[])
 }
 
+/// Removes the leading space gutter a terminal app shares across every
+/// non-blank line of a selection. Only plain spaces count, a blank line does
+/// not set the gutter, and a line shorter than the gutter becomes empty.
+fn strip_selection_gutter(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut gutter = usize::MAX;
+    for line in &lines {
+        let indent = line
+            .chars()
+            .take_while(|character| *character == ' ')
+            .count();
+        if indent < line.chars().count() {
+            gutter = gutter.min(indent);
+        }
+    }
+    if gutter == usize::MAX || gutter == 0 {
+        return text.to_string();
+    }
+    lines
+        .iter()
+        .map(|line| line.chars().skip(gutter).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn pane_pixels(cols: u16, rows: u16, cell_pixels: (u16, u16)) -> (u16, u16) {
     (
         cols.saturating_mul(cell_pixels.0),
@@ -451,8 +476,7 @@ impl TerminalPane {
                     .find(&text)
                     .map(|found| text[..found.start()].chars().count())
             } else if case_sensitive {
-                text.find(needle)
-                    .map(|byte| text[..byte].chars().count())
+                text.find(needle).map(|byte| text[..byte].chars().count())
             } else {
                 find_insensitive(&text, needle)
             };
@@ -488,10 +512,11 @@ impl TerminalPane {
         let Some(cursor) = self.copy.as_ref() else {
             return String::new();
         };
-        match cursor.anchor {
+        let text = match cursor.anchor {
             Some(anchor) => self.grid_text(anchor, (cursor.row, cursor.col)),
             None => self.grid_text((cursor.row, 0), (cursor.row, self.cols.saturating_sub(1))),
-        }
+        };
+        strip_selection_gutter(&text)
     }
 
     fn grid_text(&self, from: (u16, u16), to: (u16, u16)) -> String {
@@ -1158,6 +1183,60 @@ mod tests {
         assert_eq!(pane.copy_selection(), "beta");
     }
 
+    #[test]
+    fn copy_selection_strips_a_shared_gutter() {
+        let (program, args) = sh("printf '    alpha\n    beta\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("beta"));
+
+        pane.enter_copy_mode();
+        pane.copy_move(-100, -100);
+        pane.copy_toggle_anchor();
+        pane.copy_move(1, 100);
+        assert_eq!(pane.copy_selection(), "alpha\nbeta");
+    }
+
+    #[test]
+    fn copy_selection_keeps_relative_indentation() {
+        let (program, args) = sh("printf '    alpha\n      beta\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("beta"));
+
+        pane.enter_copy_mode();
+        pane.copy_move(-100, -100);
+        pane.copy_toggle_anchor();
+        pane.copy_move(1, 100);
+        assert_eq!(pane.copy_selection(), "alpha\n  beta");
+    }
+
+    #[test]
+    fn copy_selection_ignores_blank_lines_when_finding_the_gutter() {
+        let (program, args) = sh("printf '    alpha\n\n    beta\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("beta"));
+
+        pane.enter_copy_mode();
+        pane.copy_move(-100, -100);
+        pane.copy_toggle_anchor();
+        pane.copy_move(2, 100);
+        assert_eq!(pane.copy_selection(), "alpha\n\nbeta");
+    }
+
+    #[test]
+    fn a_single_line_copy_trims_its_leading_gutter() {
+        let (program, args) = sh("printf '    alpha\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("alpha"));
+
+        pane.enter_copy_mode();
+        pane.copy_move(-100, -100);
+        assert_eq!(pane.copy_selection(), "alpha");
+    }
+
     fn paged_pane() -> TerminalPane {
         let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
@@ -1258,7 +1337,10 @@ mod tests {
         }
 
         assert!(pane.search_regex());
-        assert!(pane.find_next(), "the pattern matches line-30 through line-39");
+        assert!(
+            pane.find_next(),
+            "the pattern matches line-30 through line-39"
+        );
         assert!(pane.search_error().is_none());
         assert!(
             rendered_text(&pane).contains("line-3"),
@@ -1276,7 +1358,10 @@ mod tests {
             "{:?}",
             pane.search_error()
         );
-        assert!(pane.search_input().is_some(), "typing ended on a bad pattern");
+        assert!(
+            pane.search_input().is_some(),
+            "typing ended on a bad pattern"
+        );
     }
 
     #[test]
@@ -1317,7 +1402,10 @@ mod tests {
         bytes.resize(SYNC_BEGIN.len() + SYNC_CARRY_LIMIT, b'x');
         let (ready, carry) = split_synchronized_output(&bytes);
         assert_eq!(ready.len(), bytes.len());
-        assert!(carry.is_empty(), "an oversized frame must not grow the pane");
+        assert!(
+            carry.is_empty(),
+            "an oversized frame must not grow the pane"
+        );
     }
 
     #[test]

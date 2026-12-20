@@ -17,6 +17,10 @@ pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
 pub struct SearchState {
     pub query: String,
     pub typing: bool,
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub error: Option<String>,
+    pub missed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +40,29 @@ fn host_cell_pixels() -> (u16, u16) {
         return (0, 0);
     }
     (size.width / size.columns, size.height / size.rows)
+}
+
+/// The character index of a case-insensitive match. Folding one character can
+/// produce several bytes, so the folded bytes map back to the original
+/// character index instead of a byte offset.
+fn find_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let needle = needle.to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut folded = String::new();
+    let mut starts: Vec<usize> = Vec::new();
+    for (index, character) in haystack.chars().enumerate() {
+        let before = folded.len();
+        for lower in character.to_lowercase() {
+            folded.push(lower);
+        }
+        for _ in before..folded.len() {
+            starts.push(index);
+        }
+    }
+    let byte = folded.find(&needle)?;
+    starts.get(byte).copied()
 }
 
 fn pane_pixels(cols: u16, rows: u16, cell_pixels: (u16, u16)) -> (u16, u16) {
@@ -183,6 +210,10 @@ impl TerminalPane {
         self.search = Some(SearchState {
             query: String::new(),
             typing: true,
+            case_sensitive: false,
+            regex: false,
+            error: None,
+            missed: false,
         });
     }
 
@@ -203,6 +234,8 @@ impl TerminalPane {
         if let Some(state) = self.search.as_mut() {
             if state.typing {
                 state.query.push(character);
+                state.error = None;
+                state.missed = false;
             }
         }
     }
@@ -211,7 +244,51 @@ impl TerminalPane {
         if let Some(state) = self.search.as_mut() {
             if state.typing {
                 state.query.pop();
+                state.error = None;
+                state.missed = false;
             }
+        }
+    }
+
+    /// Whether the retained query matches case exactly. The default is
+    /// insensitive, like a pager search.
+    pub fn search_case_sensitive(&self) -> bool {
+        self.search
+            .as_ref()
+            .is_some_and(|state| state.case_sensitive)
+    }
+
+    /// Whether the retained query is a regular expression.
+    pub fn search_regex(&self) -> bool {
+        self.search.as_ref().is_some_and(|state| state.regex)
+    }
+
+    /// The compile error from the last find, so the caller can say why a
+    /// pattern found nothing.
+    pub fn search_error(&self) -> Option<&str> {
+        self.search
+            .as_ref()
+            .and_then(|state| state.error.as_deref())
+    }
+
+    /// Whether the last find ran and matched nothing.
+    pub fn search_missed(&self) -> bool {
+        self.search.as_ref().is_some_and(|state| state.missed)
+    }
+
+    pub fn toggle_search_case(&mut self) {
+        if let Some(state) = self.search.as_mut() {
+            state.case_sensitive = !state.case_sensitive;
+            state.error = None;
+            state.missed = false;
+        }
+    }
+
+    pub fn toggle_search_regex(&mut self) {
+        if let Some(state) = self.search.as_mut() {
+            state.regex = !state.regex;
+            state.error = None;
+            state.missed = false;
         }
     }
 
@@ -219,22 +296,47 @@ impl TerminalPane {
         self.search = None;
     }
 
-    /// Searches older than the current view, case-sensitively, and moves the
-    /// view and cursor to the first match. Returns false when nothing matched.
+    /// Searches older than the current view and moves the view and cursor to
+    /// the first match. The query is case-insensitive by default and can be
+    /// read as a regular expression. Returns false when nothing matched or the
+    /// expression did not compile; `search_error` names the compile failure.
     pub fn find_next(&mut self) -> bool {
-        let Some(query) = self
+        let Some((query, case_sensitive, regex)) = self
             .search
             .as_ref()
-            .map(|state| state.query.clone())
-            .filter(|query| !query.is_empty())
+            .map(|state| (state.query.clone(), state.case_sensitive, state.regex))
+            .filter(|(query, _, _)| !query.is_empty())
         else {
             return false;
         };
+        let matcher = if regex {
+            match regex::RegexBuilder::new(&query)
+                .case_insensitive(!case_sensitive)
+                .build()
+            {
+                Ok(matcher) => Some(matcher),
+                Err(error) => {
+                    if let Some(state) = self.search.as_mut() {
+                        let first = error.to_string();
+                        let first = first.lines().next().unwrap_or("bad pattern");
+                        state.error = Some(first.chars().take(80).collect());
+                        state.missed = false;
+                    }
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(state) = self.search.as_mut() {
+            state.error = None;
+            state.missed = false;
+        }
         let start = self.scroll.saturating_add(1);
         let last = self.parser.screen().scrollback_len();
         for offset in start..=last {
             self.parser.screen_mut().set_scrollback(offset);
-            if let Some((row, col)) = self.find_in_view(&query) {
+            if let Some((row, col)) = self.find_in_view(&query, case_sensitive, matcher.as_ref()) {
                 self.scroll = offset;
                 if let Some(cursor) = self.copy.as_mut() {
                     cursor.row = row;
@@ -248,10 +350,18 @@ impl TerminalPane {
             }
         }
         self.parser.screen_mut().set_scrollback(self.scroll);
+        if let Some(state) = self.search.as_mut() {
+            state.missed = true;
+        }
         false
     }
 
-    fn find_in_view(&self, needle: &str) -> Option<(u16, u16)> {
+    fn find_in_view(
+        &self,
+        needle: &str,
+        case_sensitive: bool,
+        matcher: Option<&regex::Regex>,
+    ) -> Option<(u16, u16)> {
         let screen = self.parser.screen();
         for row in 0..self.rows {
             let mut text = String::new();
@@ -267,8 +377,17 @@ impl TerminalPane {
                 starts.push(col);
                 text.push_str(contents.as_ref());
             }
-            if let Some(byte) = text.find(needle) {
-                let character = text[..byte].chars().count();
+            let character = if let Some(matcher) = matcher {
+                matcher
+                    .find(&text)
+                    .map(|found| text[..found.start()].chars().count())
+            } else if case_sensitive {
+                text.find(needle)
+                    .map(|byte| text[..byte].chars().count())
+            } else {
+                find_insensitive(&text, needle)
+            };
+            if let Some(character) = character {
                 let col = starts.get(character).copied().unwrap_or(0);
                 return Some((row, col));
             }
@@ -1022,6 +1141,81 @@ mod tests {
         assert!(!pane.find_next());
         assert_eq!(pane.scroll_offset(), before, "a miss moved the view");
         assert!(pane.search_input().is_some(), "typing ended on a miss");
+        assert!(pane.search_missed(), "the miss is reported");
+    }
+
+    #[test]
+    fn search_is_case_insensitive_by_default() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        for character in "LINE-30".chars() {
+            pane.search_push(character);
+        }
+
+        assert!(pane.find_next(), "the default search is insensitive");
+        assert!(!pane.search_missed());
+        assert!(
+            rendered_text(&pane).contains("line-30"),
+            "{:?}",
+            rendered_text(&pane)
+        );
+    }
+
+    #[test]
+    fn search_case_toggle_makes_the_query_exact() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        for character in "LINE-30".chars() {
+            pane.search_push(character);
+        }
+        pane.toggle_search_case();
+
+        assert!(pane.search_case_sensitive());
+        assert!(!pane.find_next(), "an exact search rejects the case");
+        assert!(pane.search_input().is_some(), "typing ended on a miss");
+        assert!(pane.search_missed());
+    }
+
+    #[test]
+    fn search_regex_matches_a_pattern_and_reports_a_bad_one() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        pane.toggle_search_regex();
+        for character in "line-3[0-9]".chars() {
+            pane.search_push(character);
+        }
+
+        assert!(pane.search_regex());
+        assert!(pane.find_next(), "the pattern matches line-30 through line-39");
+        assert!(pane.search_error().is_none());
+        assert!(
+            rendered_text(&pane).contains("line-3"),
+            "{:?}",
+            rendered_text(&pane)
+        );
+
+        pane.start_search();
+        pane.toggle_search_regex();
+        pane.search_push('(');
+        assert!(!pane.find_next(), "an unbalanced group cannot match");
+        assert!(
+            pane.search_error()
+                .is_some_and(|error| error.contains("regex")),
+            "{:?}",
+            pane.search_error()
+        );
+        assert!(pane.search_input().is_some(), "typing ended on a bad pattern");
+    }
+
+    #[test]
+    fn a_folded_match_maps_back_to_the_original_character() {
+        assert_eq!(find_insensitive("😀 Alpha", "alpha"), Some(2));
+        assert_eq!(find_insensitive("Äpfel", "äpfel"), Some(0));
+        assert_eq!(find_insensitive("abc", "zzz"), None);
+        assert_eq!(find_insensitive("abc", ""), None);
     }
 
     #[test]

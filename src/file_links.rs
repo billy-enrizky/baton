@@ -33,6 +33,13 @@ fn suffix_regex() -> &'static Regex {
     })
 }
 
+fn line_column_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"(?P<line>[0-9]+):(?P<column>[0-9]+)").expect("line column regex")
+    })
+}
+
 fn quoted_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
@@ -67,6 +74,32 @@ pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<Fil
 
 fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
     let mut links = Vec::new();
+    // A compiler can print a path with spaces without quoting it. Try the
+    // words before a `line:column` from the left, so the longest suffix that
+    // names a real file wins and a leading tool name is dropped.
+    for caps in line_column_regex().captures_iter(line) {
+        let Some(prefix) = line.get(..caps.get(0).map(|m| m.start()).unwrap_or(0)) else {
+            continue;
+        };
+        let words: Vec<&str> = prefix.split_whitespace().collect();
+        if words.len() > 12 {
+            continue;
+        }
+        let line_number = caps
+            .name("line")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        let column = caps
+            .name("column")
+            .and_then(|m| m.as_str().parse::<u64>().ok());
+        for start in 0..words.len() {
+            let candidate = words[start..].join(" ");
+            let candidate = candidate.trim_end_matches(':');
+            if let Some(link) = resolved(candidate, line_number, column, cwd, line) {
+                links.push(link);
+                break;
+            }
+        }
+    }
     for caps in suffix_regex().captures_iter(line) {
         let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
         let line_number = caps
@@ -160,6 +193,26 @@ mod tests {
         assert_eq!(links[0].path, "src/a.rs");
         assert_eq!((links[0].line, links[0].column), (Some(9), Some(2)));
         assert_eq!((links[1].line, links[1].column), (Some(7), None));
+    }
+
+    #[test]
+    fn an_unquoted_path_with_spaces_is_a_link() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/a b.md"), "# b\n").unwrap();
+        let links = scan(
+            [
+                "tool: docs/a b.md:12:3: warning",
+                "docs/a b.md:12:3: warning",
+            ],
+            root.path(),
+        );
+        assert!(
+            links.iter().any(|link| link.path == "docs/a b.md"
+                && link.line == Some(12)
+                && link.column == Some(3)),
+            "{links:?}"
+        );
     }
 
     #[test]

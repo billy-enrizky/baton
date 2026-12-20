@@ -536,7 +536,11 @@ fn summarize_tool_input(input: &Value) -> Option<String> {
             continue;
         };
         let text = if let Some(text) = value.as_str() {
-            text.lines().next().unwrap_or("").trim().to_string()
+            if key == "command" {
+                crate::adapters::tidy_command(text)
+            } else {
+                text.lines().next().unwrap_or("").trim().to_string()
+            }
         } else if let Some(parts) = value.as_array() {
             parts
                 .iter()
@@ -2282,6 +2286,24 @@ mod tests {
         assert_eq!(
             edit_summary("edit", &data).as_deref(),
             Some("2 files +2 -1")
+        );
+    }
+
+    #[test]
+    fn a_bash_row_drops_a_leading_cd_and_assignments() {
+        assert_eq!(
+            summarize_tool_input(&json!({
+                "input": { "command": "cd /repo && FOO=1 cargo test" }
+            }))
+            .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            summarize_tool_input(&json!({
+                "input": { "filePath": "src/a.rs", "command": "cargo test" }
+            }))
+            .as_deref(),
+            Some("cargo test")
         );
     }
 

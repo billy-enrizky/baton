@@ -56,6 +56,19 @@ struct WarmSession {
 
 const ACP_CLIENT_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const ANTIGRAVITY_SETTLE_GRACE: Duration = Duration::from_secs(10);
+/// A detached command can outlive the turn that started it. The agent's reply
+/// is the logical turn end, so a roster entry that never exits must not hold
+/// the turn open forever.
+const DEFAULT_BACKGROUND_HOLD_GRACE: Duration = Duration::from_secs(30);
+
+fn background_hold_grace(fallback: Duration) -> Duration {
+    std::env::var("BATON_ACP_BACKGROUND_HOLD_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(fallback)
+}
 const ANTIGRAVITY_STEP_MAX_BYTES: i64 = 1024 * 1024;
 const ANTIGRAVITY_PLANNER_RESPONSE: i64 = 15;
 const ANTIGRAVITY_PLANNER_STEP_FIELD: u64 = 20;
@@ -112,6 +125,10 @@ pub struct AcpAdapter {
     antigravity_profile: Option<PathBuf>,
     /// How long a silent prompt may stay open after a reply-closing usage update.
     antigravity_settle_grace: Duration,
+    /// How long a turn may stay open after the agent said it is done while a
+    /// background roster entry has not exited. The roster rows stay under the
+    /// thread when the hold expires; the turn itself must settle.
+    background_hold_grace: Duration,
     /// Grok reads plan usage from the CLI billing proxy with its stored login.
     grok_usage: Option<crate::grok_usage::GrokUsageProbe>,
     /// Cursor reads plan usage from its dashboard summary.
@@ -2808,6 +2825,7 @@ impl AcpAdapter {
             antigravity_usage: None,
             antigravity_profile: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
+            background_hold_grace: DEFAULT_BACKGROUND_HOLD_GRACE,
             grok_usage: None,
             cursor_usage: None,
             lifecycle: AdapterLifecycle::new(),
@@ -2869,10 +2887,18 @@ impl AcpAdapter {
             antigravity_usage: None,
             antigravity_profile: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
+            background_hold_grace: DEFAULT_BACKGROUND_HOLD_GRACE,
             grok_usage: None,
             cursor_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
+    }
+
+    /// Test seam for the background hold grace. Production callers use the
+    /// default or BATON_ACP_BACKGROUND_HOLD_SECS.
+    pub fn with_background_hold_grace(mut self, grace: Duration) -> Self {
+        self.background_hold_grace = grace;
+        self
     }
 
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<AcpRuntime>> {
@@ -3588,6 +3614,8 @@ impl BatonAdapter for AcpAdapter {
         let mut prompt_open = true;
         let mut background_terminals = HashMap::new();
         let mut background_tasks = Vec::new();
+        let hold_grace = background_hold_grace(self.background_hold_grace);
+        let mut background_hold_deadline: Option<tokio::time::Instant> = None;
         let result: Result<()> = loop {
             tokio::select! {
                 notification = receiver.recv() => {
@@ -3604,12 +3632,17 @@ impl BatonAdapter for AcpAdapter {
                     }
                     let update = params.get("update").cloned().unwrap_or(Value::Null);
                     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                    let roster_before = background_tasks.clone();
                     update_acp_background(
                         &update,
                         &mut background_terminals,
                         &mut background_tasks,
                         &emit,
                     );
+                    if background_tasks != roster_before && background_hold_deadline.is_some() {
+                        background_hold_deadline =
+                            Some(tokio::time::Instant::now() + hold_grace);
+                    }
                     if acp_turn_activity(variant) {
                         reply_open = true;
                         settle_deadline = None;
@@ -3644,6 +3677,10 @@ impl BatonAdapter for AcpAdapter {
                                 if background_tasks.is_empty() {
                                     break Ok(());
                                 }
+                                if background_hold_deadline.is_none() {
+                                    background_hold_deadline =
+                                        Some(tokio::time::Instant::now() + hold_grace);
+                                }
                                 reply_open = false;
                                 settle_deadline = None;
                                 continue;
@@ -3662,6 +3699,24 @@ impl BatonAdapter for AcpAdapter {
                             )
                         }
                     }
+                }
+                _ = async {
+                    if let Some(deadline) = background_hold_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if background_hold_deadline.is_some() => {
+                    if background_tasks.is_empty() {
+                        break Ok(());
+                    }
+                    let _ = emit.send(TurnEvent::Notice {
+                        text: format!(
+                            "turn settled; {} background task(s) still running; their rows stay under this thread",
+                            background_tasks.len()
+                        ),
+                    });
+                    break Ok(());
                 }
                 _ = async {
                     if let Some(deadline) = settle_deadline {
@@ -3713,12 +3768,19 @@ impl BatonAdapter for AcpAdapter {
                                 }
                                 let update = params.get("update").cloned().unwrap_or(Value::Null);
                                 let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                                let roster_before = background_tasks.clone();
                                 update_acp_background(
                                     &update,
                                     &mut background_terminals,
                                     &mut background_tasks,
                                     &emit,
                                 );
+                                if background_tasks != roster_before
+                                    && background_hold_deadline.is_some()
+                                {
+                                    background_hold_deadline =
+                                        Some(tokio::time::Instant::now() + hold_grace);
+                                }
                                 if variant == "current_mode_update" {
                                     remember_mode(
                                         &self.session_modes,
@@ -3749,6 +3811,10 @@ impl BatonAdapter for AcpAdapter {
                             }
                             if background_tasks.is_empty() {
                                 break Ok(());
+                            }
+                            if background_hold_deadline.is_none() {
+                                background_hold_deadline =
+                                    Some(tokio::time::Instant::now() + hold_grace);
                             }
                         }
                         Ok(Err(error)) => break Err(anyhow::anyhow!("acp error: {error}")),

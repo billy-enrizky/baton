@@ -573,6 +573,12 @@ pub enum TurnEvent {
         detail: Option<String>,
         exit_code: Option<i64>,
     },
+    /// A status line a running tool reported. It replaces the row's detail
+    /// without starting a new row, so a long task-backed call stays readable.
+    ToolProgress {
+        id: Option<String>,
+        label: String,
+    },
     /// A unified patch the harness reported for this turn. The engine stores
     /// it as the turn diff only when the checkpoint has no diff of its own.
     DiffPatch {

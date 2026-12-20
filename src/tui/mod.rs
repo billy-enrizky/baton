@@ -7251,6 +7251,19 @@ fn track_tool_started(
     });
 }
 
+fn track_tool_progress(lines: &mut [ToolLine], id: Option<String>, label: String) {
+    let Some(id) = id.as_deref() else {
+        return;
+    };
+    if let Some(line) = lines
+        .iter_mut()
+        .rev()
+        .find(|line| line.status == ToolStatus::Running && line.id.as_deref() == Some(id))
+    {
+        line.label = label;
+    }
+}
+
 fn track_tool_completed(
     lines: &mut Vec<ToolLine>,
     id: Option<String>,
@@ -7523,6 +7536,9 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             detail,
             exit_code,
         } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::ToolProgress { id, label } => {
+            track_tool_progress(&mut state.tool_lines, id, label)
+        }
         TurnEvent::BackgroundTasks { tasks } => {
             let thread_id = state.thread.id.clone();
             if tasks.is_empty() {
@@ -7769,6 +7785,9 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             detail,
             exit_code,
         } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::ToolProgress { id, label } => {
+            track_tool_progress(&mut run.tool_lines, id, label)
+        }
         TurnEvent::BackgroundTasks { tasks } => run.background_tasks = tasks,
         TurnEvent::SubagentStarted {
             id,
@@ -54054,6 +54073,40 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("exit 2"), "{rendered}");
+    }
+
+    #[test]
+    fn a_tool_progress_replaces_the_running_row_label() {
+        let mut lines = vec![
+            ToolLine {
+                id: Some("mcp-1".into()),
+                label: "mcp srv/scan".into(),
+                status: ToolStatus::Running,
+                started: Some(Instant::now()),
+                duration: None,
+                exit_code: None,
+            },
+            ToolLine {
+                id: Some("other".into()),
+                label: "shell true".into(),
+                status: ToolStatus::Done,
+                started: None,
+                duration: Some(Duration::from_millis(4)),
+                exit_code: None,
+            },
+        ];
+        track_tool_progress(
+            &mut lines,
+            Some("mcp-1".into()),
+            "mcp srv/scan Scanning 12 of 30 partitions".into(),
+        );
+        assert_eq!(lines[0].label, "mcp srv/scan Scanning 12 of 30 partitions");
+        assert_eq!(lines[0].status, ToolStatus::Running);
+        track_tool_progress(&mut lines, Some("other".into()), "shell later".into());
+        assert_eq!(lines[1].label, "shell true", "a finished row is untouched");
+        track_tool_progress(&mut lines, Some("missing".into()), "never".into());
+        track_tool_progress(&mut lines, None, "never".into());
+        assert_eq!(lines.len(), 2, "progress never adds a row");
     }
 
     #[test]

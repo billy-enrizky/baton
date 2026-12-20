@@ -26,10 +26,12 @@ pub enum Scope {
     Settings,
     Admin,
     Fs,
+    /// Trust a project's `baton.json` hooks for the exact bytes on disk.
+    Trust,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 8] = [
+    pub const ALL: [Scope; 9] = [
         Scope::Read,
         Scope::Operate,
         Scope::Approve,
@@ -38,6 +40,7 @@ impl Scope {
         Scope::Settings,
         Scope::Admin,
         Scope::Fs,
+        Scope::Trust,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -50,6 +53,7 @@ impl Scope {
             Scope::Settings => "settings",
             Scope::Admin => "admin",
             Scope::Fs => "fs",
+            Scope::Trust => "trust",
         }
     }
 
@@ -448,6 +452,15 @@ mod tests {
         let debug = format!("{minted:?}");
         assert!(!debug.contains(&minted.secret), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn every_scope_round_trips_its_wire_name() {
+        for scope in Scope::ALL {
+            assert_eq!(Scope::parse(scope.as_str()), Some(scope));
+        }
+        assert_eq!(Scope::parse("trust"), Some(Scope::Trust));
+        assert_eq!(Scope::Trust.as_str(), "trust");
     }
 
     #[test]

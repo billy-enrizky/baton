@@ -66,8 +66,8 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": [], "nextCursor": None}})
     elif method == "turn/start":
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}})
-        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": "native-t1", "turnId": "turn-1", "itemId": "m", "delta": "OK"}})
-        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "native-t1", "turn": {"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "id": "m", "text": "OK"}]}}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": "native-t1", "turnId": "turn-1", "itemId": "m", "delta": "fixture reply from codex"}})
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": "native-t1", "turn": {"id": "turn-1", "status": "completed", "items": [{"type": "agentMessage", "id": "m", "text": "fixture reply from codex"}]}}})
     elif method == "thread/compact/start":
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": "native-t1", "turn": {"id": "turn-compact", "status": "inProgress"}}})
@@ -114,6 +114,9 @@ def main() -> int:
     home, repo, bin_dir = root / "home", root / "repo", root / "bin"
     for directory in (home, repo, bin_dir):
         directory.mkdir()
+    # A new thread follows the configured default. Pin Codex so the fake
+    # app server serves the turn no matter which harness is installed.
+    (home / "config.json").write_text('{"defaultProvider":"codex"}\n')
     log = root / "codex.log"
     agent = bin_dir / "fake_codex.py"
     agent.write_text(FAKE_CODEX)
@@ -164,12 +167,21 @@ def main() -> int:
             probe.pump(master, 0.01, transcript)
         os.write(master, b"\r")
         checks["turn completed"] = wait_for(
-            master, "OK", args.timeout, transcript, args.width, args.height
+            master,
+            "fixture reply from codex",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
         )
         os.write(master, b"/compact\r")
         checks["picker opens"] = wait_for(
             master, "Native Codex compaction", args.timeout, transcript, args.width, args.height
         )
+        # The transition guard blocks the same key for one second after the
+        # overlay opens, and a suppressed press extends it. Wait it out, then
+        # press Enter once.
+        probe.pump(master, 1.2, transcript)
         os.write(master, b"\r")
         checks["native compaction finished"] = wait_for(
             master,

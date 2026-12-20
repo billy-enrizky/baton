@@ -902,6 +902,127 @@ async fn fake_server_compaction_drop(
     }
 }
 
+async fn fake_server_mcp_progress(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-t1", "path": "/rollout.jsonl" } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-1", "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "mcpToolCall", "id": "mcp-1",
+                                "server": "srv", "tool": "scan",
+                                "arguments": {}, "status": "inProgress"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/mcpToolCall/progress",
+                        "params": {
+                            "threadId": "native-t1",
+                            "turnId": "turn-1",
+                            "itemId": "mcp-1",
+                            "message": "Scanning 12 of 30 partitions"
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "mcpToolCall", "id": "mcp-1",
+                                "server": "srv", "tool": "scan",
+                                "arguments": {}, "status": "completed"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "turn": {
+                                "id": "turn-1",
+                                "status": "completed",
+                                "items": [
+                                    {
+                                        "type": "agentMessage",
+                                        "id": "msg-1",
+                                        "text": "done",
+                                        "phase": "final_answer"
+                                    }
+                                ]
+                            }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn fake_server_models(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();
@@ -1026,6 +1147,52 @@ async fn codex_adapter_reads_rate_limits_without_a_turn() {
         .expect("codex reports a snapshot");
     assert_eq!(info.plan_type.as_deref(), Some("pro"));
     assert_eq!(info.primary.expect("primary").used_percent, 34);
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_reports_mcp_task_progress_on_the_running_row() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_mcp_progress(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "gpt-6.1-sol".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let progress = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolProgress { id, label } => Some((id.clone(), label.clone())),
+        _ => None,
+    });
+    assert_eq!(
+        progress,
+        Some((
+            Some("mcp-1".to_string()),
+            "mcp srv/scan Scanning 12 of 30 partitions".to_string()
+        ))
+    );
     adapter.dispose().await.unwrap();
 }
 

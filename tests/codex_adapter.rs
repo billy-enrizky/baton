@@ -714,10 +714,44 @@ async fn fake_server_compact(
                     &mut write,
                     json!({
                         "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "native-source",
+                            "turnId": "turn-compact",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 175000 },
+                                "total": { "totalTokens": 175000 },
+                                "modelContextWindow": 200000
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
                         "method": "item/started",
                         "params": {
                             "threadId": "native-source",
                             "item": { "type": "contextCompaction", "id": "compact-1" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "native-source",
+                            "turnId": "turn-compact",
+                            "tokenUsage": {
+                                "last": { "totalTokens": 19000 },
+                                "total": { "totalTokens": 194000 },
+                                "modelContextWindow": 200000
+                            }
                         }
                     }),
                 )
@@ -742,6 +776,122 @@ async fn fake_server_compact(
                         "params": {
                             "threadId": "native-source",
                             "turn": { "id": "turn-compact", "status": "completed", "items": [] }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn fake_server_compaction_drop(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-t1", "path": "/rollout.jsonl" } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-1", "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                let usage = |tokens: i64| {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": "native-t1",
+                            "turnId": "turn-1",
+                            "tokenUsage": {
+                                "last": { "totalTokens": tokens },
+                                "total": { "totalTokens": tokens },
+                                "modelContextWindow": 128000
+                            }
+                        }
+                    })
+                };
+                send(&mut write, usage(1000)).await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "contextCompaction", "id": "compact-drop" }
+                        }
+                    }),
+                )
+                .await;
+                send(&mut write, usage(250)).await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "contextCompaction", "id": "compact-drop" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "turn": {
+                                "id": "turn-1",
+                                "status": "completed",
+                                "items": [
+                                    {
+                                        "type": "agentMessage",
+                                        "id": "msg-1",
+                                        "text": "done",
+                                        "phase": "final_answer"
+                                    }
+                                ]
+                            }
                         }
                     }),
                 )
@@ -918,7 +1068,7 @@ async fn codex_adapter_compacts_a_native_thread() {
         },
     );
     let mut adapter = CodexAdapter::new(spawner);
-    let compacted = tokio::time::timeout(
+    let outcome = tokio::time::timeout(
         Duration::from_secs(10),
         adapter.compact_session(CompactSessionInput {
             thread_id: "baton-thread".into(),
@@ -933,11 +1083,58 @@ async fn codex_adapter_compacts_a_native_thread() {
     .await
     .expect("compaction completes")
     .expect("compaction succeeds");
-    assert!(compacted);
+    assert!(outcome.compacted);
+    assert_eq!(outcome.before, Some(175_000));
+    assert_eq!(outcome.after, Some(19_000));
     let resumed = params_receiver.recv().await.expect("resume params");
     assert_eq!(resumed["threadId"], "native-source");
     let compact = params_receiver.recv().await.expect("compact params");
     assert_eq!(compact["threadId"], "native-source");
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_shows_the_mid_turn_compaction_drop() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_compaction_drop(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "gpt-6.1-sol".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let detail = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolCompleted { tool, detail, .. } if tool == "compact" => {
+            detail.clone()
+        }
+        _ => None,
+    });
+    assert_eq!(
+        detail.as_deref(),
+        Some("context compacted | 1.0k -> 250 tokens")
+    );
     adapter.dispose().await.unwrap();
 }
 

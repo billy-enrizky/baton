@@ -565,6 +565,11 @@ struct NotificationContext<'a> {
     active_turn: Option<&'a str>,
     turn_usage: &'a mut CodexUsageAccumulator,
     final_text: &'a mut String,
+    /// The newest reported context size, kept so a compaction row can name
+    /// the drop it just observed.
+    latest_context_used: &'a mut Option<i64>,
+    /// The context size when each running compaction item started.
+    compaction_usage: &'a mut HashMap<String, Option<i64>>,
 }
 
 impl CodexAdapter {
@@ -731,6 +736,7 @@ impl CodexAdapter {
                 }
                 let breakdown = token_usage.get("last").unwrap_or(&token_usage);
                 if let Some(tokens) = breakdown.get("totalTokens").and_then(Value::as_i64) {
+                    *context.latest_context_used = Some(tokens);
                     let _ = emit.send(TurnEvent::ContextUsed { tokens });
                 }
             }
@@ -1013,13 +1019,31 @@ impl CodexAdapter {
                     "contextCompaction" => {
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if completed {
+                            let before = call_id
+                                .as_ref()
+                                .and_then(|id| context.compaction_usage.remove(id))
+                                .flatten();
+                            let after = *context.latest_context_used;
+                            let detail = match (before, after) {
+                                (Some(before), Some(after)) if after < before => format!(
+                                    "context compacted | {} -> {} tokens",
+                                    crate::usage::format_token_count(before),
+                                    crate::usage::format_token_count(after)
+                                ),
+                                _ => "context compacted".to_string(),
+                            };
                             let _ = emit.send(TurnEvent::ToolCompleted {
                                 id: call_id,
                                 tool: "compact".into(),
-                                detail: Some("context compacted".into()),
+                                detail: Some(detail),
                                 exit_code: Some(0),
                             });
                         } else {
+                            if let Some(id) = call_id.as_ref() {
+                                context
+                                    .compaction_usage
+                                    .insert(id.clone(), *context.latest_context_used);
+                            }
                             let _ = emit.send(TurnEvent::ToolStarted {
                                 id: call_id,
                                 tool: "compact".into(),
@@ -1701,6 +1725,8 @@ impl BatonAdapter for CodexAdapter {
         let mut turn_usage = CodexUsageAccumulator::default();
         let mut current_turn_id = turn_id.clone();
         let mut final_text = String::new();
+        let mut latest_context_used: Option<i64> = None;
+        let mut compaction_usage: HashMap<String, Option<i64>> = HashMap::new();
         let result: Result<()> = loop {
             let (method, params) = match receiver.recv().await {
                 Some(event) => event,
@@ -1830,6 +1856,8 @@ impl BatonAdapter for CodexAdapter {
                             active_turn: current_turn_id.as_deref(),
                             turn_usage: &mut turn_usage,
                             final_text: &mut final_text,
+                            latest_context_used: &mut latest_context_used,
+                            compaction_usage: &mut compaction_usage,
                         },
                     );
                 }
@@ -1841,7 +1869,10 @@ impl BatonAdapter for CodexAdapter {
         result
     }
 
-    async fn compact_session(&mut self, input: CompactSessionInput) -> Result<bool> {
+    async fn compact_session(
+        &mut self,
+        input: CompactSessionInput,
+    ) -> Result<crate::adapters::CompactOutcome> {
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         self.ensure_initialized(&runtime).await?;
         if runtime.active_turn.lock().await.is_some() {
@@ -1864,7 +1895,10 @@ impl BatonAdapter for CodexAdapter {
             None => anyhow::bail!("codex notification receiver missing"),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-        let result: Result<bool> = loop {
+        let mut latest_context_used: Option<i64> = None;
+        let mut before: Option<i64> = None;
+        let mut after: Option<i64> = None;
+        let result: Result<crate::adapters::CompactOutcome> = loop {
             let wait = tokio::time::timeout_at(deadline, receiver.recv()).await;
             let (method, params) = match wait {
                 Ok(Some(event)) => event,
@@ -1889,7 +1923,13 @@ impl BatonAdapter for CodexAdapter {
                         .pointer("/turn/error/message")
                         .and_then(Value::as_str);
                     match status {
-                        "completed" => break Ok(true),
+                        "completed" => {
+                            break Ok(crate::adapters::CompactOutcome {
+                                compacted: true,
+                                before,
+                                after,
+                            })
+                        }
                         "interrupted" => {
                             break Err(anyhow::anyhow!("codex compaction was interrupted"))
                         }
@@ -1913,6 +1953,26 @@ impl BatonAdapter for CodexAdapter {
                         .or_else(|| params.get("error").and_then(Value::as_str))
                         .unwrap_or("codex compaction failed");
                     break Err(anyhow::anyhow!("{error}"));
+                }
+                "thread/tokenUsage/updated" => {
+                    let breakdown = params
+                        .pointer("/tokenUsage/last")
+                        .unwrap_or_else(|| params.get("tokenUsage").unwrap_or(&Value::Null));
+                    if let Some(tokens) = breakdown.get("totalTokens").and_then(Value::as_i64) {
+                        latest_context_used = Some(tokens);
+                    }
+                }
+                "item/started"
+                    if params.pointer("/item/type").and_then(Value::as_str)
+                        == Some("contextCompaction") =>
+                {
+                    before = latest_context_used;
+                }
+                "item/completed"
+                    if params.pointer("/item/type").and_then(Value::as_str)
+                        == Some("contextCompaction") =>
+                {
+                    after = latest_context_used;
                 }
                 "turn/started" | "item/started" | "item/completed" => {}
                 _ => {}

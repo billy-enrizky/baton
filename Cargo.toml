@@ -39,6 +39,7 @@ base64 = "0.22"
 toml_edit = "0.23"
 clap_complete = "4"
 portable-pty = "0.9"
+regex = "1"
 vt100 = "0.18"
 
 [target.'cfg(windows)'.dependencies]

@@ -1222,7 +1222,7 @@ Each task prompt must be self-contained. Never ask a worker to coordinate with a
 Each worker runs in its own git worktree, so tasks must not depend on another task's output and must avoid overlapping files.
 Choose the best installed harness for each task from: PROVIDERS. Default every task to DEFAULT_WORKER. Choose another harness only when the goal explicitly names one.
 When the goal explicitly names a model for a task, set that task's "model" field. Otherwise omit "model" so Baton applies the role default for the default worker provider; a task on another harness uses its config default.
-When the goal explicitly names a reasoning effort, set that task's "effort" field. Use a lowercase value such as low, medium, high, xhigh, or max. Only codex and claude support effort. Otherwise omit "effort" so Baton applies the role default for the default worker provider; another harness uses its default.
+When the goal explicitly names a reasoning effort, set that task's "effort" field. Use a lowercase value such as low, medium, high, xhigh, or max. Codex and Claude take effort through their CLI, Cursor, Grok, and configured ACP agents take an advertised thinking level, Antigravity encodes the level in the model id, and OpenCode takes none. Otherwise omit "effort" so Baton applies the role default for the default worker provider; another harness uses its default.
 Baton runs a reviewer after each completed worker, outside this planning request. Do not wait for a reviewer verdict; return only the plan.
 Every worker starts in its own worktree, so each prompt must refer to the current working directory, never to the source checkout path.
 Return ONLY a JSON object, with no markdown fences or commentary.
@@ -2738,10 +2738,7 @@ fn run_worker_inner(
     }
     let effort = task.effort.clone();
     if let Some(effort) = effort.as_deref() {
-        if !builtin
-            .map(|provider| provider.supports_effort())
-            .unwrap_or(false)
-        {
+        if !provider.supports_effort() {
             return (
                 index,
                 WorkerResult {
@@ -2760,7 +2757,7 @@ fn run_worker_inner(
                     status: "failed".to_string(),
                     text: None,
                     error: Some(format!(
-                        "{provider} does not support reasoning effort; use codex or claude"
+                        "{provider} does not support reasoning effort; use a harness that advertises one"
                     )),
                     pr_url: None,
                     merged_at: None,
@@ -7511,7 +7508,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             "{prompt}"
         );
         assert!(
-            prompt.contains("Only codex and claude support effort"),
+            prompt.contains("configured ACP agents take an advertised thinking level"),
             "{prompt}"
         );
         assert!(
@@ -7820,7 +7817,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
 
     #[test]
     fn a_configured_agent_runs_the_worker_command_under_its_own_name() {
-        let plan = r#"{"summary":"agent","tasks":[{"title":"worker","provider":"my-agent","prompt":"do it"}]}"#;
+        let plan = r#"{"summary":"agent","tasks":[{"title":"worker","provider":"my-agent","effort":"high","prompt":"do it"}]}"#;
         let (_repo, _home, _store, report) = run_fixture_with_control_and_agents(
             plan,
             "printf '%s\n' \"$@\" > worker-args.txt",
@@ -7837,6 +7834,11 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(lines.get(provider_index + 1), Some(&"my-agent"));
         let model_index = lines.iter().position(|line| *line == "-m").unwrap();
         assert_eq!(lines.get(model_index + 1), Some(&"agent-model"));
+        let effort_index = lines
+            .iter()
+            .position(|line| *line == "--effort")
+            .expect("a configured agent worker carries --effort");
+        assert_eq!(lines.get(effort_index + 1), Some(&"high"));
         let thread_index = lines
             .iter()
             .position(|line| *line == "-t")

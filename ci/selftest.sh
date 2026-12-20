@@ -197,6 +197,32 @@ if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-f
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-pr-selected-head.yml" 2>&1); then
+  echo "the pull-request-selected windows job was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-pr-selected-no-gate.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 verify must gate the windows result' <<< "$output"; then
+  echo "a pull-request-selected windows job without a verify gate was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-pr-selected-drops-push.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 windows job must be push-only or selected' <<< "$output"; then
+  echo "a windows job that dropped the push guarantee was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-fail-closed-base.yml" 2>&1); then
   echo "the unchanged windows skip shape was refused" >&2
   printf '%s\n' "$output" >&2

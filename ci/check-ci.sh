@@ -75,6 +75,43 @@ def canonical_job(job)
   canonical_job_shell(job).merge("steps" => canonical_steps(job))
 end
 
+# The Windows cross-check may be push-only or selected by a Rust pull request.
+# Both shapes run the same command and still run on every non-PR event; the
+# selection form adds `needs: changes` and reads build_needed so a docs-only
+# pull request skips it. Any other condition is wiring drift.
+WINDOWS_PUSH_ONLY_IF = "github.event_name != pull_request".freeze
+WINDOWS_PR_SELECTED_IF =
+  "github.event_name != pull_request || needs.changes.outputs.build_needed == true".freeze
+WINDOWS_SELECTION_TOKEN = "<windows-selection>".freeze
+
+def windows_selection_form(job)
+  if_value = job["if"].to_s.delete("\x27\x22").gsub(/\s+/, " ").strip
+  needs = Array(job["needs"]).map(&:to_s)
+  if if_value == WINDOWS_PUSH_ONLY_IF && needs.empty?
+    "push_only"
+  elsif if_value == WINDOWS_PR_SELECTED_IF && needs == ["changes"]
+    "pr_selected"
+  end
+end
+
+def normalize_windows_selection(job)
+  return job unless windows_selection_form(job)
+  job.merge("if" => WINDOWS_SELECTION_TOKEN, "needs" => WINDOWS_SELECTION_TOKEN)
+end
+
+# The Verify job names the Windows result once the job can be selected by a
+# pull request. The line is validated below and taken out of the comparison so
+# the added gate is the only admitted step change.
+WINDOWS_GATE = "check_gate windows".freeze
+
+def without_windows_gate(steps)
+  Array(steps).map do |step|
+    run = step["run"].to_s
+    next step unless run.include?(WINDOWS_GATE)
+    step.merge("run" => run.lines.reject { |line| line.include?(WINDOWS_GATE) }.join)
+  end
+end
+
 head_path, base_path, allow_change, bootstrap = ARGV
 allow_change = allow_change == "true"
 bootstrap = bootstrap == "true"
@@ -567,6 +604,25 @@ elsif File.file?(base_path)
         head_job = head_job.merge("steps" => without_baseline_guard_body(head_job["steps"]))
         base_job = base_job.merge("steps" => without_baseline_guard_body(base_job["steps"]))
       end
+    end
+    if name == "windows"
+      form = windows_selection_form(head_job)
+      fail!("CI013", "windows job must be push-only or selected by a Rust pull request") if form.nil?
+      head_job = normalize_windows_selection(head_job)
+      base_job = normalize_windows_selection(base_job)
+    end
+    if name == "verify"
+      verify_text = Array(head_job["steps"]).map { |step| step["run"].to_s }.join("\n")
+      if jobs["windows"].is_a?(Hash) && windows_selection_form(jobs["windows"]) == "pr_selected"
+        gate = "check_gate windows \x27${{ needs.changes.outputs.build_needed }}\x27 \x27${{ needs.windows.result }}\x27"
+        unless verify_text.include?(gate)
+          fail!("CI013", "verify must gate the windows result once a pull request can select it")
+        end
+      elsif verify_text.include?(WINDOWS_GATE)
+        fail!("CI013", "verify must not gate windows while the job is push-only")
+      end
+      head_job = head_job.merge("steps" => without_windows_gate(head_job["steps"]))
+      base_job = base_job.merge("steps" => without_windows_gate(base_job["steps"]))
     end
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)

@@ -1975,6 +1975,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_opencode_harness_model_is_the_first_turn_model() {
+        let home = tempfile::tempdir().unwrap();
+        let opencode = home.path().join("opencode");
+        std::fs::create_dir_all(&opencode).unwrap();
+        std::fs::write(
+            opencode.join("opencode.json"),
+            r#"{"model":"myprovider/fast"}"#,
+        )
+        .unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let config = resolve_provider_config(
+            ProviderId::OpenCode,
+            home.path(),
+            &cwd,
+            None,
+            None,
+            Some(&opencode),
+        );
+        assert_eq!(config.model, "myprovider/fast");
+    }
+
+    #[test]
+    fn a_baton_default_model_wins_over_the_opencode_config() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"defaultModels":{"opencode":"baton/custom"}}"#,
+        )
+        .unwrap();
+        let opencode = home.path().join("opencode");
+        std::fs::create_dir_all(&opencode).unwrap();
+        std::fs::write(
+            opencode.join("opencode.json"),
+            r#"{"model":"myprovider/fast"}"#,
+        )
+        .unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let config = resolve_provider_config(
+            ProviderId::OpenCode,
+            home.path(),
+            &cwd,
+            None,
+            None,
+            Some(&opencode),
+        );
+        assert_eq!(config.model, "baton/custom");
+    }
+
+    #[test]
     fn save_preserves_extra_fields_and_private_permissions() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(

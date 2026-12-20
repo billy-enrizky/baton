@@ -618,6 +618,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_opencode_config_supplies_its_default_model() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        write_settings(&global, "opencode.json", r#"{"model":"myprovider/fast"}"#);
+        let config = read_opencode_harness_config(&global, None);
+        assert_eq!(config.model.as_deref(), Some("myprovider/fast"));
+    }
+
+    #[test]
+    fn a_project_opencode_config_overrides_the_global_model() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        let project = root.path().join("project");
+        write_settings(&global, "opencode.json", r#"{"model":"global/slow"}"#);
+        write_settings(&project, "opencode.json", r#"{"model":"project/fast"}"#);
+        let config = read_opencode_harness_config(&global, Some(&project));
+        assert_eq!(config.model.as_deref(), Some("project/fast"));
+    }
+
+    #[test]
+    fn an_opencode_jsonc_config_with_comments_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        write_settings(
+            &global,
+            "opencode.jsonc",
+            "{\n  // the harness default\n  \"model\": \"myprovider/jsonc\"\n}\n",
+        );
+        let config = read_opencode_harness_config(&global, None);
+        assert_eq!(config.model.as_deref(), Some("myprovider/jsonc"));
+    }
+
+    #[test]
+    fn an_opencode_config_without_a_model_leaves_it_unset() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        write_settings(&global, "opencode.json", r#"{"mcp":{}}"#);
+        let config = read_opencode_harness_config(&global, None);
+        assert_eq!(config.model, None);
+    }
+
+    #[test]
     fn a_utf16_settings_file_is_read() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.json");

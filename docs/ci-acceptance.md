@@ -25,7 +25,7 @@ Release sections below this point use these terms.
   them, which is seven characters here.
 - The slash sweep,
   `.agents/skills/verify-baton/scripts/slash_sweep.py --fresh`, types every
-  command in its list against a fresh store. The list has 83 entries for the 77
+  command in its list against a fresh store. The list has 85 entries for the 79
   registry commands, and the sweep fails when a registry command is neither
   listed nor in its `UNSWEPT` table; `/quit` is excluded because every fresh
   run ends by typing it. The unit test
@@ -67,6 +67,10 @@ Two options remain, and neither is enabled silently:
 
 - A crate split into workspace crates so a change compiles the changed crate and its dependents in parallel. No spend, large refactor, unmeasured.
 - A larger hosted runner. Unmeasured and listed as the explicit spend item.
+
+## 2026-12-20 v0.4.378 release
+
+v0.4.378 is released at `b17d3aff`, tag `v0.4.378`, release run `50644145539`, every target green in 9 minutes 21 seconds. The tap commit is `b8be0f1`; curl and Homebrew both report `baton 0.4.378 (b17d3aff9333d3508775d014e302078d4ce78c07)` with binary SHA-256 `35fd83ce027aa36773c555cecb64ca8cbc88b96b21219f22e7309e6ca1a43a6e`, and `brew test` passed. The release gate passes 12 of 12 checks. Installed probes with provenance true: `account_usage_probe.py` 5/5 at `account-usage-1797781257-63016` (picker row, summary, daily bucket, empty hint, two reads); `acp_command_output_probe.py` 23/23 at `acp-command-output-1797781269`, including the last carriage-return frame and an erased line; `doctor_probe.py` passes every report row, the focused report, the picker, the npm argv, and the version move with a 1318 ms report; a fresh split slash sweep covers all 85 commands with zero missing and zero forbidden at `slash-sweep-1797781604-70971` (43 commands) and `slash-sweep-1797781605-71001` (42 commands); `real_codex_sync_probe.py` with `rits/deepseek-ai/DeepSeek-V4.1-Flash-1017` shows the user message at 0 ms, the spinner at 44 ms, the tool row 73 ms after its app-server emit, and the reply 109 ms after emit; `rss_turn_probe.py` reports 17.35 MB idle, 18.09 MB turn peak, and 0 tracked provider rows after quit; and `startup_frame_probe.py` measures p50 27.61 ms and p95 32.9 ms. The single-session sweep mode is corrected to send the second Esc that closes a filtered skills picker before the next command is typed. The release carries PR 1985 (PTY proof for the ACP background hold), PR 1986 (`/usage account`), PR 1987 (a command tail renders through a terminal screen), and PR 1988 (docs for both). Archive SHA-256: `49000dce` (arm mac), `75da0d87` (intel mac), `18c5135a` (arm linux), `89881e86` (intel linux), `cf8ee594` (Windows).
 
 ## 2026-12-20 v0.4.377 release
 

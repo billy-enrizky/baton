@@ -1070,6 +1070,47 @@ impl McpServer {
                 self.store
                     .enqueue_message_with_audit(&thread.id, text, &audit)?;
                 let messages = self.store.list_queued_messages(&thread.id)?;
+                let wait = arguments
+                    .get("wait")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if wait {
+                    let timeout = arguments
+                        .get("timeout_seconds")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(60.0);
+                    if !timeout.is_finite() || timeout <= 0.0 {
+                        anyhow::bail!("timeout_seconds must be a positive number");
+                    }
+                    let timeout = Duration::from_secs_f64(timeout.min(600.0));
+                    let started = Instant::now();
+                    loop {
+                        let queued = self.store.list_queued_messages(&thread.id)?;
+                        let still_queued = queued.iter().any(|message| message == text);
+                        let turns = self.store.list_turn_records(&thread.id)?;
+                        let latest = turns.last();
+                        let running = latest.is_some_and(|turn| !turn.phase.is_terminal());
+                        let settled = !still_queued && !running;
+                        let remaining = timeout.saturating_sub(started.elapsed());
+                        if settled || remaining.is_zero() {
+                            let status = self.status_for(&thread)?;
+                            return Ok(json!({
+                                "schema_version": status::SCHEMA_VERSION,
+                                "thread_id": thread.id,
+                                "title": thread.title,
+                                "queued": true,
+                                "count": queued.len(),
+                                "messages": queued,
+                                "settled": settled,
+                                "timed_out": !settled,
+                                "waited_ms": started.elapsed().as_millis() as u64,
+                                "latest_turn": latest.map(turn_json),
+                                "status": status::to_json(&status),
+                            }));
+                        }
+                        std::thread::sleep(remaining.min(Duration::from_millis(200)));
+                    }
+                }
                 Ok(json!({
                     "schema_version": status::SCHEMA_VERSION,
                     "thread_id": thread.id,
@@ -1858,12 +1899,14 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
         json!({
             "name": "baton_send",
-            "description": "Queue a follow-up message for a thread. It waits in the durable queue and runs after the current turn; with no turn running it waits until the next turn.",
+            "description": "Queue a follow-up message for a thread. It waits in the durable queue and runs after the current turn; with no turn running it waits until the next turn. With wait=true the call returns only when the queue drained and the latest turn settled, or at the timeout.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread": { "type": "string", "description": "Thread id or unique prefix. Omit for the newest thread in the server cwd." },
-                    "text": { "type": "string", "description": "Follow-up text to queue. It is not sent until the current turn finishes." }
+                    "text": { "type": "string", "description": "Follow-up text to queue. It is not sent until the current turn finishes." },
+                    "wait": { "type": "boolean", "description": "Block until the queued text has left the queue and the latest turn is terminal, or the timeout. Defaults to false." },
+                    "timeout_seconds": { "type": "number", "description": "Wait bound in seconds, 1 to 600. Defaults to 60." }
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -5690,6 +5733,89 @@ mod tests {
             server.store.list_queued_messages(&thread_id).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn baton_send_wait_returns_when_the_queue_drains_and_the_turn_settles() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let db = home.join("baton.sqlite");
+        let store = BatonStore::open(&db).unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "wait".into(),
+                cwd: cwd.display().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        let server = McpServer::new(store, home.clone(), cwd);
+        let thread_id = thread.id.clone();
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let store = BatonStore::open(&worker_db).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let queued = store.list_queued_messages(&thread_id).unwrap();
+                if queued.iter().any(|message| message == "wait for me") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            store.pop_queued_message(&thread_id).unwrap();
+            store
+                .finish_turn_record(&thread_id, 1, crate::types::TurnPhase::Completed, None)
+                .unwrap();
+        });
+        let (error, value) = tool_result(
+            &server,
+            "baton_send",
+            json!({ "text": "wait for me", "wait": true, "timeout_seconds": 5 }),
+        );
+        worker.join().unwrap();
+        assert!(!error, "{value}");
+        assert_eq!(value["settled"], true, "{value}");
+        assert_eq!(value["timed_out"], false, "{value}");
+        assert!(value["waited_ms"].as_u64().unwrap_or(0) >= 100, "{value}");
+    }
+
+    #[test]
+    fn baton_send_wait_reports_a_timeout_with_the_turn_still_running() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "timeout".into(),
+                cwd: cwd.display().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        let server = McpServer::new(store, home, cwd);
+        let (error, value) = tool_result(
+            &server,
+            "baton_send",
+            json!({ "text": "never drains", "wait": true, "timeout_seconds": 0.2 }),
+        );
+        assert!(!error, "{value}");
+        assert_eq!(value["settled"], false, "{value}");
+        assert_eq!(value["timed_out"], true, "{value}");
+        assert!(value["waited_ms"].as_u64().unwrap_or(0) >= 150, "{value}");
     }
 
     fn write_registry(dir: &Path, body: &str) -> PathBuf {

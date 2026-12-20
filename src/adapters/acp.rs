@@ -1750,6 +1750,9 @@ struct EffortOption {
     opening: Option<String>,
     /// The last level Baton wrote and the agent accepted.
     applied: Option<String>,
+    /// The values the agent advertises for this select. Empty means the
+    /// agent did not list them, so a picked value is sent as-is.
+    values: Vec<String>,
 }
 
 fn effort_option(setup: &Value) -> Option<EffortOption> {
@@ -1765,10 +1768,22 @@ fn effort_option(setup: &Value) -> Option<EffortOption> {
             .get("currentValue")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let values = option
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(EffortOption {
             id,
             opening,
             applied: None,
+            values,
         })
     })
 }
@@ -3247,6 +3262,7 @@ impl AcpAdapter {
         runtime: &Arc<AcpRuntime>,
         session_id: &str,
         model: &str,
+        effort: Option<&str>,
         emit: &TurnEventSender,
     ) -> Result<()> {
         if self.builtin == Some(ProviderId::Antigravity) {
@@ -3263,91 +3279,9 @@ impl AcpAdapter {
             // The level suffix the catalog advertised is a separate config
             // option. A family picked without a level restores the value the
             // session first reported, so an earlier pick cannot linger.
-            let picked = antigravity_model_level(model);
-            match remembered_effort_option(&self.session_effort_options, session_id) {
-                Some(mut option) => match picked {
-                    Some(level) => {
-                        let set_level = json!({
-                            "sessionId": session_id,
-                            "configId": option.id,
-                            "value": level,
-                        });
-                        if self
-                            .request(runtime, "session/set_config_option", set_level)
-                            .await
-                            .is_ok()
-                        {
-                            option.applied = Some(level.to_string());
-                            store_effort_option(&self.session_effort_options, session_id, option);
-                        } else {
-                            let _ = emit.send(TurnEvent::Notice {
-                                text: format!(
-                                    "{} refused the {} thinking level; this turn keeps the current level",
-                                    self.key, level
-                                ),
-                            });
-                        }
-                    }
-                    None => {
-                        if let Some(applied) = option.applied.clone() {
-                            match option.opening.clone() {
-                                Some(opening) if opening != applied => {
-                                    let set_level = json!({
-                                        "sessionId": session_id,
-                                        "configId": option.id,
-                                        "value": opening,
-                                    });
-                                    if self
-                                        .request(runtime, "session/set_config_option", set_level)
-                                        .await
-                                        .is_ok()
-                                    {
-                                        option.applied = None;
-                                        store_effort_option(
-                                            &self.session_effort_options,
-                                            session_id,
-                                            option,
-                                        );
-                                    } else {
-                                        let _ = emit.send(TurnEvent::Notice {
-                                            text: format!(
-                                                "{} refused the {} thinking level; this turn keeps the current level",
-                                                self.key, opening
-                                            ),
-                                        });
-                                    }
-                                }
-                                Some(_) => {
-                                    option.applied = None;
-                                    store_effort_option(
-                                        &self.session_effort_options,
-                                        session_id,
-                                        option,
-                                    );
-                                }
-                                None => {
-                                    let _ = emit.send(TurnEvent::Notice {
-                                        text: format!(
-                                            "{} did not report the level this session opened with; this turn keeps the current level instead of {}",
-                                            self.key, applied
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                },
-                None => {
-                    if let Some(level) = picked {
-                        let _ = emit.send(TurnEvent::Notice {
-                            text: format!(
-                                "{} did not advertise a thinking level; this turn runs at the agent's default instead of {}",
-                                self.key, level
-                            ),
-                        });
-                    }
-                }
-            }
+            let picked = antigravity_model_level(model).or(effort);
+            self.apply_thinking_level(runtime, session_id, picked, emit)
+                .await;
             return Ok(());
         }
         let set_model = json!({ "sessionId": session_id, "modelId": model });
@@ -3372,7 +3306,119 @@ impl AcpAdapter {
                 ),
             });
         }
+        self.apply_thinking_level(runtime, session_id, effort, emit)
+            .await;
         Ok(())
+    }
+
+    /// Apply a picked reasoning effort to the session's advertised
+    /// thought_level select. A level the agent does not advertise is refused
+    /// with the advertised values, and a turn without a pick restores the
+    /// level the session opened with.
+    async fn apply_thinking_level(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        session_id: &str,
+        picked: Option<&str>,
+        emit: &TurnEventSender,
+    ) {
+        match remembered_effort_option(&self.session_effort_options, session_id) {
+            Some(mut option) => match picked {
+                Some(level) => {
+                    if !option.values.is_empty()
+                        && !option.values.iter().any(|value| value == level)
+                    {
+                        let _ = emit.send(TurnEvent::Notice {
+                            text: format!(
+                                "{} advertises thinking levels {}; {} is not one of them, so this turn keeps the current level",
+                                self.key,
+                                option.values.join(", "),
+                                level
+                            ),
+                        });
+                        return;
+                    }
+                    let set_level = json!({
+                        "sessionId": session_id,
+                        "configId": option.id,
+                        "value": level,
+                    });
+                    if self
+                        .request(runtime, "session/set_config_option", set_level)
+                        .await
+                        .is_ok()
+                    {
+                        option.applied = Some(level.to_string());
+                        store_effort_option(&self.session_effort_options, session_id, option);
+                    } else {
+                        let _ = emit.send(TurnEvent::Notice {
+                            text: format!(
+                                "{} refused the {} thinking level; this turn keeps the current level",
+                                self.key, level
+                            ),
+                        });
+                    }
+                }
+                None => {
+                    if let Some(applied) = option.applied.clone() {
+                        match option.opening.clone() {
+                            Some(opening) if opening != applied => {
+                                let set_level = json!({
+                                    "sessionId": session_id,
+                                    "configId": option.id,
+                                    "value": opening,
+                                });
+                                if self
+                                    .request(runtime, "session/set_config_option", set_level)
+                                    .await
+                                    .is_ok()
+                                {
+                                    option.applied = None;
+                                    store_effort_option(
+                                        &self.session_effort_options,
+                                        session_id,
+                                        option,
+                                    );
+                                } else {
+                                    let _ = emit.send(TurnEvent::Notice {
+                                        text: format!(
+                                            "{} refused the {} thinking level; this turn keeps the current level",
+                                            self.key, opening
+                                        ),
+                                    });
+                                }
+                            }
+                            Some(_) => {
+                                option.applied = None;
+                                store_effort_option(
+                                    &self.session_effort_options,
+                                    session_id,
+                                    option,
+                                );
+                            }
+                            None => {
+                                let _ = emit.send(TurnEvent::Notice {
+                                    text: format!(
+                                        "{} did not report the level this session opened with; this turn keeps the current level instead of {}",
+                                        self.key, applied
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            },
+            None => {
+                if let Some(level) = picked {
+                    let _ = emit.send(TurnEvent::Notice {
+                        text: format!(
+                            "{} did not advertise a thinking level; this turn runs at the agent's default instead of {}",
+                            self.key, level
+                        ),
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -3503,12 +3549,6 @@ impl BatonAdapter for AcpAdapter {
         let prompt_content = prompt_content(&input.prompt)?;
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
-        if input.effort.is_some() {
-            anyhow::bail!(
-                "{} does not support reasoning effort; use codex or claude",
-                self.key
-            );
-        }
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         runtime.tool_calls.lock().unwrap().clear();
         *runtime.session_cwd.lock().await = Some(PathBuf::from(&input.cwd));
@@ -3599,8 +3639,14 @@ impl BatonAdapter for AcpAdapter {
             native_session_id: session_id.clone(),
             rollout_path: None,
         });
-        self.select_model(&runtime, &session_id, &input.model, &emit)
-            .await?;
+        self.select_model(
+            &runtime,
+            &session_id,
+            &input.model,
+            input.effort.as_deref(),
+            &emit,
+        )
+        .await?;
         if let Some(_fallback) = self
             .select_mode(&runtime, &session_id, input.permission_mode)
             .await?
@@ -5990,6 +6036,7 @@ mod tests {
                 id: "thinking_level".to_string(),
                 opening: Some("high".to_string()),
                 applied: None,
+                values: vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],
             })
         );
         // A thought_level entry without an id is not usable; a later select
@@ -6055,6 +6102,13 @@ mod tests {
                     )
                     .await;
                 }
+                "authenticate" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
                 "session/new" => {
                     let mut config_options = vec![json!({
                         "id": "model",
@@ -6090,6 +6144,13 @@ mod tests {
                                 "configOptions": config_options
                             }
                         }),
+                    )
+                    .await;
+                }
+                "session/set_model" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
                     )
                     .await;
                 }
@@ -6165,7 +6226,7 @@ mod tests {
                     )
                     .await;
                 }
-                "session/set_mode" | "session/set_model" => {
+                "session/set_mode" => {
                     send_fake(
                         &mut write,
                         json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -6283,6 +6344,85 @@ mod tests {
         (frames, notices, replies)
     }
 
+    async fn run_effort_turn(
+        provider: &str,
+        effort: Option<&str>,
+        advertise_level: bool,
+    ) -> (Vec<Value>, Vec<String>, Vec<String>) {
+        use std::sync::Arc;
+
+        let frames: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let frames_for = frames.clone();
+        let current_level: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let level_for = current_level.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_antigravity_level_agent(
+                server_read,
+                server_write,
+                frames_for.clone(),
+                level_for.clone(),
+                advertise_level,
+                false,
+            ));
+            Ok(halves)
+        });
+        let key = crate::types::ProviderKey::parse(provider).unwrap();
+        let mut adapter = match key.builtin() {
+            Some(provider) => AcpAdapter::new(provider, spawner),
+            None => AcpAdapter::configured(key, spawner),
+        };
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let started = tokio::time::timeout(
+            Duration::from_secs(10),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "fake-model".into(),
+                    effort: effort.map(str::to_string),
+                    prompt: "hi".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await;
+        if started.is_err() {
+            panic!(
+                "{provider} effort turn timed out; frames: {:?}",
+                frames.lock().unwrap()
+            );
+        }
+        started
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{provider} effort turn failed: {error}"));
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        let notices = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::Notice { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let replies = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::AssistantText { text } | TurnEvent::TextDelta { text } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let frames = frames.lock().unwrap().clone();
+        adapter.dispose().await.unwrap();
+        (frames, notices, replies)
+    }
+
     fn level_frames(frames: &[Value]) -> Vec<&Value> {
         frames
             .iter()
@@ -6319,6 +6459,55 @@ mod tests {
         assert_eq!(selected[0].get("configId"), Some(&json!("model")));
         assert_eq!(selected[0].get("value"), Some(&json!("gemini-4-neon")));
         assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(replies.concat(), "LEVEL_DONE");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_configured_agent_receives_the_picked_thinking_level() {
+        let (frames, notices, replies) = run_effort_turn("my-agent", Some("xhigh"), true).await;
+        let selected = level_frames(&frames);
+        assert_eq!(selected.len(), 1, "{frames:?}");
+        assert_eq!(selected[0].get("configId"), Some(&json!("thinking_level")));
+        assert_eq!(selected[0].get("value"), Some(&json!("xhigh")));
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(replies.concat(), "LEVEL_DONE");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cursor_and_grok_receive_the_picked_thinking_level() {
+        for provider in ["cursor", "grok"] {
+            let (frames, notices, replies) = run_effort_turn(provider, Some("high"), true).await;
+            let selected = level_frames(&frames);
+            assert_eq!(selected.len(), 1, "{provider}: {frames:?}");
+            assert_eq!(selected[0].get("configId"), Some(&json!("thinking_level")));
+            assert_eq!(selected[0].get("value"), Some(&json!("high")));
+            assert!(notices.is_empty(), "{provider}: {notices:?}");
+            assert_eq!(replies.concat(), "LEVEL_DONE", "{provider}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_configured_agent_without_a_level_reports_a_notice() {
+        let (frames, notices, replies) = run_effort_turn("my-agent", Some("high"), false).await;
+        assert!(level_frames(&frames).is_empty(), "{frames:?}");
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("did not advertise a thinking level")),
+            "{notices:?}"
+        );
+        assert_eq!(replies.concat(), "LEVEL_DONE");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_configured_agent_refuses_a_level_it_does_not_advertise() {
+        let (frames, notices, replies) = run_effort_turn("my-agent", Some("ultra"), true).await;
+        assert!(level_frames(&frames).is_empty(), "{frames:?}");
+        assert!(
+            notices.iter().any(|notice| notice
+                .contains("advertises thinking levels low, high, xhigh; ultra is not one of them")),
+            "{notices:?}"
+        );
         assert_eq!(replies.concat(), "LEVEL_DONE");
     }
 

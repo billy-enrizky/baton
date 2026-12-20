@@ -7,6 +7,10 @@ Baton runs `grok agent stdio`. With `grok.mode=api`,
 Run `.agents/skills/verify-baton/scripts/grok_probe.py`; it passes on `GROK_OK`.
 Model `gemini-3.7-flash` works on the ICA endpoint.
 
+A picked `/effort` value reaches the `thought_level` select Grok advertises. A
+value Grok does not list is refused with the listed values, and the turn
+continues on the current level.
+
 ## Permission modes
 
 Grok 1.0.89 accepts `session/set_mode` with `default` and `plan`. It rejects

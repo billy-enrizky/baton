@@ -714,7 +714,9 @@ fn main_result(started: Instant) -> Result<()> {
                     .map(ProviderKey::from)
                     .unwrap_or_else(|| thread.provider_key.clone());
                 if !target.supports_effort() {
-                    anyhow::bail!("{target} does not support --effort; use codex or claude");
+                    anyhow::bail!(
+                        "{target} does not support --effort; use a harness that advertises one"
+                    );
                 }
             }
             let mut skip_handoff = no_handoff;
@@ -1332,7 +1334,9 @@ fn main_result(started: Instant) -> Result<()> {
                 .clone()
                 .unwrap_or_else(|| resolved.for_provider(provider).model.clone());
             if requested_effort.is_some() && !provider.supports_effort() {
-                anyhow::bail!("{provider} does not support --effort; use codex or claude");
+                anyhow::bail!(
+                    "{provider} does not support --effort; use a harness that advertises one"
+                );
             }
             let permission_mode = permission_override
                 .unwrap_or_else(|| resolved.for_provider(provider).permission_mode);
@@ -1874,7 +1878,9 @@ fn main_result(started: Instant) -> Result<()> {
                 .clone()
                 .or_else(|| Some(resolved.for_provider(provider).model.clone()));
             if requested_effort.is_some() && !provider.supports_effort() {
-                anyhow::bail!("{provider} does not support --effort; use codex or claude");
+                anyhow::bail!(
+                    "{provider} does not support --effort; use a harness that advertises one"
+                );
             }
             let thread_title = if title.is_empty() {
                 "New thread".to_string()
@@ -6937,7 +6943,7 @@ fn run_chat(
     if let Some(effort) = requested_effort.as_deref() {
         if !thread.provider_key.supports_effort() {
             anyhow::bail!(
-                "{} does not support --effort; use codex or claude",
+                "{} does not support --effort; use a harness that advertises one",
                 thread.provider_key
             );
         }

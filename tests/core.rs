@@ -3638,21 +3638,16 @@ fn store_fork_keeps_the_stored_provider_name() {
 }
 
 #[test]
-fn exec_refuses_effort_on_a_configured_agent_thread() {
+fn exec_refuses_effort_on_a_harness_without_a_level() {
     let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.json"),
-        r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
-    )
-    .unwrap();
     let thread = {
         let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
         store
             .create_thread(NewThread {
-                title: "agent thread".into(),
+                title: "opencode thread".into(),
                 cwd: home.path().to_string_lossy().to_string(),
-                provider_key: Some(baton::types::ProviderKey::from_stored("my-agent")),
-                current_provider: ProviderId::Claude,
+                provider_key: Some(baton::types::ProviderKey::from_stored("opencode")),
+                current_provider: ProviderId::OpenCode,
                 current_model: Some("m-1".into()),
             })
             .unwrap()
@@ -3666,13 +3661,13 @@ fn exec_refuses_effort_on_a_configured_agent_thread() {
         .unwrap();
     assert!(
         !output.status.success(),
-        "an agent thread must refuse --effort: {}",
+        "an OpenCode thread must refuse --effort: {}",
         String::from_utf8_lossy(&output.stdout)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("my-agent does not support --effort"),
-        "the refusal names the agent: {stderr}"
+        stderr.contains("opencode does not support --effort"),
+        "the refusal names the harness: {stderr}"
     );
 
     let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
@@ -7007,7 +7002,14 @@ fn exec_sigint_terminates_the_process_by_signal() {
         std::env::var("PATH").unwrap_or_default()
     );
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["-C", cwd.path().to_str().unwrap(), "exec", "interrupt me"])
+        .args([
+            "-C",
+            cwd.path().to_str().unwrap(),
+            "exec",
+            "-p",
+            "codex",
+            "interrupt me",
+        ])
         .env("BATON_HOME", home.path())
         .env("PATH", path)
         .stdin(std::process::Stdio::null())

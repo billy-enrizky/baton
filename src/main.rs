@@ -1453,6 +1453,7 @@ fn main_result(started: Instant) -> Result<()> {
             json,
             thread,
             threads,
+            trust,
             retry,
             messages,
             after,
@@ -1474,6 +1475,7 @@ fn main_result(started: Instant) -> Result<()> {
             json,
             thread,
             threads,
+            trust,
             retry,
             messages,
             after,
@@ -5169,6 +5171,7 @@ fn run_attach(
     json: bool,
     thread: Option<String>,
     threads: bool,
+    trust: Option<String>,
     retry: Option<i64>,
     messages: bool,
     after: i64,
@@ -5209,6 +5212,23 @@ fn run_attach(
         anyhow::bail!(
             "--idempotency-key needs --submit, --retry, --respond, --answer, or --delete-queue"
         );
+    }
+    if let Some(project) = trust {
+        let trusted = attach::trust(home, &credential, &project, attach::ATTACH_TIMEOUT)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&trusted)?);
+        } else {
+            println!(
+                "trusted {} | config {}",
+                sanitize::sanitize_single_line(&project),
+                trusted
+                    .get("config_sha256")
+                    .and_then(|digest| digest.as_str())
+                    .map(|digest| &digest[..8.min(digest.len())])
+                    .unwrap_or("unknown")
+            );
+        }
+        return Ok(());
     }
     if threads {
         let listed = attach::query_threads(home, &credential, attach::ATTACH_TIMEOUT)?;

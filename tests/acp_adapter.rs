@@ -1110,6 +1110,42 @@ async fn a_cancelled_acp_state_update_is_an_interrupted_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_acp_agent_that_exits_before_the_handshake_names_itself() {
+    let spawner: HalvesSpawner = Arc::new(|_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(4096);
+        drop(server_read);
+        drop(server_write);
+        Ok(halves)
+    });
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "thread".into(),
+                cwd: "/work".into(),
+                model: "model".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("a closed agent returns instead of hanging");
+    let error = result.expect_err("a closed agent cannot start a turn");
+    let text = error.to_string();
+    assert!(text.contains("grok"), "{text}");
+    assert!(text.contains("stopped accepting"), "{text}");
+    assert!(text.contains("/doctor"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_acp_agent_exit_fails_the_turn_and_restarts_cleanly() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let spawner_attempts = attempts.clone();

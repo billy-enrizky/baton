@@ -990,7 +990,27 @@ enum WorktreePickerEvent {
 struct DoctorReportEvent {
     request: u64,
     focus: Option<ProviderId>,
-    result: Result<String, String>,
+    result: Result<crate::doctor::DoctorReport, String>,
+}
+
+struct DoctorUpdateEvent {
+    request: u64,
+    provider: ProviderId,
+    run: Result<crate::doctor::UpdateRunReport, String>,
+    report: Result<crate::doctor::DoctorReport, String>,
+}
+
+#[derive(Clone, Copy)]
+enum DoctorAfterLoad {
+    UpdatePicker,
+    Update(ProviderId),
+}
+
+#[derive(Clone)]
+struct DoctorUpdateRow {
+    provider: ProviderId,
+    runnable: bool,
+    label: String,
 }
 
 struct SessionsPickerEvent {
@@ -1517,6 +1537,10 @@ enum Overlay {
         title: String,
         lines: Vec<String>,
         scroll: usize,
+    },
+    DoctorUpdatePicker {
+        selected: usize,
+        rows: Vec<DoctorUpdateRow>,
     },
     LimitsProviderPicker {
         selected: usize,
@@ -2790,6 +2814,12 @@ pub struct TuiState {
     doctor_receiver: std::sync::mpsc::Receiver<DoctorReportEvent>,
     doctor_request: u64,
     doctor_focus: Option<ProviderId>,
+    doctor_report: Option<crate::doctor::DoctorReport>,
+    doctor_after_load: Option<DoctorAfterLoad>,
+    doctor_update_sender: std::sync::mpsc::Sender<DoctorUpdateEvent>,
+    doctor_update_receiver: std::sync::mpsc::Receiver<DoctorUpdateEvent>,
+    doctor_update_request: u64,
+    doctor_update_running: Option<ProviderId>,
     task_folder_sender: std::sync::mpsc::Sender<TaskFolderEvent>,
     task_folder_receiver: std::sync::mpsc::Receiver<TaskFolderEvent>,
     task_folder_request: u64,
@@ -2962,6 +2992,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
     let (doctor_sender, doctor_receiver) = std::sync::mpsc::channel();
+    let (doctor_update_sender, doctor_update_receiver) = std::sync::mpsc::channel();
     let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
@@ -3170,6 +3201,12 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         doctor_receiver,
         doctor_request: 0,
         doctor_focus: None,
+        doctor_report: None,
+        doctor_after_load: None,
+        doctor_update_sender,
+        doctor_update_receiver,
+        doctor_update_request: 0,
+        doctor_update_running: None,
         task_folder_sender,
         task_folder_receiver,
         task_folder_request: 0,
@@ -3458,6 +3495,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         }
         while let Ok(event) = state.doctor_receiver.try_recv() {
             apply_doctor_report_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.doctor_update_receiver.try_recv() {
+            apply_doctor_update_event(&mut state, event);
             redraw = true;
         }
         if worktree_loaded {
@@ -8997,6 +9038,8 @@ fn is_complete_command(input: &str) -> bool {
     }
     let mut parts = input.split_whitespace();
     match (parts.next(), parts.next(), parts.next()) {
+        (Some("/doctor"), Some("update"), None) => true,
+        (Some("/doctor"), Some("update"), Some(value)) => ProviderId::parse(value).is_some(),
         (
             Some("/auth" | "/profile" | "/switch" | "/login" | "/logout" | "/doctor"),
             Some(value),
@@ -9036,7 +9079,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/profile", _) => Some("profile [<provider> [<name>|default]]"),
         ("/login", _) => Some("login [<provider>]"),
         ("/logout", _) => Some("logout [<provider>]"),
-        ("/doctor", _) => Some("doctor [<provider>] (no argument opens the harness update report)"),
+        ("/doctor", _) => Some("doctor [<provider>] | doctor update [<provider>]"),
         ("/new", _) => Some("new [title]"),
         ("/tab", _) => Some("tab close|move left|right"),
         ("/move", _) => Some("move <path>"),
@@ -9433,13 +9476,30 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             }
         }
         "/doctor" => {
-            for provider in PROVIDERS {
+            if state.input.starts_with("/doctor update ") {
+                for provider in PROVIDERS {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("update {}", provider.as_str()),
+                        format!("run the {provider} update command"),
+                    );
+                }
+            } else {
                 push_suggestion(
                     &mut suggestions,
                     command,
-                    provider.as_str(),
-                    format!("{provider} version and update command"),
+                    "update",
+                    "pick an installed harness and run its update",
                 );
+                for provider in PROVIDERS {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        provider.as_str(),
+                        format!("{provider} version and update command"),
+                    );
+                }
             }
         }
         "/move" => {
@@ -13558,7 +13618,10 @@ fn handle_key(
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {}
                 KeyCode::Char('r') if title == "doctor" => {
-                    open_doctor_report(state, state.doctor_focus);
+                    open_doctor_report(state, state.doctor_focus, None);
+                }
+                KeyCode::Char('u') if title == "doctor" => {
+                    open_doctor_update_picker(state);
                 }
                 KeyCode::Char('r') if title == "limits" => {
                     if let Some(provider) = state.limits_refreshing {
@@ -13625,6 +13688,44 @@ fn handle_key(
                         scroll,
                     };
                 }
+            }
+        }
+        Overlay::DoctorUpdatePicker { mut selected, rows } => {
+            if rows.is_empty() {
+                state.overlay = Overlay::None;
+                return;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    state.overlay = match &state.doctor_report {
+                        Some(report) => Overlay::UsageReport {
+                            title: "doctor".to_string(),
+                            lines: doctor_report_lines(report, state.doctor_focus),
+                            scroll: 0,
+                        },
+                        None => Overlay::None,
+                    };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = (selected + rows.len() - 1) % rows.len();
+                    state.overlay = Overlay::DoctorUpdatePicker { selected, rows };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = (selected + 1) % rows.len();
+                    state.overlay = Overlay::DoctorUpdatePicker { selected, rows };
+                }
+                KeyCode::Enter => {
+                    let row = &rows[selected];
+                    if row.runnable {
+                        let provider = row.provider;
+                        start_doctor_update(state, provider);
+                    } else {
+                        state.notice =
+                            Some(format!("{} has no update command", row.provider));
+                        state.overlay = Overlay::DoctorUpdatePicker { selected, rows };
+                    }
+                }
+                _ => state.overlay = Overlay::DoctorUpdatePicker { selected, rows },
             }
         }
         Overlay::LimitsProviderPicker { mut selected } => match key.code {
@@ -24244,19 +24345,43 @@ fn open_worktree_picker_async(state: &mut TuiState) {
     });
 }
 
-fn open_doctor_report(state: &mut TuiState, focus: Option<ProviderId>) {
-    if matches!(
+fn doctor_report_lines(
+    report: &crate::doctor::DoctorReport,
+    focus: Option<ProviderId>,
+) -> Vec<String> {
+    let text = match focus {
+        Some(provider) => crate::doctor::render_provider(report, provider),
+        None => crate::doctor::render(report),
+    };
+    text.lines().map(str::to_string).collect()
+}
+
+fn doctor_report_is_loading(state: &TuiState) -> bool {
+    matches!(
         &state.overlay,
         Overlay::UsageReport { title, lines, .. }
             if title == "doctor"
                 && lines.len() == 1
                 && lines[0] == "checking harness versions..."
-    ) {
+    )
+}
+
+fn open_doctor_report(
+    state: &mut TuiState,
+    focus: Option<ProviderId>,
+    after: Option<DoctorAfterLoad>,
+) {
+    if doctor_report_is_loading(state) {
+        if after.is_some() {
+            state.doctor_focus = focus;
+            state.doctor_after_load = after;
+        }
         return;
     }
     state.doctor_request = state.doctor_request.wrapping_add(1);
     let request = state.doctor_request;
     state.doctor_focus = focus;
+    state.doctor_after_load = after;
     state.overlay = Overlay::UsageReport {
         title: "doctor".to_string(),
         lines: vec!["checking harness versions...".to_string()],
@@ -24267,13 +24392,9 @@ fn open_doctor_report(state: &mut TuiState, focus: Option<ProviderId>) {
     let store = Arc::clone(&state.store);
     let sender = state.doctor_sender.clone();
     std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<String> {
+        let result = (|| -> anyhow::Result<crate::doctor::DoctorReport> {
             let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
-            let report = crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)?;
-            Ok(match focus {
-                Some(provider) => crate::doctor::render_provider(&report, provider),
-                None => crate::doctor::render(&report),
-            })
+            crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)
         })()
         .map_err(|error| error.to_string());
         let _ = sender.send(DoctorReportEvent {
@@ -24293,16 +24414,175 @@ fn apply_doctor_report_event(state: &mut TuiState, event: DoctorReportEvent) {
     }
     state.doctor_focus = event.focus;
     match event.result {
-        Ok(text) => {
+        Ok(report) => {
             state.overlay = Overlay::UsageReport {
                 title: "doctor".to_string(),
-                lines: text.lines().map(str::to_string).collect(),
+                lines: doctor_report_lines(&report, event.focus),
+                scroll: 0,
+            };
+            state.doctor_report = Some(report);
+        }
+        Err(error) => {
+            state.doctor_after_load = None;
+            state.overlay = Overlay::None;
+            state.notice = Some(format!("cannot build the doctor report: {error}"));
+            return;
+        }
+    }
+    if let Some(after) = state.doctor_after_load.take() {
+        match after {
+            DoctorAfterLoad::UpdatePicker => open_doctor_update_picker(state),
+            DoctorAfterLoad::Update(provider) => start_doctor_update(state, provider),
+        }
+    }
+}
+
+fn open_doctor_update_picker(state: &mut TuiState) {
+    if doctor_report_is_loading(state) {
+        state.notice = Some("the doctor report is still loading".to_string());
+        return;
+    }
+    let Some(report) = state.doctor_report.as_ref() else {
+        state.notice = Some("run /doctor first".to_string());
+        return;
+    };
+    let rows = report
+        .providers
+        .iter()
+        .filter(|check| check.installed())
+        .map(|check| {
+            let version = check.update.version.as_deref().unwrap_or("unknown");
+            let label = match check.update.command_line() {
+                Some(command) => {
+                    format!("{:<12} {:<10} {command}", check.provider.as_str(), version)
+                }
+                None => format!(
+                    "{:<12} {:<10} {}",
+                    check.provider.as_str(),
+                    version,
+                    check
+                        .update
+                        .note
+                        .as_deref()
+                        .unwrap_or("no update command known")
+                ),
+            };
+            DoctorUpdateRow {
+                provider: check.provider,
+                runnable: check.update.command.is_some(),
+                label,
+            }
+        })
+        .collect::<Vec<_>>();
+    if rows.is_empty() {
+        state.notice = Some("no installed harnesses to update".to_string());
+        return;
+    }
+    let selected = rows.iter().position(|row| row.runnable).unwrap_or(0);
+    state.overlay = Overlay::DoctorUpdatePicker { selected, rows };
+}
+
+fn start_doctor_update(state: &mut TuiState, provider: ProviderId) {
+    if let Some(running) = state.doctor_update_running {
+        state.notice = Some(format!("an update is already running for {running}"));
+        return;
+    }
+    let Some(report) = state.doctor_report.as_ref() else {
+        state.notice = Some("run /doctor first".to_string());
+        return;
+    };
+    let Some(check) = report
+        .providers
+        .iter()
+        .find(|check| check.provider == provider)
+    else {
+        state.notice = Some(format!("{provider} is not configured"));
+        return;
+    };
+    let Some(executable) = check.executable.clone() else {
+        state.notice = Some(format!("{provider} is not installed"));
+        return;
+    };
+    let update = check.update.clone();
+    let Some(command) = update.command_line() else {
+        state.notice = Some(format!(
+            "no update command for {provider}: {}",
+            update
+                .note
+                .as_deref()
+                .unwrap_or("the install location is unclassified")
+        ));
+        return;
+    };
+    state.doctor_update_request = state.doctor_update_request.wrapping_add(1);
+    let request = state.doctor_update_request;
+    state.doctor_update_running = Some(provider);
+    state.overlay = Overlay::UsageReport {
+        title: "doctor update".to_string(),
+        lines: vec![format!("running {command}...")],
+        scroll: 0,
+    };
+    let home = state.home.clone();
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let store = Arc::clone(&state.store);
+    let sender = state.doctor_update_sender.clone();
+    std::thread::spawn(move || {
+        let run = crate::doctor::run_harness_update(provider, &executable, &update, &cwd)
+            .map_err(|error| error.to_string());
+        let report = (|| -> anyhow::Result<crate::doctor::DoctorReport> {
+            let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
+            crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)
+        })()
+        .map_err(|error| error.to_string());
+        let _ = sender.send(DoctorUpdateEvent {
+            request,
+            provider,
+            run,
+            report,
+        });
+    });
+}
+
+fn apply_doctor_update_event(state: &mut TuiState, event: DoctorUpdateEvent) {
+    if event.request != state.doctor_update_request {
+        return;
+    }
+    state.doctor_update_running = None;
+    if let Ok(report) = event.report {
+        state.doctor_report = Some(report);
+    }
+    if !matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "doctor update") {
+        if let Ok(run) = &event.run {
+            state.notice = Some(run.summary());
+        }
+        return;
+    }
+    match event.run {
+        Ok(run) => {
+            state.notice = Some(run.summary());
+            let mut lines = match &state.doctor_report {
+                Some(report) => doctor_report_lines(report, Some(event.provider)),
+                None => vec![run.summary()],
+            };
+            if !run.output.is_empty() {
+                lines.push(String::new());
+                lines.push(format!("update output: {}", run.command));
+                lines.extend(run.output.lines().map(str::to_string));
+            }
+            state.doctor_focus = Some(event.provider);
+            state.overlay = Overlay::UsageReport {
+                title: "doctor".to_string(),
+                lines,
                 scroll: 0,
             };
         }
         Err(error) => {
-            state.overlay = Overlay::None;
-            state.notice = Some(format!("cannot build the doctor report: {error}"));
+            state.notice = Some(format!("cannot run the update: {error}"));
+            state.overlay = Overlay::UsageReport {
+                title: "doctor".to_string(),
+                lines: vec![format!("cannot run the update: {error}")],
+                scroll: 0,
+            };
         }
     }
 }
@@ -26094,21 +26374,39 @@ fn handle_command(
             _ => state.notice = Some(format!("usage: /{}", logout_usage())),
         },
         "/doctor" => {
-            if args.len() > 1 {
-                state.notice = Some(format!("usage: /{}", doctor_usage()));
-                return;
-            }
-            let focus = match args.first() {
-                Some(provider) => match ProviderId::parse(provider) {
-                    Some(provider) => Some(provider),
-                    None => {
-                        state.notice = Some(format!("usage: /{}", doctor_usage()));
-                        return;
+            match (
+                args.first().map(String::as_str),
+                args.get(1).map(String::as_str),
+                args.len(),
+            ) {
+                (None, _, _) => open_doctor_report(state, None, None),
+                (Some("update"), None, 1) => {
+                    if state.doctor_report.is_some() {
+                        open_doctor_update_picker(state);
+                    } else {
+                        open_doctor_report(state, None, Some(DoctorAfterLoad::UpdatePicker));
                     }
+                }
+                (Some("update"), Some(provider), 2) => match ProviderId::parse(provider) {
+                    Some(provider) => {
+                        if state.doctor_report.is_some() {
+                            start_doctor_update(state, provider);
+                        } else {
+                            open_doctor_report(
+                                state,
+                                Some(provider),
+                                Some(DoctorAfterLoad::Update(provider)),
+                            );
+                        }
+                    }
+                    None => state.notice = Some(format!("usage: /{}", doctor_usage())),
                 },
-                None => None,
-            };
-            open_doctor_report(state, focus);
+                (Some(provider), None, 1) => match ProviderId::parse(provider) {
+                    Some(provider) => open_doctor_report(state, Some(provider), None),
+                    None => state.notice = Some(format!("usage: /{}", doctor_usage())),
+                },
+                _ => state.notice = Some(format!("usage: /{}", doctor_usage())),
+            }
         }
         "/tab" => match args.first().map(String::as_str) {
             Some("close") => close_active_tab(state, store, engine_command_sender),
@@ -28337,6 +28635,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     .min((area.height as usize).saturating_sub(reserved).max(6))
             }
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
+            Overlay::DoctorUpdatePicker { rows, .. } => rows.len() + 6,
             Overlay::LimitsProviderPicker { .. } => PROVIDERS.len() + 4,
             Overlay::CompactPicker { .. } => 8,
             Overlay::WorktreePicker {
@@ -29258,6 +29557,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 lines,
                 scroll,
             } => draw_usage_report(frame, chunks[2], title, lines, *scroll),
+            Overlay::DoctorUpdatePicker { selected, rows } => {
+                draw_doctor_update_picker(frame, chunks[2], rows, *selected)
+            }
             Overlay::LimitsProviderPicker { selected } => {
                 draw_limits_provider_picker(frame, chunks[2], state, *selected)
             }
@@ -33706,7 +34008,7 @@ fn auth_usage() -> String {
 }
 
 fn doctor_usage() -> &'static str {
-    "doctor [<provider>] (no argument opens the harness update report)"
+    "doctor [<provider>] | doctor update [<provider>]"
 }
 
 fn login_usage() -> String {
@@ -37174,6 +37476,46 @@ fn draw_usage_report(
         ));
     }
     frame.render_widget(Paragraph::new(rendered), inner);
+}
+
+fn draw_doctor_update_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rows: &[DoctorUpdateRow],
+    selected: usize,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![Line::styled(
+        format!(
+            "update a harness | {}/{} | ↑↓ select | enter run | esc back",
+            selected + 1,
+            rows.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let (start, visible) =
+        picker_window(rows.len(), selected, inner.height.saturating_sub(1) as usize);
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if row.runnable {
+            Style::default().fg(COLORS.text)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(fit_picker_row(
+            Line::styled(format!("{cursor} {}", row.label), style),
+            inner.width as usize,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_limits_provider_picker(
@@ -44232,6 +44574,7 @@ mod tests {
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
         let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
         let (doctor_sender, doctor_receiver) = std::sync::mpsc::channel();
+        let (doctor_update_sender, doctor_update_receiver) = std::sync::mpsc::channel();
         let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
         let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
@@ -44446,6 +44789,12 @@ mod tests {
             doctor_receiver,
             doctor_request: 0,
             doctor_focus: None,
+            doctor_report: None,
+            doctor_after_load: None,
+            doctor_update_sender,
+            doctor_update_receiver,
+            doctor_update_request: 0,
+            doctor_update_running: None,
             task_folder_sender,
             task_folder_receiver,
             task_folder_request: 0,
@@ -64590,6 +64939,101 @@ exit 1
             .as_deref()
             .unwrap_or_default()
             .contains("usage: /doctor"));
+    }
+
+    #[test]
+    fn doctor_update_picker_runs_the_selected_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/doctor");
+        let event = state
+            .doctor_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("doctor report event");
+        apply_doctor_report_event(&mut state, event);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('u')));
+        let Overlay::DoctorUpdatePicker { selected, rows } = &state.overlay else {
+            panic!("expected the doctor update picker");
+        };
+        assert!(!rows.is_empty());
+        // The fake harnesses live outside a package manager, so the first
+        // runnable row is claude's own update.
+        assert_eq!(rows[*selected].provider, ProviderId::Claude);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
+            matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "doctor update"),
+            "expected the running report"
+        );
+        let event = state
+            .doctor_update_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("doctor update event");
+        apply_doctor_update_event(&mut state, event);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("updated claude")),
+            "{:?}",
+            state.notice
+        );
+        let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
+            panic!("expected the doctor report after the update");
+        };
+        assert_eq!(title, "doctor");
+        assert!(
+            lines.iter().any(|line| line.contains("baton doctor | claude")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_update_picker_names_a_harness_without_a_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/doctor");
+        let event = state
+            .doctor_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("doctor report event");
+        apply_doctor_report_event(&mut state, event);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('u')));
+        // claude, codex, cursor: cursor is installed outside a package manager.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("cursor has no update command")),
+            "{:?}",
+            state.notice
+        );
+        assert!(matches!(&state.overlay, Overlay::DoctorUpdatePicker { .. }));
+    }
+
+    #[test]
+    fn doctor_update_completion_lists_every_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/doctor update ".to_string();
+        let suggestions = argument_suggestions(&state, "/doctor");
+        let inserts = suggestions
+            .iter()
+            .map(|suggestion| suggestion.insert.clone())
+            .collect::<Vec<_>>();
+        for provider in PROVIDERS {
+            assert!(
+                inserts.contains(&format!("/doctor update {}", provider.as_str())),
+                "{provider} is missing from {inserts:?}"
+            );
+        }
     }
 
     #[test]
@@ -87470,6 +87914,11 @@ exit 1
         state.overlay = Overlay::None;
     }
 
+    /// A PTY helper's wait is a failure bound, not a performance assertion.
+    /// A loaded runner can take seconds to schedule the child, so every
+    /// terminal test gets the same tens-of-seconds headroom.
+    const TERMINAL_TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
     #[test]
     fn the_terminal_command_opens_a_pane_and_ctrl_g_closes_it() {
         let home = tempfile::tempdir().unwrap();
@@ -87499,7 +87948,7 @@ exit 1
             key(KeyCode::Enter),
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -87638,7 +88087,7 @@ exit 1
             "/term /bin/echo capture-me",
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut seen = false;
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -87712,7 +88161,7 @@ exit 1
             "/term /bin/echo copy-me",
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
                 pane.pump().unwrap();
@@ -87842,7 +88291,7 @@ exit 1
 
         handle_command(&mut state, &store, &engine_command_sender, "/term");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -87878,7 +88327,7 @@ exit 1
 
         handle_command(&mut state, &store, &engine_command_sender, "/term probe");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -87942,7 +88391,7 @@ exit 1
 
         handle_command(&mut state, &store, &engine_command_sender, "/term probe");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -87982,7 +88431,7 @@ exit 1
 
         handle_command(&mut state, &store, &engine_command_sender, "/term");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         while std::time::Instant::now() < deadline {
             if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -88359,7 +88808,7 @@ exit 1
         assert!(state.terminal_focus, "the pane did not take the keys");
         assert!(state.secondary_terminal.is_some());
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         while std::time::Instant::now() < deadline {
             if let Some(pane) = state.secondary_terminal.as_mut() {
@@ -88413,7 +88862,7 @@ exit 1
             state.input.is_empty(),
             "typing reached the composer instead of the terminal"
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
         let mut screen = String::new();
         let mut captured = String::new();
         while std::time::Instant::now() < deadline {

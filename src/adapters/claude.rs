@@ -52,6 +52,7 @@ impl ClaudeBackgroundState {
                 description: description.clone(),
                 awaited: self.awaited.contains(id),
                 needs_user_action: self.user_action.contains(id),
+                outcome: None,
             })
             .collect::<Vec<_>>();
         tasks.sort_by(|left, right| left.id.cmp(&right.id));

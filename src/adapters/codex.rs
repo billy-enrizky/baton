@@ -570,6 +570,9 @@ struct NotificationContext<'a> {
     latest_context_used: &'a mut Option<i64>,
     /// The context size when each running compaction item started.
     compaction_usage: &'a mut HashMap<String, Option<i64>>,
+    /// The row label for each running MCP call, so a progress notice can
+    /// update it without repeating the server and tool name.
+    mcp_tool_names: &'a mut HashMap<String, String>,
 }
 
 impl CodexAdapter {
@@ -743,6 +746,21 @@ impl CodexAdapter {
             return;
         }
         if thread_id != context.active_thread {
+            return;
+        }
+        if method == "item/mcpToolCall/progress" {
+            let item_id = params.get("itemId").and_then(Value::as_str).unwrap_or("");
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty());
+            if let (Some(message), Some(name)) = (message, context.mcp_tool_names.get(item_id)) {
+                let _ = emit.send(TurnEvent::ToolProgress {
+                    id: Some(item_id.to_string()),
+                    label: format!("{name} {message}"),
+                });
+            }
             return;
         }
         if method == "hook/completed" {
@@ -999,6 +1017,11 @@ impl CodexAdapter {
                         let detail = item
                             .get("arguments")
                             .and_then(|arguments| tool_arguments_detail(arguments, 160));
+                        if !completed {
+                            if let Some(id) = call_id.as_ref() {
+                                context.mcp_tool_names.insert(id.clone(), tool.clone());
+                            }
+                        }
                         if completed {
                             let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                             let exit_code = Some(if status == "failed" { 1 } else { 0 });
@@ -1727,6 +1750,7 @@ impl BatonAdapter for CodexAdapter {
         let mut final_text = String::new();
         let mut latest_context_used: Option<i64> = None;
         let mut compaction_usage: HashMap<String, Option<i64>> = HashMap::new();
+        let mut mcp_tool_names: HashMap<String, String> = HashMap::new();
         let result: Result<()> = loop {
             let (method, params) = match receiver.recv().await {
                 Some(event) => event,
@@ -1858,6 +1882,7 @@ impl BatonAdapter for CodexAdapter {
                             final_text: &mut final_text,
                             latest_context_used: &mut latest_context_used,
                             compaction_usage: &mut compaction_usage,
+                            mcp_tool_names: &mut mcp_tool_names,
                         },
                     );
                 }

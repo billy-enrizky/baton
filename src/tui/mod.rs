@@ -309,7 +309,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/agents",
-        "list the subagent tool calls this thread started",
+        "list the subagent tool calls this thread started; /agents all spans every thread",
     ),
     ("/queue", "show or clear queued follow-ups"),
     ("/turns", "list durable turn phases"),
@@ -683,6 +683,8 @@ struct AgentEntry {
     status: String,
     turn: i64,
     live: bool,
+    /// Set by the cross-thread view so Enter can open where the agent ran.
+    thread: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -7392,6 +7394,7 @@ fn track_subagent_started(
         status: "running".to_string(),
         turn: 0,
         live: true,
+        thread: None,
     });
 }
 
@@ -7425,6 +7428,7 @@ fn track_subagent_finished(
             status,
             turn: 0,
             live: true,
+            thread: None,
         }),
     }
 }
@@ -9272,7 +9276,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/runs", _) => Some("runs --all|<run id>"),
         ("/workers", _) => Some("workers [n]"),
         ("/commands", _) => Some("commands [turn]"),
-        ("/agents", _) => Some("agents (no arguments)"),
+        ("/agents", _) => Some("agents [all]"),
         ("/git", "review") => Some("git review approve|request-changes|comment [body]"),
         ("/git", "merge") => Some("git merge squash|merge|rebase"),
         ("/git", _) => Some(
@@ -10170,6 +10174,14 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 command,
                 "clone",
                 "clone a repository and register it",
+            );
+        }
+        "/agents" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "all",
+                "every recorded subagent with its thread title",
             );
         }
         "/usage" => {
@@ -14257,12 +14269,35 @@ fn handle_key(
                 }
                 KeyCode::Enter | KeyCode::Char('y') => {
                     if let Some(entry) = entries.get(selected) {
-                        match crate::clipboard::copy(&entry.label) {
-                            Ok(()) => {
-                                state.notice = Some(format!("copied subagent: {}", entry.label))
+                        let other_thread = entry
+                            .thread
+                            .as_deref()
+                            .filter(|id| *id != state.thread.id.as_str());
+                        if key.code == KeyCode::Enter {
+                            if let Some(thread_id) = other_thread {
+                                let thread_id = thread_id.to_string();
+                                keep = false;
+                                open_thread_by_id(state, store, &thread_id);
+                            } else {
+                                match crate::clipboard::copy(&entry.label) {
+                                    Ok(()) => {
+                                        state.notice =
+                                            Some(format!("copied subagent: {}", entry.label))
+                                    }
+                                    Err(error) => {
+                                        state.notice =
+                                            Some(format!("cannot copy subagent: {error}"))
+                                    }
+                                }
                             }
-                            Err(error) => {
-                                state.notice = Some(format!("cannot copy subagent: {error}"))
+                        } else {
+                            match crate::clipboard::copy(&entry.label) {
+                                Ok(()) => {
+                                    state.notice = Some(format!("copied subagent: {}", entry.label))
+                                }
+                                Err(error) => {
+                                    state.notice = Some(format!("cannot copy subagent: {error}"))
+                                }
                             }
                         }
                     }
@@ -25851,6 +25886,57 @@ fn handle_command(
             }
         }
         "/agents" => {
+            if args.len() > 1 || (args.len() == 1 && args[0] != "all") {
+                state.notice = Some("agents: /agents [all]".into());
+                return;
+            }
+            if args.len() == 1 {
+                let stored = store
+                    .lock()
+                    .unwrap()
+                    .list_all_subagents(200)
+                    .unwrap_or_default();
+                let mut entries = stored
+                    .iter()
+                    .map(|(title, row)| AgentEntry {
+                        id: row.call_id.clone(),
+                        label: format!(
+                            "{title} | {}",
+                            subagent_label(&row.name, row.detail.as_deref(), row.effort.as_deref())
+                        ),
+                        status: row.status.clone(),
+                        turn: row.turn,
+                        live: false,
+                        thread: Some(row.thread_id.clone()),
+                    })
+                    .collect::<Vec<_>>();
+                for live in &state.live_subagents {
+                    let duplicate = live.id.as_deref().is_some_and(|id| {
+                        entries.iter().any(|entry| {
+                            entry.thread.as_deref() == Some(state.thread.id.as_str())
+                                && entry.id.as_deref() == Some(id)
+                        })
+                    });
+                    if !duplicate {
+                        let mut entry = live.clone();
+                        entry.thread = Some(state.thread.id.clone());
+                        entries.push(entry);
+                    }
+                }
+                if entries.is_empty() {
+                    state.overlay = Overlay::None;
+                    state.notice = Some(
+                        "no subagent tool calls in any thread; Claude Task calls appear here"
+                            .to_string(),
+                    );
+                } else {
+                    state.overlay = Overlay::AgentsPicker {
+                        selected: 0,
+                        entries,
+                    };
+                }
+                return;
+            }
             let stored = store
                 .lock()
                 .unwrap()
@@ -25864,6 +25950,7 @@ fn handle_command(
                     status: row.status.clone(),
                     turn: row.turn,
                     live: false,
+                    thread: None,
                 })
                 .collect::<Vec<_>>();
             if entries.is_empty() {
@@ -34415,6 +34502,7 @@ fn agent_entries(state: &TuiState) -> Vec<AgentEntry> {
             status: status.to_string(),
             turn: 0,
             live: true,
+            thread: None,
         });
     }
     for message in tool_messages(state, None) {
@@ -34441,6 +34529,7 @@ fn agent_entries(state: &TuiState) -> Vec<AgentEntry> {
             status: status.to_string(),
             turn: message.turn,
             live: false,
+            thread: None,
         });
     }
     entries
@@ -67266,6 +67355,7 @@ exit 1
                     status: "done".into(),
                     turn: index as i64,
                     live: false,
+                    thread: None,
                 })
                 .collect(),
         };
@@ -88804,6 +88894,89 @@ exit 1
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("Explore@xhigh | Find the parser"), "{text}");
         assert!(text.contains("turn 3"), "{text}");
+    }
+
+    #[test]
+    fn agents_all_lists_every_thread_and_enter_opens_where_it_ran() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other project".into(),
+                cwd: "/other".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .add_subagent(
+                &state.thread.id,
+                1,
+                "claude",
+                Some("toolu_here"),
+                "Plan",
+                None,
+                None,
+                "done",
+                "2026-01-01T00:00:00Z",
+                None,
+            )
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .add_subagent(
+                &other.id,
+                2,
+                "claude",
+                Some("toolu_there"),
+                "Explore",
+                Some("Find the parser"),
+                None,
+                "done",
+                "2026-01-01T00:01:00Z",
+                None,
+            )
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/agents all");
+        let Overlay::AgentsPicker { entries, .. } = &state.overlay else {
+            panic!("expected the cross-thread agents picker");
+        };
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.label == "other project | Explore | Find the parser"),
+            "{entries:?}"
+        );
+        let selected = entries
+            .iter()
+            .position(|entry| entry.thread.as_deref() == Some(other.id.as_str()))
+            .expect("the other thread's row");
+        state.overlay = Overlay::AgentsPicker {
+            selected,
+            entries: entries.clone(),
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.thread.id, other.id, "enter opens where it ran");
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state
+                .open_tabs
+                .iter()
+                .filter(|tab| tab.id() == other.id)
+                .count(),
+            1
+        );
+
+        handle_command(&mut state, &store, &sender, "/agents nope");
+        assert_eq!(state.notice.as_deref(), Some("agents: /agents [all]"));
     }
 
     #[test]

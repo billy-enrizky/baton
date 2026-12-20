@@ -6179,6 +6179,35 @@ impl BatonStore {
         Ok(rows)
     }
 
+    /// Every recorded subagent across threads, newest first, with the thread
+    /// title so a cross-session view can name where each agent ran.
+    pub fn list_all_subagents(&self, limit: usize) -> Result<Vec<(String, SubagentRow)>> {
+        let mut statement = self.db.prepare(
+            "SELECT t.title, s.id, s.thread_id, s.turn, s.provider, s.call_id, s.name, s.detail, s.effort, s.status, s.started_at, s.finished_at FROM subagents s JOIN threads t ON t.id = s.thread_id ORDER BY s.id DESC LIMIT ?",
+        )?;
+        let rows = statement
+            .query_map(params![limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SubagentRow {
+                        id: row.get(1)?,
+                        thread_id: row.get(2)?,
+                        turn: row.get(3)?,
+                        provider: row.get(4)?,
+                        call_id: row.get(5)?,
+                        name: row.get(6)?,
+                        detail: row.get(7)?,
+                        effort: row.get(8)?,
+                        status: row.get(9)?,
+                        started_at: row.get(10)?,
+                        finished_at: row.get(11)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn add_message(
         &self,
         thread_id: &str,
@@ -12403,6 +12432,67 @@ CREATE TABLE audit_events (
                 .phase,
             TurnPhase::Running
         );
+    }
+
+    #[test]
+    fn every_threads_subagents_come_back_with_their_titles() {
+        let store = BatonStore::memory().unwrap();
+        let first = store
+            .create_thread(NewThread {
+                title: "first project".into(),
+                cwd: "/one".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let second = store
+            .create_thread(NewThread {
+                title: "second project".into(),
+                cwd: "/two".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_subagent(
+                &first.id,
+                1,
+                "claude",
+                Some("toolu_1"),
+                "Explore",
+                None,
+                None,
+                "done",
+                "2026-01-01T00:00:00Z",
+                None,
+            )
+            .unwrap();
+        store
+            .add_subagent(
+                &second.id,
+                1,
+                "codex",
+                Some("toolu_2"),
+                "review",
+                None,
+                None,
+                "done",
+                "2026-01-01T00:01:00Z",
+                None,
+            )
+            .unwrap();
+        let rows = store.list_all_subagents(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "second project", "newest row first");
+        assert_eq!(rows[0].1.thread_id, second.id);
+        assert_eq!(rows[0].1.name, "review");
+        assert_eq!(rows[1].0, "first project");
+        assert_eq!(rows[1].1.thread_id, first.id);
+        let capped = store.list_all_subagents(1).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].1.name, "review");
     }
 
     #[test]

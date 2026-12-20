@@ -4007,11 +4007,69 @@ fn main_result(started: Instant) -> Result<()> {
             }
             Ok(())
         }
-        cli::Commands::Agents { json } => {
-            let Some(thread_id) = cli.thread.as_deref() else {
-                anyhow::bail!("agents needs a thread id: baton agents -t <thread-id> [--json]");
-            };
+        cli::Commands::Agents { all, json } => {
             let store = open_store(None)?;
+            if all {
+                if let Some(thread_id) = cli.thread.as_deref() {
+                    anyhow::bail!("agents --all cannot be combined with -t {thread_id}; drop one");
+                }
+                let rows = store.list_all_subagents(200)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": status::SCHEMA_VERSION,
+                            "subagents": rows.iter().map(|(title, row)| serde_json::json!({
+                                "thread_title": title,
+                                "thread_id": row.thread_id,
+                                "turn": row.turn,
+                                "provider": row.provider,
+                                "call_id": row.call_id,
+                                "name": row.name,
+                                "detail": row.detail,
+                                "effort": row.effort,
+                                "status": row.status,
+                                "started_at": row.started_at,
+                                "finished_at": row.finished_at,
+                            })).collect::<Vec<_>>(),
+                        }))?
+                    );
+                } else if rows.is_empty() {
+                    println!("no subagents recorded in any thread");
+                } else {
+                    println!("{} subagent(s) across every thread", rows.len());
+                    for (title, row) in &rows {
+                        let effort = row
+                            .effort
+                            .as_deref()
+                            .filter(|effort| !effort.is_empty())
+                            .map(|effort| format!("@{effort}"))
+                            .unwrap_or_default();
+                        println!(
+                            "  {} | turn {:<3} {:<9} {}{} | {}{}",
+                            sanitize::sanitize_terminal_text(title),
+                            row.turn,
+                            row.status,
+                            sanitize::sanitize_terminal_text(&row.name),
+                            effort,
+                            row.detail
+                                .as_deref()
+                                .map(|detail| sanitize::sanitize_terminal_text(detail))
+                                .unwrap_or_default(),
+                            row.call_id
+                                .as_deref()
+                                .map(|id| format!(" | {id}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            let Some(thread_id) = cli.thread.as_deref() else {
+                anyhow::bail!(
+                    "agents needs a thread id: baton agents -t <thread-id> [--json], or baton agents --all"
+                );
+            };
             let thread = resolve_thread(&store, thread_id)?;
             let rows = store.list_subagents(&thread.id)?;
             if json {

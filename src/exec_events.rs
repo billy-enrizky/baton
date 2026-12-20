@@ -96,6 +96,11 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "type": "notice",
             "text": text,
         }),
+        TurnEvent::RetryActivity { kind, message } => json!({
+            "type": "retry_activity",
+            "kind": kind.as_str(),
+            "message": message,
+        }),
         TurnEvent::ThreadGoal { goal, paused } => json!({
             "type": "thread_goal",
             "goal": goal,

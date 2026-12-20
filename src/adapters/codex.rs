@@ -9,7 +9,7 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
     standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BatonAdapter,
-    CompactSessionInput, ForkSessionInput, LineReader, LineWriter, ModelListInput,
+    CompactSessionInput, ForkSessionInput, LineReader, LineWriter, ModelListInput, RetryKind,
     RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves,
     TurnEvent, TurnEventSender, TurnStartInput,
 };
@@ -1209,6 +1209,52 @@ fn file_change_tool(changes: &[Value]) -> &'static str {
 
 /// The configured reasoning effort an item reports, when it names one. Newer
 /// app-servers use `reasoningEffort`; older records carried the snake_case key.
+/// A transient provider error the app server says it will retry. The kind
+/// comes from the structured `codexErrorInfo` first and the HTTP status
+/// second, so a 429 is never reported as a generic temporary error.
+fn retry_activity(params: &Value) -> Option<(RetryKind, String)> {
+    if !params
+        .get("willRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let message = params
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(|message| message.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| "the harness is retrying".to_string());
+    let message = message.chars().take(280).collect::<String>();
+    let info = params.pointer("/error/codexErrorInfo");
+    let variant = info
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            info.and_then(Value::as_object)
+                .and_then(|object| object.keys().next().cloned())
+        });
+    let status = info
+        .and_then(Value::as_object)
+        .and_then(|object| object.values().next())
+        .and_then(|value| value.get("httpStatusCode"))
+        .and_then(Value::as_u64);
+    let kind = match variant.as_deref() {
+        Some("rateLimitExceeded") => RetryKind::RateLimited,
+        Some("serverOverloaded" | "internalServerError") => RetryKind::ServerError,
+        Some(
+            "httpConnectionFailed"
+            | "responseStreamConnectionFailed"
+            | "responseStreamDisconnected",
+        ) => RetryKind::ConnectionError,
+        _ if status == Some(429) => RetryKind::RateLimited,
+        _ if status.is_some_and(|status| (500..600).contains(&status)) => RetryKind::ServerError,
+        _ => RetryKind::Temporary,
+    };
+    Some((kind, message))
+}
+
 fn item_reasoning_effort(item: &Value) -> Option<String> {
     item.get("reasoningEffort")
         .or_else(|| item.get("reasoning_effort"))
@@ -1685,6 +1731,14 @@ impl BatonAdapter for CodexAdapter {
                                 });
                                 break Err(anyhow::anyhow!(message));
                             }
+                        }
+                    }
+                }
+                "error" => {
+                    let error_thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+                    if error_thread == thread_id {
+                        if let Some((kind, message)) = retry_activity(&params) {
+                            let _ = emit.send(TurnEvent::RetryActivity { kind, message });
                         }
                     }
                 }

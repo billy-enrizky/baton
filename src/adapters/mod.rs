@@ -339,6 +339,36 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
     detail_with_output(detail, output)
 }
 
+/// Why a harness is retrying a transient provider error. The TUI names the
+/// kind so a rate limit is not mistaken for a dropped connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryKind {
+    RateLimited,
+    ServerError,
+    ConnectionError,
+    Temporary,
+}
+
+impl RetryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RetryKind::RateLimited => "rate_limited",
+            RetryKind::ServerError => "server_error",
+            RetryKind::ConnectionError => "connection_error",
+            RetryKind::Temporary => "temporary_error",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RetryKind::RateLimited => "rate limited",
+            RetryKind::ServerError => "server error",
+            RetryKind::ConnectionError => "connection dropped",
+            RetryKind::Temporary => "temporary error",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TurnEvent {
     ProviderTurnId {
@@ -365,6 +395,12 @@ pub enum TurnEvent {
     /// a permission-mode fallback.
     Notice {
         text: String,
+    },
+    /// The harness is retrying a transient provider error. `message` is the
+    /// harness text, bounded before it reaches the transcript.
+    RetryActivity {
+        kind: RetryKind,
+        message: String,
     },
     /// A harness-reported thread goal. A null goal clears it; paused keeps the
     /// objective but stops the harness from working toward it.

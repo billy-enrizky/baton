@@ -4035,3 +4035,213 @@ async fn a_network_notice_is_not_a_failure_for_another_acp_harness() {
         "the turn completes for a harness without this notice: {events:?}"
     );
 }
+
+/// Replies with a detached terminal still on the background roster and never
+/// exits it. `change` optionally adds a second task partway through the hold.
+async fn fake_acp_agent_background_hold(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    change: Option<Duration>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        let update = |value: Value| {
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": { "sessionId": "hold-session", "update": value }
+            })
+        };
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 2,
+                            "authMethods": [ { "id": "cached_token", "name": "Cached token", "type": "oauth" } ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "hold-session" } }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "terminal_update",
+                        "terminalId": "term-1",
+                        "command": "sleep 60"
+                    })),
+                )
+                .await;
+                send(
+                    &mut write,
+                    update(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn",
+                        "background": [ { "type": "terminal", "terminalId": "term-1" } ]
+                    })),
+                )
+                .await;
+                if let Some(change) = change {
+                    tokio::time::sleep(change).await;
+                    send(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "terminal_update",
+                            "terminalId": "term-2",
+                            "command": "sleep 61"
+                        })),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "state_update",
+                            "state": "idle",
+                            "stopReason": "end_turn",
+                            "background": [
+                                { "type": "terminal", "terminalId": "term-1" },
+                                { "type": "terminal", "terminalId": "term-2" }
+                            ]
+                        })),
+                    )
+                    .await;
+                }
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn background_hold_events(
+    grace: Duration,
+    change: Option<Duration>,
+) -> (Vec<TurnEvent>, Duration) {
+    let spawner: HalvesSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
+        let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+        tokio::spawn(fake_acp_agent_background_hold(
+            server_read,
+            server_write,
+            change,
+        ));
+        Ok(halves)
+    });
+    let mut adapter =
+        AcpAdapter::new(ProviderId::Antigravity, spawner).with_background_hold_grace(grace);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "thread".into(),
+                cwd: "/work".into(),
+                model: "model".into(),
+                effort: None,
+                prompt: "start a server".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the hold settles the turn instead of hanging")
+    .expect("the settled hold is not a failed turn");
+    let elapsed = started.elapsed();
+    (event_receiver.try_iter().collect(), elapsed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unexited_background_task_settles_the_turn_at_the_hold_grace() {
+    let (events, elapsed) = background_hold_events(Duration::from_millis(150), None).await;
+    assert!(
+        elapsed >= Duration::from_millis(140),
+        "the turn holds for the grace first: {elapsed:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks }
+                if tasks.len() == 1
+                    && tasks[0].id == "term-1"
+                    && tasks[0].description.as_deref() == Some("sleep 60")
+        )),
+        "the running command stays on the roster: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::Notice { text }
+                if text.contains("1 background task") && text.contains("rows stay")
+        )),
+        "the turn says why it settled with the row kept: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the turn completes rather than hanging: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_change_restarts_the_hold_clock() {
+    let (events, elapsed) =
+        background_hold_events(Duration::from_millis(150), Some(Duration::from_millis(120))).await;
+    assert!(
+        elapsed >= Duration::from_millis(240),
+        "the roster change restarts the grace: {elapsed:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::BackgroundTasks { tasks } if tasks.len() == 2
+        )),
+        "the new roster level is shown: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::Notice { text } if text.contains("2 background task")
+        )),
+        "the settled notice names the current count: {events:?}"
+    );
+}

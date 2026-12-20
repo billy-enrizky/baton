@@ -816,7 +816,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -956,6 +956,14 @@ CREATE TABLE IF NOT EXISTS review_notes (
   sent_at TEXT
 );
 CREATE INDEX IF NOT EXISTS review_notes_thread_turn_idx ON review_notes (thread_id, turn, sent_at);
+CREATE TABLE IF NOT EXISTS review_viewed (
+  thread_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  path TEXT NOT NULL,
+  diff_fingerprint TEXT NOT NULL,
+  viewed_at TEXT NOT NULL,
+  PRIMARY KEY (thread_id, turn, path)
+);
 CREATE TABLE IF NOT EXISTS queued_messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   thread_id TEXT NOT NULL,
@@ -4128,6 +4136,47 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Marks one file of a turn diff viewed or clears the mark. A different
+    /// diff fingerprint replaces the old mark instead of inheriting it.
+    pub fn set_review_viewed(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        path: &str,
+        diff_fingerprint: &str,
+        viewed: bool,
+    ) -> Result<()> {
+        if viewed {
+            self.write_execute(
+                "INSERT INTO review_viewed (thread_id, turn, path, diff_fingerprint, viewed_at) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(thread_id, turn, path) DO UPDATE SET diff_fingerprint = excluded.diff_fingerprint, viewed_at = excluded.viewed_at",
+                params![thread_id, turn, path, diff_fingerprint, now_iso()],
+            )?;
+        } else {
+            self.write_execute(
+                "DELETE FROM review_viewed WHERE thread_id = ? AND turn = ? AND path = ?",
+                params![thread_id, turn, path],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Files marked viewed for this exact turn diff.
+    pub fn list_review_viewed(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        diff_fingerprint: &str,
+    ) -> Result<Vec<String>> {
+        let mut statement = self.db.prepare(
+            "SELECT path FROM review_viewed WHERE thread_id = ? AND turn = ? AND diff_fingerprint = ? ORDER BY path",
+        )?;
+        let rows = statement
+            .query_map(params![thread_id, turn, diff_fingerprint], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
     fn touch_thread(&self, id: &str) -> Result<()> {
         self.write_execute(
             "UPDATE threads SET updated_at = ? WHERE id = ?",
@@ -6509,6 +6558,10 @@ impl BatonStore {
             params![thread_id],
         )?;
         tx.execute(
+            "DELETE FROM review_viewed WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
             "DELETE FROM subagents WHERE thread_id = ?",
             params![thread_id],
         )?;
@@ -6577,6 +6630,10 @@ impl BatonStore {
         )?;
         tx.execute(
             "DELETE FROM review_notes WHERE thread_id = ? AND turn >= ?",
+            params![thread_id, from_turn],
+        )?;
+        tx.execute(
+            "DELETE FROM review_viewed WHERE thread_id = ? AND turn >= ?",
             params![thread_id, from_turn],
         )?;
         if !keep_provider_sessions {
@@ -12397,5 +12454,55 @@ CREATE TABLE audit_events (
         assert_eq!(rows[1].effort.as_deref(), Some("xhigh"));
         assert_eq!(rows[1].status, "unknown");
         assert!(rows[1].finished_at.is_none());
+    }
+
+    #[test]
+    fn review_viewed_marks_round_trip_and_follow_the_fingerprint() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "review".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        assert!(store
+            .list_review_viewed(&thread.id, 1, "fp-1")
+            .unwrap()
+            .is_empty());
+        store
+            .set_review_viewed(&thread.id, 1, "src/b.rs", "fp-1", true)
+            .unwrap();
+        store
+            .set_review_viewed(&thread.id, 1, "src/a.rs", "fp-1", true)
+            .unwrap();
+        assert_eq!(
+            store.list_review_viewed(&thread.id, 1, "fp-1").unwrap(),
+            vec!["src/a.rs".to_string(), "src/b.rs".to_string()]
+        );
+        assert!(store
+            .list_review_viewed(&thread.id, 1, "fp-2")
+            .unwrap()
+            .is_empty());
+        store
+            .set_review_viewed(&thread.id, 1, "src/a.rs", "fp-1", false)
+            .unwrap();
+        assert_eq!(
+            store.list_review_viewed(&thread.id, 1, "fp-1").unwrap(),
+            vec!["src/b.rs".to_string()]
+        );
+        store
+            .set_review_viewed(&thread.id, 1, "src/b.rs", "fp-2", true)
+            .unwrap();
+        assert_eq!(
+            store.list_review_viewed(&thread.id, 1, "fp-2").unwrap(),
+            vec!["src/b.rs".to_string()]
+        );
+        assert!(store
+            .list_review_viewed(&thread.id, 1, "fp-1")
+            .unwrap()
+            .is_empty());
     }
 }

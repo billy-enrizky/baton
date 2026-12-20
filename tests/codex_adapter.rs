@@ -1481,6 +1481,159 @@ async fn codex_adapter_streams_deltas_before_turn_completion() {
     assert_eq!(completed, "streamed live");
 }
 
+async fn fake_server_retry_activity(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-retry", "path": "/rollout.jsonl" } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-retry", "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "error",
+                        "params": {
+                            "threadId": "native-retry",
+                            "willRetry": true,
+                            "error": {
+                                "message": "stream disconnected   during response",
+                                "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": 503 } }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "error",
+                        "params": {
+                            "threadId": "native-retry",
+                            "willRetry": false,
+                            "error": { "message": "unrelated fatal error" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-retry",
+                            "turn": {
+                                "id": "turn-retry",
+                                "status": "completed",
+                                "items": [ { "type": "agentMessage", "text": "recovered" } ]
+                            }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_reports_retry_activity_only_when_the_server_will_retry() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_retry_activity(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "gpt-6.1-sol".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        )
+        .await
+        .unwrap();
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let retries: Vec<&baton::adapters::TurnEvent> = events
+        .iter()
+        .filter(|event| matches!(event, baton::adapters::TurnEvent::RetryActivity { .. }))
+        .collect();
+    assert_eq!(retries.len(), 1, "{events:?}");
+    match retries[0] {
+        baton::adapters::TurnEvent::RetryActivity { kind, message } => {
+            assert_eq!(*kind, baton::adapters::RetryKind::ConnectionError);
+            assert_eq!(message, "stream disconnected during response");
+        }
+        _ => unreachable!(),
+    }
+    let retry_index = events
+        .iter()
+        .position(|event| matches!(event, baton::adapters::TurnEvent::RetryActivity { .. }))
+        .expect("retry activity");
+    let completed_index = events
+        .iter()
+        .position(|event| matches!(event, baton::adapters::TurnEvent::TurnCompleted { .. }))
+        .expect("turn completed");
+    assert!(retry_index < completed_index, "{events:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_adapter_resumes_sessions_and_maps_approvals() {
     let spawner = Arc::new(

@@ -1814,7 +1814,7 @@ async fn claude_compaction_ignores_an_inherited_task_result() {
     .await
     .expect("compaction completes")
     .expect("an inherited task result does not fail the compaction");
-    assert!(compacted);
+    assert!(compacted.compacted);
     adapter.dispose().await.unwrap();
 }
 
@@ -1857,7 +1857,7 @@ async fn claude_adapter_compacts_a_native_thread() {
     .await
     .expect("compaction completes")
     .expect("compaction succeeds");
-    assert!(compacted);
+    assert!(compacted.compacted);
     assert_eq!(
         prompt_receiver.recv().await.as_deref(),
         Some("/compact"),

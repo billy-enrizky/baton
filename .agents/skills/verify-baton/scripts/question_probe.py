@@ -94,7 +94,7 @@ for line in sys.stdin:
                             "options": [
                                 {
                                     "label": "Use the key sk-probe-1234567890",
-                                    "description": "Keep fixture data tightly validated.",
+                                    "description": "תיאור קצר",
                                 },
                                 {
                                     "label": "UI flexibility",
@@ -312,6 +312,8 @@ def main() -> int:
             missing.append("an unexpected child question source")
         if SECRET in before_text:
             missing.append("the raw key leaked to the question screen")
+        if not any(line.endswith("קצר│") for line in before_text.splitlines()):
+            missing.append("an RTL description aligned to the right edge")
         passed = (
             answers is not None
             and answers.get("schema_preference", {}).get("answers") == expected["schema_preference"]

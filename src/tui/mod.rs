@@ -28381,6 +28381,76 @@ fn take_grapheme_chars(text: &str, budget: usize) -> (String, bool) {
     (out, false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParagraphDirection {
+    Ltr,
+    Rtl,
+}
+
+/// The paragraph direction from the first strong character. Digits,
+/// punctuation, and whitespace do not decide it, so a leading count or
+/// bracket takes the direction of the words after it.
+fn paragraph_direction(text: &str) -> ParagraphDirection {
+    for ch in text.chars() {
+        if is_rtl_char(ch) {
+            return ParagraphDirection::Rtl;
+        }
+        if ch.is_alphabetic() {
+            return ParagraphDirection::Ltr;
+        }
+    }
+    ParagraphDirection::Ltr
+}
+
+fn is_rtl_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x0590..=0x05FF   // Hebrew
+        | 0x0600..=0x08FF // Arabic, Syriac, Thaana, NKo, Samaritan, Mandaic
+        | 0xFB1D..=0xFDFF // Hebrew and Arabic presentation forms A
+        | 0xFE70..=0xFEFF // Arabic presentation forms B
+        | 0x10840..=0x1085F // Imperial Aramaic
+        | 0x10900..=0x1093F // Phoenician, Lydian
+        | 0x10A00..=0x10A5F // Kharoshthi
+        | 0x10A60..=0x10A9F // Old South Arabian, Old North Arabian
+        | 0x10AC0..=0x10AFF // Manichaean
+        | 0x10B00..=0x10B5F // Avestan, Inscriptional Parthian
+        | 0x10B80..=0x10BAF // Psalter Pahlavi
+        | 0x10C00..=0x10C4F // Old Turkic
+        | 0x10C80..=0x10CFF // Old Hungarian
+        | 0x10D00..=0x10D3F // Hanifi Rohingya
+        | 0x10E80..=0x10EBF // Yezidi
+        | 0x10F00..=0x10F6F // Old Sogdian, Sogdian
+        | 0x10F70..=0x10FAF // Old Uyghur
+        | 0x10FB0..=0x10FDF // Chorasmian
+        | 0x10FE0..=0x10FFF // Elymaic
+        | 0x1E800..=0x1E8DF // Mende Kikakui
+        | 0x1EE00..=0x1EEFF // Arabic mathematical alphabetic symbols
+    )
+}
+
+/// One picker row: the marker keeps its column, and an RTL label sits at the
+/// start edge, which is the right edge for that paragraph.
+fn question_option_line(prefix: &str, label: &str, width: usize) -> String {
+    let prefix_width = prefix.chars().count();
+    let label = truncate_chars(label, width.saturating_sub(prefix_width));
+    if paragraph_direction(&label) == ParagraphDirection::Rtl {
+        let pad = width.saturating_sub(prefix_width + label.chars().count());
+        format!("{prefix}{}{label}", " ".repeat(pad))
+    } else {
+        format!("{prefix}{label}")
+    }
+}
+
+fn question_text_line(text: &str, width: usize) -> String {
+    let text = truncate_chars(text, width);
+    if paragraph_direction(&text) == ParagraphDirection::Rtl {
+        let pad = width.saturating_sub(text.chars().count());
+        format!("{}{text}", " ".repeat(pad))
+    } else {
+        text
+    }
+}
+
 fn truncate_chars(text: &str, limit: usize) -> String {
     if limit == 0 {
         return String::new();
@@ -41897,7 +41967,7 @@ fn draw_question(
             format!("{marker} ")
         };
         lines.push(Line::styled(
-            truncate_chars(&format!("{prefix}{}", option.label), width),
+            question_option_line(&prefix, &option.label, width),
             style,
         ));
     }
@@ -41929,7 +41999,7 @@ fn draw_question(
     } else if let Some(option) = prompt.options.get(question.selected) {
         if !option.description.is_empty() {
             lines.push(Line::styled(
-                truncate_chars(&option.description, width),
+                question_text_line(&option.description, width),
                 Style::default().fg(COLORS.muted),
             ));
         }
@@ -49579,6 +49649,75 @@ mod tests {
             "a plain PageDown still jumps the choice list"
         );
         assert_eq!(question.page, 0);
+    }
+
+    #[test]
+    fn paragraph_direction_follows_the_first_strong_character() {
+        assert_eq!(paragraph_direction("hello"), ParagraphDirection::Ltr);
+        assert_eq!(paragraph_direction("مرحبا"), ParagraphDirection::Rtl);
+        assert_eq!(paragraph_direction("123 مرحبا"), ParagraphDirection::Rtl);
+        assert_eq!(paragraph_direction("abc שלום"), ParagraphDirection::Ltr);
+        assert_eq!(paragraph_direction("(שלום)"), ParagraphDirection::Rtl);
+        assert_eq!(paragraph_direction("123"), ParagraphDirection::Ltr);
+        assert_eq!(paragraph_direction(""), ParagraphDirection::Ltr);
+    }
+
+    #[test]
+    fn an_rtl_question_row_aligns_to_the_right_edge() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "question".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: "Question".into(),
+                question: "Pick one".into(),
+                options: vec![
+                    QuestionOption {
+                        id: String::new(),
+                        label: "אבג".into(),
+                        description: "תיאור קצר".into(),
+                    },
+                    QuestionOption {
+                        id: String::new(),
+                        label: "Latin".into(),
+                        description: String::new(),
+                    },
+                ],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        let screen = buffer_lines(&render_state(&state, 60, 24)).join("\n");
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("אבג") && line.ends_with("אבג│")),
+            "{screen}"
+        );
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("תיאור") && line.ends_with("קצר│")),
+            "{screen}"
+        );
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains("Latin") && !line.ends_with("Latin│")),
+            "{screen}"
+        );
     }
 
     #[test]

@@ -65,7 +65,13 @@ pub struct OpenCodeAdapter {
     recorder: ProcessRecorder,
     lifecycle: AdapterLifecycle,
     usage: Option<crate::opencode_usage::OpenCodeUsageProbe>,
+    /// How long a prompt may sit admitted without a session event before the
+    /// adapter reads the session back. A missing model is admitted, then never
+    /// starts a step, and waiting the full idle timeout hides the reason.
+    start_grace: std::time::Duration,
 }
+
+const DEFAULT_START_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Build the v2 prompt body. Image markers become `PromptInputFileAttachment`
 /// entries with a local `file://` URI and their real media type, so OpenCode
@@ -139,7 +145,15 @@ impl OpenCodeAdapter {
             recorder,
             lifecycle: AdapterLifecycle::new(),
             usage: None,
+            start_grace: DEFAULT_START_GRACE,
         }
+    }
+
+    /// Test seam for the start grace. Production callers use the default or
+    /// BATON_OPENCODE_START_SECS.
+    pub fn with_start_grace(mut self, grace: std::time::Duration) -> Self {
+        self.start_grace = grace;
+        self
     }
 
     pub fn with_usage(
@@ -252,6 +266,15 @@ async fn wait_for_event(
         Ok(None) => EventWait::Closed,
         Err(_) => EventWait::Idle,
     }
+}
+
+fn start_grace_timeout(fallback: std::time::Duration) -> std::time::Duration {
+    std::env::var("BATON_OPENCODE_START_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(fallback)
 }
 
 fn event_idle_timeout() -> std::time::Duration {
@@ -491,6 +514,102 @@ fn find_tool_output(value: &Value, call_id: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// What the session row says when the event stream went quiet before a step
+/// started. The event stream is the fast path; this read is the safety net.
+#[derive(Debug, PartialEq, Eq)]
+enum SessionOutcome {
+    /// No assistant message exists yet, so nothing ran.
+    NotStarted,
+    /// An assistant message exists and is still open, so the turn is running
+    /// and the caller should keep waiting.
+    Running,
+    /// The harness recorded an error for the newest assistant message.
+    Failed(String),
+    /// The answer completed without the completion event reaching us.
+    Completed(String),
+}
+
+fn session_outcome(frame: &Value) -> SessionOutcome {
+    let messages = match frame.get("data").and_then(Value::as_array) {
+        Some(messages) => messages,
+        None => return SessionOutcome::NotStarted,
+    };
+    let assistant = messages
+        .iter()
+        .find(|message| message.get("type").and_then(Value::as_str) == Some("assistant"));
+    let Some(assistant) = assistant else {
+        return SessionOutcome::NotStarted;
+    };
+    let error = assistant
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty());
+    if let Some(error) = error {
+        return SessionOutcome::Failed(error.to_string());
+    }
+    if assistant.get("finish").and_then(Value::as_str) == Some("error") {
+        return SessionOutcome::Failed("opencode finished the turn with an error".to_string());
+    }
+    let settled = assistant.pointer("/time/completed").map(|_| ()).is_some();
+    if !settled {
+        return SessionOutcome::Running;
+    }
+    SessionOutcome::Completed(assistant_text(assistant))
+}
+
+fn assistant_text(message: &Value) -> String {
+    let mut text = String::new();
+    for key in ["content", "parts"] {
+        let Some(parts) = message.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            let is_text = part
+                .get("type")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "text");
+            if !is_text {
+                continue;
+            }
+            if let Some(piece) = part.get("text").and_then(Value::as_str) {
+                text.push_str(piece);
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(whole) = message.get("text").and_then(Value::as_str) {
+            text.push_str(whole);
+        }
+    }
+    text
+}
+
+async fn read_session_outcome(
+    runtime: &OpenCodeRuntime,
+    session_id: &str,
+) -> Option<SessionOutcome> {
+    let path = match runtime.version {
+        OpenCodeVersion::V2 => format!("/api/session/{session_id}/message"),
+        OpenCodeVersion::V1 => format!("/session/{session_id}/message"),
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runtime
+            .http
+            .get(format!("{}{}", runtime.base_url, path))
+            .header("Authorization", &runtime.auth_header)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: Value = response.json().await.ok()?;
+    Some(session_outcome(&body))
 }
 
 async fn fetch_tool_output(
@@ -1462,13 +1581,48 @@ impl BatonAdapter for OpenCodeAdapter {
         let mut sessions = TurnSessions::default();
         let mut usage: Option<TurnUsage> = None;
         let pending_approvals: Vec<tokio::sync::oneshot::Receiver<ApprovalDecision>> = Vec::new();
+        // An admitted prompt normally starts a step within a second. If no
+        // event arrives inside this grace, the session is read back so a
+        // missing model fails with its reason instead of waiting out the
+        // two minute idle stop.
+        let grace = start_grace_timeout(self.start_grace);
+        let start_deadline = tokio::time::Instant::now() + grace;
+        let mut started = false;
         let result: Result<()> = loop {
-            let (event_type, mut data) = match wait_for_event(&mut receiver, event_idle_timeout())
-                .await
-            {
+            let wait = if started {
+                event_idle_timeout()
+            } else {
+                event_idle_timeout()
+                    .min(start_deadline.saturating_duration_since(tokio::time::Instant::now()))
+            };
+            let (event_type, mut data) = match wait_for_event(&mut receiver, wait).await {
                 EventWait::Event(event) => event,
                 EventWait::Closed => break Err(anyhow::anyhow!("opencode event stream closed")),
                 EventWait::Idle => {
+                    if !started && tokio::time::Instant::now() >= start_deadline {
+                        match read_session_outcome(&runtime, &session_id).await {
+                            Some(SessionOutcome::Failed(message)) => {
+                                break Err(anyhow::anyhow!("{message}"));
+                            }
+                            Some(SessionOutcome::Completed(text)) => {
+                                final_text = text;
+                                break Ok(());
+                            }
+                            Some(SessionOutcome::Running) => {
+                                // A step is open, so only the event stream was
+                                // quiet. Fall back to the normal idle window.
+                                started = true;
+                                continue;
+                            }
+                            Some(SessionOutcome::NotStarted) => {
+                                break Err(anyhow::anyhow!(
+                                    "opencode admitted the prompt but started no step within {} seconds; the selected model may be missing from this install, so run /model to pick one",
+                                    grace.as_secs().max(1)
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
                     let path = match runtime.version {
                         OpenCodeVersion::V2 => {
                             format!("/api/session/{session_id}/interrupt")
@@ -1635,6 +1789,19 @@ impl BatonAdapter for OpenCodeAdapter {
                     }
                 }
             }
+            if matches!(
+                event_type.as_str(),
+                "session.next.step.started"
+                    | "session.text.delta"
+                    | "session.next.text.delta"
+                    | "message.part.delta"
+                    | "session.next.text.ended"
+                    | "session.tool.input.started"
+                    | "session.next.tool.input.started"
+                    | "session.next.tool.called"
+            ) {
+                started = true;
+            }
             let mut finished = handle_event(
                 &event_type,
                 &data,
@@ -1761,6 +1928,79 @@ mod tests {
         drop(sender);
         let wait = wait_for_event(&mut receiver, std::time::Duration::from_secs(5)).await;
         assert!(matches!(wait, EventWait::Closed));
+    }
+
+    #[test]
+    fn a_recorded_provider_error_is_the_turn_error() {
+        let frame = json!({
+            "data": [
+                {
+                    "type": "assistant",
+                    "time": {"created": 1, "completed": 2},
+                    "finish": "error",
+                    "content": [],
+                    "error": {"type": "unknown", "message": "Provider request failed with HTTP 401: invalid x-api-key"}
+                },
+                {"type": "user", "text": "hi"}
+            ]
+        });
+        assert_eq!(
+            session_outcome(&frame),
+            SessionOutcome::Failed(
+                "Provider request failed with HTTP 401: invalid x-api-key".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_finished_answer_is_recovered_from_the_session_rows() {
+        let frame = json!({
+            "data": [{
+                "type": "assistant",
+                "time": {"created": 1, "completed": 2},
+                "finish": "stop",
+                "content": [
+                    {"type": "text", "text": "all "},
+                    {"type": "tool", "tool": "read"},
+                    {"type": "text", "text": "done"}
+                ]
+            }]
+        });
+        assert_eq!(
+            session_outcome(&frame),
+            SessionOutcome::Completed("all done".to_string())
+        );
+    }
+
+    #[test]
+    fn an_open_assistant_message_is_a_running_step() {
+        let frame = json!({
+            "data": [{"type": "assistant", "time": {"created": 1}, "content": []}]
+        });
+        assert_eq!(session_outcome(&frame), SessionOutcome::Running);
+    }
+
+    #[test]
+    fn an_empty_session_never_started() {
+        assert_eq!(
+            session_outcome(&json!({"data": []})),
+            SessionOutcome::NotStarted
+        );
+        assert_eq!(
+            session_outcome(&json!({"data": [{"type": "user", "text": "hi"}]})),
+            SessionOutcome::NotStarted
+        );
+    }
+
+    #[test]
+    fn a_finish_error_without_a_message_still_fails() {
+        let frame = json!({
+            "data": [{"type": "assistant", "time": {"created": 1, "completed": 2}, "finish": "error"}]
+        });
+        assert_eq!(
+            session_outcome(&frame),
+            SessionOutcome::Failed("opencode finished the turn with an error".to_string())
+        );
     }
 
     #[test]

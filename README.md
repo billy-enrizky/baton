@@ -822,7 +822,7 @@ The table rejects updates and deletes. A grant mint or revoke commits with its a
 | --- | --- |
 | `turn.submit` | Host engine. Scope `operate`. Thread id. Same transaction as the message and turn rows. The digest covers the thread, provider, model, and queue-drain flag, never the prompt. |
 | `turn.submit_request` | Grant id. Scope `operate`. Thread id. Written before the engine starts for a socket submit. |
-| `project.trust` | `local_cli` for the CLI, the TUI, or the grant id for a socket trust request. Scope `trust` for the socket. Project root. The digest covers the exact `baton.json` bytes. Same transaction as the trust row. |
+| `project.trust` | `local_cli` for the CLI, the TUI, or the grant id for a socket trust request. Scope `trust` for the socket. Project root. The digest covers the exact `baton.json` bytes. The audit scope stays `admin`, because trusting a project is an admin action; the socket grant still needs the `trust` scope. Same transaction as the trust row. |
 | `approval.decide` | `tui` or the grant id. Scope `approve`. Request id, kind, decision, and chosen label. Written before the provider receives the answer. If the row fails, the provider receives a denial. |
 | `question.answer` | `tui` or the grant id. Scope `approve`. Request id, prompt count, and chosen option labels. Baton counts free text but never commits it. If the row fails, the provider receives empty answers. |
 | `question.cancel` | `tui`. Scope `approve`. Request id and prompt count, with the cause in the result column as `turnEnded`. Written when a pending question is dropped because its turn settled. |

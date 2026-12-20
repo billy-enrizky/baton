@@ -66,6 +66,12 @@ In the workspace, open `/runs`, press `x`, choose a status, and press Enter. Bot
 - A checkout with open work from another thread is refused.
 - The conversation rewind still completes when the file restore is refused, so you can continue.
 
+## Enter or Backspace misbehaves in an editor opened from Baton
+
+Baton turns off Win32 input reporting, the Windows terminal mode that translates keys into records a terminal editor cannot read. It does this before the first frame and again before every editor or login handoff, so an editor opened from `/memory`, `/links`, or a file picker receives ordinary terminal input. On a terminal that does not define the mode the sequence is ignored.
+
+If an editor still ignores Enter or Backspace, run `baton doctor` and update the terminal. The mode belongs to the terminal, not to the harness.
+
 ## Approvals or questions came from a worker
 
 A worker can ask with `BATON_QUESTION:`. The run becomes `needs_input`.

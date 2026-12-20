@@ -32,6 +32,7 @@ COMMANDS = [
     ("/snooze", ["send a message before snoozing this thread"]),
     ("/changes", ["no diff recorded yet"]),
     ("/limits", ["no rate-limit data"]),
+    ("/doctor", ["providers:", "updates:"]),
     # The unit test `help_shows_common_paths_before_the_full_list` proves every
     # registered command is in the help text; this screen checks that a recently
     # added command reaches the rendered surface, which clips on a short terminal.

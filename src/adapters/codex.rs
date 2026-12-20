@@ -819,11 +819,9 @@ impl CodexAdapter {
                         }
                     }
                     "commandExecution" => {
-                        let command = item
-                            .get("command")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
+                        let command = crate::adapters::tidy_command(
+                            item.get("command").and_then(Value::as_str).unwrap_or(""),
+                        );
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
                             let _ = emit.send(TurnEvent::ToolStarted {

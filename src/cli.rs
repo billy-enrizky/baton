@@ -320,6 +320,27 @@ pub enum Commands {
             ]
         )]
         threads: bool,
+        /// Trust the project's baton.json over the socket (needs the trust scope)
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = [
+                "thread",
+                "threads",
+                "retry",
+                "submit",
+                "messages",
+                "follow",
+                "approvals",
+                "respond",
+                "questions",
+                "answer",
+                "queue",
+                "delete_queue",
+                "after"
+            ]
+        )]
+        trust: Option<String>,
         /// Reuse a key so a retried submit or respond returns the original result
         #[arg(long, value_name = "KEY", requires = "mutation")]
         idempotency_key: Option<String>,
@@ -2249,6 +2270,7 @@ mod tests {
                 json: true,
                 thread: None,
                 threads: false,
+                trust: None,
                 retry: None,
                 messages: false,
                 after: 0,
@@ -2267,6 +2289,35 @@ mod tests {
             }) => assert!(url.starts_with("baton://local#")),
             _ => panic!("expected attach"),
         }
+        let cli = Cli::try_parse_from([
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+            "--trust",
+            "/tmp/project",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Attach {
+                trust: Some(project),
+                ..
+            }) => assert_eq!(project, "/tmp/project"),
+            _ => panic!("expected a trust request"),
+        }
+        let conflict = Cli::try_parse_from([
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+            "--trust",
+            "/tmp/project",
+            "--thread",
+            "thread",
+            "--messages",
+        ]);
+        assert!(conflict.is_err(), "--trust cannot combine with a read mode");
+
         let cli = Cli::try_parse_from([
             "baton",
             "attach",

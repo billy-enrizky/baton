@@ -17,6 +17,7 @@ const PAIRING_PREFIX: &str = "baton://local#";
 const STATUS_REQUEST_ID: u64 = 1;
 const MESSAGES_REQUEST_ID: u64 = 2;
 const SUBMIT_REQUEST_ID: u64 = 3;
+const TRUST_REQUEST_ID: u64 = 12;
 const APPROVALS_REQUEST_ID: u64 = 4;
 const RESPOND_REQUEST_ID: u64 = 5;
 const QUESTIONS_REQUEST_ID: u64 = 6;
@@ -1148,6 +1149,23 @@ pub fn submit(
         timeout,
     )?;
     AttachSubmit::from_response(&response)
+}
+
+#[cfg(unix)]
+pub fn trust(
+    home: &Path,
+    credential: &PairingCredential,
+    project: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    request(
+        home,
+        credential,
+        "trust",
+        json!({ "project": project }),
+        TRUST_REQUEST_ID,
+        timeout,
+    )
 }
 
 #[cfg(unix)]

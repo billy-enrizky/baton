@@ -97,6 +97,11 @@ def main() -> int:
                 if opened:
                     break
         checks["settings opened"] = opened == str(settings)
+        # Startup turns Win32 input reporting off and every editor handoff
+        # repeats it, so the transcript carries the off escape twice.
+        checks["win32 input reporting disabled"] = (
+            bytes(transcript).count(b"\x1b[?9001l") >= 2
+        )
     finally:
         try:
             os.write(master, b"\x03")

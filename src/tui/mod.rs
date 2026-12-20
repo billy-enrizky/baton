@@ -2215,6 +2215,7 @@ struct TranscriptCacheKey {
     expand_diffs: bool,
     steer_pending: usize,
     banner: String,
+    older: bool,
 }
 
 struct HandoffPrompt {
@@ -2694,6 +2695,11 @@ pub struct TuiState {
     /// them, but the engine built its adapter map at startup.
     new_agents: std::collections::HashSet<crate::types::ProviderKey>,
     history: Vec<MessageRow>,
+    /// The oldest loaded message id while older pages may exist. The transcript
+    /// loads one page at the top edge instead of the whole thread.
+    history_older: Option<i64>,
+    /// The transcript line total when a page was prepended. The next draw adds
+    /// the growth to the scroll offset so the reader keeps their place.
     input: String,
     /// Absolute image paths staged for the next Codex prompt.
     pending_images: Vec<std::path::PathBuf>,
@@ -2979,7 +2985,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         client_refusal,
     } = launch;
     capability::require_interactive_terminal()?;
-    let history = store.lock().unwrap().list_messages(&thread.id)?;
+    let (history, history_older) = history_window(&store, &thread.id)?;
     let queued_messages = store
         .lock()
         .unwrap()
@@ -3127,6 +3133,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         adapter_lifecycles,
         new_agents: std::collections::HashSet::new(),
         history,
+        history_older,
         input: String::new(),
         pending_images: Vec::new(),
         pending_files: Vec::new(),
@@ -5300,7 +5307,7 @@ fn apply_engine_event(
                     let reply = store
                         .lock()
                         .unwrap()
-                        .list_messages(&thread_id)
+                        .list_recent_messages(&thread_id, 50)
                         .ok()
                         .and_then(|messages| {
                             messages
@@ -5334,7 +5341,7 @@ fn apply_engine_event(
                         state.secondary_history = store
                             .lock()
                             .unwrap()
-                            .list_messages(&thread_id)
+                            .list_recent_messages(&thread_id, HISTORY_PAGE)
                             .unwrap_or_default();
                     }
                     if ok {
@@ -5368,7 +5375,20 @@ fn apply_engine_event(
             state.tool_lines.clear();
             {
                 let guard = store.lock().unwrap();
-                state.history = guard.list_messages(&state.thread.id).unwrap_or_default();
+                let last = state.history.last().map(|message| message.id).unwrap_or(0);
+                if last == 0 {
+                    state.history = guard
+                        .list_recent_messages(&state.thread.id, HISTORY_PAGE)
+                        .unwrap_or_default();
+                    state.history_older = (state.history.len() == HISTORY_PAGE)
+                        .then(|| state.history.first().map(|message| message.id))
+                        .flatten();
+                } else {
+                    let fresh = guard
+                        .list_messages_after(&state.thread.id, last, HISTORY_PAGE * 5)
+                        .unwrap_or_default();
+                    state.history.extend(fresh);
+                }
                 if let Some(fresh) = guard.get_thread(&state.thread.id).unwrap_or(None) {
                     remember_open_thread(state, &fresh);
                     state.thread = fresh;
@@ -6016,9 +6036,33 @@ fn apply_orchestration_event(
                 view.last_activity = Some(std::time::Instant::now());
                 if let Some(thread_id) = thread_id {
                     if state.thread.id == thread_id {
-                        let history = store.lock().unwrap().list_messages(&thread_id).ok();
-                        if let Some(history) = history {
-                            state.history = history;
+                        let history = {
+                            let guard = store.lock().unwrap();
+                            let last = state.history.last().map(|message| message.id).unwrap_or(0);
+                            if last == 0 {
+                                guard
+                                    .list_recent_messages(&thread_id, HISTORY_PAGE)
+                                    .ok()
+                                    .map(|rows| {
+                                        let older = (rows.len() == HISTORY_PAGE)
+                                            .then(|| rows.first().map(|row| row.id))
+                                            .flatten();
+                                        (rows, older)
+                                    })
+                            } else {
+                                guard
+                                    .list_messages_after(&thread_id, last, HISTORY_PAGE * 5)
+                                    .ok()
+                                    .map(|fresh| (fresh, state.history_older))
+                            }
+                        };
+                        if let Some((fresh, older)) = history {
+                            if state.history.last().map(|message| message.id).unwrap_or(0) == 0 {
+                                state.history = fresh;
+                            } else {
+                                state.history.extend(fresh);
+                            }
+                            state.history_older = older;
                             state.streaming_text.clear();
                             state.pre_tool_blocks.clear();
                             state.tool_lines.clear();
@@ -7674,7 +7718,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
 /// current harness has not covered. A background auto-send must not skip that
 /// confirmation, so it keeps the queued message for a manual send instead.
 fn background_handoff_pending(store: &BatonStore, thread: &ThreadRow) -> bool {
-    let Ok(prior) = store.list_messages(&thread.id) else {
+    let Ok(prior) = store.list_recent_messages(&thread.id, 1) else {
         return true;
     };
     if prior.is_empty() {
@@ -8292,7 +8336,7 @@ fn set_secondary_pane(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thre
     state.secondary_history = store
         .lock()
         .unwrap()
-        .list_messages(thread_id)
+        .list_recent_messages(thread_id, HISTORY_PAGE)
         .unwrap_or_default();
     state.notice = Some(format!("secondary pane: {title}"));
 }
@@ -8582,7 +8626,12 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .ok()
         .flatten()
         .map(|source| source.title);
-    state.history = guard.list_messages(&thread.id).unwrap_or_default();
+    state.history = guard
+        .list_recent_messages(&thread.id, HISTORY_PAGE)
+        .unwrap_or_default();
+    state.history_older = (state.history.len() == HISTORY_PAGE)
+        .then(|| state.history.first().map(|message| message.id))
+        .flatten();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
     let read_error = guard.mark_notifications_read(&thread.id).err();
     clear_diff_views(state);
@@ -12303,7 +12352,12 @@ fn activate_thread(
         .ok()
         .flatten()
         .map(|source| source.title);
-    state.history = guard.list_messages(&thread.id).unwrap_or_default();
+    state.history = guard
+        .list_recent_messages(&thread.id, HISTORY_PAGE)
+        .unwrap_or_default();
+    state.history_older = (state.history.len() == HISTORY_PAGE)
+        .then(|| state.history.first().map(|message| message.id))
+        .flatten();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
     let read_error = guard.mark_notifications_read(&thread.id).err();
     clear_diff_views(state);
@@ -12348,7 +12402,7 @@ fn activate_thread(
         state.secondary_history = store
             .lock()
             .unwrap()
-            .list_messages(&previous)
+            .list_recent_messages(&previous, HISTORY_PAGE)
             .unwrap_or_default();
         // The pair is the same layout from either side of the swap.
         state.pane_layouts.insert(
@@ -20103,11 +20157,7 @@ fn compact_stored_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) 
     let result = store.lock().unwrap().compact_thread(&thread_id, &summary);
     match result {
         Ok(turn) => {
-            state.history = store
-                .lock()
-                .unwrap()
-                .list_messages(&thread_id)
-                .unwrap_or_default();
+            reload_history_window(state, store);
             state.scroll_offset = 0;
             state.notice = Some(format!(
                 "compacted {} messages into turn {turn}; usage history is kept",
@@ -21490,8 +21540,8 @@ fn apply_native_rewind_event(
                 return;
             }
             let checkpoint = {
+                reload_history_window(state, store);
                 let guard = store.lock().unwrap();
-                state.history = guard.list_messages(&state.thread.id).unwrap_or_default();
                 state.queued_messages = guard
                     .list_queued_messages(&state.thread.id)
                     .unwrap_or_default();
@@ -21538,8 +21588,8 @@ fn apply_rewind(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, turn: i64,
         Ok(()) => {
             state.clear_plans_for(&state.thread.id.clone());
             {
+                reload_history_window(state, store);
                 let guard = store.lock().unwrap();
-                state.history = guard.list_messages(&state.thread.id).unwrap_or_default();
                 if let Some(checkpoint) = guard
                     .get_checkpoint(&state.thread.id, turn - 1)
                     .unwrap_or(None)
@@ -22157,11 +22207,21 @@ fn apply_shell_event(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, event
         }
     };
     if event.thread_id == state.thread.id {
-        state.history = store
-            .lock()
-            .unwrap()
-            .list_messages(&state.thread.id)
-            .unwrap_or_default();
+        let last = state.history.last().map(|message| message.id).unwrap_or(0);
+        if last == 0 {
+            // `history_window` takes the store lock itself, so it must run
+            // outside this borrow.
+            let (rows, older) = history_window(store, &state.thread.id).unwrap_or_default();
+            state.history = rows;
+            state.history_older = older;
+        } else {
+            let fresh = store
+                .lock()
+                .unwrap()
+                .list_messages_after(&state.thread.id, last, HISTORY_PAGE * 5)
+                .unwrap_or_default();
+            state.history.extend(fresh);
+        }
         state.scroll_offset = 0;
         state.notice = Some(notice);
     } else {
@@ -23256,13 +23316,25 @@ fn handle_composer_key_inner(
             }
         }
         KeyCode::Up => {
-            state.scroll_offset += 1;
+            // Up at the top loads the page above the loaded window instead of
+            // scrolling into empty space.
+            if transcript_at_top(state) && state.history_older.is_some() {
+                load_older_history(state, store);
+            } else {
+                // Home stores usize::MAX as "top"; adding to it must not
+                // overflow in a debug build.
+                state.scroll_offset = state.scroll_offset.saturating_add(1);
+            }
         }
         KeyCode::Down => {
             state.scroll_offset = state.scroll_offset.saturating_sub(1);
         }
         KeyCode::PageUp => {
-            state.scroll_offset += 10;
+            if transcript_at_top(state) && state.history_older.is_some() {
+                load_older_history(state, store);
+            } else {
+                state.scroll_offset = state.scroll_offset.saturating_add(10);
+            }
         }
         KeyCode::PageDown => {
             state.scroll_offset = state.scroll_offset.saturating_sub(10);
@@ -23566,7 +23638,7 @@ fn handoff_target(state: &TuiState, store: &Arc<Mutex<BatonStore>>) -> Option<(P
     state.thread.provider_key.builtin()?;
     let (last_provider, last_profile, unseen) = {
         let guard = store.lock().unwrap();
-        let messages = guard.list_messages(&state.thread.id).ok()?;
+        let messages = guard.list_recent_messages(&state.thread.id, 50).ok()?;
         let last_turn = messages.iter().rev().find(|message| message.turn > 0)?.turn;
         let provider = messages
             .iter()
@@ -25377,8 +25449,12 @@ fn handle_command(
                 return;
             }
             let query_lower = query.to_lowercase();
-            let matches: Vec<(i64, String)> = state
-                .history
+            let all = store
+                .lock()
+                .unwrap()
+                .list_messages(&state.thread.id)
+                .unwrap_or_default();
+            let matches: Vec<(i64, String)> = all
                 .iter()
                 .filter(|message| message.text.to_lowercase().contains(&query_lower))
                 .map(|message| {
@@ -26164,8 +26240,14 @@ fn handle_command(
             state.overlay = Overlay::CompactPicker { selected: 0 };
         }
         "/context" => {
-            let messages: Vec<&crate::store::MessageRow> = state.history.iter().collect();
-            let total_chars: usize = messages.iter().map(|message| message.text.len()).sum();
+            // The transcript may hold only the newest page; the context total
+            // must still cover every stored message.
+            let all = store
+                .lock()
+                .unwrap()
+                .list_messages(&state.thread.id)
+                .unwrap_or_default();
+            let total_chars: usize = all.iter().map(|message| message.text.len()).sum();
             let streaming_chars = state.streaming_text.len();
             let usage_rows = store
                 .lock()
@@ -26229,7 +26311,7 @@ fn handle_command(
             };
             state.notice = Some(format!(
                 "context: {} messages, {:.1}k chars history, {:.1}k chars streaming\ntokens: {usage_line}\n{window_line}",
-                messages.len(),
+                all.len(),
                 total_chars as f64 / 1000.0,
                 streaming_chars as f64 / 1000.0
             ));
@@ -27762,7 +27844,14 @@ fn handle_command(
         }
         "/links" => {
             let query = args.join(" ").to_lowercase();
-            let mut texts: Vec<&str> = state.history.iter().map(|m| m.text.as_str()).collect();
+            // A long thread may hold only its newest page in the transcript;
+            // the link scan still covers every stored message.
+            let all = store
+                .lock()
+                .unwrap()
+                .list_messages(&state.thread.id)
+                .unwrap_or_default();
+            let mut texts: Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
             texts.extend(state.tool_lines.iter().map(|line| line.label.as_str()));
             let mut links =
                 crate::file_links::scan(texts, std::path::Path::new(&state.thread.cwd));
@@ -27937,9 +28026,15 @@ fn handle_command(
                 Err(_) if args.len() > 1 => state.notice = Some("use /changes [turn]".into()),
                 Err(notice) => state.notice = Some(notice),
                 Ok(turn) => {
-                    let found = state.history.iter().any(|message| {
-                        message.role == "diff" && turn.is_none_or(|turn| message.turn == turn)
-                    });
+                    let found = store
+                        .lock()
+                        .unwrap()
+                        .list_messages(&state.thread.id)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|message| {
+                            message.role == "diff" && turn.is_none_or(|turn| message.turn == turn)
+                        });
                     if found {
                         state.overlay = Overlay::ChangesView { scroll: 0, turn };
                     } else {
@@ -41032,6 +41127,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         expand_diffs: state.expand_diffs,
         steer_pending: state.steer_pending.len(),
         banner: format!("{banner:?}"),
+        older: state.history_older.is_some(),
     };
     let spinner = SPINNER_FRAMES[spinner_frame];
     // The stored reply lands within the last few rows (a turn can append a
@@ -41368,8 +41464,10 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             state.transcript_selection.set(None);
             state.transcript_anchor.set(None);
         }
+        // The scrolled view spends its first row on the indicator, so the
+        // farthest useful offset is the top viewport, not the last line.
         let scroll_offset = if total > viewport {
-            state.scroll_offset.min(total.saturating_sub(1))
+            state.scroll_offset.min(total.saturating_sub(viewport))
         } else {
             0
         };
@@ -44047,6 +44145,67 @@ fn compact_path(path: &str, max: usize) -> String {
     format!("{prefix}/…/{parent}/{leaf}")
 }
 
+/// One transcript page. Long threads load only the newest page, so the first
+/// paint and the resident memory stay bounded; the top edge loads the rest.
+const HISTORY_PAGE: usize = 200;
+
+/// The newest page of a thread and the cursor for the page above it.
+fn history_window(
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+) -> anyhow::Result<(Vec<MessageRow>, Option<i64>)> {
+    let rows = store
+        .lock()
+        .unwrap()
+        .list_recent_messages(thread_id, HISTORY_PAGE)?;
+    let older = (rows.len() == HISTORY_PAGE)
+        .then(|| rows.first().map(|row| row.id))
+        .flatten();
+    Ok((rows, older))
+}
+
+/// Replace the loaded window with the newest page, for an operation that can
+/// rewrite or shorten the stored thread.
+fn reload_history_window(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    let (rows, older) = history_window(store, &state.thread.id).unwrap_or_default();
+    state.history = rows;
+    state.history_older = older;
+}
+
+/// The transcript is at its oldest loaded line.
+fn transcript_at_top(state: &TuiState) -> bool {
+    let total = state.transcript_total.get();
+    let viewport = state.transcript_viewport.get().max(1);
+    total > viewport && state.scroll_offset >= total.saturating_sub(viewport)
+}
+
+/// Prepend the page above the loaded window at the top edge. The pending
+/// anchor grows the scroll offset by exactly the new lines on the next draw,
+/// so the reader's place does not move.
+fn load_older_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    let Some(cursor) = state.history_older else {
+        return;
+    };
+    let rows = store
+        .lock()
+        .unwrap()
+        .list_messages_before(&state.thread.id, cursor, HISTORY_PAGE)
+        .unwrap_or_default();
+    if rows.is_empty() {
+        state.history_older = None;
+        return;
+    }
+    let more = rows.len() == HISTORY_PAGE;
+    let mut merged = rows;
+    merged.append(&mut state.history);
+    state.history = merged;
+    state.history_older = more
+        .then(|| state.history.first().map(|row| row.id))
+        .flatten();
+    // The reader pressed Up at the top: show the page that was just loaded.
+    state.scroll_offset = usize::MAX;
+}
+
 /// Compact elapsed text for the status bar, matching the goal indicator
 /// scale: seconds, minutes, hours with minutes, then days.
 fn format_goal_elapsed(seconds: i64) -> String {
@@ -44431,6 +44590,12 @@ impl TuiState {
     ) -> (Vec<Line<'static>>, Vec<(i64, usize)>) {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
+        if self.history_older.is_some() {
+            all_lines.push(Line::styled(
+                "… older messages | press Up at the top to load",
+                Style::default().fg(COLORS.muted),
+            ));
+        }
         let mut message_lines: Vec<(i64, usize)> = Vec::new();
         let mut last_assistant_label: Option<String> = None;
         let mut last_assistant_by_turn = std::collections::HashMap::new();
@@ -45680,6 +45845,7 @@ mod tests {
             adapter_lifecycles: std::collections::HashMap::new(),
             new_agents: std::collections::HashSet::new(),
             history,
+            history_older: None,
             input: String::new(),
             pending_images: Vec::new(),
             pending_files: Vec::new(),
@@ -61821,6 +61987,58 @@ JSON
     }
 
     #[test]
+    fn a_long_thread_loads_the_newest_page_and_prepends_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        for index in 1..=HISTORY_PAGE + 50 {
+            let role = if index % 2 == 0 { "assistant" } else { "user" };
+            store
+                .lock()
+                .unwrap()
+                .add_message(
+                    &thread_id,
+                    1,
+                    role,
+                    Some("codex"),
+                    None,
+                    &format!("msg-{index:04}"),
+                )
+                .unwrap();
+        }
+
+        let (rows, older) = history_window(&store, &thread_id).unwrap();
+        assert_eq!(rows.len(), HISTORY_PAGE);
+        assert_eq!(rows.first().unwrap().text, "msg-0051");
+        assert_eq!(rows.last().unwrap().text, "msg-0250");
+        assert_eq!(older, Some(rows.first().unwrap().id));
+
+        state.history = rows;
+        state.history_older = older;
+        let (hinted, _) = state.transcript_static_lines(&[], 80);
+        assert!(
+            hinted
+                .iter()
+                .any(|line| line_plain_text(line).contains("older messages")),
+            "a window with older pages must say how to load them"
+        );
+
+        load_older_history(&mut state, &store);
+        assert_eq!(state.history.len(), HISTORY_PAGE + 50);
+        assert_eq!(state.history.first().unwrap().text, "msg-0001");
+        assert_eq!(state.history_older, None);
+        assert_eq!(state.scroll_offset, usize::MAX);
+        let (full, _) = state.transcript_static_lines(&[], 80);
+        assert!(
+            !full
+                .iter()
+                .any(|line| line_plain_text(line).contains("older messages")),
+            "the hint must disappear once every page is loaded"
+        );
+    }
+
+    #[test]
     fn goal_elapsed_text_stays_compact_at_every_scale() {
         assert_eq!(format_goal_elapsed(0), "0s");
         assert_eq!(format_goal_elapsed(59), "59s");
@@ -66092,6 +66310,24 @@ exit 1
         }
     }
 
+    /// The command paths read the store, not the loaded window, so a test
+    /// that exercises a whole-thread command must seed the store.
+    fn seed_messages(store: &Arc<Mutex<BatonStore>>, messages: &[MessageRow]) {
+        let guard = store.lock().unwrap();
+        for message in messages {
+            guard
+                .add_message(
+                    &message.thread_id,
+                    message.turn,
+                    &message.role,
+                    message.provider.as_deref(),
+                    message.model.as_deref(),
+                    &message.text,
+                )
+                .unwrap();
+        }
+    }
+
     fn codex_rate_limits() -> crate::types::RateLimitInfo {
         crate::types::RateLimitInfo {
             plan_type: Some("plus".into()),
@@ -67081,10 +67317,12 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let thread_id = state.thread.id.clone();
-        state.history = vec![
+        let messages = vec![
             diff_message_for_turn(&thread_id, 1, "first"),
             diff_message_for_turn(&thread_id, 2, "second"),
         ];
+        seed_messages(&store, &messages);
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/changes");
         assert!(matches!(
@@ -67134,7 +67372,9 @@ exit 1
         long.text = format!(
             "diff --git a/long.txt b/long.txt\n--- a/long.txt\n+++ b/long.txt\n@@ -1 +1,30 @@\n{added}\n"
         );
-        state.history = vec![long, diff_message_for_turn(&thread_id, 2, "second")];
+        let messages = vec![long, diff_message_for_turn(&thread_id, 2, "second")];
+        seed_messages(&store, &messages);
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/changes");
         let text = buffer_lines(&render_state(&state, 100, 24)).join("\n");
@@ -67879,16 +68119,24 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = project.path().to_string_lossy().to_string();
-        state.history.push(MessageRow {
-            id: 1,
-            thread_id: state.thread.id.clone(),
-            turn: 1,
-            role: "assistant".into(),
-            provider: None,
-            model: None,
-            text: "failed at src/parser.rs:7:3: bad token".into(),
-            created_at: String::new(),
-        });
+        seed_messages(
+            &store,
+            &[MessageRow {
+                id: 1,
+                thread_id: state.thread.id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "failed at src/parser.rs:7:3: bad token".into(),
+                created_at: String::new(),
+            }],
+        );
+        state.history = store
+            .lock()
+            .unwrap()
+            .list_messages(&state.thread.id)
+            .unwrap();
         let (engine_command_sender, _engine_command_receiver) =
             tokio::sync::mpsc::unbounded_channel();
 
@@ -78766,7 +79014,8 @@ exit 1
             .collect::<Vec<_>>();
         messages[2].text = "the early needle lives here".to_string();
         messages[18].text = "a late needle as well".to_string();
-        state.history = messages;
+        seed_messages(&store, &messages);
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         // Build the transcript cache so message line offsets exist.
         let _ = render_state(&state, 100, 20);

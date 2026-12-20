@@ -499,6 +499,7 @@ mod tests {
                     description: Some("Sign in".into()),
                     awaited: true,
                     needs_user_action: true,
+                    outcome: None,
                 }],
             },
         );

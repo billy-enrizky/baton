@@ -21905,10 +21905,16 @@ fn background_needs_input(tasks: &[BackgroundTask]) -> bool {
     tasks.iter().any(|task| task.needs_user_action)
 }
 
+/// Tasks with a live process. A failed receipt stays visible but is not
+/// running, so it neither holds the machine awake nor counts in the status.
+fn background_running(tasks: &[BackgroundTask]) -> usize {
+    crate::adapters::running_background_tasks(tasks)
+}
+
 fn background_keep_awake_needed(
     tasks: &std::collections::HashMap<String, Vec<BackgroundTask>>,
 ) -> bool {
-    tasks.values().any(|tasks| !tasks.is_empty())
+    tasks.values().any(|tasks| background_running(tasks) > 0)
 }
 
 fn sync_background_keep_awake(state: &mut TuiState) {
@@ -21924,12 +21930,15 @@ fn background_label(tasks: &[BackgroundTask]) -> Option<String> {
     if tasks.is_empty() {
         return None;
     }
+    let running = background_running(tasks);
     if background_needs_input(tasks) {
         Some("Input".to_string())
-    } else if tasks.len() == 1 {
+    } else if running == 0 {
+        Some(format!("{} failed", tasks.len()))
+    } else if running == 1 {
         Some("1 background".to_string())
     } else {
-        Some(format!("{} background", tasks.len()))
+        Some(format!("{running} background"))
     }
 }
 
@@ -21938,15 +21947,16 @@ fn background_task_rows(tasks: &[BackgroundTask], width: usize) -> Vec<Line<'sta
     let mut lines = Vec::new();
     for task in tasks.iter().take(MAX_ROWS) {
         let needs_input = task.needs_user_action;
-        let (marker, color) = if needs_input {
-            ("?", COLORS.warning)
+        let (marker, color, label) = if let Some(outcome) = task.outcome.as_ref() {
+            (
+                "✗",
+                COLORS.error,
+                format!("{} ({})", task.kind.as_str(), outcome.label()),
+            )
+        } else if needs_input {
+            ("?", COLORS.warning, "input needed".to_string())
         } else {
-            ("◌", COLORS.secondary)
-        };
-        let label = if needs_input {
-            "input needed".to_string()
-        } else {
-            task.kind.as_str().to_string()
+            ("◌", COLORS.secondary, task.kind.as_str().to_string())
         };
         let mut spans = vec![
             Span::styled(
@@ -42973,9 +42983,14 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             "enter steers the live turn | esc interrupts{} | shift+enter adds a newline",
             tab_switch_hint(state)
         ))
-    } else if !state.background_tasks.is_empty() {
+    } else if background_running(&state.background_tasks) > 0 {
         Some(format!(
             "{} background task(s) running | /status for details",
+            background_running(&state.background_tasks)
+        ))
+    } else if !state.background_tasks.is_empty() {
+        Some(format!(
+            "{} background task(s) failed; rows kept under this thread",
             state.background_tasks.len()
         ))
     } else if state.orchestration_pending {
@@ -53813,7 +53828,56 @@ mod tests {
             description: Some(description.into()),
             awaited: needs_user_action,
             needs_user_action,
+            outcome: None,
         }
+    }
+
+    #[test]
+    fn a_failed_background_task_shows_its_exit_and_stops_counting_as_running() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut failed = background_task("build", "Run the build", false);
+        failed.outcome = Some(crate::adapters::BackgroundOutcome::Exited(7));
+        apply_turn_event(
+            &mut state,
+            TurnEvent::BackgroundTasks {
+                tasks: vec![failed.clone()],
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("✗ command (exit 7)  Run the build"), "{text}");
+        assert_eq!(background_running(&state.background_tasks), 0, "{text}");
+        assert_eq!(
+            background_label(&state.background_tasks).as_deref(),
+            Some("1 failed"),
+            "{text}"
+        );
+        let mut rosters = std::collections::HashMap::new();
+        rosters.insert(state.thread.id.clone(), vec![failed.clone()]);
+        assert!(
+            !background_keep_awake_needed(&rosters),
+            "a failed receipt must not hold the machine awake"
+        );
+        let status = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            status.contains("1 background task(s) failed; rows kept under this thread"),
+            "{status}"
+        );
+
+        let mut signaled = background_task("server", "Run the server", false);
+        signaled.outcome = Some(crate::adapters::BackgroundOutcome::Signaled);
+        let rows = background_task_rows(&[signaled], 80)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("command (signal)  Run the server"), "{rows}");
     }
 
     #[test]

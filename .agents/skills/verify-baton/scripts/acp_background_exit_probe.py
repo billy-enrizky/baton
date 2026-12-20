@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove an ACP background terminal drops from the roster when it exits."""
+"""Prove a clean ACP background exit drops and a failed one keeps its row."""
 
 from __future__ import annotations
 
@@ -87,8 +87,29 @@ for line in sys.stdin:
             "terminalId": "term-1",
             "exitStatus": {"code": 0},
         })
-        time.sleep(3.0)
-        update({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+        update({
+            "sessionUpdate": "state_update",
+            "state": "running",
+            "background": [{"type": "terminal", "terminalId": "term-2"}],
+        })
+        update({
+            "sessionUpdate": "terminal_update",
+            "terminalId": "term-2",
+            "command": "npm run build",
+        })
+        time.sleep(1.0)
+        update({
+            "sessionUpdate": "terminal_update",
+            "terminalId": "term-2",
+            "exitStatus": {"exitCode": 3},
+        })
+        time.sleep(1.0)
+        update({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "stopReason": "end_turn",
+            "background": [{"type": "terminal", "terminalId": "term-2"}],
+        })
         if prompt_id is not None:
             send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
             prompt_id = None
@@ -186,10 +207,23 @@ def main() -> int:
         pump(master, 0.2, transcript)
         after_exit = screen_text(transcript, args.width, args.height)
         checks["drop happens before turn end"] = "worked for" not in after_exit
+        checks["failed row shown"] = wait_screen(
+            master, "npm run build", 4.0, transcript, args.width, args.height
+        )
+        checks["failed row names the exit"] = wait_screen(
+            master, "exit 3", 4.0, transcript, args.width, args.height
+        )
         checks["turn finished"] = wait_screen(
             master, "worked for", args.timeout, transcript, args.width, args.height
         )
         final_text = screen_text(transcript, args.width, args.height)
+        checks["failed row survives completion"] = (
+            "npm run build" in final_text and "exit 3" in final_text
+        )
+        checks["failed row is not running"] = (
+            "background task(s) running" not in final_text
+            and "background task(s) failed" in final_text
+        )
     finally:
         try:
             os.write(master, b"\x03")

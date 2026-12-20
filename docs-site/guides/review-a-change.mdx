@@ -25,11 +25,14 @@ Added and removed lines are selectable. Context rows are not, because a note on 
 | Enter | Save the note |
 | `d` | Delete the note on the selected line |
 | `[` and `]` | Move between files |
+| `v` | Mark the selected row's file viewed, or clear the mark |
 | `/` | Search row text and paths |
 | `s` | Send every note |
 | Esc | Close without sending |
 
 Notes are stored unsent, with the turn, path, line, side, and a fingerprint of the diff. If the file changes before you send, the note no longer matches and Baton does not attach it silently.
+
+A viewed mark is stored per file, turn, and diff fingerprint, so it survives reopening the review. The footer shows how many files you have marked viewed, and every row of a viewed file carries a check. A changed diff fingerprint hides old marks, and a rewind drops the marks for the turns it removes.
 
 ## Send the notes
 

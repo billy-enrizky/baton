@@ -6383,6 +6383,25 @@ impl BatonStore {
         Ok(rows)
     }
 
+    /// Messages before an id, oldest first, capped at `limit`. A transcript
+    /// page prepends this result and keeps its scroll anchored.
+    pub fn list_messages_before(
+        &self,
+        thread_id: &str,
+        before: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, thread_id, turn, role, provider, model, text, created_at
+             FROM messages WHERE thread_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+        )?;
+        let mut rows = statement
+            .query_map(params![thread_id, before, limit as i64], Self::map_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// Messages after an id, oldest first. `messages.id` is AUTOINCREMENT, so
     /// a client can resume from the cursor without missing or repeating rows.
     pub fn list_messages_after(
@@ -12707,6 +12726,55 @@ CREATE TABLE audit_events (
         );
         assert!(store
             .list_review_viewed(&thread.id, 1, "fp-1")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn messages_before_a_cursor_page_backwards_without_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BatonStore::open(&dir.path().join("store.sqlite")).unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "pages".into(),
+                cwd: "/tmp/pages".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for index in 0..5 {
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    None,
+                    &format!("m{index}"),
+                )
+                .unwrap();
+        }
+        let all = store.list_messages(&thread.id).unwrap();
+        let page = store
+            .list_messages_before(&thread.id, all[3].id, 10)
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            vec!["m0", "m1", "m2"]
+        );
+        let capped = store
+            .list_messages_before(&thread.id, all[3].id, 2)
+            .unwrap();
+        assert_eq!(
+            capped
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+        assert!(store
+            .list_messages_before(&thread.id, all[0].id, 10)
             .unwrap()
             .is_empty());
     }

@@ -65,6 +65,46 @@ fn find_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     starts.get(byte).copied()
 }
 
+/// DECSET 2026 asks the terminal to present the frame atomically. Bytes
+/// between the begin and end markers must not be rendered alone, or a frame
+/// split across PTY reads flickers half-drawn.
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+/// A frame larger than this is processed instead of held, so a program that
+/// opens a frame and never closes it cannot grow the pane without bound.
+const SYNC_CARRY_LIMIT: usize = 64 * 1024;
+
+fn last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len())
+        .rev()
+        .find(|&index| &haystack[index..index + needle.len()] == needle)
+}
+
+/// Splits incoming bytes into the prefix the parser may render now and a
+/// carry it must wait on: an open synchronized frame, or a suffix that could
+/// be the start of a begin marker split across reads.
+fn split_synchronized_output(bytes: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(open) = last_subslice(bytes, SYNC_BEGIN) {
+        let after = open + SYNC_BEGIN.len();
+        if last_subslice(&bytes[after..], SYNC_END).is_none() {
+            if bytes.len() - open <= SYNC_CARRY_LIMIT {
+                return (&bytes[..open], &bytes[open..]);
+            }
+            return (bytes, &[]);
+        }
+    }
+    for length in (1..SYNC_BEGIN.len()).rev() {
+        if bytes.ends_with(&SYNC_BEGIN[..length]) {
+            let split = bytes.len() - length;
+            return (&bytes[..split], &bytes[split..]);
+        }
+    }
+    (bytes, &[])
+}
+
 fn pane_pixels(cols: u16, rows: u16, cell_pixels: (u16, u16)) -> (u16, u16) {
     (
         cols.saturating_mul(cell_pixels.0),
@@ -79,6 +119,7 @@ pub struct TerminalPane {
     cols: u16,
     exit: Option<PtyExit>,
     lost_output: bool,
+    sync_carry: Vec<u8>,
     scroll: usize,
     copy: Option<CopyCursor>,
     search: Option<SearchState>,
@@ -123,6 +164,7 @@ impl TerminalPane {
             cols,
             exit: None,
             lost_output: false,
+            sync_carry: Vec::new(),
             scroll: 0,
             copy: None,
             search: None,
@@ -159,7 +201,7 @@ impl TerminalPane {
     /// Feeds new child output to the parser and records the exit status once.
     /// Returns whether output or an exit changed the rendered pane.
     pub fn pump(&mut self) -> Result<bool> {
-        let (bytes, truncated) = self.session.take_output();
+        let (mut bytes, truncated) = self.session.take_output();
         let mut changed = truncated;
         if truncated {
             // The pane fell behind and lost bytes, so the parsed screen no
@@ -170,20 +212,47 @@ impl TerminalPane {
                 TERMINAL_SCROLLBACK_LINES,
             );
             self.scroll = 0;
+            self.sync_carry.clear();
         }
         if self.lost_output != truncated {
             changed = true;
         }
         self.lost_output = truncated;
+        if !self.sync_carry.is_empty() {
+            let mut joined = std::mem::take(&mut self.sync_carry);
+            joined.append(&mut bytes);
+            bytes = joined;
+        }
+        let exited = if self.exit.is_none() {
+            self.session.try_wait()?
+        } else {
+            None
+        };
+        let finished = self.exit.is_some() || exited.is_some();
         if !bytes.is_empty() {
-            self.parser.process(&bytes);
+            if finished {
+                self.parser.process(&bytes);
+                changed = true;
+            } else {
+                let (ready, carry) = split_synchronized_output(&bytes);
+                let carry = carry.to_vec();
+                if !ready.is_empty() {
+                    self.parser.process(ready);
+                    changed = true;
+                }
+                self.sync_carry = carry;
+            }
+        }
+        if finished && !self.sync_carry.is_empty() {
+            // A child that exits inside a frame never sends the terminator;
+            // render what it wrote instead of dropping it.
+            let carry = std::mem::take(&mut self.sync_carry);
+            self.parser.process(&carry);
             changed = true;
         }
-        if self.exit.is_none() {
-            if let Some(exit) = self.session.try_wait()? {
-                self.exit = Some(exit);
-                changed = true;
-            }
+        if let Some(exit) = exited {
+            self.exit = Some(exit);
+            changed = true;
         }
         Ok(changed)
     }
@@ -1216,6 +1285,61 @@ mod tests {
         assert_eq!(find_insensitive("Äpfel", "äpfel"), Some(0));
         assert_eq!(find_insensitive("abc", "zzz"), None);
         assert_eq!(find_insensitive("abc", ""), None);
+    }
+
+    #[test]
+    fn a_complete_synchronized_frame_is_not_held() {
+        let bytes = b"\x1b[?2026hhello\x1b[?2026l";
+        let (ready, carry) = split_synchronized_output(bytes);
+        assert_eq!(ready, bytes.as_slice());
+        assert!(carry.is_empty(), "a closed frame stays in one read");
+    }
+
+    #[test]
+    fn an_open_synchronized_frame_is_held_from_its_begin() {
+        let bytes = b"before\x1b[?2026hhalf";
+        let (ready, carry) = split_synchronized_output(bytes);
+        assert_eq!(ready, b"before" as &[u8]);
+        assert_eq!(carry, b"\x1b[?2026hhalf" as &[u8]);
+    }
+
+    #[test]
+    fn a_split_begin_marker_is_held_as_a_suffix() {
+        let bytes = b"done\x1b[?20";
+        let (ready, carry) = split_synchronized_output(bytes);
+        assert_eq!(ready, b"done" as &[u8]);
+        assert_eq!(carry, b"\x1b[?20" as &[u8]);
+    }
+
+    #[test]
+    fn an_unterminated_frame_over_the_cap_is_processed() {
+        let mut bytes = b"\x1b[?2026h".to_vec();
+        bytes.resize(SYNC_BEGIN.len() + SYNC_CARRY_LIMIT, b'x');
+        let (ready, carry) = split_synchronized_output(&bytes);
+        assert_eq!(ready.len(), bytes.len());
+        assert!(carry.is_empty(), "an oversized frame must not grow the pane");
+    }
+
+    #[test]
+    fn a_split_synchronized_frame_renders_only_after_its_terminator() {
+        let (program, args) =
+            sh("printf '\\033[?2026hHELLO\\n'; sleep 1; printf 'WORLD\\n\\033[?2026l'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && pane.sync_carry.is_empty() {
+            pane.pump().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pane.sync_carry.is_empty(), "the open frame was not held");
+        assert!(
+            !rendered_text(&pane).contains("HELLO"),
+            "a split frame rendered before its terminator"
+        );
+        pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("WORLD"));
+        let text = rendered_text(&pane);
+        assert!(text.contains("HELLO"), "{text}");
+        assert!(text.contains("WORLD"), "{text}");
     }
 
     #[test]

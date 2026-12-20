@@ -3445,6 +3445,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         crossterm::event::EnableBracketedPaste,
         crossterm::event::EnableFocusChange
     )?;
+    // Win32 input reporting breaks VT editors and Baton reads console input
+    // records directly, so the whole session runs with the mode off.
+    crate::windows_console::disable_input_reporting()?;
     // Let terminals report Shift+Enter distinctly from Enter and report key
     // releases. A release ends the view transition guard at once, so a released
     // Enter followed by a new Enter acts immediately while a held Enter still
@@ -4091,6 +4094,9 @@ fn suspend_tui<W: std::io::Write>(
         crossterm::event::DisableBracketedPaste
     )?;
     terminal.backend_mut().flush()?;
+    // An editor is a VT application: ConPTY can still report Win32 input
+    // reporting as on, and the mode breaks its Enter and Backspace.
+    let _ = crate::windows_console::disable_input_reporting();
     Ok(())
 }
 

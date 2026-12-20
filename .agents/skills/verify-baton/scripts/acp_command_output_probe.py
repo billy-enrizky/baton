@@ -163,6 +163,14 @@ for line in sys.stdin:
         status_only("last-shell", "completed")
         start("nel-shell", "Run nel", "execute", {"command": "nel"})
         partial("nel-shell", "failed", {"stdout": "web: FAIL\u0085api: PASS"})
+        start("progress-shell", "Run progress", "execute", {"command": "progress"})
+        partial(
+            "progress-shell",
+            "completed",
+            {"stdout": "download 10%\rdownload 55%\rdownload 100%"},
+        )
+        start("erase-shell", "Run erase", "execute", {"command": "erase"})
+        partial("erase-shell", "completed", {"stdout": "older...\r\u001b[Kdone"})
         start("charset-shell", "Run charset", "execute", {"command": "charset"})
         partial("charset-shell", "completed", {"stdout": "\u001b(BRETAINED\n"})
         start("search-output", "Search for marker", "search", {"query": "SYNC_MARKER"})
@@ -287,6 +295,20 @@ def main() -> int:
         )
         checks.append(
             (
+                "last carriage-return frame",
+                "Runprogressdownload100%" in compact
+                and "download10%" not in compact
+                and "download55%" not in compact,
+            )
+        )
+        checks.append(
+            (
+                "erased line shows only the final text",
+                "Runerasedone" in compact and "Runeraseolder" not in compact,
+            )
+        )
+        checks.append(
+            (
                 "charset reset removed",
                 "RuncharsetRETAINED" in compact and "RuncharsetBRETAINED" not in compact,
             )
@@ -295,7 +317,13 @@ def main() -> int:
         checks.append(("search output", "SearchformarkerfoundSYNC_MARKER" in compact))
         checks.append(("fetch title", "Fetch:https://example.testExamplepagetext" in compact))
         checks.append(("no generic fetch title", "Searchedfiles" not in compact))
-        checks.append(("sanitized command", "Runcommandprintfhello|clean" in compact))
+        checks.append(
+            (
+                "sanitized command",
+                "Runcommandprintf|clean" in compact
+                and "printfhello" not in compact,
+            )
+        )
         checks.append(("long command capped", "x" * 200 in compact and "x" * 201 not in compact))
         checks.append(("no command escape", b"\x1b[31mprintf" not in bytes(transcript)))
     finally:

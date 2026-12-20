@@ -292,36 +292,19 @@ pub struct BackgroundTask {
     pub needs_user_action: bool,
 }
 
-/// Appends the last non-empty output line to a tool's detail. ANSI sequences
-/// are stripped, the text is sanitized, and the line is capped at 160
-/// characters so one noisy command cannot dominate the transcript.
+/// Appends the last painted output line to a tool's detail. The output runs
+/// through a small terminal screen first, so carriage returns, erases, and
+/// cursor moves apply before the line is sanitized and capped at 160
+/// characters. A progress bar then shows its final frame instead of every
+/// frame glued together.
 pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
-    // C1 next-line is the 8-bit form of ESC E, and both mean a new line in a
-    // terminal output stream. Split on them before the sanitizer runs, so a
-    // row tail never glues two lines together with a replacement glyph.
-    let normalized;
-    let output = match output {
-        Some(output) if output.contains('\u{85}') || output.contains("\u{1b}E") => {
-            normalized = output.replace("\u{1b}E", "\n").replace('\u{85}', "\n");
-            Some(normalized.as_str())
-        }
-        other => other,
-    };
-    let Some(line) = output
-        .map(str::lines)
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-    else {
+    let Some(line) = output.and_then(output_tail_text) else {
         return detail.to_string();
     };
-    let cleaned = crate::sanitize::strip_terminal_sequences(line);
+    let cleaned = crate::sanitize::strip_terminal_sequences(&line);
     let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
-    let expanded = expand_tabs(&sanitized, 8);
-    let mut capped: String = expanded.chars().take(160).collect();
-    if expanded.chars().count() > 160 {
+    let mut capped: String = sanitized.chars().take(160).collect();
+    if sanitized.chars().count() > 160 {
         capped.push('…');
     }
     if detail.is_empty() {
@@ -331,25 +314,83 @@ pub fn detail_with_output(detail: &str, output: Option<&str>) -> String {
     }
 }
 
-/// A terminal tab advances to the next stop, not one space. Expanding it
-/// before the one-line cap keeps columns of tabbed output readable.
-fn expand_tabs(text: &str, tab: usize) -> String {
-    if !text.contains('\t') {
-        return text.to_string();
+/// The last row a terminal would have painted for this output. Six rows keep
+/// the newest lines after trailing newlines scroll the screen; tabs, wide
+/// characters, carriage returns, erases, and the cursor moves vt100 applies
+/// all land where the tool drew them.
+fn output_tail_text(output: &str) -> Option<String> {
+    const ROWS: u16 = 6;
+    const COLUMNS: u16 = 200;
+    let normalized = normalize_output_controls(output);
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(ROWS).expect("tail rows are nonzero"),
+        std::num::NonZeroU16::new(COLUMNS).expect("tail columns are nonzero"),
+        0,
+    );
+    parser.process(normalized.as_bytes());
+    parser
+        .screen()
+        .rows(0, COLUMNS)
+        .map(|row| row.trim().to_string())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .find(|row| !row.is_empty())
+}
+
+/// vt100 applies HPA, line erases, and insert or delete line but not HPR
+/// (`CSI a`) or VPR (`CSI e`), which upstream command output does honor. It
+/// also has no ESC D, ESC E, or C1 next line, so those become newlines. Both
+/// rewrites are the equivalent move, and the plain path allocates nothing.
+fn normalize_output_controls(output: &str) -> std::borrow::Cow<'_, str> {
+    if !output.contains('\u{1b}') && !output.contains('\u{85}') {
+        return output.into();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut column = 0;
-    for ch in text.chars() {
-        if ch == '\t' {
-            let spaces = tab - (column % tab);
-            out.extend(std::iter::repeat_n(' ', spaces));
-            column += spaces;
+    let mut out = String::with_capacity(output.len());
+    let mut rest = output;
+    while let Some(index) = rest.find(['\u{1b}', '\u{85}']) {
+        out.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        if let Some(after) = tail.strip_prefix('\u{85}') {
+            out.push('\n');
+            rest = after;
+        } else if let Some(after) = tail
+            .strip_prefix("\u{1b}E")
+            .or_else(|| tail.strip_prefix("\u{1b}D"))
+        {
+            out.push('\n');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("\u{1b}[") {
+            let params_len = after
+                .find(|c: char| !c.is_ascii_digit() && c != ';')
+                .unwrap_or(after.len());
+            let (params, after_params) = after.split_at(params_len);
+            let mut chars = after_params.chars();
+            match chars.next() {
+                Some('a') => {
+                    out.push_str("\u{1b}[");
+                    out.push_str(params);
+                    out.push('C');
+                    rest = chars.as_str();
+                }
+                Some('e') => {
+                    out.push_str("\u{1b}[");
+                    out.push_str(params);
+                    out.push('B');
+                    rest = chars.as_str();
+                }
+                _ => {
+                    out.push_str("\u{1b}[");
+                    rest = after;
+                }
+            }
         } else {
-            out.push(ch);
-            column += 1;
+            out.push('\u{1b}');
+            rest = &tail['\u{1b}'.len_utf8()..];
         }
     }
-    out
+    out.push_str(rest);
+    out.into()
 }
 
 /// A failed tool row includes its output tail so the row explains itself. A
@@ -1120,6 +1161,63 @@ mod tests {
         assert_eq!(
             tidy_command("cd /repo &&\nFALSE=1 cargo test"),
             "cd /repo &&"
+        );
+    }
+
+    #[test]
+    fn output_tail_renders_the_last_carriage_return_frame() {
+        assert_eq!(
+            detail_with_output("run", Some("download 10%\rdownload 55%\rdownload 100%")),
+            "run | download 100%"
+        );
+    }
+
+    #[test]
+    fn output_tail_applies_erase_in_line() {
+        assert_eq!(
+            detail_with_output("run", Some("working...\r\u{1b}[Kdone")),
+            "run | done"
+        );
+    }
+
+    #[test]
+    fn output_tail_applies_a_horizontal_position() {
+        assert_eq!(
+            detail_with_output("run", Some("abcdef\u{1b}[3GXY")),
+            "run | abXYef"
+        );
+    }
+
+    #[test]
+    fn output_tail_applies_hpr_and_vpr_moves() {
+        // Neither move exists in the screen crate, so each is rewritten to
+        // the equivalent cursor-right or cursor-down move.
+        assert_eq!(
+            detail_with_output("run", Some("ab\u{1b}[5aZ")),
+            "run | ab     Z"
+        );
+        assert_eq!(detail_with_output("run", Some("top\u{1b}[2eZ")), "run | Z");
+    }
+
+    #[test]
+    fn output_tail_applies_repeat_and_line_deletion() {
+        assert_eq!(detail_with_output("run", Some("x\u{1b}[3b")), "run | xxxx");
+        assert_eq!(
+            detail_with_output("run", Some("one\ntwo\u{1b}[1A\u{1b}[2K")),
+            "run | two"
+        );
+    }
+
+    #[test]
+    fn output_tail_treats_esc_d_and_c1_next_line_as_new_lines() {
+        assert_eq!(detail_with_output("run", Some("ab\u{1b}Dcd")), "run | cd");
+    }
+
+    #[test]
+    fn output_tail_drops_private_mode_sequences() {
+        assert_eq!(
+            detail_with_output("run", Some("\u{1b}[?25lworking\u{1b}[?25h")),
+            "run | working"
         );
     }
 

@@ -60,6 +60,11 @@ pub struct ThreadRow {
     pub permission_mode: PermissionMode,
     pub goal: Option<String>,
     pub goal_paused: bool,
+    /// When the goal clock started counting. A resume shifts it forward by the
+    /// paused span, so the clock never counts paused time.
+    pub goal_started_at: Option<String>,
+    /// Set while the goal is paused; the elapsed span ends here.
+    pub goal_paused_at: Option<String>,
     pub session_mode: SessionMode,
     pub pinned: bool,
     pub pin_order_key: Option<String>,
@@ -75,6 +80,32 @@ pub struct ThreadRow {
     pub project_root: Option<String>,
     /// The role whose prompt shapes this thread's turns, when pinned.
     pub role: Option<String>,
+}
+
+/// The stored goal clock. `started_at` is the instant counting began, already
+/// shifted forward by every paused span; `paused_at` is set only while paused,
+/// so elapsed time is `(paused_at or now) - started_at`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoalClock {
+    pub started_at: Option<String>,
+    pub paused_at: Option<String>,
+}
+
+impl GoalClock {
+    /// Elapsed seconds at `now`. Paused spans are already removed from
+    /// `started_at`, so a paused clock ends at `paused_at`.
+    pub fn elapsed_seconds(&self, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+        let started = chrono::DateTime::parse_from_rfc3339(self.started_at.as_deref()?)
+            .ok()?
+            .with_timezone(&chrono::Utc);
+        let end = match self.paused_at.as_deref() {
+            Some(paused_at) => chrono::DateTime::parse_from_rfc3339(paused_at)
+                .ok()?
+                .with_timezone(&chrono::Utc),
+            None => now,
+        };
+        Some((end - started).num_seconds().max(0))
+    }
 }
 
 /// Why an archive or unarchive did or did not change a thread. A running turn
@@ -805,6 +836,20 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// Moves a clock start forward by the span it spent paused, so the elapsed
+/// value is the same before and after a resume. Unreadable timestamps fall
+/// back to the resume instant rather than counting unparseable time.
+fn shift_start(started: &str, paused_at: &str, now: &str) -> String {
+    let parsed = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
+    match (parsed(started), parsed(paused_at), parsed(now)) {
+        (Some(started), Some(paused_at), Some(now)) => {
+            let shifted = started + (now - paused_at);
+            shifted.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        }
+        _ => now.to_string(),
+    }
+}
+
 fn idempotency_cutoff() -> String {
     (chrono::Utc::now() - chrono::Duration::days(IDEMPOTENCY_RETENTION_DAYS))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -816,7 +861,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -875,6 +920,8 @@ CREATE TABLE IF NOT EXISTS threads (
   permission_mode TEXT NOT NULL DEFAULT 'default',
   goal TEXT,
   goal_paused INTEGER NOT NULL DEFAULT 0,
+  goal_started_at TEXT,
+  goal_paused_at TEXT,
   session_mode TEXT NOT NULL DEFAULT 'single',
   pinned INTEGER NOT NULL DEFAULT 0,
   pin_order_key TEXT,
@@ -1256,6 +1303,8 @@ SELECT
     threads.reasoning_effort,
     threads.goal,
     threads.goal_paused,
+    threads.goal_started_at,
+    threads.goal_paused_at,
     threads.session_mode,
     threads.pinned,
     threads.pin_order_key,
@@ -1504,6 +1553,8 @@ fn ensure_thread_columns(db: &Connection) -> Result<()> {
     ensure_column(db, "threads", "reasoning_effort", "TEXT")?;
     ensure_column(db, "threads", "goal", "TEXT")?;
     ensure_column(db, "threads", "goal_paused", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(db, "threads", "goal_started_at", "TEXT")?;
+    ensure_column(db, "threads", "goal_paused_at", "TEXT")?;
     ensure_column(
         db,
         "threads",
@@ -1745,6 +1796,8 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         updated_at: row.get(6)?,
         project_root: row.get(17)?,
         role: row.get(18)?,
+        goal_started_at: row.get(19)?,
+        goal_paused_at: row.get(20)?,
     })
 }
 
@@ -1797,11 +1850,11 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
     })
 }
 
-const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role";
+const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at";
 
 /// The same list with table aliases, for queries that join another table.
 /// Keep the order identical to `THREAD_COLUMNS`: `map_thread` reads positions.
-const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role";
+const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at";
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
@@ -2039,6 +2092,8 @@ impl BatonStore {
             permission_mode: PermissionMode::Default,
             goal: None,
             goal_paused: false,
+            goal_started_at: None,
+            goal_paused_at: None,
             session_mode,
             pinned: false,
             pin_order_key: None,
@@ -3204,6 +3259,8 @@ impl BatonStore {
             permission_mode: PermissionMode::Default,
             goal: None,
             goal_paused: false,
+            goal_started_at: None,
+            goal_paused_at: None,
             session_mode: SessionMode::Single,
             pinned: false,
             pin_order_key: None,
@@ -3709,12 +3766,68 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn set_thread_goal(&self, id: &str, goal: Option<&str>, paused: bool) -> Result<()> {
-        self.write_execute(
-            "UPDATE threads SET goal = ?, goal_paused = ?, updated_at = ? WHERE id = ?",
-            params![goal, if paused { 1 } else { 0 }, now_iso(), id],
+    /// Sets the goal and keeps its clock. The clock starts on a new objective,
+    /// freezes while paused, and shifts its start forward by the paused span on
+    /// resume, so elapsed time never includes a paused span. A repeated call
+    /// with the same goal and pause flag leaves the clock untouched.
+    pub fn set_thread_goal(
+        &self,
+        id: &str,
+        goal: Option<&str>,
+        paused: bool,
+    ) -> Result<GoalClock> {
+        let write = self.write()?;
+        let (current_goal, current_paused, current_started, current_paused_at): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = write.query_row(
+            "SELECT goal, goal_paused, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
-        Ok(())
+        let now = now_iso();
+        let clock = match goal {
+            None => GoalClock {
+                started_at: None,
+                paused_at: None,
+            },
+            Some(goal) => {
+                let same_goal = current_goal.as_deref() == Some(goal);
+                if !same_goal {
+                    GoalClock {
+                        started_at: Some(now.clone()),
+                        paused_at: paused.then(|| now.clone()),
+                    }
+                } else if (current_paused != 0) == paused {
+                    GoalClock {
+                        started_at: current_started,
+                        paused_at: current_paused_at,
+                    }
+                } else if paused {
+                    GoalClock {
+                        started_at: current_started.or_else(|| Some(now.clone())),
+                        paused_at: Some(now.clone()),
+                    }
+                } else {
+                    let started_at = match (current_started, current_paused_at) {
+                        (Some(started), Some(paused_at)) => Some(shift_start(&started, &paused_at, &now)),
+                        _ => Some(now.clone()),
+                    };
+                    GoalClock {
+                        started_at,
+                        paused_at: None,
+                    }
+                }
+            }
+        };
+        write.execute(
+            "UPDATE threads SET goal = ?, goal_paused = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
+            params![goal, if paused { 1 } else { 0 }, clock.started_at, clock.paused_at, now, id],
+        )?;
+        write.commit()?;
+        Ok(clock)
     }
 
     /// Records a submitted prompt for a project, keeping the newest
@@ -4764,6 +4877,8 @@ impl BatonStore {
                             .unwrap_or(PermissionMode::Default),
                         goal: row.get(8)?,
                         goal_paused: row.get::<_, i64>(9)? != 0,
+                        goal_started_at: row.get(19)?,
+                        goal_paused_at: row.get(20)?,
                         session_mode: SessionMode::parse(&session_mode)
                             .unwrap_or(SessionMode::Single),
                         pinned: row.get::<_, i64>(12)? != 0,
@@ -12594,5 +12709,94 @@ CREATE TABLE audit_events (
             .list_review_viewed(&thread.id, 1, "fp-1")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_goal_clock_starts_freezes_and_resumes_without_counting_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BatonStore::open(&dir.path().join("store.sqlite")).unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "clock".into(),
+                cwd: "/tmp/clock".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+
+        let started = store
+            .set_thread_goal(&thread.id, Some("ship the parser"), false)
+            .unwrap();
+        let started_at = started.started_at.clone().expect("a set goal starts its clock");
+        assert!(started.paused_at.is_none());
+
+        // A repeated call with the same goal and pause flag is idempotent.
+        let again = store
+            .set_thread_goal(&thread.id, Some("ship the parser"), false)
+            .unwrap();
+        assert_eq!(again, started);
+
+        let paused = store
+            .set_thread_goal(&thread.id, Some("ship the parser"), true)
+            .unwrap();
+        assert_eq!(paused.started_at.as_deref(), Some(started_at.as_str()));
+        let paused_at = paused.paused_at.clone().expect("pausing records its instant");
+
+        // A repeat while paused keeps the same frozen instant.
+        let paused_again = store
+            .set_thread_goal(&thread.id, Some("ship the parser"), true)
+            .unwrap();
+        assert_eq!(paused_again, paused);
+
+        // Elapsed time is measured to the pause instant, not to now.
+        let elapsed = paused
+            .elapsed_seconds(chrono::Utc::now() + chrono::Duration::hours(2))
+            .unwrap();
+        let paused_instant = chrono::DateTime::parse_from_rfc3339(&paused_at).unwrap();
+        let start_instant = chrono::DateTime::parse_from_rfc3339(&started_at).unwrap();
+        assert_eq!(
+            elapsed,
+            (paused_instant - start_instant).num_seconds().max(0)
+        );
+
+        // Resuming shifts the start forward by the paused span, so the elapsed
+        // value at the resume instant does not jump by the pause duration.
+        let before_resume = paused
+            .elapsed_seconds(chrono::Utc::now())
+            .unwrap();
+        let resumed = store
+            .set_thread_goal(&thread.id, Some("ship the parser"), false)
+            .unwrap();
+        assert!(resumed.paused_at.is_none());
+        // Instants are millisecond-stamped, so a fast set and pause can share
+        // one stamp; the start only ever moves forward.
+        assert!(resumed.started_at.as_deref() >= Some(started_at.as_str()));
+        let after_resume = resumed
+            .elapsed_seconds(chrono::Utc::now())
+            .unwrap();
+        assert!((after_resume - before_resume).abs() <= 2);
+
+        // A new objective restarts the clock and clears a paused instant.
+        let replaced = store
+            .set_thread_goal(&thread.id, Some("new objective"), false)
+            .unwrap();
+        assert!(replaced.paused_at.is_none());
+        assert!(replaced.started_at >= resumed.started_at);
+        assert!(
+            replaced
+                .elapsed_seconds(chrono::Utc::now())
+                .unwrap_or(999)
+                <= 1,
+            "a new objective restarts the clock"
+        );
+
+        // Clearing drops the objective and the clock.
+        let cleared = store.set_thread_goal(&thread.id, None, false).unwrap();
+        assert_eq!(cleared, GoalClock::default());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert!(stored.goal.is_none());
+        assert!(stored.goal_started_at.is_none());
+        assert!(stored.goal_paused_at.is_none());
     }
 }

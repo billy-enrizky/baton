@@ -102,6 +102,12 @@ def main() -> int:
     digest = hashlib.sha256(config.read_bytes()).hexdigest()
     cwd = str(project)
     project_text = str(project.resolve())
+    live_project = root / "live-project"
+    live_project.mkdir()
+    live_config = live_project / "baton.json"
+    live_config.write_text('{"worktree":{"setup":["echo live-request"]}}\n')
+    live_digest = hashlib.sha256(live_config.read_bytes()).hexdigest()
+    live_project_text = str(live_project.resolve())
 
     env = os.environ.copy()
     env["BATON_HOME"] = str(home)
@@ -191,6 +197,31 @@ def main() -> int:
                 "approved trust for" in line
                 for line in screen_lines(transcript, args.width, args.height)
             )
+            connection = sqlite3.connect(str(Path(home) / "baton.sqlite"), timeout=5)
+            try:
+                connection.execute(
+                    "INSERT INTO trust_requests (project, config_sha256, grant_id, actor, requested_at, status)"
+                    " VALUES (?, ?, ?, ?, ?, 'pending')",
+                    (
+                        live_project_text,
+                        live_digest,
+                        "grant-live",
+                        "live-client",
+                        "2026-12-21T00:00:00.000Z",
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            checks["live request notice"] = False
+            for _ in range(40):
+                pump(master, 0.25, transcript)
+                if any(
+                    "1 trust request waiting" in line and "/trust" in line
+                    for line in screen_lines(transcript, args.width, args.height)
+                ):
+                    checks["live request notice"] = True
+                    break
         finally:
             try:
                 os.write(master, b"\x03")

@@ -1030,10 +1030,7 @@ pub fn scan_opencode_sessions(binary: &str, limit: usize) -> Vec<DiscoveredSessi
          AND EXISTS (SELECT 1 FROM message m WHERE m.session_id = s.id) \
          ORDER BY s.time_updated DESC LIMIT {limit}"
     );
-    let Ok(output) = std::process::Command::new(binary)
-        .args(["db", &query, "--format", "json"])
-        .output()
-    else {
+    let Some(output) = scanner_command(binary, &["db", &query, "--format", "json"]) else {
         return Vec::new();
     };
     if !output.status.success() {
@@ -1045,6 +1042,31 @@ pub fn scan_opencode_sessions(binary: &str, limit: usize) -> Vec<DiscoveredSessi
     rows.iter()
         .filter_map(|row| parse_opencode_session(row, binary))
         .collect()
+}
+
+/// A parallel test suite or a burst of short-lived commands can exhaust a
+/// process slot or hit a just-written executable, and the kernel answers
+/// EAGAIN, ENOMEM, or ETXTBSY for a moment. Retry only those, twice.
+fn scanner_command(binary: &str, args: &[&str]) -> Option<std::process::Output> {
+    for attempt in 0..3 {
+        match std::process::Command::new(binary).args(args).output() {
+            Ok(output) => return Some(output),
+            Err(error) if attempt < 2 && transient_spawn_error(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn transient_spawn_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::OutOfMemory
+    ) || (cfg!(unix) && matches!(error.raw_os_error(), Some(4 | 11 | 12 | 26)))
 }
 
 fn parse_opencode_session(row: &Value, binary: &str) -> Option<DiscoveredSession> {
@@ -2508,6 +2530,14 @@ fi
     }
 
     #[cfg(unix)]
+    #[test]
+    fn transient_spawn_errors_are_narrow() {
+        assert!(transient_spawn_error(&std::io::Error::from_raw_os_error(11)));
+        assert!(!transient_spawn_error(&std::io::Error::from_raw_os_error(2)));
+        #[cfg(unix)]
+        assert!(transient_spawn_error(&std::io::Error::from_raw_os_error(26)));
+    }
+
     #[test]
     fn opencode_scan_and_hydrate_read_the_database_and_export() {
         let dir = tempfile::tempdir().unwrap();

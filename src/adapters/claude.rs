@@ -28,6 +28,26 @@ type SharedWriter = Arc<AsyncMutex<Option<Box<dyn LineWriter>>>>;
 struct ClaudeActiveTool {
     tool: String,
     backgrounded: bool,
+    /// The assistant message that announced this call, for a top-level call.
+    /// A steer must not background a call that later calls in the same batch
+    /// wait on, because Claude starts the later call as soon as this one moves.
+    batch: Option<String>,
+    /// Arrival order across the whole adapter, so two calls in one batch can be
+    /// compared without relying on HashMap order.
+    seq: u64,
+}
+
+fn has_later_tool_in_batch(
+    entries: &HashMap<String, ClaudeActiveTool>,
+    tool_use_id: &str,
+    tool: &ClaudeActiveTool,
+) -> bool {
+    let Some(batch) = tool.batch.as_deref() else {
+        return false;
+    };
+    entries.iter().any(|(other_id, other)| {
+        other_id != tool_use_id && other.batch.as_deref() == Some(batch) && other.seq > tool.seq
+    })
 }
 
 fn tool_can_move_to_background(tool: &str) -> bool {
@@ -98,6 +118,8 @@ pub struct ClaudeAdapter {
     background_requests: Arc<AsyncMutex<HashMap<String, oneshot::Sender<bool>>>>,
     /// Tool ids with a background move already in flight, shared across steers.
     background_moves: Arc<Mutex<HashSet<String>>>,
+    /// Arrival order for active tool calls, compared inside one batch.
+    next_tool_seq: Arc<std::sync::atomic::AtomicU64>,
     /// The cwd of each thread, so a Write can tell a new file from an
     /// overwrite before Claude runs the tool.
     cwds: Arc<AsyncMutex<HashMap<String, PathBuf>>>,
@@ -159,8 +181,10 @@ fn schedule_steer_background_moves(
                 .map(|entries| {
                     entries
                         .iter()
-                        .filter(|(_, tool)| {
-                            tool_can_move_to_background(&tool.tool) && !tool.backgrounded
+                        .filter(|(id, tool)| {
+                            tool_can_move_to_background(&tool.tool)
+                                && !tool.backgrounded
+                                && !has_later_tool_in_batch(entries, id, tool)
                         })
                         .map(|(id, _)| id.clone())
                         .collect::<Vec<_>>()
@@ -176,10 +200,12 @@ fn schedule_steer_background_moves(
             loop {
                 let still_foreground = {
                     let tools = active_tools.lock().await;
-                    tools
-                        .get(&thread_id)
-                        .and_then(|entries| entries.get(&tool_use_id))
-                        .is_some_and(|tool| !tool.backgrounded)
+                    tools.get(&thread_id).is_some_and(|entries| {
+                        entries.get(&tool_use_id).is_some_and(|tool| {
+                            !tool.backgrounded
+                                && !has_later_tool_in_batch(entries, &tool_use_id, tool)
+                        })
+                    })
                 };
                 if !still_foreground {
                     break;
@@ -216,6 +242,7 @@ impl ClaudeAdapter {
             active_tools: Arc::new(AsyncMutex::new(HashMap::new())),
             background_requests: Arc::new(AsyncMutex::new(HashMap::new())),
             background_moves: Arc::new(Mutex::new(HashSet::new())),
+            next_tool_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             cwds: Arc::new(AsyncMutex::new(HashMap::new())),
             usage: crate::claude_usage::ClaudeUsageProbe::from_env(),
         }
@@ -1233,6 +1260,22 @@ impl BatonAdapter for ClaudeAdapter {
                                             id.clone(),
                                             (tool.clone(), detail.clone(), subagent.clone()),
                                         );
+                                        let top_level = matches!(
+                                            message.get("parent_tool_use_id"),
+                                            None | Some(Value::Null)
+                                        );
+                                        let batch = top_level
+                                            .then(|| {
+                                                inner
+                                                    .get("id")
+                                                    .and_then(Value::as_str)
+                                                    .filter(|id| !id.is_empty())
+                                                    .map(str::to_string)
+                                            })
+                                            .flatten();
+                                        let seq = self
+                                            .next_tool_seq
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         self.active_tools
                                             .lock()
                                             .await
@@ -1243,6 +1286,8 @@ impl BatonAdapter for ClaudeAdapter {
                                                 ClaudeActiveTool {
                                                     tool: tool.clone(),
                                                     backgrounded,
+                                                    batch,
+                                                    seq,
                                                 },
                                             );
                                     }

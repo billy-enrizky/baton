@@ -7599,6 +7599,12 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 .retry_by_thread
                 .insert(state.thread.id.clone(), RetryActivity { kind, message });
         }
+        TurnEvent::ModelKept { model } => {
+            state.thread.current_model = Some(model.clone());
+            if let Ok(store) = state.store.lock() {
+                let _ = store.set_thread_model(&state.thread.id, &model);
+            }
+        }
         TurnEvent::ThreadGoal { goal, paused } => {
             state.goal = goal;
             state.goal_paused = paused;
@@ -54332,6 +54338,28 @@ mod tests {
         assert!(state.reasoning_text.is_empty());
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(!text.contains("checking the parser"), "{text}");
+    }
+
+    #[test]
+    fn a_kept_model_updates_the_thread_and_store() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ModelKept {
+                model: "agent-model".into(),
+            },
+        );
+        assert_eq!(state.thread.current_model.as_deref(), Some("agent-model"));
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.current_model.as_deref(), Some("agent-model"));
     }
 
     #[test]

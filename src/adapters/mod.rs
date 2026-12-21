@@ -651,6 +651,12 @@ pub enum TurnEvent {
         goal: Option<String>,
         paused: bool,
     },
+    /// The harness kept its own model after a pick it did not apply. The TUI
+    /// records the kept model on the thread so the declined pick is not
+    /// replayed on the next turn.
+    ModelKept {
+        model: String,
+    },
     ToolStarted {
         id: Option<String>,
         tool: String,

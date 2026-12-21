@@ -826,10 +826,10 @@ fn question_response(tool_input: &Value, answers: &[QuestionAnswer]) -> Value {
         if answer.answers.is_empty() {
             continue;
         }
-        let values: Vec<&str> = answer
+        let values: Vec<String> = answer
             .answers
             .iter()
-            .map(|value| prompt.answer_label(value))
+            .map(|value| prompt.answer_with_description(value))
             .collect();
         map.insert(answer.id.clone(), json!(values.join(", ")));
     }
@@ -1670,7 +1670,10 @@ mod tests {
             answers: vec!["option-1".into()],
         }];
         let response = question_response(&input, &answers);
-        assert_eq!(response["updatedInput"]["answers"]["Pick one"], "Beta");
+        assert_eq!(
+            response["updatedInput"]["answers"]["Pick one"],
+            "Beta \u{2014} Second"
+        );
     }
 
     use super::*;

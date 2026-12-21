@@ -8,7 +8,7 @@
 - A provider question with `multiSelect` renders checkboxes. Space toggles the highlighted option, Enter submits every checked label in option order, and an empty selection does not submit.
 - Antigravity sends user input as `session/request_permission` with a `toolCallId` that starts with `interaction_`. Those requests use the question overlay, show the provider option labels, and return the selected `optionId`; ordinary permission requests still use the approval overlay.
 - One request can carry multiple questions. The TUI walks them one at a time and sends one batched answers map.
-- Each question lists its options. The selected option is sent as the answer.
+- Each question lists its options. Codex and Claude send the selected option's label and trimmed description; the other harnesses keep their own answer format.
 - A question with `isOther` shows an `Other (type an answer)` row. Enter opens the custom input, Enter submits it, and Escape returns to the options.
 - A question with `isSecret` masks the custom input with `*` while keeping the typed answer.
 - A child-thread question names the first eight characters of the child thread id.
@@ -20,7 +20,7 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 
 ## Approach
 
-`TurnEvent::QuestionRequest` carries `QuestionPrompt` values and a responder for `Vec<QuestionAnswer>`. Claude `question_control_response` parses `questions`, `options`, and `multiSelect`, emits the overlay, and answers `question_response`, which keys each answer by the question text and joins a multi-select answer into one comma-separated string; a dismissed question denies the tool because an `allow` with no answers would hand the model an empty result. Codex `handle_user_input_request` parses `questions`, `options`, `isOther`, `isSecret`, and an optional `multiSelect`, then `question_response` builds the native `{answers:{id:{answers:[...]}}}` result. ACP uses `handle_question_request` for both Grok and Antigravity: Grok builds the xAI text-keyed response, while Antigravity maps the answered label back to exactly one provider `optionId` and refuses an ambiguous or unknown label. The TUI stores a `QuestionState` per request, walks `index`, and `finish_question_answers` either advances to the next question or sends the batch. `question_key` handles the option cursor, Space toggles, and the custom input; `question_selected_labels` preserves display order; `draw_question` renders checkboxes, the header, wrapped question, options, custom row, and description.
+`TurnEvent::QuestionRequest` carries `QuestionPrompt` values and a responder for `Vec<QuestionAnswer>`. Claude `question_control_response` parses `questions`, `options`, and `multiSelect`, emits the overlay, and answers `question_response`, which keys each answer by the question text and joins a multi-select answer into one comma-separated string; each picked option is formatted by `QuestionPrompt::answer_with_description` as the label, an em dash, then the trimmed description, capped at 1024 UTF-8 bytes (1 KiB), while a custom answer stays unchanged, and a dismissed question denies the tool because an `allow` with no answers would hand the model an empty result. Codex `handle_user_input_request` parses `questions`, `options`, `isOther`, `isSecret`, and an optional `multiSelect`, then `question_response` builds the native `{answers:{id:{answers:[...]}}}` result with the same formatter. ACP uses `handle_question_request` for both Grok and Antigravity: Grok builds the xAI text-keyed response, while Antigravity maps the answered label back to exactly one provider `optionId` and refuses an ambiguous or unknown label. The TUI stores a `QuestionState` per request, walks `index`, and `finish_question_answers` either advances to the next question or sends the batch. `question_key` handles the option cursor, Space toggles, and the custom input; `question_selected_labels` preserves display order; `draw_question` renders checkboxes, the header, wrapped question, options, custom row, and description.
 
 ## Gotchas
 - A successful turn keeps a pending question. `detach_pending_questions` marks it in `follow_up_questions`, so the answer starts a new turn instead of answering the expired request. The marker is keyed by `(thread_id, request_id)`, because two threads can use the same provider request id. Codex receives the tagged `<send_user_message_question_reply>` envelope; other harnesses receive the readable question and answer. A failed or interrupted turn still calls `cancel_pending_questions`, drops the card, and writes one `question.cancel` row with `turnEnded` in the result column. An answered card is already gone, so it records no cancel row. The transcript renders the envelope as the question and answer, never as raw markers, and keeps any text after the closing tag.
@@ -34,6 +34,7 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 - An OpenCode form field that depends on another field through `when`, an `external` field, and a hidden field are not offered, because Baton cannot evaluate or fill them. A field with no answerable content makes the whole form cancelled instead of pending, so the turn cannot hang.
 - An OpenCode `multiselect` field answers with an array and every other field answers with one string, matching the form's own `Form.Value` union. A `boolean` field has no options in the schema, so the overlay offers Yes and No.
 - Claude offers only the labels it sent, so its questions carry no custom row unless the option list is empty. Claude keys its answers by question text, so a prompt id is the question text, trimmed.
+- Codex and Claude answers carry the picked option's label and trimmed description separated by an em dash, capped at 1024 UTF-8 bytes (1 KiB). A description that is empty or equal to the label is omitted, and a custom answer stays unchanged. ACP, Grok, Antigravity, and OpenCode keep their own reply formats.
 - The overlay shows six options at a time and keeps the selected row in the window. The Other row is always last.
 - A child thread id is shortened to eight characters in the header.
 - Multi-select submits the checked labels in the order the options appear, not the order they were toggled. An empty selection is not submitted.
@@ -41,6 +42,7 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 
 ## Proof
 
+- `question_answer_carries_a_trimmed_bounded_description`
 - `user_input_questions_keep_labels_custom_and_secret`
 - `user_input_response_maps_native_ids_and_custom_answers`
 - `question_events_do_not_leak_the_responder`
@@ -68,6 +70,6 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 - `antigravity_duplicate_names_get_distinct_labels_and_select_the_right_option`
 - `xai_multi_select_response_keeps_every_choice`
 - `acp_adapter_routes_antigravity_interactions_to_the_tui_surface`
-- `question_probe.py` runs a fake Codex app-server, answers an option and a custom note through the real TUI, and checks the answers map the server received.
+- `question_probe.py` runs a fake Codex app-server, selects both option descriptions and a custom note through the real TUI, and checks the fake server receives both picked answers with the em dash separator and the custom note unchanged.
 - `question_followup_probe.py` lets the fake Codex turn complete under an unanswered question, answers it, and checks the question stays, the old request gets no real answer, the second turn carries the envelope, the transcript hides the markers, and the audit has `question.answer` with no `question.cancel`. A second phase asks a secret question, answers it with a custom token, and checks the provider gets the token while the screen, stored message, and prompt history show `***`.
 - `approval_probe.py` runs a fake Antigravity ACP agent, answers an approval request, answers an `interaction_` question, and answers a duplicate-label question by selecting `Same label [opt-two]`. It checks all native responses.

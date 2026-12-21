@@ -464,6 +464,33 @@ impl QuestionOption {
             description: description.into(),
         }
     }
+
+    /// The harness answer for this option: the label, then the trimmed
+    /// description after an em dash when the description adds information.
+    /// The answer is capped at 1024 UTF-8 bytes by truncating the description
+    /// on a character boundary and appending an ellipsis.
+    pub fn answer_with_description(&self) -> String {
+        const SEPARATOR: &str = " \u{2014} ";
+        const MAX_ANSWER_BYTES: usize = 1024;
+
+        let description = self.description.trim();
+        if description.is_empty() || description == self.label {
+            return self.label.clone();
+        }
+        if self.label.len() + SEPARATOR.len() + description.len() <= MAX_ANSWER_BYTES {
+            return format!("{}{}{}", self.label, SEPARATOR, description);
+        }
+        let fixed = self.label.len() + SEPARATOR.len() + '\u{2026}'.len_utf8();
+        if fixed >= MAX_ANSWER_BYTES {
+            return self.label.clone();
+        }
+        let room = MAX_ANSWER_BYTES - fixed;
+        let end = description.floor_char_boundary(room);
+        if end == 0 {
+            return self.label.clone();
+        }
+        format!("{}{}{}\u{2026}", self.label, SEPARATOR, &description[..end])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -506,6 +533,14 @@ impl QuestionPrompt {
         self.option_for_answer(value)
             .map(|option| option.label.as_str())
             .unwrap_or(value)
+    }
+
+    /// The harness answer for one answer value. A listed option carries its
+    /// trimmed description; a custom value is returned unchanged.
+    pub fn answer_with_description(&self, value: &str) -> String {
+        self.option_for_answer(value)
+            .map(QuestionOption::answer_with_description)
+            .unwrap_or_else(|| value.to_string())
     }
 
     /// A prompt accepts listed option ids or labels and, when it allows custom
@@ -697,6 +732,42 @@ mod tests {
             ..prompt
         };
         assert!(multi.accepts(&["Rust".into(), "Go".into()]));
+    }
+
+    #[test]
+    fn question_answer_carries_a_trimmed_bounded_description() {
+        let prompt = QuestionPrompt {
+            id: "pick".into(),
+            header: "Pick".into(),
+            question: "Pick one".into(),
+            options: vec![
+                QuestionOption::with_id("option-0", "Whitespace", "  padded  "),
+                QuestionOption::with_id("option-1", "Missing", ""),
+                QuestionOption::with_id("option-2", "Same", "Same"),
+                QuestionOption::with_id("option-3", "A", "界".repeat(2000)),
+            ],
+            allow_custom: true,
+            multi_select: false,
+            secret: false,
+        };
+        assert_eq!(
+            prompt.answer_with_description("option-0"),
+            "Whitespace \u{2014} padded"
+        );
+        assert_eq!(prompt.answer_with_description("option-1"), "Missing");
+        assert_eq!(prompt.answer_with_description("option-2"), "Same");
+        let capped = prompt.answer_with_description("option-3");
+        assert_eq!(capped.len(), 1023, "the answer is capped to 1 KiB");
+        assert!(capped.starts_with("A \u{2014} "));
+        assert!(capped.ends_with('\u{2026}'));
+        assert!(
+            capped.strip_suffix('\u{2026}').unwrap().ends_with('界'),
+            "the description ends on a character boundary"
+        );
+        assert_eq!(
+            prompt.answer_with_description("custom answer"),
+            "custom answer"
+        );
     }
 
     #[test]

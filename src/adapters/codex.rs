@@ -457,10 +457,10 @@ fn question_response(questions: &[QuestionPrompt], answers: &[QuestionAnswer]) -
     for prompt in questions {
         if let Some(answer) = answers.iter().find(|answer| answer.id == prompt.id) {
             if !answer.answers.is_empty() {
-                let values: Vec<&str> = answer
+                let values: Vec<String> = answer
                     .answers
                     .iter()
-                    .map(|value| prompt.answer_label(value))
+                    .map(|value| prompt.answer_with_description(value))
                     .collect();
                 map.insert(prompt.id.clone(), json!({ "answers": values }));
             }
@@ -2665,7 +2665,10 @@ mod tests {
             answers: vec!["option-0".into()],
         }];
         let response = question_response(&questions, &answers);
-        assert_eq!(response["answers"]["pick"]["answers"][0], "Strict");
+        assert_eq!(
+            response["answers"]["pick"]["answers"][0],
+            "Strict \u{2014} Tight"
+        );
     }
 
     #[test]

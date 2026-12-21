@@ -1775,10 +1775,14 @@ async fn claude_adapter_answers_ask_user_question_with_joined_labels() {
     assert_eq!(result["behavior"], "allow");
     assert_eq!(result["toolUseID"], "toolu_ask_1");
     assert_eq!(
-        result["updatedInput"]["answers"]["Which approach?"], "Simple, Safe",
+        result["updatedInput"]["answers"]["Which approach?"],
+        "Simple \u{2014} fewer parts, Safe \u{2014} keep the current setup",
         "multi-select answers join into one comma-separated string: {answer}"
     );
-    assert_eq!(result["updatedInput"]["answers"]["Ship what?"], "Installer");
+    assert_eq!(
+        result["updatedInput"]["answers"]["Ship what?"],
+        "Installer \u{2014} ship the installer"
+    );
     assert_eq!(
         result["updatedInput"]["questions"].as_array().map(Vec::len),
         Some(2),
@@ -1814,7 +1818,7 @@ async fn claude_question_answers_ignore_ids_the_questions_never_offered() {
     .await;
 
     let answers = &answer["response"]["response"]["updatedInput"]["answers"];
-    assert_eq!(answers["Which approach?"], "Simple");
+    assert_eq!(answers["Which approach?"], "Simple \u{2014} fewer parts");
     assert!(
         answers.get("Made up").is_none(),
         "only offered questions may carry an answer: {answer}"

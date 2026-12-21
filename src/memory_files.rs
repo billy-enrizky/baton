@@ -2649,6 +2649,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn discovery_skips_rule_symlinks_outside_the_rule_root() {
         use std::os::unix::fs::symlink;

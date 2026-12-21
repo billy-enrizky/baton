@@ -45361,7 +45361,7 @@ impl TuiState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::store::ProviderProcess;

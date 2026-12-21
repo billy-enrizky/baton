@@ -4352,7 +4352,6 @@ mod tests {
         }));
     }
 
-    #[cfg(unix)]
     fn claimed_store() -> (tempfile::TempDir, BatonStore) {
         let dir = tempfile::tempdir().unwrap();
         let host_id = uuid::Uuid::new_v4().to_string();

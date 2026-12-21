@@ -672,6 +672,7 @@ mod tests {
         assert!(read_cached_catalog_age_for(home.path(), ProviderId::Codex, None).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn model_cache_files_are_private() {
         use std::os::unix::fs::PermissionsExt;

@@ -7866,3 +7866,39 @@ Archive SHA-256: `e2977950` (arm mac), `09c37dc9` (intel mac), `f0d7074f`
 (arm linux), `90b0e55b` (intel linux), `73b24436` (Windows). `brew test`
 passed, and the installed `keep_awake_probe.py` passed 5 of 5 at
 `keep-awake-1797279962` with provenance true.
+
+## 2026-12-21 The 0.4.390 cycle and the measured compile floor
+
+Six source pull requests ran the four library shards: PRs 2030, 2031, 2033,
+2035, 2038, and 2040. Library shard job durations ranged from 51 seconds to
+1 minute 16 seconds. The best sample, PR 2035, finished all four shards at 54,
+57, 58, and 58 seconds with Build at 43 and Check at 1 minute. PR 2040
+measured 59, 1 minute, 1 minute 2, and 1 minute 8 seconds. The one-minute
+median is reachable on a fast runner sample but is not proven across the
+cycle; the p95 stayed under 2 minutes.
+
+The floor is unchanged. The lib-3 Test step on PR 2032 recorded `timing list`
+at 39.0 seconds, `timing shard` at 0.65, and `timing run` at 9.96, with about
+14 seconds of setup around a 50-second Test step. That build compiles the
+library test binary. Gold, codegen-unit tuning, and incremental caches were
+measured and rejected in earlier sections. The remaining structural options
+are a crate split or a larger paid runner; the runner is a spend item and is
+not enabled. No check was weakened and no retry was hidden.
+
+Release v0.4.390 ran in 50732701557 and finished in 20 minutes 12 seconds. The
+Windows job ran 19 minutes 49 seconds and passed 27 selected library tests,
+including both kill-on-close job-object tests, plus the runtime test in 1
+second. The tap is e3acebe, and both install paths report
+`baton 0.4.390 (eedd2f334f1eaec775a89d67ba578e6c52e509bb)`.
+`release_verify.py` passed 12 of 12. Installed probes: the Droid compaction
+probe passed 7 of 7 at `droid-compact-1797831126-75811`; the memory settings
+probe passed 6 of 6 at `memory-settings-1797831154`; startup frame p50 was
+46.47 ms and p95 101.49 ms over 15 samples; both fresh slash sweep shards
+passed 85 commands with 0 missing and 0 forbidden. The real Codex API sync
+probe passed its 1000 ms sync budget in three runs under shared-host load
+(tool emit to screen 226, 145, and 57 ms; reply 445, 72, and 75 ms) while
+the 500 ms spinner budget passed once at 161 ms against 639 and 713 ms under
+the same load; the fake-harness echo probe measured 341 ms to the echo and
+364 ms to the spinner, so the spread tracks host load rather than a submit
+change. Spend: one release, six small model turns in the three sync runs and
+the earlier 0.4.389 run, and no paid runner.

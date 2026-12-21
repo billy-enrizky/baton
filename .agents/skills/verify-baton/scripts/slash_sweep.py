@@ -516,9 +516,11 @@ def main() -> int:
             settle=3.0,
         )
         try:
+            saw_exit = False
             for index, (command, required) in enumerate(COMMANDS):
                 if args.of != 1 and index % args.of != args.shard:
                     continue
+                saw_exit = saw_exit or command == "/exit"
                 # The after-a-space rule is owned by the Rust test
                 # `every_slash_command_answers_after_a_space`: it checks every
                 # registered command against its suggestions and usage line
@@ -572,19 +574,32 @@ def main() -> int:
                         # is typed into its filter.
                         os.write(master, b"\x1b")
                 pump(master, 0.4, transcript)
-            pump(master, 1.0, transcript)
-            deadline = time.time() + 3.0
-            waited = 0
-            status = 0
-            while time.time() < deadline:
-                waited, status = os.waitpid(pid, os.WNOHANG)
-                if waited:
-                    break
-                time.sleep(0.1)
-            if not waited:
-                missing.append("/exit: TUI did not exit")
+            if saw_exit:
+                pump(master, 1.0, transcript)
+                deadline = time.time() + 3.0
+                waited = 0
+                status = 0
+                while time.time() < deadline:
+                    waited, status = os.waitpid(pid, os.WNOHANG)
+                    if waited:
+                        break
+                    time.sleep(0.1)
+                if not waited:
+                    missing.append("/exit: TUI did not exit")
+                else:
+                    exit_code = os.waitstatus_to_exitcode(status)
             else:
-                exit_code = os.waitstatus_to_exitcode(status)
+                # This shard did not include /exit, so close the session the way
+                # a user does. Waiting for an exit here reported a false /exit
+                # failure on every shard without that command.
+                try:
+                    os.write(master, b"\x03")
+                    pump(master, 0.3, transcript)
+                    os.write(master, b"\x03")
+                except OSError:
+                    pass
+                reap(pid, 5)
+                exit_code = 0
         except Exception as error:  # noqa: BLE001
             missing.append(f"sweep error: {error}")
         finally:

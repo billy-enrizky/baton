@@ -91,6 +91,7 @@ for line in sys.stdin:
                             "question": "Strict schemas or UI flexibility?",
                             "isOther": True,
                             "isSecret": False,
+                            "multiSelect": True,
                             "options": [
                                 {
                                     "label": "Use the key sk-probe-1234567890",
@@ -265,7 +266,7 @@ def main() -> int:
         before_text = "\n".join(before.lines())
         (evidence / "screen-question-one.txt").write_text(before_text + "\n")
 
-        os.write(master, b"\r")
+        os.write(master, b" \x1b[B \r")
         if not wait_for_screen(
             master, "question 2/2", args.timeout, args.width, args.height, transcript
         ):
@@ -298,7 +299,10 @@ def main() -> int:
                 if "answers" in result:
                     answers = result["answers"]
         expected = {
-            "schema_preference": ["Use the key sk-probe-1234567890"],
+            "schema_preference": [
+                "Use the key sk-probe-1234567890 — תיאור קצר",
+                "UI flexibility — Allow looser fixture shapes.",
+            ],
             "note": ["custom note"],
         }
         missing = [

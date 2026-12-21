@@ -4642,4 +4642,51 @@ exit 1"#,
         }
         panic!("background child {pid} survived the process-group kill");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_the_job_object_kills_an_assigned_child() {
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let job = ChildJob::new().unwrap();
+        job.assign(&child).unwrap();
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the kill-on-close job did not stop the child"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_timed_out_command_holds_its_tree_in_a_kill_on_close_job() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
+        let started = Instant::now();
+        let error = run_command_with_timeout_cancel(
+            command,
+            "windows job test",
+            Duration::from_millis(200),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }

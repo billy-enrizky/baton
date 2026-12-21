@@ -1461,6 +1461,16 @@ pub struct TaskFolderRestore {
     pub existing: Vec<String>,
 }
 
+/// The subset of a task folder record whose checkouts this restore created, so a
+/// repaired folder runs only the repository setups it lost.
+pub fn record_with_restored(record: &TaskFolderRecord, restored: &[String]) -> TaskFolderRecord {
+    let mut subset = record.clone();
+    subset
+        .repositories
+        .retain(|repository| restored.contains(&repository.path));
+    subset
+}
+
 fn checkout_name(source: &Path, used: &mut BTreeSet<String>) -> String {
     let base = source
         .file_name()
@@ -2667,6 +2677,35 @@ mod tests {
         let again = restore_task_folder(Path::new(&record.path)).unwrap();
         assert!(again.restored.is_empty(), "{again:?}");
         assert_eq!(again.existing.len(), 2);
+    }
+
+    #[test]
+    fn a_restored_subset_keeps_only_the_recreated_checkouts() {
+        let record = TaskFolderRecord {
+            schema_version: TASK_FOLDER_SCHEMA_VERSION,
+            state: TASK_FOLDER_READY.to_string(),
+            title: "Restore task".into(),
+            path: "/tmp/task".into(),
+            branch: "task/restore".into(),
+            repositories: vec![
+                TaskFolderRepository {
+                    source: "/src/a".into(),
+                    path: "/tmp/task/a".into(),
+                    base_ref: "abc".into(),
+                },
+                TaskFolderRepository {
+                    source: "/src/b".into(),
+                    path: "/tmp/task/b".into(),
+                    base_ref: "def".into(),
+                },
+            ],
+        };
+        let subset = record_with_restored(&record, &["/tmp/task/b".to_string()]);
+        assert_eq!(subset.branch, record.branch);
+        assert_eq!(subset.title, record.title);
+        assert_eq!(subset.repositories.len(), 1);
+        assert_eq!(subset.repositories[0].path, "/tmp/task/b");
+        assert!(record_with_restored(&record, &[]).repositories.is_empty());
     }
 
     #[test]

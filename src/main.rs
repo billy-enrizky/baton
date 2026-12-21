@@ -2491,6 +2491,15 @@ fn main_result(started: Instant) -> Result<()> {
         } => {
             if let Some(folder) = restore {
                 let outcome = worktree::restore_task_folder(&folder)?;
+                let record = worktree::read_task_folder(&folder)
+                    .transpose()?
+                    .ok_or_else(|| anyhow::anyhow!("not a task folder: {}", folder.display()))?;
+                let restored = worktree::record_with_restored(&record, &outcome.restored);
+                let (setup_rows, setup_failed) = if restored.repositories.is_empty() {
+                    (Vec::new(), false)
+                } else {
+                    run_task_folder_setups(&home, &restored, json)?
+                };
                 if json {
                     println!(
                         "{}",
@@ -2498,6 +2507,8 @@ fn main_result(started: Instant) -> Result<()> {
                             "folder": folder.display().to_string(),
                             "restored": outcome.restored,
                             "existing": outcome.existing,
+                            "setup": setup_rows,
+                            "setup_failed": setup_failed,
                         }))?
                     );
                 } else {
@@ -2509,6 +2520,9 @@ fn main_result(started: Instant) -> Result<()> {
                     for path in &outcome.restored {
                         println!("  {path}");
                     }
+                }
+                if setup_failed {
+                    anyhow::bail!("repository setup failed; the task folder is restored");
                 }
                 return Ok(());
             }

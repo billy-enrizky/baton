@@ -67,7 +67,7 @@ Type `/` to see the commands. A leading space before `/` still opens the list. T
 | `/review` | Review the latest turn diff and keep line notes |
 | `/changes` | Every diff in this thread in one scrollable view; `/changes <turn>` filters one turn |
 | `/plan` | Show the plan the current harness reported, including markdown and file plans |
-| `/diff` | Diff a checkpoint against the working tree; a wide terminal opens it in the scrollable secondary pane, with a full-screen fallback on narrow terminals |
+| `/diff` | Review a turn's recorded diff, falling back to a checkpoint against the working tree for an older turn; a wide terminal opens it in the scrollable secondary pane, with a full-screen fallback on narrow terminals |
 | `/rewind` | Restore a turn and optionally the code; `--native` uses a native rollback |
 | `/retry` | Retry a failed or unverified turn; another harness retries through the handoff preview |
 | `/queue` | Inspect, send, edit, delete, reorder, or clear queued follow-ups; an edit takes the composer, keeps the queued item it started on, and is restored after a restart |

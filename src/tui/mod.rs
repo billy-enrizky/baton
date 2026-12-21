@@ -3743,9 +3743,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                                 Ok(status) if status.success() => {
                                     format!("MCP login for {server} finished")
                                 }
-                                Ok(status) => format!(
-                                    "MCP login for {server} exited with {status}; if the server is missing, run /mcp sync first"
-                                ),
+                                Ok(status) => mcp_login_failure_notice(&server, status),
                                 Err(error) => {
                                     format!("cannot run {}: {error}", command.join(" "))
                                 }
@@ -31037,6 +31035,12 @@ fn mcp_server_summary(server: &sync::McpServerConfig) -> String {
     }
 }
 
+fn mcp_login_failure_notice(server: &str, status: impl std::fmt::Display) -> String {
+    format!(
+        "MCP login for {server} exited with {status}; run /mcp toggle {server} to turn it off, or /mcp sync if the server is missing"
+    )
+}
+
 fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
     let mut registry = match sync::load_mcp_registry(&state.home) {
         Ok(registry) => registry,
@@ -49871,6 +49875,14 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("no MCP server named ghost"));
+    }
+
+    #[test]
+    fn mcp_login_failure_notice_names_the_toggle_and_sync_actions() {
+        assert_eq!(
+            mcp_login_failure_notice("remote", 3),
+            "MCP login for remote exited with 3; run /mcp toggle remote to turn it off, or /mcp sync if the server is missing"
+        );
     }
 
     #[test]

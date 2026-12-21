@@ -253,9 +253,9 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/archive",
-        "hide a thread from the default lists and the inbox: /archive [id prefix]",
+        "hide a thread from the default lists and the inbox: /archive [id or title]",
     ),
-    ("/unarchive", "restore an archived thread: /unarchive [id prefix]"),
+    ("/unarchive", "restore an archived thread: /unarchive [id or title]"),
     ("/inbox", "all threads that need attention"),
     (
         "/questions",
@@ -9369,8 +9369,8 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ),
         ("/changes", _) => Some("changes [turn]"),
         ("/limits", _) => Some("limits [provider] (no argument refreshes this thread's harness)"),
-        ("/archive", _) => Some("archive [thread]"),
-        ("/unarchive", _) => Some("unarchive [thread]"),
+        ("/archive", _) => Some("archive [thread id or title]"),
+        ("/unarchive", _) => Some("unarchive [thread id or title]"),
         ("/threads", "all") => Some("threads all"),
         ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|antigravity|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
@@ -10408,7 +10408,7 @@ fn resolve_project_thread(
 fn resolve_project_thread_matching(
     store: &BatonStore,
     cwd: &str,
-    thread_id: &str,
+    reference: &str,
     include_archived: bool,
 ) -> std::result::Result<ThreadRow, String> {
     let path = std::path::Path::new(cwd);
@@ -10418,6 +10418,8 @@ fn resolve_project_thread_matching(
     } else {
         store.list_threads_for_path(path).unwrap_or_default()
     };
+    let reference = reference.trim();
+    let folded = reference.to_lowercase();
     let matches = rows
         .into_iter()
         .filter(|thread| {
@@ -10428,13 +10430,17 @@ fn resolve_project_thread_matching(
                     .map(|stored| stored == canon)
                     .unwrap_or(false)
         })
-        .filter(|thread| thread.id == thread_id || thread.id.starts_with(thread_id))
+        .filter(|thread| {
+            thread.id == reference
+                || thread.id.starts_with(reference)
+                || (!folded.is_empty() && thread.title.to_lowercase().starts_with(&folded))
+        })
         .collect::<Vec<_>>();
     match matches.len() {
-        0 => Err(format!("no thread in this project matches \"{thread_id}\"")),
+        0 => Err(format!("no thread in this project matches \"{reference}\"")),
         1 => Ok(matches.into_iter().next().unwrap()),
         count => Err(format!(
-            "\"{thread_id}\" matches {count} threads; use more characters"
+            "\"{reference}\" matches {count} threads; use more characters"
         )),
     }
 }
@@ -10888,9 +10894,9 @@ fn apply_archive_command(
 ) {
     let current_id = state.thread.id.clone();
     let target = match value {
-        Some(prefix) => {
+        Some(reference) => {
             let guard = store.lock().unwrap();
-            match resolve_project_thread_matching(&guard, &state.thread.cwd, prefix, true) {
+            match resolve_project_thread_matching(&guard, &state.thread.cwd, reference, true) {
                 Ok(thread) => thread,
                 Err(notice) => {
                     state.notice = Some(notice);
@@ -27907,30 +27913,24 @@ fn handle_command(
             }
         }
         "/archive" => {
-            if args.len() > 1 {
-                state.notice = Some("use /archive [thread]".into());
-            } else {
-                apply_archive_command(
-                    state,
-                    store,
-                    engine_command_sender,
-                    true,
-                    args.first().map(String::as_str),
-                );
-            }
+            let reference = args.join(" ");
+            apply_archive_command(
+                state,
+                store,
+                engine_command_sender,
+                true,
+                (!reference.is_empty()).then_some(reference.as_str()),
+            );
         }
         "/unarchive" => {
-            if args.len() > 1 {
-                state.notice = Some("use /unarchive [thread]".into());
-            } else {
-                apply_archive_command(
-                    state,
-                    store,
-                    engine_command_sender,
-                    false,
-                    args.first().map(String::as_str),
-                );
-            }
+            let reference = args.join(" ");
+            apply_archive_command(
+                state,
+                store,
+                engine_command_sender,
+                false,
+                (!reference.is_empty()).then_some(reference.as_str()),
+            );
         }
         "/snooze" => {
             if args.len() > 1 {
@@ -67984,6 +67984,124 @@ exit 1
             .remove(0);
         assert_eq!(archived.id, archived_id);
         assert!(archived.archived_at.is_some());
+    }
+
+    #[test]
+    fn archive_resolves_a_thread_by_title() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let target = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "Fix the Parser".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/archive fix the",
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("archived Fix the Parser | /threads all to find it")
+        );
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&target.id)
+            .unwrap()
+            .unwrap();
+        assert!(stored.archived_at.is_some());
+        assert_ne!(state.thread.id, target.id);
+    }
+
+    #[test]
+    fn archive_reports_an_ambiguous_title_prefix() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "Fix the Parser".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "Fix the Renderer".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/archive fix the",
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("\"fix the\" matches 2 threads; use more characters")
+        );
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&first.id)
+            .unwrap()
+            .unwrap();
+        assert!(stored.archived_at.is_none());
+    }
+
+    #[test]
+    fn unarchive_resolves_an_archived_thread_by_title() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let target = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "Fix the Parser".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.lock().unwrap().archive_thread(&target.id).unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/unarchive fix the parser",
+        );
+        assert_eq!(state.notice.as_deref(), Some("unarchived Fix the Parser"));
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&target.id)
+            .unwrap()
+            .unwrap();
+        assert!(stored.archived_at.is_none());
     }
 
     #[test]

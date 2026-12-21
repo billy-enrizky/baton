@@ -76,7 +76,7 @@ COMMANDS = [
     ("/snippets", ["snippets |", "no snippets yet", "esc close"]),
     ("/tab", ["usage: /tab close|move left|right"]),
     ("/workers", ["no orchestration workers; start /orchestrate first"]),
-    ("/worktrees", ["worktrees |", "project repo", "esc"]),
+    ("/worktrees", ["worktrees |", "no managed worktrees for this project", "esc"]),
     ("/switch", ["a add", "s registry", "antigravity"]),
     ("/model", ["model | choose harness", "enter next", "esc cancel"]),
     ("/effort", ["reasoning effort", "xhigh", "max"]),

@@ -15,8 +15,18 @@ fn is_full_sha(value: &str) -> bool {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=BATON_BUILD_COMMIT");
-    if let Some(head) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
-        println!("cargo:rerun-if-changed={head}");
+    // HEAD is a symbolic ref on a branch and in a linked worktree, so a commit
+    // rewrites the ref file, not HEAD. Watch both, and packed-refs because a
+    // gc can move the branch there.
+    for spec in ["HEAD", "packed-refs"] {
+        if let Some(path) = git_output(&["rev-parse", "--git-path", spec]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(reference) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(path) = git_output(&["rev-parse", "--git-path", &reference]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
     }
     let commit = std::env::var("BATON_BUILD_COMMIT")
         .ok()

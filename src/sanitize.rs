@@ -110,6 +110,71 @@ fn skip_string_sequence(chars: &[char], mut index: usize) -> usize {
     index
 }
 
+/// The end of a complete SGR sequence when it carries only text styling
+/// parameters. Cursor moves, private modes, and malformed sequences are not
+/// SGR and must not reach the renderer.
+fn sgr_end(chars: &[char], mut index: usize) -> Option<usize> {
+    while let Some(&ch) = chars.get(index) {
+        match ch {
+            '\u{30}'..='\u{3b}' => index += 1,
+            'm' => return Some(index + 1),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Strips terminal sequences but keeps SGR color, and replaces every other
+/// control character. The markdown renderer turns the kept SGR into spans, so
+/// a harness's own colors survive while nothing else can drive the terminal.
+pub fn sanitize_for_markdown(input: &str) -> Cow<'_, str> {
+    if !input.contains('\u{1b}') && !input.contains('\u{9b}') && !input.contains('\u{9d}') {
+        return sanitize_terminal_text(input);
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
+        let push = |output: &mut String, ch: char| {
+            output.push(if is_forbidden_control(ch) {
+                REPLACEMENT
+            } else {
+                ch
+            });
+        };
+        match ch {
+            '\u{1b}' => match chars.get(index).copied() {
+                Some('[') => {
+                    if let Some(end) = sgr_end(&chars, index + 1) {
+                        output.extend(chars[index - 1..end].iter());
+                        index = end;
+                    } else {
+                        index = skip_csi(&chars, index + 1);
+                    }
+                }
+                Some(']') => index = skip_string_sequence(&chars, index + 1),
+                Some('P' | 'X' | '^' | '_') => index = skip_string_sequence(&chars, index + 1),
+                Some('\u{20}'..='\u{2f}') => index = skip_intermediate_escape(&chars, index),
+                Some('\u{30}'..='\u{7e}') => index += 1,
+                Some(_) | None => {}
+            },
+            '\u{9b}' => {
+                if let Some(end) = sgr_end(&chars, index) {
+                    output.extend(chars[index - 1..end].iter());
+                    index = end;
+                } else {
+                    index = skip_csi(&chars, index);
+                }
+            }
+            '\u{9d}' => index = skip_string_sequence(&chars, index),
+            _ => push(&mut output, ch),
+        }
+    }
+    Cow::Owned(output)
+}
+
 /// Strips complete terminal sequences, then replaces every remaining control
 /// character. Rendering the accumulated text, not each delta, means a sequence
 /// split across two provider updates is still removed.
@@ -135,6 +200,15 @@ pub fn sanitize_single_line(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_keeps_sgr_and_strips_every_other_sequence() {
+        let colored = "\u{1b}[31mred\u{1b}[0m and \u{1b}[1;38;5;208morange\u{1b}[0m";
+        assert_eq!(sanitize_for_markdown(colored), colored);
+        let mixed = "a\u{1b}[2Kb\u{1b}]0;title\u{7}c\u{1b}[?25l\u{1b}[32mok\u{1b}[0m";
+        assert_eq!(sanitize_for_markdown(mixed), "abc\u{1b}[32mok\u{1b}[0m");
+        assert_eq!(sanitize_for_markdown("plain"), "plain");
+    }
 
     #[test]
     fn plain_text_is_borrowed_unchanged() {

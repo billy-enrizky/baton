@@ -641,14 +641,13 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
-          # The test binary is compiled once per shard. Incremental state from
-          # the restored cache costs more than it saves for that single build.
+          # One build per shard. The list and the run execute the compiled
+          # harness directly, so a shard no longer compiles the test binary
+          # twice to ask it two questions.
           export CARGO_INCREMENTAL=0
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'
-          # The cached job's Test step was 49s against a 13.75s test run, so
-          # this marks each hidden phase to find the missing time.
           now_ms() { date +%s%3N; }
           mark_start=$(now_ms)
           mark() {
@@ -679,20 +678,64 @@ jobs:
               exit 1
             fi
           }
+          lib_test_binary() {
+            meta="$RUNNER_TEMP/lib-tests.json"
+            build_log="$RUNNER_TEMP/lib-build.log"
+            if ! "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked --lib --no-run --message-format=json >"$meta" 2>"$build_log"; then
+              cat "$build_log" >&2
+              return 1
+            fi
+            cat "$build_log" >&2
+            test_bin=$(python3 - "$meta" <<'PY'
+          import json
+          import sys
+
+          executable = ""
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+              for line in handle:
+                  line = line.strip()
+                  if not line.startswith("{"):
+                      continue
+                  try:
+                      message = json.loads(line)
+                  except ValueError:
+                      continue
+                  if (
+                      message.get("reason") == "compiler-artifact"
+                      and message.get("executable")
+                      and message.get("profile", {}).get("test")
+                  ):
+                      executable = message["executable"]
+          print(executable)
+          PY
+            )
+            if [ -z "$test_bin" ]; then
+              echo "cargo did not report a lib test executable" >&2
+              return 1
+            fi
+          }
+          run_binary() {
+            if { echo "     Running unittests src/lib.rs ($test_bin)"; "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$test_bin" "$@"; } >"$log" 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            cat "$log"
+            return "$status"
+          }
           if [ "$scope" = "focused" ]; then
             filter='${{ needs.changes.outputs.test_lib_filter }}'
             targets='${{ needs.changes.outputs.test_integration_targets }}'
             case '${{ matrix.args }}' in
               *--lib*)
+                lib_test_binary
+                mark build
                 if [ -z "$filter" ]; then
                   echo "focused plan has no lib filter"
                   exit 0
                 fi
-                # A focused filter can reach a thousand tests, so shard the
-                # tests it reaches like the full suite. A small plan stays on
-                # lib-1 to keep the listing and skip overhead off every shard.
                 list="$RUNNER_TEMP/focused-lib-tests.txt"
-                "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib "$filter" -- --list >"$list" 2>/dev/null
+                "$test_bin" "$filter" --list >"$list"
                 mark list
                 count=$(awk '/: test$/ { n += 1 } END { print n + 0 }' "$list")
                 if [ "$count" -lt 8 ] || [ -z "$partition" ]; then
@@ -700,7 +743,7 @@ jobs:
                     echo "focused lib plan has $count tests; lib-1 runs them"
                     exit 0
                   fi
-                  run_tests --lib "$filter"
+                  run_binary "$filter"
                   mark run
                   require_tests
                   exit 0
@@ -720,11 +763,11 @@ jobs:
                   echo "focused lib plan leaves no tests on ${{ matrix.shard }}"
                   exit 0
                 fi
-                harness_args=(--)
+                harness_args=()
                 while IFS= read -r name; do
                   harness_args+=(--skip "$name")
                 done <"$skips"
-                run_tests --lib "$filter" "${harness_args[@]}"
+                run_binary "$filter" "${harness_args[@]}"
                 mark run
                 require_tests
                 exit 0
@@ -747,6 +790,32 @@ jobs:
                 ;;
             esac
           fi
+          case '${{ matrix.args }}' in
+            *--lib*)
+              lib_test_binary
+              mark build
+              list="$RUNNER_TEMP/lib-tests.txt"
+              "$test_bin" --list >"$list"
+              mark list
+              shard=${partition%%/*}
+              of=${partition##*/}
+              timings=()
+              if [ -f "ci/test-timings-lib.tsv" ]; then
+                timings=(--timings "ci/test-timings-lib.tsv")
+              fi
+              "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
+                --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
+              mark shard
+              harness_args=()
+              while IFS= read -r name; do
+                harness_args+=(--skip "$name")
+              done <"$RUNNER_TEMP/skips.txt"
+              run_binary "${harness_args[@]}"
+              mark run
+              require_tests
+              exit 0
+              ;;
+          esac
           cargo_args=(${{ matrix.args }})
           if [ -z "${cargo_args[*]:-}" ]; then
             for file in tests/*.rs; do
@@ -754,26 +823,7 @@ jobs:
               cargo_args+=(--test "${target%.rs}")
             done
           fi
-          harness_args=()
-          if [ -n "$partition" ]; then
-            shard=${partition%%/*}
-            of=${partition##*/}
-            list="$RUNNER_TEMP/lib-tests.txt"
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
-            mark list
-            timings=()
-            if [ -f "ci/test-timings-lib.tsv" ]; then
-              timings=(--timings "ci/test-timings-lib.tsv")
-            fi
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
-              --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
-            mark shard
-            harness_args=(--)
-            while IFS= read -r name; do
-              harness_args+=(--skip "$name")
-            done <"$RUNNER_TEMP/skips.txt"
-          fi
-          run_tests "${cargo_args[@]}" "${harness_args[@]}"
+          run_tests "${cargo_args[@]}"
           mark run
       - name: Verify trusted tools are unchanged
         run: |

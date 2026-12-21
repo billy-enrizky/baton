@@ -7,16 +7,17 @@ baseline_file=${2:-$script_dir/clippy-baseline.txt}
 baseline=$(tr -d '[:space:]' < "$baseline_file")
 
 set +e
-# A cold all-targets clippy build on a four-vCPU runner is killed before it
-# finishes when several rustc processes peak together. One job still compiles
-# every target and keeps the full lint set inside the 300 second budget.
+# A cold all-targets clippy build on a four-vCPU runner was killed before it
+# finished when several rustc processes peaked together. Two jobs still compile
+# every target and keep the full lint set inside the 300 second budget; three
+# owner dispatches measured a 23 second median step against 36 to 46 at one job.
 #
 # The run deliberately omits `-D warnings`. With `-D`, cargo stops at the first
 # unit that has a lint, so the counted set depends on which units were
 # scheduled and which were cached: one tree measured 19, 22, and 52
 # diagnostics that way. Without it, every target builds, and the count covers
 # the same set on every run.
-output=$(cd "$root" && CARGO_TERM_COLOR=never cargo clippy --locked --all-targets -j 1 2>&1)
+output=$(cd "$root" && CARGO_TERM_COLOR=never cargo clippy --locked --all-targets -j 2 2>&1)
 code=$?
 set -e
 

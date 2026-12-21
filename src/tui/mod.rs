@@ -287,7 +287,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/plan", "show the plan the harness reported"),
     ("/checkpoints", "list checkpoints for this thread"),
     ("/review", "review the latest turn diff with line notes"),
-    ("/diff", "diff a checkpoint against the working tree"),
+    ("/diff", "review a turn's recorded diff with line notes"),
     ("/rewind", "rewind to a previous message"),
     ("/retry", "retry a failed or unverified turn as a new turn"),
     ("/goal", "set a multi-turn objective the agent works toward"),
@@ -20209,10 +20209,15 @@ fn handle_key(
                             .unwrap_or(None)
                     };
                     if let Some(checkpoint) = result {
-                        match crate::checkpoints::diff_checkpoint_against_worktree(
-                            &cwd,
-                            &checkpoint.git_ref,
-                        ) {
+                        let stored = stored_turn_diff(store, &state.thread.id, checkpoint.turn);
+                        let diff = match stored {
+                            Some(diff) => Ok(diff),
+                            None => crate::checkpoints::diff_checkpoint_against_worktree(
+                                &cwd,
+                                &checkpoint.git_ref,
+                            ),
+                        };
+                        match diff {
                             Ok(diff) => show_diff_view(state, diff),
                             Err(error) => state.notice = Some(format!("diff failed: {error}")),
                         }
@@ -25643,6 +25648,20 @@ fn stage_file(state: &mut TuiState, path: std::path::PathBuf) {
     ));
 }
 
+/// The diff a turn recorded when it settled. It compares the turn's own start
+/// and end trees, so a later edit by another thread in the same checkout cannot
+/// leak into the turn view.
+fn stored_turn_diff(store: &Arc<Mutex<BatonStore>>, thread_id: &str, turn: i64) -> Option<String> {
+    store
+        .lock()
+        .unwrap()
+        .list_messages(thread_id)
+        .ok()?
+        .into_iter()
+        .find(|message| message.role == "diff" && message.turn == turn)
+        .map(|message| message.text)
+}
+
 fn handle_command(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -28473,10 +28492,15 @@ fn handle_command(
                             .find(|checkpoint| checkpoint.turn == turn)
                     })
                     .ok_or_else(|| anyhow::anyhow!("checkpoint not found"))?;
+                let checkpoint_turn = checkpoint.turn;
+                let checkpoint_ref = checkpoint.git_ref;
                 drop(guard);
+                if let Some(diff) = stored_turn_diff(store, &state.thread.id, checkpoint_turn) {
+                    return Ok(diff);
+                }
                 let diff = diff_checkpoint_against_worktree(
                     std::path::Path::new(&state.thread.cwd),
-                    &checkpoint.git_ref,
+                    &checkpoint_ref,
                 )?;
                 Ok(diff)
             })();
@@ -67955,6 +67979,46 @@ exit 1
                 .any(|line| line.contains("account auth required")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn diff_prefers_the_turn_recorded_diff_over_later_worktree_edits() {
+        let home = tempfile::tempdir().unwrap();
+        git_repo(home.path());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        store
+            .lock()
+            .unwrap()
+            .add_checkpoint(&state.thread.id, 1, "HEAD")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .add_message(&state.thread.id, 1, "diff", None, None, "stored turn diff")
+            .unwrap();
+        std::fs::write(home.path().join("base.txt"), "later edit\n").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/diff 1");
+        assert_eq!(state.secondary_diff.as_deref(), Some("stored turn diff"));
+    }
+
+    #[test]
+    fn diff_falls_back_to_the_worktree_without_a_recorded_turn_diff() {
+        let home = tempfile::tempdir().unwrap();
+        git_repo(home.path());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        store
+            .lock()
+            .unwrap()
+            .add_checkpoint(&state.thread.id, 1, "HEAD")
+            .unwrap();
+        std::fs::write(home.path().join("base.txt"), "later edit\n").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/diff 1");
+        let diff = state.secondary_diff.as_deref().unwrap_or("");
+        assert!(diff.contains("+later edit"), "{diff}");
     }
 
     #[test]

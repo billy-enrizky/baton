@@ -2934,9 +2934,9 @@ pub struct TuiState {
     /// editor return and cleared by any other input, so only an idle moment
     /// is probed.
     background_probe_at: Option<Instant>,
-    /// The pending trust-request count the person last saw, so a new request
+    /// The pending trust-request ids the person last saw, so a new request
     /// is named once instead of on every poll.
-    trust_requests_seen: usize,
+    trust_requests_seen: Vec<i64>,
     trust_requests_checked_at: Instant,
     /// The last page read for each (grant, thread), so reopening a remote
     /// thread paints the stored transcript before the refresh returns.
@@ -3024,8 +3024,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         .lock()
         .unwrap()
         .pending_trust_requests()
-        .map(|rows| rows.len())
-        .unwrap_or(0);
+        .unwrap_or_default();
     let prompt_history = store
         .lock()
         .unwrap()
@@ -3323,7 +3322,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         background: capability::Background::Dark,
         background_repaint: false,
         background_probe_at: None,
-        trust_requests_seen: pending_trust_requests,
+        trust_requests_seen: pending_trust_requests
+            .iter()
+            .map(|row| row.id)
+            .collect(),
         trust_requests_checked_at: Instant::now(),
         remote_pages: std::collections::HashMap::new(),
         remote_pending_send: None,
@@ -3400,10 +3402,11 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     if let Some(refusal) = &client_refusal {
         startup_notes.push(refusal.clone());
     }
-    if client_refusal.is_none() && pending_trust_requests > 0 {
+    if client_refusal.is_none() && !pending_trust_requests.is_empty() {
         startup_notes.push(format!(
-            "{pending_trust_requests} trust request{} waiting | run /trust",
-            if pending_trust_requests == 1 { "" } else { "s" }
+            "{} trust request{} waiting | run /trust",
+            pending_trust_requests.len(),
+            if pending_trust_requests.len() == 1 { "" } else { "s" }
         ));
     }
     let recent_threads = {
@@ -39725,11 +39728,11 @@ fn refresh_trust_request_notice(state: &mut TuiState, store: &Arc<Mutex<BatonSto
         .lock()
         .unwrap()
         .pending_trust_requests()
-        .map(|rows| rows.len())
-        .unwrap_or(0);
-    let changed = waiting != state.trust_requests_seen;
-    state.trust_requests_seen = waiting;
-    if !changed || waiting == 0 {
+        .unwrap_or_default();
+    let ids = waiting.iter().map(|row| row.id).collect::<Vec<_>>();
+    let changed = ids != state.trust_requests_seen;
+    state.trust_requests_seen = ids;
+    if !changed || waiting.is_empty() {
         return false;
     }
     if matches!(
@@ -39739,8 +39742,9 @@ fn refresh_trust_request_notice(state: &mut TuiState, store: &Arc<Mutex<BatonSto
         return false;
     }
     state.notice = Some(format!(
-        "{waiting} trust request{} waiting | run /trust",
-        if waiting == 1 { "" } else { "s" }
+        "{} trust request{} waiting | run /trust",
+        waiting.len(),
+        if waiting.len() == 1 { "" } else { "s" }
     ));
     true
 }
@@ -46350,7 +46354,7 @@ mod tests {
             background: capability::Background::Dark,
             background_repaint: false,
             background_probe_at: None,
-            trust_requests_seen: 0,
+            trust_requests_seen: Vec::new(),
             trust_requests_checked_at: Instant::now(),
             expand_diffs: false,
             expand_planner: false,
@@ -82035,7 +82039,65 @@ exit 1
         state.notice = None;
         assert!(!refresh_trust_request_notice(&mut state, &store));
         assert!(state.notice.is_none());
-        assert_eq!(state.trust_requests_seen, 0);
+        assert!(state.trust_requests_seen.is_empty());
+    }
+
+    #[test]
+    fn a_replacement_trust_request_is_noticed_when_the_count_matches() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (first, _) = store
+            .lock()
+            .unwrap()
+            .queue_trust_request(
+                "/repo",
+                "abc",
+                "grant-1",
+                "client",
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap();
+        assert!(refresh_trust_request_notice(&mut state, &store));
+        store
+            .lock()
+            .unwrap()
+            .decide_trust_request(
+                first.id,
+                false,
+                None,
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &crate::audit::event(
+                    crate::audit::TUI_ACTOR,
+                    "test",
+                    Some("/repo"),
+                    None,
+                    crate::audit::AuditAction::ProjectTrustDenied,
+                    &serde_json::json!({"config_sha256": "abc"}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        state.notice = None;
+        assert!(!refresh_trust_request_notice(&mut state, &store));
+        store
+            .lock()
+            .unwrap()
+            .queue_trust_request(
+                "/repo",
+                "abc",
+                "grant-live",
+                "live-client",
+                "2026-01-01T00:02:00.000Z",
+            )
+            .unwrap();
+        assert!(refresh_trust_request_notice(&mut state, &store));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("1 trust request waiting"));
     }
 
     #[test]
@@ -82060,7 +82122,7 @@ exit 1
             .unwrap();
         assert!(!refresh_trust_request_notice(&mut state, &store));
         assert!(state.notice.is_none());
-        assert_eq!(state.trust_requests_seen, 1);
+        assert_eq!(state.trust_requests_seen, vec![1]);
     }
 
     fn queue_tui_trust_request(

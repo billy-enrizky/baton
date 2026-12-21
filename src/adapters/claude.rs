@@ -605,14 +605,32 @@ fn written_tool_label(tool: &str, detail: Option<&str>, cwd: Option<&Path>) -> S
     tool.to_string()
 }
 
-fn tool_input_summary(input: &Value) -> Option<String> {
+fn tool_input_summary(tool: &str, input: &Value) -> Option<String> {
     let record = input.as_object()?;
     for key in ["command", "file_path", "path", "pattern"] {
         if let Some(value) = record.get(key).and_then(Value::as_str) {
             return Some(value.to_string());
         }
     }
-    None
+    if !tool.starts_with("mcp__") {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (key, value) in record {
+        let rendered = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Null => continue,
+            other => other.to_string(),
+        };
+        let rendered = crate::sanitize::sanitize_single_line(&rendered);
+        parts.push(format!("{key}={rendered}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join(" ").chars().take(160).collect())
 }
 
 /// A Claude tool result carries the child's answer as a string or as text
@@ -1237,7 +1255,9 @@ impl BatonAdapter for ClaudeAdapter {
                                         .and_then(Value::as_str)
                                         .unwrap_or("tool")
                                         .to_string();
-                                    let detail = block.get("input").and_then(tool_input_summary);
+                                    let detail = block
+                                        .get("input")
+                                        .and_then(|input| tool_input_summary(&raw_tool, input));
                                     let cwd = self.cwds.lock().await.get(&thread_id).cloned();
                                     let tool = written_tool_label(
                                         &raw_tool,
@@ -1461,8 +1481,8 @@ impl BatonAdapter for ClaudeAdapter {
                             .await?;
                             continue;
                         }
-                        let summary =
-                            tool_input_summary(&tool_input).unwrap_or_else(|| tool_name.clone());
+                        let summary = tool_input_summary(&tool_name, &tool_input)
+                            .unwrap_or_else(|| tool_name.clone());
                         let (respond, receiver) = oneshot::channel::<ApprovalDecision>();
                         let _ = emit.send(TurnEvent::ApprovalRequest {
                             id: format!("claude:{request_id}"),
@@ -1646,6 +1666,19 @@ mod tests {
             !adapter.apply_background_frame("thread", &notified),
             "a late notification is ignored"
         );
+    }
+
+    #[test]
+    fn an_mcp_tool_summarizes_its_arguments_for_the_handoff() {
+        assert_eq!(
+            tool_input_summary(
+                "mcp__store__search",
+                &json!({"query": "owner", "limit": 5, "deep": true})
+            ),
+            Some("deep=true limit=5 query=owner".to_string())
+        );
+        assert_eq!(tool_input_summary("Bash", &json!({"query": "owner"})), None);
+        assert_eq!(tool_input_summary("mcp__store__search", &json!({})), None);
     }
 
     #[test]

@@ -43245,7 +43245,23 @@ fn terminal_shell() -> (String, Vec<String>) {
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "/bin/sh".to_string());
-        (shell, Vec::new())
+        let args = terminal_shell_args(std::env::consts::OS, &shell);
+        (shell, args)
+    }
+}
+
+/// macOS Terminal starts zsh as a login shell, which is what reads `~/.zprofile`.
+/// Baton's pane should match it; other shells and platforms keep the inherited
+/// environment so a configured shell is not handed an argument it does not know.
+fn terminal_shell_args(os: &str, shell: &str) -> Vec<String> {
+    let zsh = std::path::Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("zsh");
+    if os == "macos" && zsh {
+        vec!["-l".to_string()]
+    } else {
+        Vec::new()
     }
 }
 
@@ -66350,6 +66366,21 @@ exit 1
             command_frontmatter("---\ndescription: >\n  folded\n---\nbody"),
             (None, "body".to_string())
         );
+    }
+
+    #[test]
+    fn only_macos_zsh_terminal_starts_as_a_login_shell() {
+        assert_eq!(
+            terminal_shell_args("macos", "/bin/zsh"),
+            vec!["-l".to_string()]
+        );
+        assert_eq!(
+            terminal_shell_args("macos", "/opt/homebrew/bin/zsh"),
+            vec!["-l".to_string()]
+        );
+        assert!(terminal_shell_args("macos", "/bin/bash").is_empty());
+        assert!(terminal_shell_args("linux", "/bin/zsh").is_empty());
+        assert!(terminal_shell_args("windows", "/bin/zsh").is_empty());
     }
 
     #[test]

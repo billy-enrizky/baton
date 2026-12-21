@@ -9371,7 +9371,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/plan", _) => Some("plan (no arguments)"),
         ("/checkpoints", _) => Some("checkpoints (no arguments)"),
         ("/turns", _) => Some("turns (no arguments)"),
-        ("/memory", _) => Some("memory (no arguments)"),
+        ("/memory", _) => Some("memory [--settings]"),
         ("/compact", _) => Some("compact (no arguments)"),
         ("/context", _) => Some("context (no arguments)"),
         ("/init", _) => Some("init (no arguments)"),
@@ -11568,13 +11568,40 @@ fn open_role_editor(
     }
 }
 
-fn open_memory_picker(state: &mut TuiState, selected: usize) {
+fn memory_listing(state: &TuiState) -> crate::memory_files::MemoryListing {
     let mut listing = crate::memory_files::discover(
         std::path::Path::new(&state.thread.cwd),
         &state.memory_environment,
     );
     crate::memory_files::apply_policy(&mut listing, state.policy.as_ref());
+    listing
+}
+
+fn open_memory_picker(state: &mut TuiState, selected: usize) {
+    let listing = memory_listing(state);
     let selected = selected.min(listing.row_count().saturating_sub(1));
+    state.overlay = Overlay::MemoryPicker {
+        selected,
+        listing: Box::new(listing),
+    };
+}
+
+/// The first row of the Memory settings section, or the first row when no
+/// settings file exists.
+fn memory_settings_row(listing: &crate::memory_files::MemoryListing) -> usize {
+    let mut index = 0;
+    for section in &listing.sections {
+        if section.title == "Memory settings" && !section.rows.is_empty() {
+            return index;
+        }
+        index += section.rows.len();
+    }
+    0
+}
+
+fn open_memory_settings(state: &mut TuiState) {
+    let listing = memory_listing(state);
+    let selected = memory_settings_row(&listing);
     state.overlay = Overlay::MemoryPicker {
         selected,
         listing: Box::new(listing),
@@ -26353,13 +26380,11 @@ fn handle_command(
             Ok(result) => state.notice = Some(result),
             Err(error) => state.notice = Some(format!("cannot create memory file: {error}")),
         },
-        "/memory" => {
-            if !args.is_empty() {
-                state.notice = Some("usage: /memory".into());
-            } else {
-                open_memory_picker(state, 0);
-            }
-        }
+        "/memory" => match args.as_slice() {
+            [] => open_memory_picker(state, 0),
+            [flag] if flag == "--settings" => open_memory_settings(state),
+            _ => state.notice = Some("usage: /memory [--settings]".into()),
+        },
         "/export" => {
             let lines: Vec<String> = state
                 .history
@@ -75984,6 +76009,34 @@ exit 1
             fit_labeled_row(" ", "User instructions", "Saved in ~/.claude/CLAUDE.md", 48);
         assert!(long_detail.contains("CLAUDE.md"), "{long_detail:?}");
         assert!(long_detail.chars().count() <= 48, "{long_detail:?}");
+    }
+
+    #[test]
+    fn memory_settings_flag_selects_the_settings_section() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("claude")).unwrap();
+        std::fs::write(home.path().join("claude").join("settings.json"), "{}").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/memory --settings",
+        );
+        let Overlay::MemoryPicker { selected, listing } = &state.overlay else {
+            panic!("memory picker did not open");
+        };
+        let (section, row) = listing.row(*selected).expect("a selected settings row");
+        assert_eq!(section.title, "Memory settings");
+        assert_eq!(row.label, "User settings");
+        let crate::memory_files::MemoryAction::OpenFile { path } = &row.action else {
+            panic!("a settings row opens its file");
+        };
+        assert!(path.ends_with("settings.json"), "{}", path.display());
+        handle_command(&mut state, &store, &engine_command_sender, "/memory --nope");
+        assert_eq!(state.notice.as_deref(), Some("usage: /memory [--settings]"));
     }
 
     #[test]

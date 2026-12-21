@@ -166,6 +166,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Repo turn hooks | `scripts/turn_hooks_probe.py` | zero, fake Codex app server and a real git repo; trusted before/after hooks run around exec, and a failed before hook refuses the turn before the provider starts |
 | Codex hook warning text | `scripts/codex_hook_warning_probe.py` | zero, fake Codex app server; `/switch codex` and a turn receive a `hook/completed` warning, the TUI shows its readable text, and no raw ANSI escape is rendered |
 | Live thought preview | `scripts/reasoning_preview_probe.py` | zero, fake Codex app server; two streamed sentences with a pause between them, and the live thought must show only the first |
+| macOS zsh login terminal | `scripts/login_shell_probe.py` | zero, real TUI; a temp `.zprofile` marker must appear after `/term` with `SHELL=/bin/zsh`, proving the pane is a login shell |
 | Synchronized-output frame hold | `scripts/sync_output_probe.py` | zero, real terminal pane; a DECSET 2026 frame must not show its first line until the terminator arrives, then both lines appear |
 | Terminal scrollback search toggles | `scripts/terminal_search_probe.py` | zero, real terminal pane; the default search folds case, tab makes it exact, ctrl+r reads a regular expression, and an invalid pattern is reported in the pane footer |
 | MCP tool arguments in a tool row | `scripts/mcp_args_probe.py` | zero, fake Codex app server; an mcpToolCall with a query and an include array must render the keyed arguments while it runs and after it completes |

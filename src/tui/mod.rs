@@ -231,6 +231,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
     ("/sessions", "resume a Claude, Codex, Cursor, Grok, Antigravity, or OpenCode session in a new thread"),
+    ("/resume", "resume a recent provider session as a new thread: /resume [provider]"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
@@ -9371,6 +9372,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/unarchive", _) => Some("unarchive [thread id or title]"),
         ("/threads", "all") => Some("threads all"),
         ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|antigravity|opencode]"),
+        ("/resume", _) => Some("resume [claude|codex|cursor|grok|antigravity|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
@@ -10215,7 +10217,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         "/threads" => {
             push_suggestion(&mut suggestions, command, "all", "include archived threads");
         }
-        "/sessions" => {
+        "/sessions" | "/resume" => {
             for (provider, description) in [
                 ("claude", "import a Claude Code session"),
                 ("codex", "import a Codex session"),
@@ -27831,7 +27833,7 @@ fn handle_command(
                 };
             }
         }
-        "/sessions" => {
+        "/sessions" | "/resume" => {
             let provider = match (args.first().map(String::as_str), args.len()) {
                 (None, _) => None,
                 (Some("claude"), 1) => Some(ProviderId::Claude),
@@ -27842,14 +27844,14 @@ fn handle_command(
                 (Some("opencode"), 1) => Some(ProviderId::OpenCode),
                 (Some(other), 1) => {
                     state.notice = Some(format!(
-                        "use /sessions, /sessions claude, /sessions codex, /sessions cursor, /sessions grok, /sessions antigravity, or /sessions opencode, not {other}"
+                        "use {command}, {command} claude, {command} codex, {command} cursor, {command} grok, {command} antigravity, or {command} opencode, not {other}"
                     ));
                     return;
                 }
                 _ => {
-                    state.notice = Some(
-                        "use /sessions [claude|codex|cursor|grok|antigravity|opencode]".into(),
-                    );
+                    state.notice = Some(format!(
+                        "use {command} [claude|codex|cursor|grok|antigravity|opencode]"
+                    ));
                     return;
                 }
             };
@@ -46702,6 +46704,30 @@ mod tests {
         state.input = "/sessions ".to_string();
         assert_eq!(
             first_args(&suggestions_for(&state), "/sessions"),
+            vec![
+                "claude",
+                "codex",
+                "cursor",
+                "grok",
+                "antigravity",
+                "opencode"
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_is_a_registered_alias_for_the_sessions_picker() {
+        assert!(SLASH_COMMANDS.iter().any(|(name, _)| *name == "/resume"));
+        assert_eq!(
+            command_usage("/resume "),
+            Some("resume [claude|codex|cursor|grok|antigravity|opencode]")
+        );
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/resume ".to_string();
+        assert_eq!(
+            first_args(&suggestions_for(&state), "/resume"),
             vec![
                 "claude",
                 "codex",

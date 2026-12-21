@@ -510,6 +510,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom prompt\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_role_prompt_is_refused() {
         let home = tempfile::tempdir().unwrap();

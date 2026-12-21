@@ -2529,15 +2529,17 @@ fi
         assert!(remaining.is_empty(), "{remaining:?}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn transient_spawn_errors_are_narrow() {
-        assert!(transient_spawn_error(&std::io::Error::from_raw_os_error(11)));
         assert!(!transient_spawn_error(&std::io::Error::from_raw_os_error(2)));
         #[cfg(unix)]
-        assert!(transient_spawn_error(&std::io::Error::from_raw_os_error(26)));
+        {
+            assert!(transient_spawn_error(&std::io::Error::from_raw_os_error(11)));
+            assert!(transient_spawn_error(&std::io::Error::from_raw_os_error(26)));
+        }
     }
 
+    #[cfg(unix)]
     #[test]
     fn opencode_scan_and_hydrate_read_the_database_and_export() {
         let dir = tempfile::tempdir().unwrap();

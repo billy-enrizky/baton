@@ -45361,7 +45361,7 @@ impl TuiState {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::ProviderProcess;
@@ -45665,7 +45665,6 @@ mod tests {
     /// correct in the product and wrong for a test host with no harnesses.
     /// Prepend stubs once for the whole test binary.
     fn ensure_fake_harnesses() {
-        use std::os::unix::fs::PermissionsExt;
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let root =
@@ -45674,11 +45673,20 @@ mod tests {
             for provider in ProviderId::all() {
                 let path = root.join(provider.binary_name());
                 std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
             }
             let editor = root.join("fake-editor");
             std::fs::write(&editor, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut dirs = vec![root];
             dirs.extend(std::env::split_paths(&path));
@@ -58388,7 +58396,6 @@ JSON
     }
 
     fn clipboard_seam(dir: &std::path::Path, png: &[u8], write_image: bool) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let fixture = dir.join("clipboard-fixture.png");
         std::fs::write(&fixture, png).unwrap();
         let script = dir.join("clipboard-image");
@@ -58398,7 +58405,11 @@ JSON
             "#!/bin/sh\nexit 0\n".to_string()
         };
         std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         script
     }
 
@@ -63275,6 +63286,7 @@ exit 1
 "#,
         )
         .unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();

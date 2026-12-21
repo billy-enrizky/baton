@@ -65,6 +65,7 @@ pub enum AuditAction {
     ScheduleTrigger,
     LimitResume,
     ProjectTrust,
+    ProjectTrustDenied,
     ProjectUntrust,
     ProjectTerminalTrust,
     ProjectTerminalUntrust,
@@ -110,6 +111,7 @@ impl AuditAction {
             AuditAction::ScheduleTrigger => "schedule.trigger",
             AuditAction::LimitResume => "resume.limit",
             AuditAction::ProjectTrust => "project.trust",
+            AuditAction::ProjectTrustDenied => "project.trust_denied",
             AuditAction::ProjectUntrust => "project.untrust",
             AuditAction::ProjectTerminalTrust => "project.terminal_trust",
             AuditAction::ProjectTerminalUntrust => "project.terminal_untrust",
@@ -136,6 +138,7 @@ impl AuditAction {
             | AuditAction::SnippetAdd
             | AuditAction::SnippetRemove
             | AuditAction::ProjectTrust
+            | AuditAction::ProjectTrustDenied
             | AuditAction::ProjectUntrust
             | AuditAction::ProjectTerminalTrust
             | AuditAction::ProjectTerminalUntrust

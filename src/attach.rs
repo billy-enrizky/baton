@@ -18,6 +18,7 @@ const STATUS_REQUEST_ID: u64 = 1;
 const MESSAGES_REQUEST_ID: u64 = 2;
 const SUBMIT_REQUEST_ID: u64 = 3;
 const TRUST_REQUEST_ID: u64 = 12;
+const TRUST_QUEUE_REQUEST_ID: u64 = 13;
 const APPROVALS_REQUEST_ID: u64 = 4;
 const RESPOND_REQUEST_ID: u64 = 5;
 const QUESTIONS_REQUEST_ID: u64 = 6;
@@ -1169,6 +1170,23 @@ pub fn trust(
 }
 
 #[cfg(unix)]
+pub fn request_trust(
+    home: &Path,
+    credential: &PairingCredential,
+    project: &str,
+    timeout: Duration,
+) -> Result<serde_json::Value> {
+    request(
+        home,
+        credential,
+        "trust-request",
+        json!({ "project": project }),
+        TRUST_QUEUE_REQUEST_ID,
+        timeout,
+    )
+}
+
+#[cfg(unix)]
 pub fn query_approvals(
     home: &Path,
     credential: &PairingCredential,
@@ -1386,6 +1404,16 @@ pub fn submit(
 
 #[cfg(not(unix))]
 pub fn trust(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _project: &str,
+    _timeout: Duration,
+) -> Result<serde_json::Value> {
+    anyhow::bail!("attach is supported only on Unix")
+}
+
+#[cfg(not(unix))]
+pub fn request_trust(
     _home: &Path,
     _credential: &PairingCredential,
     _project: &str,

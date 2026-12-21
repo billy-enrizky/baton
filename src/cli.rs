@@ -341,6 +341,28 @@ pub enum Commands {
             ]
         )]
         trust: Option<String>,
+        /// Ask the host to queue a trust request for a person to approve (operate scope)
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with_all = [
+                "trust",
+                "thread",
+                "threads",
+                "retry",
+                "submit",
+                "messages",
+                "follow",
+                "approvals",
+                "respond",
+                "questions",
+                "answer",
+                "queue",
+                "delete_queue",
+                "after"
+            ]
+        )]
+        request_trust: Option<String>,
         /// Reuse a key so a retried submit or respond returns the original result
         #[arg(long, value_name = "KEY", requires = "mutation")]
         idempotency_key: Option<String>,
@@ -2271,6 +2293,7 @@ mod tests {
                 thread: None,
                 threads: false,
                 trust: None,
+                request_trust: None,
                 retry: None,
                 messages: false,
                 after: 0,
@@ -2317,6 +2340,36 @@ mod tests {
             "--messages",
         ]);
         assert!(conflict.is_err(), "--trust cannot combine with a read mode");
+        let cli = Cli::try_parse_from([
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+            "--request-trust",
+            "/tmp/project",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Attach {
+                request_trust: Some(project),
+                ..
+            }) => assert_eq!(project, "/tmp/project"),
+            _ => panic!("expected a trust request"),
+        }
+        let conflict = Cli::try_parse_from([
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+            "--request-trust",
+            "/tmp/project",
+            "--trust",
+            "/tmp/project",
+        ]);
+        assert!(
+            conflict.is_err(),
+            "--request-trust cannot combine with --trust"
+        );
 
         let cli = Cli::try_parse_from([
             "baton",

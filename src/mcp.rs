@@ -921,14 +921,28 @@ impl McpServer {
                     .get("all")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let threads = if all {
-                    self.store.list_threads(None)?
-                } else {
-                    self.store.list_threads_for_path(&self.cwd)?
+                let archived = arguments
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut threads = match archived {
+                    true if all => self.store.list_threads_all(None)?,
+                    true => self.store.list_threads_for_path_display_all(&self.cwd)?,
+                    false if all => self.store.list_threads(None)?,
+                    false => self.store.list_threads_for_path(&self.cwd)?,
                 };
+                if archived {
+                    threads.retain(|thread| thread.archived_at.is_some());
+                }
                 let mut values = Vec::new();
                 for thread in &threads {
-                    values.push(status::to_json(&self.status_for(thread)?));
+                    let mut value = status::to_json(&self.status_for(thread)?);
+                    if archived {
+                        if let Some(row) = value.as_object_mut() {
+                            row.insert("archived_at".into(), json!(thread.archived_at));
+                        }
+                    }
+                    values.push(value);
                 }
                 Ok(json!({
                     "schema_version": status::SCHEMA_VERSION,
@@ -1845,10 +1859,13 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
         json!({
             "name": "baton_threads",
-            "description": "List durable threads for the server cwd, or every thread with all=true.",
+            "description": "List durable threads for the server cwd, or every thread with all=true. Set archived=true to list only archived threads, each marked with archived_at.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "all": { "type": "boolean", "description": "List threads across every project." } },
+                "properties": {
+                    "all": { "type": "boolean", "description": "List threads across every project." },
+                    "archived": { "type": "boolean", "description": "List only archived threads and mark each with archived_at." }
+                },
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true }
@@ -5733,6 +5750,41 @@ mod tests {
             server.store.list_queued_messages(&thread_id).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn baton_threads_lists_archived_threads_only_when_asked() {
+        let server = server();
+        let thread = server.store.list_threads(None).unwrap().remove(0);
+        let open = server
+            .store
+            .create_thread(crate::store::NewThread {
+                title: "still active".into(),
+                cwd: thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("model-1".into()),
+            })
+            .unwrap();
+        server.store.archive_thread(&thread.id).unwrap();
+        let active = tool_json(&server, "baton_threads", json!({}));
+        assert_eq!(active["count"], 1, "{active}");
+        assert_eq!(active["threads"][0]["thread_id"], open.id);
+        assert!(active["threads"][0].get("archived_at").is_none());
+        let archived = tool_json(&server, "baton_threads", json!({ "archived": true }));
+        assert_eq!(archived["count"], 1, "{archived}");
+        assert_eq!(archived["threads"][0]["thread_id"], thread.id);
+        assert!(
+            archived["threads"][0]["archived_at"].is_string(),
+            "{archived}"
+        );
+        let all = tool_json(
+            &server,
+            "baton_threads",
+            json!({ "all": true, "archived": true }),
+        );
+        assert_eq!(all["count"], 1, "{all}");
+        assert_eq!(all["threads"][0]["thread_id"], thread.id);
     }
 
     #[test]

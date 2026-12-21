@@ -978,7 +978,14 @@ pub fn scan_codex_sessions(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredS
     let mut files = list_transcript_files(sessions_dir, |path| {
         path.to_string_lossy().contains("rollout-")
     });
-    files.sort_by_key(|path| std::cmp::Reverse(mtime_ms(path)));
+    // Newest first. On an mtime tie the later path wins: Codex rollout names
+    // sort by start time, and a rewound rollout's `_<rollout id>` sorts after
+    // its original's `.jsonl`, so the rewound transcript is the one imported.
+    files.sort_by(|left, right| {
+        mtime_ms(right)
+            .cmp(&mtime_ms(left))
+            .then_with(|| right.cmp(left))
+    });
     files.truncate(MAX_SCAN_FILES);
     scan_sessions(files).into_iter().take(limit).collect()
 }
@@ -1483,6 +1490,41 @@ mod tests {
             .map(serde_json::Value::to_string)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_rewound_codex_rollout_wins_an_mtime_tie() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/2026/08/24");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "019a0000-0000-7000-8000-000000000001";
+        let stamp =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000);
+        for (name, prompt) in [
+            (
+                format!("rollout-2026-08-24T10-00-00-{id}.jsonl"),
+                "Original prompt",
+            ),
+            (
+                format!(
+                    "rollout-2026-08-24T11-00-00-{id}_019a0000-0000-7000-8000-000000000100.jsonl"
+                ),
+                "Prompt after the rewind",
+            ),
+        ] {
+            let path = dir.join(name);
+            let contents = claude_transcript(&[
+                json!({"type": "session_meta", "payload": {"id": id, "cwd": root.path()}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": prompt}}),
+            ]);
+            std::fs::write(&path, contents).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(stamp))
+                .unwrap();
+        }
+        let sessions = scan_codex_sessions(root.path(), 10);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].messages[0].text, "Prompt after the rewind");
     }
 
     #[test]

@@ -504,7 +504,7 @@ dispositions:
 | T3 `50903`: Claude `CronCreate` and `/loop` keep an idle thread's process alive | Covered by the engine pool, which keeps one engine per project until shutdown. |
 | T3 `50992`: ACP Registry branch naming no longer times out while the agent starts | Not applicable: Baton installs registry binaries and writes agent config, not git branches. |
 | T3 `50749`: a fresh-session schedule follow-up continues the latest run | Recorded for the schedule review; no capability claim. |
-| Orca `58809`: render Antigravity `update_steps` and ACP plan updates as task lists | Candidate: Baton's plan view does not map `update_steps`. |
+| Orca `58809`: render Antigravity `update_steps` and ACP plan updates as task lists | Equivalent: an Antigravity `Run update_steps` tool call becomes the thread plan rather than a tool row; each step keeps its title and status with agy's `done` mapped to `completed`; a child call forwarded with a `<child uuid>:<call id>` id stays a tool row; ACP `plan`, `plan_update`, and `plan_removed` already map. Proven by `an_antigravity_update_steps_call_becomes_the_task_list`, `a_child_update_steps_call_stays_a_tool_row`, and `acp_command_output_probe.py` 26/26 at `acp-command-output-1797848379` with matching provenance on `3d2ad178`. |
 | Orca `58787`: `send --interrupt` for Antigravity terminal workers | Covered in form by steering and `OrchestrationCancel`; no separate command. |
 | Orca `59839`: never switch to a signed-out Claude or Codex account | Candidate: `/profile` does not preflight the sign-in state. |
 | Orca `59821`: release settled failed workers that own no terminal resource | Covered by the failed worker status and cancellation path. |

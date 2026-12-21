@@ -3402,7 +3402,7 @@ mod tests {
         // doc spells those rows <provider>.<field> instead of naming one.
         registered.remove("claude");
 
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
             .join("docs-site/reference/configuration.mdx");
         let doc = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));

@@ -1,4 +1,4 @@
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "test-support"), unix))]
 mod test_support;
 
 pub mod acp_registry;
@@ -80,7 +80,6 @@ pub mod task_folder_ship;
 pub mod tasks;
 pub mod terminal;
 pub mod text_input;
-pub mod tui;
 pub mod types;
 pub mod updater;
 pub mod usage;

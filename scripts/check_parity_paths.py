@@ -18,7 +18,7 @@ UPSTREAM_ROW = re.compile(
 PATH_TOKEN = re.compile(r"`([^`]+)`")
 COMMIT_TOKEN = re.compile(r"`([0-9a-f]{7,40})`")
 BATON_PATH = re.compile(
-    r"^(?:(?:src|tests|docs|scripts|ci|\.agents|\.github)/[\w./-]+|"
+    r"^(?:(?:src|crates|tests|docs|scripts|ci|\.agents|\.github)/[\w./-]+|"
     r"Cargo\.toml|Cargo\.lock|README\.md|install\.sh|install\.ps1)$"
 )
 STATUSES = {

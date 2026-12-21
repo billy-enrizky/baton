@@ -14,9 +14,9 @@ A checkpoint diff opens beside the conversation when the terminal has room.
 ## Proof
 
 ```sh
-cargo test --locked --lib a_wide_diff_view_uses_the_secondary_pane_and_page_keys_scroll_it
-cargo test --locked --lib a_narrow_terminal_falls_back_to_the_full_screen_diff
-cargo test --locked --lib toggling_the_diff_pane_clears_both_layouts
+cargo test --locked -p baton-tui --lib a_wide_diff_view_uses_the_secondary_pane_and_page_keys_scroll_it
+cargo test --locked -p baton-tui --lib a_narrow_terminal_falls_back_to_the_full_screen_diff
+cargo test --locked -p baton-tui --lib toggling_the_diff_pane_clears_both_layouts
 ```
 
 The wide test renders a real `TestBackend` frame, proves the diff header and first rows, pages to the clamped maximum, and proves the final row is visible. The narrow test proves the fallback header is used instead. The close test proves both layouts clear.

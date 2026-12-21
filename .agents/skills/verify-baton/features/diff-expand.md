@@ -14,9 +14,9 @@ A long diff in the transcript does not push the conversation off screen without 
 ## Proof
 
 ```sh
-cargo test --locked --lib ctrl_t_expands_a_long_diff
-cargo test --locked --lib a_short_diff_has_no_expand_hint
-cargo test --locked --lib hunk_separator_and_wrapping
+cargo test --locked -p baton-tui --lib ctrl_t_expands_a_long_diff
+cargo test --locked -p baton-tui --lib a_short_diff_has_no_expand_hint
+cargo test --locked -p baton-tui --lib hunk_separator_and_wrapping
 uv run --no-project python scripts/diff_expand_probe.py \
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence

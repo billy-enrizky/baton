@@ -1,15 +1,26 @@
-[package]
-name = "baton"
+[workspace]
+members = ["crates/baton-core", "crates/baton-tui"]
+resolver = "2"
+
+[workspace.package]
 version = "0.4.392"
 edition = "2021"
-description = "One terminal CLI for every coding agent harness. Same thread, any model, native prompt caching."
 license = "MIT"
+
+[package]
+name = "baton"
+version.workspace = true
+edition.workspace = true
+description = "One terminal CLI for every coding agent harness. Same thread, any model, native prompt caching."
+license.workspace = true
 
 [[bin]]
 name = "baton"
 path = "src/main.rs"
 
 [dependencies]
+baton-core = { path = "crates/baton-core" }
+baton-tui = { path = "crates/baton-tui" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 jsonwebtoken = "9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "signal", "time", "sync", "net"] }

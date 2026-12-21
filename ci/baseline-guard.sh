@@ -77,7 +77,7 @@ else
 fi
 
 ratchet_up test-inventory-floor.txt
-for floor_file in test-inventory-floor-lib.txt test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-lib-3.txt test-inventory-floor-lib-4.txt test-inventory-floor-integration.txt; do
+for floor_file in test-inventory-floor-lib.txt test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-lib-3.txt test-inventory-floor-lib-4.txt test-inventory-floor-lib-tui.txt test-inventory-floor-integration.txt; do
   ratchet_up "$floor_file"
 done
 

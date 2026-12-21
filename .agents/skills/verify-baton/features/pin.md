@@ -41,15 +41,15 @@ cargo test --locked --test core store_thread_lookup_accepts_symlinked_project_pa
 cargo test --locked --test core pin_order_keys_sort_and_can_be_swapped -- --exact
 cargo test --locked --test core pin_order_key_backfills_on_open -- --exact
 cargo test --locked --test core concurrent_pin_moves_serialize_without_duplicate_keys -- --exact
-cargo test --locked --lib store::tests::pin_order_keys_advance_within_one_microsecond -- --exact
-cargo test --locked --lib tui::tests::pin_picker_toggles_without_opening_the_thread -- --exact
-cargo test --locked --lib tui::tests::thread_picker_window_follows_selection_past_eight -- --exact
-cargo test --locked --lib tui::tests::pin_prefix_rejects_foreign_and_ambiguous_matches -- --exact
-cargo test --locked --lib tui::tests::pin_move_reorders_and_refreshes_the_picker -- --exact
-cargo test --locked --lib tui::tests::pin_move_choices_are_exposed -- --exact
-cargo test --locked --lib tui::tests::pin_picker_ctrl_arrows_reorder_without_closing -- --exact
-cargo test --locked --lib tui::tests::pin_picker_ctrl_arrows_report_boundaries_and_unpinned -- --exact
-cargo test --locked --lib mcp::tests::default_status_keeps_newest_thread_when_older_is_pinned -- --exact
+cargo test --locked -p baton-core --lib store::tests::pin_order_keys_advance_within_one_microsecond -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::pin_picker_toggles_without_opening_the_thread -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::thread_picker_window_follows_selection_past_eight -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::pin_prefix_rejects_foreign_and_ambiguous_matches -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::pin_move_reorders_and_refreshes_the_picker -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::pin_move_choices_are_exposed -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::pin_picker_ctrl_arrows_reorder_without_closing -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::pin_picker_ctrl_arrows_report_boundaries_and_unpinned -- --exact
+cargo test --locked -p baton-core --lib mcp::tests::default_status_keeps_newest_thread_when_older_is_pinned -- --exact
 ```
 
 ## Gotchas

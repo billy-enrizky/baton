@@ -16,7 +16,7 @@ The TUI detects the terminal's color depth and degrades RGB colors to the 256-co
 ## Proof
 
 ```sh
-cargo test --locked --lib capability
+cargo test --locked --workspace --lib capability
 cargo test --locked --test core tui_refuses_a_non_interactive_terminal
 uv run --no-project python scripts/color_probe.py \
   --binary target/debug/baton \

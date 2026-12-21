@@ -1,0 +1,28 @@
+[package]
+name = "baton-tui"
+version.workspace = true
+edition.workspace = true
+description = "Baton's terminal user interface."
+license.workspace = true
+
+[dependencies]
+baton-core = { path = "../baton-core" }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "signal", "time", "sync", "net"] }
+serde_json = "1"
+crossterm = { version = "0.29", features = ["event-stream"] }
+ratatui = "0.30"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+libc = "0.2"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+vt100 = "0.18"
+
+[dev-dependencies]
+# The dev-dependency turns on the core test helpers the TUI tests use.
+baton-core = { path = "../baton-core", features = ["test-support"] }
+tempfile = "3"

@@ -2,7 +2,7 @@
 
 ## What it is
 
-`/term` opens an interactive terminal inside Baton. `src/terminal.rs` renders
+`/term` opens an interactive terminal inside Baton. `crates/baton-core/src/terminal.rs` renders
 one `PtySession` through a VT parser and encodes keystrokes back to the child.
 
 ## Sub-features
@@ -94,8 +94,8 @@ for a terminal should not appear to have no request.
 `TerminalPane::write_text` normalizes CRLF and bare CR to LF. `terminal::tests::pasted_crlf_arrives_as_lf_in_the_child` drives `stty raw` and `head` and checks the child receives `61 0a 62 0a`, not `0d`. `scripts/terminal_crlf_paste_probe.py` opens `/term` in the real TUI, enters raw mode, pastes `a\r\nb\r\n` through bracketed paste, forces a redraw, and passes only when the child prints `61 0a 62 0a` with no `0d` (5/5 at `f9e3c150` in `terminal-crlf-1797655900`).
 
 ```sh
-cargo test --locked --lib reads_a_terminal_command_and_rejects_bad_shapes
-cargo test --locked --lib project_terminal_needs_trust_and_then_opens
+cargo test --locked -p baton-core --lib reads_a_terminal_command_and_rejects_bad_shapes
+cargo test --locked -p baton-tui --lib project_terminal_needs_trust_and_then_opens
 uv run --no-project python .agents/skills/verify-baton/scripts/project_terminal_probe.py \
   --binary target/debug/baton
 ```
@@ -143,8 +143,8 @@ and Baton keeps no protocol, thread, or model state for it.
 ## Proof
 
 ```sh
-cargo test --locked --lib terminal:: -- --nocapture
-cargo test --locked --lib pty:: -- --nocapture
+cargo test --locked -p baton-core --lib terminal:: -- --nocapture
+cargo test --locked -p baton-core --lib pty:: -- --nocapture
 ```
 
 Nineteen tests cover key encoding (plain, ctrl, alt, arrows, function keys, and

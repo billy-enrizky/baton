@@ -48,8 +48,8 @@ Non-goals: cost estimation, MCP OAuth token keychain storage, or changing the ha
 
 ### Unit
 ```sh
-cargo test --locked --lib auth
-cargo test --locked --lib slash_suggestions_paint_one_cursor
+cargo test --locked --workspace --lib auth
+cargo test --locked -p baton-tui --lib slash_suggestions_paint_one_cursor
 cargo test --locked --test harness auth_cli_keeps_a_malformed_config_and_names_every_provider
 ```
 

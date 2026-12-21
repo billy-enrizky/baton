@@ -468,7 +468,7 @@ jobs:
       - name: Windows cross-check
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --target x86_64-pc-windows-gnu
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --target x86_64-pc-windows-gnu --workspace
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail
@@ -555,20 +555,29 @@ jobs:
         include:
           - shard: lib-1
             args: --lib
+            package: baton-core
             partition: 1/4
             floor: test-inventory-floor-lib-1.txt
           - shard: lib-2
             args: --lib
+            package: baton-core
             partition: 2/4
             floor: test-inventory-floor-lib-2.txt
           - shard: lib-3
             args: --lib
+            package: baton-core
             partition: 3/4
             floor: test-inventory-floor-lib-3.txt
           - shard: lib-4
             args: --lib
+            package: baton-core
             partition: 4/4
             floor: test-inventory-floor-lib-4.txt
+          - shard: lib-tui
+            args: --lib
+            package: baton-tui
+            partition: 1/1
+            floor: test-inventory-floor-lib-tui.txt
           - shard: integration-1
             args: --test core --test claude_adapter --test harness --test claim --test registry_cli --test schedule_cli --test grep_cli --test runs_settle --test host --test logout_cli --test move_cli
             partition: ""
@@ -648,6 +657,7 @@ jobs:
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'
+          package='${{ matrix.package }}'
           now_ms() { date +%s%3N; }
           mark_start=$(now_ms)
           mark() {
@@ -679,9 +689,10 @@ jobs:
             fi
           }
           lib_test_binary() {
+            pkg=$1
             meta="$RUNNER_TEMP/lib-tests.json"
             build_log="$RUNNER_TEMP/lib-build.log"
-            if ! "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked --lib --no-run --message-format=json >"$meta" 2>"$build_log"; then
+            if ! "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked -p "$pkg" --lib --no-run --message-format=json >"$meta" 2>"$build_log"; then
               cat "$build_log" >&2
               return 1
             fi
@@ -736,7 +747,11 @@ jobs:
                   echo "focused lib plan runs on lib-1"
                   exit 0
                 fi
-                lib_test_binary
+                pkg="$package"
+                case "$filter" in
+                  tui::*) pkg=baton-tui ;;
+                esac
+                lib_test_binary "$pkg"
                 mark build
                 list="$RUNNER_TEMP/focused-lib-tests.txt"
                 "$test_bin" "$filter" --list >"$list"
@@ -773,7 +788,7 @@ jobs:
           fi
           case '${{ matrix.args }}' in
             *--lib*)
-              lib_test_binary
+              lib_test_binary "$package"
               mark build
               list="$RUNNER_TEMP/lib-tests.txt"
               "$test_bin" --list >"$list"

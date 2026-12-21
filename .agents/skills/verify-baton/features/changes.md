@@ -13,9 +13,9 @@ Every diff in a thread is readable in one place without expanding the transcript
 ## Proof
 
 ```sh
-cargo test --locked --lib changes_view_lists_every_diff_and_filters_by_turn
-cargo test --locked --lib changes_view_scrolls_to_the_end_and_jumps_between_diffs
-cargo test --locked --lib changes_reports_an_empty_thread
+cargo test --locked -p baton-tui --lib changes_view_lists_every_diff_and_filters_by_turn
+cargo test --locked -p baton-tui --lib changes_view_scrolls_to_the_end_and_jumps_between_diffs
+cargo test --locked -p baton-tui --lib changes_reports_an_empty_thread
 ```
 
 The tests seed two diffs, render `/changes`, assert both blocks, filter with `/changes 2`, reject a missing turn and a non-numeric argument, scroll to the end of a thirty-line diff, jump to the second block with `]`, and close with Esc. The view reuses `DiffCache`, so the lines are the same ones the transcript renders.

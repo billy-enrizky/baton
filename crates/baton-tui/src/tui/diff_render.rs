@@ -337,12 +337,12 @@ fn header_line(files: &[DiffFile]) -> Line<'static> {
         header.push(Span::raw(" "));
         if let Some(old) = &file.old_path {
             header.push(Span::raw(
-                crate::sanitize::sanitize_terminal_text(old).into_owned(),
+                baton::sanitize::sanitize_terminal_text(old).into_owned(),
             ));
             header.push(Span::raw(" -> "));
         }
         header.push(Span::raw(
-            crate::sanitize::sanitize_terminal_text(&file.path).into_owned(),
+            baton::sanitize::sanitize_terminal_text(&file.path).into_owned(),
         ));
         header.push(Span::raw(" "));
         header.extend(counts_summary(file.added, file.removed));
@@ -366,12 +366,12 @@ fn file_header_line(file: &DiffFile) -> Line<'static> {
     }
     if let Some(old) = &file.old_path {
         row.push(Span::raw(
-            crate::sanitize::sanitize_terminal_text(old).into_owned(),
+            baton::sanitize::sanitize_terminal_text(old).into_owned(),
         ));
         row.push(Span::raw(" -> "));
     }
     row.push(Span::raw(
-        crate::sanitize::sanitize_terminal_text(&file.path).into_owned(),
+        baton::sanitize::sanitize_terminal_text(&file.path).into_owned(),
     ));
     row.push(Span::raw(" "));
     row.extend(counts_summary(file.added, file.removed));
@@ -421,7 +421,7 @@ fn push_hunk_rows(
                 gutter_style,
             );
             let content_style = Style::default().fg(content_fg);
-            let text = crate::sanitize::sanitize_terminal_text(&row.text);
+            let text = baton::sanitize::sanitize_terminal_text(&row.text);
             let content = match language {
                 Some(language) => super::markdown::highlight_preview_line(&text, Some(language)),
                 None => vec![Span::styled(text.into_owned(), content_style)],

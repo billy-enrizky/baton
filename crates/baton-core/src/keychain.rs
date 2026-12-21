@@ -8,7 +8,7 @@
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::io::Write;
-#[cfg(test)]
+#[cfg(all(any(test, feature = "test-support"), unix))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -328,8 +328,8 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn fake_security(root: &Path) -> PathBuf {
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub fn fake_security(root: &Path) -> PathBuf {
     let script = root.join("security");
     let store = root.join("store");
     std::fs::create_dir_all(&store).unwrap();

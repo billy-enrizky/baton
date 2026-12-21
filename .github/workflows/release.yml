@@ -112,7 +112,7 @@ jobs:
         # The product build never sees cfg(test) code. Compile the library test
         # target too, so a Unix-only test helper cannot rot the Windows suite
         # silently again.
-        run: cargo test --locked --release --target ${{ matrix.target }} --lib --no-run
+        run: cargo test --locked --workspace --release --target ${{ matrix.target }} --lib --no-run
       - name: Windows selected lib tests
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -121,7 +121,7 @@ jobs:
         # module compiles on Windows now, so its pure string helpers run here
         # too. The test binary was compiled by the step above, so this runs in
         # seconds.
-        run: cargo test --locked --release --target ${{ matrix.target }} --lib -- tui::capability::tests windows_console::tests claim::tests::a_held_config_lock_is_reported_busy_on_windows tui::tests::wrap_text_rows_counts_display_width_not_characters tui::tests::display_path_only_shortens_a_home_prefix tui::tests::compact_path_keeps_the_leaf_and_fits_the_budget git_workflow::tests::dropping_the_job_object_kills_an_assigned_child git_workflow::tests::a_timed_out_command_holds_its_tree_in_a_kill_on_close_job
+        run: cargo test --locked --workspace --release --target ${{ matrix.target }} --lib -- tui::capability::tests windows_console::tests claim::tests::a_held_config_lock_is_reported_busy_on_windows tui::tests::wrap_text_rows_counts_display_width_not_characters tui::tests::display_path_only_shortens_a_home_prefix tui::tests::compact_path_keeps_the_leaf_and_fits_the_budget git_workflow::tests::dropping_the_job_object_kills_an_assigned_child git_workflow::tests::a_timed_out_command_holds_its_tree_in_a_kill_on_close_job
       - name: Windows runtime tests
         if: matrix.archive == 'zip'
         shell: pwsh

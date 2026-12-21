@@ -15,10 +15,10 @@ A thread can be put away without deleting it. Archive hides a thread from the de
 ## Proof
 
 ```sh
-cargo test --locked --lib archive
-cargo test --locked --lib threads_all_marks_archived_threads
-cargo test --locked --lib opening_an_archived_thread_unarchives_it
-cargo test --locked --lib archived_threads_stay_out_of_the_inbox
+cargo test --locked --workspace --lib archive
+cargo test --locked -p baton-tui --lib threads_all_marks_archived_threads
+cargo test --locked -p baton-tui --lib opening_an_archived_thread_unarchives_it
+cargo test --locked -p baton-core --lib archived_threads_stay_out_of_the_inbox
 cargo test --locked --test core threads_json_hides_archived_until_all
 ```
 

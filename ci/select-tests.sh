@@ -81,8 +81,8 @@ classify_file() {
     return 0
   fi
   case "$file" in
-    src/*.rs) ;;
-    .github/*|ci/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|build.rs)
+    src/*.rs|crates/baton-core/src/*.rs|crates/baton-tui/src/*.rs) ;;
+    .github/*|ci/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|build.rs|crates/*/Cargo.toml|crates/*/build.rs)
       set_full "build or CI input: $file"
       return 0
       ;;
@@ -162,7 +162,7 @@ audit_map() {
     docs_ignored=false
     seen_group=
     full_reason=
-  done < <(find "$repo_root/src" "$repo_root/tests" -type f -name '*.rs' | sed "s#^$repo_root/##" | sort)
+  done < <(find "$repo_root/src" "$repo_root/crates" "$repo_root/tests" -type f -name '*.rs' | sed "s#^$repo_root/##" | sort)
   printf 'selection map audit: %s files, %s focused, %s full\n' "$count" "$focused" "$((count - focused))"
 }
 

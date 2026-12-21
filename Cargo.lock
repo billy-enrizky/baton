@@ -172,6 +172,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "baton-core",
+ "baton-tui",
  "chrono",
  "clap",
  "clap_complete",
@@ -204,6 +206,66 @@ dependencies = [
  "uuid",
  "vt100",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "baton-core"
+version = "0.4.392"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "crossterm",
+ "dirs",
+ "flate2",
+ "futures",
+ "jsonwebtoken",
+ "libc",
+ "native-tls",
+ "portable-pty",
+ "rand",
+ "ratatui",
+ "regex",
+ "reqwest",
+ "rsa",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tokio-native-tls",
+ "toml",
+ "toml_edit",
+ "uuid",
+ "vt100",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "baton-tui"
+version = "0.4.392"
+dependencies = [
+ "anyhow",
+ "baton-core",
+ "chrono",
+ "crossterm",
+ "dirs",
+ "futures",
+ "image",
+ "libc",
+ "ratatui",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+ "uuid",
+ "vt100",
 ]
 
 [[package]]

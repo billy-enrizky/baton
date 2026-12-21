@@ -19,9 +19,9 @@ baton inbox --json
 
 ## Driving it with the unit harness
 ```sh
-cargo test --locked --lib inbox
-cargo test --locked --lib inbox_accepts_json
-cargo test --locked --lib inbox_lists_attention_threads_and_opens_the_selected_one
+cargo test --locked --workspace --lib inbox
+cargo test --locked -p baton-core --lib inbox_accepts_json
+cargo test --locked -p baton-tui --lib inbox_lists_attention_threads_and_opens_the_selected_one
 ```
 
 The store test builds a failed turn plus a queued message, a clean completed

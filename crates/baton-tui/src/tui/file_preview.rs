@@ -55,11 +55,11 @@ impl Preview {
 }
 
 pub fn load(root: &Path, raw: &str, max_bytes: u64, max_lines: usize) -> Result<Preview> {
-    let (raw_path, requested_line) = crate::files::split_line_target(raw);
+    let (raw_path, requested_line) = baton::files::split_line_target(raw);
     let root = root
         .canonicalize()
         .with_context(|| format!("cannot resolve project root {}", root.display()))?;
-    let target = crate::files::resolve_project_file(&root, Path::new(&raw_path))?;
+    let target = baton::files::resolve_project_file(&root, Path::new(&raw_path))?;
     let display = target
         .strip_prefix(&root)
         .unwrap_or(&target)
@@ -85,7 +85,7 @@ pub fn load(root: &Path, raw: &str, max_bytes: u64, max_lines: usize) -> Result<
     // still renders and a genuinely invalid file still fails closed.
     let mut decode_attempts = 0;
     let text = loop {
-        match crate::text_input::decode(&bytes) {
+        match baton::text_input::decode(&bytes) {
             Ok(text) => break text,
             Err(_) if byte_truncated && decode_attempts < 4 && !bytes.is_empty() => {
                 bytes.pop();
@@ -105,7 +105,7 @@ pub fn load(root: &Path, raw: &str, max_bytes: u64, max_lines: usize) -> Result<
         total_lines += 1;
         if lines.len() < max_lines {
             lines.push(expand_tabs(
-                crate::sanitize::sanitize_terminal_text(line.trim_end_matches('\r')).as_ref(),
+                baton::sanitize::sanitize_terminal_text(line.trim_end_matches('\r')).as_ref(),
             ));
         }
     }

@@ -24,7 +24,7 @@ For the profile boundary, run `uv run --no-project python scripts/profile_previe
 
 ## Unit proof
 ```sh
-cargo test --locked --lib handoff
+cargo test --locked --workspace --lib handoff
 cargo test --locked --test core exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn
 ```
 

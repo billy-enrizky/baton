@@ -211,8 +211,8 @@ fn issue_from_value(issue: &Value) -> LinearIssue {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn mock_server(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn mock_server(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

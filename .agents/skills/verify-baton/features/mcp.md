@@ -72,23 +72,23 @@ section.
 The unit tests are:
 
 ```sh
-cargo test --locked --lib sync::tests::mcp_registry_expands_environment_references_in_every_field
-cargo test --locked --lib sync::tests::mcp_registry_skips_disabled_missing_and_unsafe_servers
-cargo test --locked --lib sync::tests::mcp_registry_defaults_omitted_fields_and_round_trips_enabled
-cargo test --locked --lib sync::tests::mcp_sync_json_carries_only_the_harness_fields
-cargo test --locked --lib sync::tests::mcp_registry_requires_exactly_one_transport
-cargo test --locked --lib sync::tests::mcp_registry_validates_remote_urls_and_header_names
-cargo test --locked --lib sync::tests::mcp_sync_codex_writes_remote_url_and_headers
-cargo test --locked --lib sync::tests::mcp_sync_opencode_writes_a_command_array_and_remote_entries
-cargo test --locked --lib sync::tests::claude_state_path_follows_the_config_directory
-cargo test --locked --lib sync::tests::mcp_registry_refuses_malformed_json_instead_of_loading_an_empty_registry
-cargo test --locked --lib sync::tests::mcp_registry_is_saved_with_private_permissions
-cargo test --locked --lib mcp_list_names_disabled_and_incomplete_servers
-cargo test --locked --lib mcp_toggle_flips_enabled_and_persists
-cargo test --locked --lib mcp_toggle_picker_flips_the_selected_server
-cargo test --locked --lib mcp_add_records_a_remote_url_and_headers
-cargo test --locked --lib mcp_add_refuses_ambiguous_or_invalid_servers
-cargo test --locked --lib mcp_add_completion_offers_a_remote_url_and_header
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_expands_environment_references_in_every_field
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_skips_disabled_missing_and_unsafe_servers
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_defaults_omitted_fields_and_round_trips_enabled
+cargo test --locked -p baton-core --lib sync::tests::mcp_sync_json_carries_only_the_harness_fields
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_requires_exactly_one_transport
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_validates_remote_urls_and_header_names
+cargo test --locked -p baton-core --lib sync::tests::mcp_sync_codex_writes_remote_url_and_headers
+cargo test --locked -p baton-core --lib sync::tests::mcp_sync_opencode_writes_a_command_array_and_remote_entries
+cargo test --locked -p baton-core --lib sync::tests::claude_state_path_follows_the_config_directory
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_refuses_malformed_json_instead_of_loading_an_empty_registry
+cargo test --locked -p baton-core --lib sync::tests::mcp_registry_is_saved_with_private_permissions
+cargo test --locked -p baton-tui --lib mcp_list_names_disabled_and_incomplete_servers
+cargo test --locked -p baton-tui --lib mcp_toggle_flips_enabled_and_persists
+cargo test --locked -p baton-tui --lib mcp_toggle_picker_flips_the_selected_server
+cargo test --locked -p baton-tui --lib mcp_add_records_a_remote_url_and_headers
+cargo test --locked -p baton-tui --lib mcp_add_refuses_ambiguous_or_invalid_servers
+cargo test --locked -p baton-tui --lib mcp_add_completion_offers_a_remote_url_and_header
 ```
 
 The TUI test writes a registry with one disabled server and one missing

@@ -845,7 +845,7 @@ pub fn trim_live_text(text: &mut String) {
     text.drain(..start);
 }
 
-pub(crate) fn now_iso() -> String {
+pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 

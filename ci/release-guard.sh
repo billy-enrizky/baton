@@ -24,7 +24,7 @@ if [[ ! -r "$manifest" ]]; then
 fi
 
 versions=$(awk '
-    /^\[package\][[:space:]]*$/ { in_package = 1; next }
+    /^\[(package|workspace\.package)\][[:space:]]*$/ { in_package = 1; next }
     /^\[/ { in_package = 0 }
     in_package && /^[[:space:]]*version[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*$/ {
         line = $0

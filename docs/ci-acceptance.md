@@ -1,3 +1,9 @@
+## 2026-12-21 the library test build splits into core and TUI packages
+
+The full test binary rebuilt 96,400 lines of terminal UI for every core change. With `CARGO_INCREMENTAL=0` on the 18-core host, touching the crate root and running `cargo test --lib --no-run` took 46.91 seconds for the single crate. After the split, `cargo test -p baton-core --lib --no-run` took 31.67 seconds and `cargo test -p baton-tui --lib --no-run` took 42.55 seconds; the TUI number includes compiling the core library as a dependency. The suite still discovers 2,883 tests: 1,715 in `baton-core` and 1,168 in `baton-tui`, and the `tui::` prefix is preserved so `ci/test-timings-lib.tsv` and the focused filters do not change.
+
+CI runs `lib-1` to `lib-4` over `baton-core` with the recorded-time plan and adds `lib-tui` for the unsharded TUI suite. The focused path builds `baton-tui` only when the selected filter starts with `tui::`. Clippy and the Windows cross-check run `--workspace`, and the Windows release job compiles and selects tests across the workspace, so the split cannot hide a target. Verification: [CI runs pending].
+
 ## 2026-12-21 clippy-debt runs two jobs
 
 The Check job's Clippy step was the critical path after the single focused test path landed: 36 seconds on docs push 50782105539 and 46 seconds on focused PR 50780943983, against a 52 to 63 second Check job. `ci/clippy-debt.sh` ran `cargo clippy --locked --all-targets -j 1` for memory safety. A warm A/B on the 18-core host measured 28.33 seconds at one job, 14.84 at two, and 12.88 at four when the crate rebuilt with warm dependencies.

@@ -34,39 +34,39 @@ baton projects --limit 5
 
 ## Driving it with the unit harness
 ```sh
-cargo test --locked --lib projects::tests
-cargo test --locked --lib projects_picker_reports_a_project_without_threads
-cargo test --locked --lib projects_picker_shows_and_changes_trust
-cargo test --locked --lib project_trust_confirm_refuses_a_config_that_changed
-cargo test --locked --lib project_setup_from_picker_reports_a_failure
-cargo test --locked --lib untrusting_a_trust_only_project_closes_the_picker
-cargo test --locked --lib trust_requests_picker_opens_the_confirm_and_approves
-cargo test --locked --lib a_changed_config_blocks_approval_and_deny_settles_the_request
-cargo test --locked --lib a_client_without_the_trust_scope_queues_a_request_instead
-cargo test --locked --lib projects_picker_keeps_a_late_row_visible_on_a_short_area
-cargo test --locked --lib a_dangling_config_symlink_is_invalid_not_missing
-cargo test --locked --lib thread_project_root_is_stored_and_backfilled
-cargo test --locked --lib projects_lists_recent_projects_and_opens_the_latest_thread
+cargo test --locked -p baton-core --lib projects::tests
+cargo test --locked --workspace --lib projects_picker_reports_a_project_without_threads
+cargo test --locked -p baton-tui --lib projects_picker_shows_and_changes_trust
+cargo test --locked -p baton-tui --lib project_trust_confirm_refuses_a_config_that_changed
+cargo test --locked -p baton-tui --lib project_setup_from_picker_reports_a_failure
+cargo test --locked -p baton-tui --lib untrusting_a_trust_only_project_closes_the_picker
+cargo test --locked -p baton-tui --lib trust_requests_picker_opens_the_confirm_and_approves
+cargo test --locked -p baton-tui --lib a_changed_config_blocks_approval_and_deny_settles_the_request
+cargo test --locked -p baton-core --lib a_client_without_the_trust_scope_queues_a_request_instead
+cargo test --locked -p baton-tui --lib projects_picker_keeps_a_late_row_visible_on_a_short_area
+cargo test --locked -p baton-core --lib a_dangling_config_symlink_is_invalid_not_missing
+cargo test --locked -p baton-core --lib thread_project_root_is_stored_and_backfilled
+cargo test --locked -p baton-tui --lib projects_lists_recent_projects_and_opens_the_latest_thread
 cargo test --locked --test core projects_json_lists_recent_projects_and_limit
 cargo test --locked --test core project_add_registers_a_directory_and_projects_json_lists_it
 cargo test --locked --test core project_remove_unregisters_a_project_and_keeps_threads
-cargo test --locked --lib project_config::tests
-cargo test --locked --lib project_setup::tests
-cargo test --locked --lib orchestration_runs_a_trusted_setup_in_every_worker_worktree
-cargo test --locked --lib orchestration_skips_an_untrusted_setup_config
-cargo test --locked --lib a_failed_worker_setup_stops_only_that_worker_and_writes_an_audit_row
-cargo test --locked --lib cancellation_kills_the_running_setup_command_and_reports_cancelled
-cargo test --locked --lib cancellation_during_worker_setup_marks_the_worker_cancelled
-cargo test --locked --lib worktree_command_runs_a_trusted_source_setup_in_the_new_worktree
-cargo test --locked --lib worktree_command_skips_an_untrusted_setup_config
-cargo test --locked --lib task_command_runs_a_trusted_source_setup_in_the_new_worktree
-cargo test --locked --lib task_from_a_linked_worktree_uses_the_source_trust_root
+cargo test --locked -p baton-core --lib project_config::tests
+cargo test --locked -p baton-core --lib project_setup::tests
+cargo test --locked -p baton-core --lib orchestration_runs_a_trusted_setup_in_every_worker_worktree
+cargo test --locked -p baton-core --lib orchestration_skips_an_untrusted_setup_config
+cargo test --locked -p baton-core --lib a_failed_worker_setup_stops_only_that_worker_and_writes_an_audit_row
+cargo test --locked -p baton-core --lib cancellation_kills_the_running_setup_command_and_reports_cancelled
+cargo test --locked -p baton-core --lib cancellation_during_worker_setup_marks_the_worker_cancelled
+cargo test --locked -p baton-tui --lib worktree_command_runs_a_trusted_source_setup_in_the_new_worktree
+cargo test --locked -p baton-tui --lib worktree_command_skips_an_untrusted_setup_config
+cargo test --locked -p baton-tui --lib task_command_runs_a_trusted_source_setup_in_the_new_worktree
+cargo test --locked -p baton-tui --lib task_from_a_linked_worktree_uses_the_source_trust_root
 cargo test --locked --test core project_setup_runs_only_after_trust_and_records_an_audit_row
 cargo test --locked --test core project_setup_reports_a_failed_command_and_audits_it
 bash local_docs/verification/project-setup-state-machine/run.sh
 bash local_docs/verification/setup-cancel-state-machine/run.sh
-cargo test --locked --lib registered_projects_upsert_and_list_by_recent_open
-cargo test --locked --lib remove_project_is_idempotent_and_leaves_threads_alone
+cargo test --locked -p baton-core --lib registered_projects_upsert_and_list_by_recent_open
+cargo test --locked -p baton-core --lib remove_project_is_idempotent_and_leaves_threads_alone
 ```
 
 The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The registered-project tests cover upsert ordering and the merge of a zero-thread registered project with its first thread. The removal tests prove idempotence and that threads survive. The config tests cover the shared `baton.json` shape, limits, and symlink refusal. The setup tests cover the trust requirement, refusal of a stale digest, a successful command, a failed command, and both audit results. The shared setup module test proves automatic selection requires the exact digest, the command runs in the target worktree, and one audit row records the source root. The TLA+ gate proves explicit, worktree-triggered, and orchestration-worker runs need an explicit trust for the same digest and that editing a config cannot grant trust implicitly. The empty-store test proves no invented project. The TUI tests seed three projects, check the picker order and the `enter opens:` line, select another project, and require its latest thread to open. The trust tests check the untrusted and trusted header, the confirmation command list, a refused changed config, the `t` and `u` audit rows, the missing-config refusal, the trust-only untrust close, the short-area selected row, and dangling-symlink classification. The setup test runs a trusted command through the picker, waits for the background events, checks the report and completed audit row, and the failure test checks the failed notice and audit result. The worktree and task tests check that a trusted command runs in the new checkout, that an untrusted config never runs, and that the audit target is the source root. The linked-worktree test proves the task path resolves trust at the main repository identity root. The orchestration tests prove a two-task run prepares both worktrees, an untrusted config never runs, a failed setup stops only its worker with one failed audit row, and cancellation kills an in-flight setup command and marks its worker cancelled. The setup-cancel gate proves every command is accounted for, completion never runs short, and a cancelled run leaves no command running. The CLI test checks schema version 1, order, the limit, and plain output.

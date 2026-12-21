@@ -15,30 +15,30 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::adapters::{
+use baton::adapters::{
     standard_approval_choices, AdapterLifecycle, BackgroundTask, RetryKind, TurnEvent,
 };
-use crate::checkpoints::{
+use baton::checkpoints::{
     diff_checkpoint_against_worktree, restore_thread_checkpoint, RestoreConsent,
 };
-use crate::config::{
+use baton::config::{
     describe_auth, describe_auth_with_profile, load_config_file_strict, resolve_config,
 };
-use crate::handoff::git_branch_label;
-use crate::inbox::{self, InboxItem};
-use crate::mcp_secret;
-use crate::orchestrate::{self, IntegrateReport, OrchestrationProgress, RunReport, ShipReport};
-use crate::runtime::{ensure_persisted, EngineCommand, EngineEvent};
-use crate::store::{
+use baton::handoff::git_branch_label;
+use baton::inbox::{self, InboxItem};
+use baton::mcp_secret;
+use baton::orchestrate::{self, IntegrateReport, OrchestrationProgress, RunReport, ShipReport};
+use baton::runtime::{ensure_persisted, EngineCommand, EngineEvent};
+use baton::store::{
     ArchiveOutcome, BatonStore, MessageRow, NewOrchestrationRun, NewOrchestrationTask,
     NewReviewNote, NewThread, PinMoveOutcome, RunVerdict, ThreadOpenWork, ThreadRow,
 };
-use crate::sync;
-use crate::types::{
+use baton::sync;
+use baton::types::{
     normalize_reasoning_effort, ApprovalChoice, ApprovalDecision, PermissionMode, ProviderId,
     QuestionAnswer, QuestionPrompt, SessionMode, TurnPhase,
 };
-use crate::usage::{
+use baton::usage::{
     cache_hit_rate, format_token_count, format_usage_line, group_usage, sum_usage, UsageGroup,
 };
 
@@ -389,7 +389,7 @@ const CODEX_EFFORT_VALUES: [&str; 7] = [
     "persistent",
 ];
 
-fn effort_values(provider: &crate::types::ProviderKey) -> &'static [&'static str] {
+fn effort_values(provider: &baton::types::ProviderKey) -> &'static [&'static str] {
     if provider.builtin() == Some(ProviderId::Codex) {
         &CODEX_EFFORT_VALUES
     } else {
@@ -473,14 +473,14 @@ struct ReplyChoice {
 struct RetryChoice {
     turn: i64,
     phase: TurnPhase,
-    provider: crate::types::ProviderKey,
+    provider: baton::types::ProviderKey,
     model: Option<String>,
     error_preview: Option<String>,
     message_id: i64,
     prompt_preview: String,
     prompt_len: usize,
     same_provider: bool,
-    current_provider: crate::types::ProviderKey,
+    current_provider: baton::types::ProviderKey,
     current_provider_id: ProviderId,
     current_model: Option<String>,
     effective_model: String,
@@ -502,8 +502,8 @@ struct TaskFolderGitRow {
 }
 
 enum WorktreeTarget {
-    Single(crate::worktree::WorktreeInfo),
-    TaskFolder(crate::worktree::TaskFolderRecord),
+    Single(baton::worktree::WorktreeInfo),
+    TaskFolder(baton::worktree::TaskFolderRecord),
 }
 
 impl WorktreeTarget {
@@ -524,10 +524,10 @@ impl WorktreeTarget {
     fn remove(&self) {
         match self {
             Self::Single(worktree) => {
-                let _ = crate::worktree::remove(worktree);
+                let _ = baton::worktree::remove(worktree);
             }
             Self::TaskFolder(record) => {
-                let _ = crate::worktree::remove_task_folder(
+                let _ = baton::worktree::remove_task_folder(
                     std::path::Path::new(&record.path),
                     record,
                     true,
@@ -541,7 +541,7 @@ struct WorktreeForkContext {
     source_id: String,
     title: String,
     source_cwd: String,
-    source_provider: crate::types::ProviderKey,
+    source_provider: baton::types::ProviderKey,
     source_session_mode: SessionMode,
     source_model: Option<String>,
     run_id: String,
@@ -559,7 +559,7 @@ struct TaskFolderPending {
 enum TaskFolderEvent {
     Created {
         request: u64,
-        result: Result<crate::worktree::TaskFolderRecord, String>,
+        result: Result<baton::worktree::TaskFolderRecord, String>,
     },
 }
 
@@ -584,8 +584,8 @@ struct ThreadChoice {
 fn thread_choice(thread: ThreadRow, latest_phase: Option<TurnPhase>) -> ThreadChoice {
     let status = short_thread_status(latest_phase).to_string();
     let now = chrono::Utc::now();
-    let snoozed_until = crate::snooze::active_until(thread.snoozed_until.as_deref(), now)
-        .map(|until| crate::snooze::wake_label(until, now));
+    let snoozed_until = baton::snooze::active_until(thread.snoozed_until.as_deref(), now)
+        .map(|until| baton::snooze::wake_label(until, now));
     ThreadChoice {
         full_id: thread.id,
         title: thread.title,
@@ -729,7 +729,7 @@ struct FilePreviewState {
 struct PlanSnapshot {
     plan_id: Option<String>,
     turn_id: Option<String>,
-    entries: Vec<crate::types::PlanEntry>,
+    entries: Vec<baton::types::PlanEntry>,
     explanation: Option<String>,
 }
 
@@ -749,7 +749,7 @@ struct SkillChoice {
 #[derive(Debug, Clone)]
 enum SkillInstallSubject {
     Local(SkillChoice),
-    Registry(crate::skills_registry::RegistrySkill),
+    Registry(baton::skills_registry::RegistrySkill),
 }
 
 impl SkillInstallSubject {
@@ -842,7 +842,7 @@ fn thread_project_root(thread: &ThreadRow) -> String {
         return root.clone();
     }
     let cwd = std::path::PathBuf::from(&thread.cwd);
-    crate::worktree::project_identity_root(&cwd)
+    baton::worktree::project_identity_root(&cwd)
         .unwrap_or(cwd)
         .to_string_lossy()
         .to_string()
@@ -860,7 +860,7 @@ fn skills_picker_rows(
     store: &Arc<Mutex<BatonStore>>,
 ) -> Result<Vec<SkillChoice>, String> {
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
-    let _ = crate::skills::reconcile_project_skills(&cwd);
+    let _ = baton::skills::reconcile_project_skills(&cwd);
     let project_root = skills_project_root(state);
     let disabled = store
         .lock()
@@ -908,7 +908,7 @@ struct PaletteItem {
 }
 
 struct ActivityView {
-    rows: Vec<crate::activity::ActivityRow>,
+    rows: Vec<baton::activity::ActivityRow>,
     selected: usize,
     expanded: bool,
 }
@@ -991,7 +991,7 @@ enum GrepPickerEvent {
         case_sensitive: bool,
         word: bool,
         regex: bool,
-        result: Result<crate::grep::ContentListing, String>,
+        result: Result<baton::grep::ContentListing, String>,
     },
 }
 
@@ -999,14 +999,14 @@ enum FilesPickerEvent {
     Loaded {
         request: u64,
         base_query: String,
-        result: Result<crate::files::FileListing, String>,
+        result: Result<baton::files::FileListing, String>,
     },
 }
 
 enum WorktreePickerEvent {
     Loaded {
         request: u64,
-        result: Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>), String>,
+        result: Result<(Vec<baton::worktree::ManagedWorktree>, Vec<String>), String>,
     },
 }
 
@@ -1014,14 +1014,14 @@ struct DoctorReportEvent {
     request: u64,
     focus: Option<ProviderId>,
     latest: bool,
-    result: Result<crate::doctor::DoctorReport, String>,
+    result: Result<baton::doctor::DoctorReport, String>,
 }
 
 struct DoctorUpdateEvent {
     request: u64,
     provider: ProviderId,
-    run: Result<crate::doctor::UpdateRunReport, String>,
-    report: Result<crate::doctor::DoctorReport, String>,
+    run: Result<baton::doctor::UpdateRunReport, String>,
+    report: Result<baton::doctor::DoctorReport, String>,
 }
 
 #[derive(Clone, Copy)]
@@ -1040,25 +1040,25 @@ struct DoctorUpdateRow {
 
 struct SessionsPickerEvent {
     provider: Option<ProviderId>,
-    result: Result<Vec<crate::scanner::DiscoveredSession>, String>,
+    result: Result<Vec<baton::scanner::DiscoveredSession>, String>,
 }
 
 enum RegistryPickerEvent {
     Loaded {
         request: u64,
-        result: Result<Vec<crate::acp_registry::RegistryAgent>, String>,
+        result: Result<Vec<baton::acp_registry::RegistryAgent>, String>,
     },
     Installed {
         request: u64,
         agent_id: String,
-        result: Result<crate::acp_registry::InstalledBinary, String>,
+        result: Result<baton::acp_registry::InstalledBinary, String>,
     },
 }
 
 enum SkillsRegistryPickerEvent {
     Loaded {
         request: u64,
-        result: Result<Vec<crate::skills_registry::RegistrySkill>, String>,
+        result: Result<Vec<baton::skills_registry::RegistrySkill>, String>,
     },
     Installed {
         request: u64,
@@ -1070,44 +1070,44 @@ enum SkillsRegistryPickerEvent {
 enum IssuePickerEvent {
     Loaded {
         request: u64,
-        result: Result<crate::tasks::IssueList, String>,
+        result: Result<baton::tasks::IssueList, String>,
     },
     LinearLoaded {
         request: u64,
-        result: Result<Vec<crate::linear::LinearIssue>, String>,
+        result: Result<Vec<baton::linear::LinearIssue>, String>,
     },
 }
 
 enum RemoteEvent {
     Threads {
         request: u64,
-        credential: crate::attach::PairingCredential,
+        credential: baton::attach::PairingCredential,
         grant: String,
-        result: Result<crate::attach::AttachThreads, String>,
+        result: Result<baton::attach::AttachThreads, String>,
     },
     Messages {
         request: u64,
         thread_id: String,
-        result: Result<crate::attach::AttachMessages, String>,
+        result: Result<baton::attach::AttachMessages, String>,
     },
     Approvals {
         thread_id: String,
-        result: Result<crate::attach::AttachApprovals, String>,
+        result: Result<baton::attach::AttachApprovals, String>,
     },
     ApprovalAnswered {
         request_id: String,
-        result: Result<crate::attach::AttachAnswer, String>,
+        result: Result<baton::attach::AttachAnswer, String>,
     },
     Questions {
         thread_id: String,
-        result: Result<crate::attach::AttachQuestions, String>,
+        result: Result<baton::attach::AttachQuestions, String>,
     },
     QuestionAnswered {
         request_id: String,
-        result: Result<crate::attach::AttachQuestionAnswer, String>,
+        result: Result<baton::attach::AttachQuestionAnswer, String>,
     },
     SubmitDone {
-        result: Result<crate::attach::AttachSubmit, String>,
+        result: Result<baton::attach::AttachSubmit, String>,
     },
 }
 
@@ -1131,7 +1131,7 @@ struct FileRefCache {
 enum CompactEvent {
     Finished {
         request: u64,
-        result: anyhow::Result<crate::adapters::CompactOutcome>,
+        result: anyhow::Result<baton::adapters::CompactOutcome>,
     },
 }
 
@@ -1182,7 +1182,7 @@ const WORKER_QUIET_AFTER_SECS: u64 = 60;
 /// The harness that is planning or coordinating the current run. It is set on
 /// the submit frame, before the planner has answered.
 struct OrchestrationPlannerView {
-    provider: crate::types::ProviderKey,
+    provider: baton::types::ProviderKey,
     model: String,
     status: String,
     /// The coordinator harness thread id, once its subprocess prints it.
@@ -1374,9 +1374,9 @@ struct TranscriptSelect {
     anchor: Option<usize>,
 }
 
-const PROFILE_MODES: [crate::config::AuthMode; 2] = [
-    crate::config::AuthMode::Subscription,
-    crate::config::AuthMode::Api,
+const PROFILE_MODES: [baton::config::AuthMode; 2] = [
+    baton::config::AuthMode::Subscription,
+    baton::config::AuthMode::Api,
 ];
 
 /// Fields the scoped profile editor changes. The provider entry and a named
@@ -1463,10 +1463,10 @@ impl AuthField {
 /// its own step instead of surfacing on a later one.
 fn validate_auth_field(field: AuthField, value: &str) -> Result<(), String> {
     match field {
-        AuthField::Key => crate::config::normalize_inline_api_key(value)
+        AuthField::Key => baton::config::normalize_inline_api_key(value)
             .map(|_| ())
             .map_err(|error| error.to_string()),
-        AuthField::Endpoint => crate::config::normalize_custom_endpoint(value)
+        AuthField::Endpoint => baton::config::normalize_custom_endpoint(value)
             .map(|_| ())
             .map_err(|error| error.to_string()),
         AuthField::Region => {
@@ -1503,13 +1503,13 @@ fn recipe_env_names(provider: ProviderId) -> Vec<&'static str> {
         "AWS_PROFILE",
         "AZURE_OPENAI_ENDPOINT",
     ];
-    names.extend(crate::config::api_endpoint_env(provider));
-    names.extend(crate::models::base_url_envs(provider));
+    names.extend(baton::config::api_endpoint_env(provider));
+    names.extend(baton::models::base_url_envs(provider));
     names
 }
 
-fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
-    use crate::config::ApiSource;
+fn auth_source_fields(source: baton::config::ApiSource) -> Vec<AuthField> {
+    use baton::config::ApiSource;
     match source {
         ApiSource::Direct => vec![AuthField::Key],
         ApiSource::Bedrock => vec![AuthField::Region, AuthField::Profile],
@@ -1550,7 +1550,7 @@ struct AgentAddForm {
 enum Overlay {
     None,
     Terminal {
-        pane: Box<crate::terminal::TerminalPane>,
+        pane: Box<baton::terminal::TerminalPane>,
     },
     Help {
         scroll: usize,
@@ -1575,11 +1575,11 @@ enum Overlay {
     },
     FileLinkPicker {
         selected: usize,
-        links: Vec<crate::file_links::FileLink>,
+        links: Vec<baton::file_links::FileLink>,
     },
     WorktreePicker {
         selected: usize,
-        entries: Vec<crate::worktree::ManagedWorktree>,
+        entries: Vec<baton::worktree::ManagedWorktree>,
         shipped: Vec<String>,
         loading: bool,
         request: u64,
@@ -1620,7 +1620,7 @@ enum Overlay {
     RegistryPicker {
         selected: usize,
         query: String,
-        agents: Vec<crate::acp_registry::RegistryAgent>,
+        agents: Vec<baton::acp_registry::RegistryAgent>,
         filtered: Vec<usize>,
         loading: bool,
         request: u64,
@@ -1688,7 +1688,7 @@ enum Overlay {
     SkillDestinationPicker {
         selected: usize,
         subject: SkillInstallSubject,
-        mode: crate::skills::SkillInstallMode,
+        mode: baton::skills::SkillInstallMode,
         /// Global destinations use the harness roots; project destinations use
         /// the per-harness project folders.
         global: bool,
@@ -1697,7 +1697,7 @@ enum Overlay {
         selected: usize,
         /// Some while the registry filter is open for typing.
         filter: Option<String>,
-        skills: Vec<crate::skills_registry::RegistrySkill>,
+        skills: Vec<baton::skills_registry::RegistrySkill>,
         loading: bool,
         request: u64,
         error: Option<String>,
@@ -1723,16 +1723,16 @@ enum Overlay {
     },
     MemoryPicker {
         selected: usize,
-        listing: Box<crate::memory_files::MemoryListing>,
+        listing: Box<baton::memory_files::MemoryListing>,
     },
     MemoryImportConfirm {
         selected: usize,
-        listing: Box<crate::memory_files::MemoryListing>,
+        listing: Box<baton::memory_files::MemoryListing>,
         path: std::path::PathBuf,
     },
     GitPicker {
         selected: usize,
-        status: Box<crate::git_workflow::GitStatus>,
+        status: Box<baton::git_workflow::GitStatus>,
         blocked: Option<String>,
     },
     TaskFolderGitPicker {
@@ -1740,51 +1740,51 @@ enum Overlay {
         rows: Vec<TaskFolderGitRow>,
     },
     ShipConfirm {
-        plan: Box<crate::task_folder_ship::ShipPlan>,
+        plan: Box<baton::task_folder_ship::ShipPlan>,
         scroll: usize,
     },
     ShipReport {
         scroll: usize,
     },
     PrConfirm {
-        plan: Box<crate::task_folder_pr::PrPlan>,
+        plan: Box<baton::task_folder_pr::PrPlan>,
         scroll: usize,
     },
     GitStatus {
-        status: Box<crate::git_workflow::GitStatus>,
+        status: Box<baton::git_workflow::GitStatus>,
         scroll: usize,
     },
     GitConfirm {
-        plan: Box<crate::git_workflow::CommitPlan>,
+        plan: Box<baton::git_workflow::CommitPlan>,
         scroll: usize,
     },
     GitPushPicker {
         selected: usize,
-        targets: Vec<crate::git_workflow::PushTarget>,
+        targets: Vec<baton::git_workflow::PushTarget>,
     },
     GitPushConfirm {
-        plan: Box<crate::git_workflow::PushPlan>,
+        plan: Box<baton::git_workflow::PushPlan>,
     },
     GitChecks {
-        report: Box<crate::git_workflow::PullRequestChecks>,
+        report: Box<baton::git_workflow::PullRequestChecks>,
         scroll: usize,
     },
     GitPrConfirm {
-        plan: Box<crate::git_workflow::PullRequestPlan>,
+        plan: Box<baton::git_workflow::PullRequestPlan>,
         scroll: usize,
     },
     GitReviewPicker {
         selected: usize,
     },
     GitReviewConfirm {
-        plan: Box<crate::git_workflow::PrReviewPlan>,
+        plan: Box<baton::git_workflow::PrReviewPlan>,
         scroll: usize,
     },
     GitMergePicker {
         selected: usize,
     },
     GitMergeConfirm {
-        plan: Box<crate::git_workflow::PrMergePlan>,
+        plan: Box<baton::git_workflow::PrMergePlan>,
     },
     CopyPicker {
         selected: usize,
@@ -1868,7 +1868,7 @@ enum Overlay {
     AuthValue {
         provider: ProviderId,
         target: AuthTarget,
-        source: crate::config::ApiSource,
+        source: baton::config::ApiSource,
         field: AuthField,
         collected: Vec<String>,
         value: String,
@@ -1886,7 +1886,7 @@ enum Overlay {
     },
     RolesPicker {
         selected: usize,
-        roles: Vec<crate::roles::RoleSpec>,
+        roles: Vec<baton::roles::RoleSpec>,
     },
     SnoozePicker {
         selected: usize,
@@ -1894,7 +1894,7 @@ enum Overlay {
     SchedulePicker {
         selected: usize,
         remove_armed: bool,
-        rows: Vec<crate::store::ScheduleRow>,
+        rows: Vec<baton::store::ScheduleRow>,
     },
     ScheduleAdd {
         thread: String,
@@ -1918,31 +1918,31 @@ enum Overlay {
     },
     SessionsPicker {
         selected: usize,
-        sessions: Vec<crate::scanner::DiscoveredSession>,
+        sessions: Vec<baton::scanner::DiscoveredSession>,
     },
     SessionsLoading {
         provider: Option<ProviderId>,
     },
     RemoteThreadsPicker {
         selected: usize,
-        threads: Vec<crate::attach::RemoteThread>,
-        credential: crate::attach::PairingCredential,
+        threads: Vec<baton::attach::RemoteThread>,
+        credential: baton::attach::PairingCredential,
         grant: String,
     },
     RemoteView {
         thread_id: String,
         title: String,
         grant: String,
-        credential: crate::attach::PairingCredential,
-        messages: Vec<crate::attach::RemoteMessage>,
+        credential: baton::attach::PairingCredential,
+        messages: Vec<baton::attach::RemoteMessage>,
         scroll: usize,
         loading: bool,
         error: Option<String>,
         running_turns: u64,
         follow: bool,
-        approvals: Vec<crate::attach::RemoteApproval>,
+        approvals: Vec<baton::attach::RemoteApproval>,
         approvals_note: Option<String>,
-        questions: Vec<crate::attach::RemoteQuestion>,
+        questions: Vec<baton::attach::RemoteQuestion>,
         questions_note: Option<String>,
     },
     InboxPicker {
@@ -1951,7 +1951,7 @@ enum Overlay {
     },
     TrustRequestPicker {
         selected: usize,
-        rows: Vec<crate::store::TrustRequestRow>,
+        rows: Vec<baton::store::TrustRequestRow>,
     },
     TrustRequestConfirm {
         id: i64,
@@ -1968,7 +1968,7 @@ enum Overlay {
     },
     ProjectsPicker {
         selected: usize,
-        projects: Vec<crate::projects::ProjectRow>,
+        projects: Vec<baton::projects::ProjectRow>,
     },
     ProjectRemoveConfirm {
         root: String,
@@ -2017,12 +2017,12 @@ enum Overlay {
     },
     QuestionInboxPicker {
         selected: usize,
-        items: Vec<crate::store::WorkerQuestionRow>,
+        items: Vec<baton::store::WorkerQuestionRow>,
     },
     GrepPicker {
         selected: usize,
         query: String,
-        matches: Vec<crate::grep::ContentMatch>,
+        matches: Vec<baton::grep::ContentMatch>,
         filtered: Vec<usize>,
         base_query: String,
         case_sensitive: bool,
@@ -2056,7 +2056,7 @@ enum Overlay {
     },
     IssuePicker {
         selected: usize,
-        issues: Vec<crate::tasks::Issue>,
+        issues: Vec<baton::tasks::Issue>,
         root: Option<std::path::PathBuf>,
         repo: String,
         loading: bool,
@@ -2064,7 +2064,7 @@ enum Overlay {
     },
     LinearIssuePicker {
         selected: usize,
-        issues: Vec<crate::linear::LinearIssue>,
+        issues: Vec<baton::linear::LinearIssue>,
         loading: bool,
         error: Option<String>,
     },
@@ -2125,9 +2125,9 @@ impl SettingsAction {
 
     fn policy_key(self) -> &'static str {
         match self {
-            SettingsAction::DefaultMode => crate::policy::SETTING_DEFAULT_MODE,
-            SettingsAction::Bell => crate::policy::SETTING_NOTIFICATIONS_BELL,
-            SettingsAction::ScheduleMissedRun => crate::policy::SETTING_SCHEDULE_MISSED_RUN,
+            SettingsAction::DefaultMode => baton::policy::SETTING_DEFAULT_MODE,
+            SettingsAction::Bell => baton::policy::SETTING_NOTIFICATIONS_BELL,
+            SettingsAction::ScheduleMissedRun => baton::policy::SETTING_SCHEDULE_MISSED_RUN,
             SettingsAction::Theme => "",
             SettingsAction::ReadOnly => "",
         }
@@ -2254,7 +2254,7 @@ struct HandoffPrompt {
 #[derive(Clone, Default)]
 struct SubmitOptions {
     skip_handoff: bool,
-    expected_provider: Option<crate::types::ProviderKey>,
+    expected_provider: Option<baton::types::ProviderKey>,
     retry: bool,
     drain_queued: bool,
     /// What prompt history and the transcript show instead of the text the
@@ -2267,7 +2267,7 @@ struct SubmitOptions {
 #[derive(Debug, Clone)]
 struct PendingResume {
     thread_id: String,
-    provider: crate::types::ProviderKey,
+    provider: baton::types::ProviderKey,
     prompt: String,
     turn: i64,
     due_at: i64,
@@ -2295,7 +2295,7 @@ fn hydrated_pending_resumes(store: &Arc<Mutex<BatonStore>>) -> Vec<PendingResume
 }
 
 struct PendingEditorOpen {
-    command: crate::files::EditorCommand,
+    command: baton::files::EditorCommand,
     label: String,
 }
 
@@ -2326,7 +2326,7 @@ enum PendingLogin {
 struct ShellEvent {
     request: u64,
     thread_id: String,
-    result: Result<crate::shell::ShellResult, String>,
+    result: Result<baton::shell::ShellResult, String>,
 }
 
 #[derive(Debug)]
@@ -2374,7 +2374,7 @@ enum SetupEvent {
     Finished {
         request: u64,
         repository: Option<String>,
-        result: crate::shell::ShellResult,
+        result: baton::shell::ShellResult,
     },
     Done {
         request: u64,
@@ -2393,12 +2393,12 @@ enum ProjectCloneEvent {
 enum WorktreeCleanupEvent {
     Done {
         title: String,
-        result: Result<crate::worktree::WorktreeCleanup, String>,
+        result: Result<baton::worktree::WorktreeCleanup, String>,
     },
 }
 
-const FILES_PICKER_LIMIT: usize = crate::files::MAX_FILES;
-const FILE_REF_LIMIT: usize = crate::files::MAX_FILES;
+const FILES_PICKER_LIMIT: usize = baton::files::MAX_FILES;
+const FILE_REF_LIMIT: usize = baton::files::MAX_FILES;
 const FILE_REF_SUGGESTIONS: usize = 8;
 const FILE_REF_DIRECTORY_SUGGESTIONS: usize = 4;
 const GREP_PICKER_LIMIT: usize = 200;
@@ -2481,7 +2481,7 @@ struct ThreadRunState {
     running: bool,
     provider_finished: bool,
     submit_pending: bool,
-    queued_provider: Option<crate::types::ProviderKey>,
+    queued_provider: Option<baton::types::ProviderKey>,
     streaming_text: String,
     /// Text that closed before a tool started, keyed by the tool index it
     /// precedes. The renderer interleaves these blocks with the tool rows.
@@ -2624,22 +2624,22 @@ pub struct TuiState {
     expand_planner: bool,
     /// Live global key bindings; `keymap_error` names a config that fell back
     /// to the defaults.
-    keymap: crate::keymap::Keymap,
+    keymap: baton::keymap::Keymap,
     keymap_error: Option<String>,
     /// Modifier keys held right now, from terminals that report press and
     /// release events. The keymap guide previews the bindings they reach.
     held_modifiers: KeyModifiers,
     /// Compact memory and disk pressure for the status bar, sampled on a timer.
-    host_pressure: Option<crate::resources::Badge>,
+    host_pressure: Option<baton::resources::Badge>,
     /// Blocks a held key from acting again right after it changed the view.
-    view_transition_guard: Option<crate::key_guard::KeyGuard>,
+    view_transition_guard: Option<baton::key_guard::KeyGuard>,
     host_pressure_levels: (
-        crate::resources::Level,
-        crate::resources::Level,
-        crate::resources::Level,
+        baton::resources::Level,
+        baton::resources::Level,
+        baton::resources::Level,
     ),
     last_pressure_sample: Option<Instant>,
-    bell: crate::notify::BellLimiter,
+    bell: baton::notify::BellLimiter,
     store: Arc<Mutex<BatonStore>>,
     prompt_history: Vec<String>,
     prompt_history_index: Option<usize>,
@@ -2656,10 +2656,10 @@ pub struct TuiState {
     goal_paused: bool,
     custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
-    keychain: Option<crate::keychain::Keychain>,
+    keychain: Option<baton::keychain::Keychain>,
     cursor_home: std::path::PathBuf,
     grok_home: std::path::PathBuf,
-    memory_environment: crate::memory_files::MemoryEnvironment,
+    memory_environment: baton::memory_files::MemoryEnvironment,
     thread: ThreadRow,
     open_tabs: Vec<OpenThreadTab>,
     tab_hits: std::cell::RefCell<Vec<TabHit>>,
@@ -2676,7 +2676,7 @@ pub struct TuiState {
     nested_split: u16,
     /// A terminal shown beside the transcript. While it exists it owns every
     /// key, so the composer is visible but unfocused.
-    secondary_terminal: Option<Box<crate::terminal::TerminalPane>>,
+    secondary_terminal: Option<Box<baton::terminal::TerminalPane>>,
     terminal_focus: bool,
     /// A read-only file snapshot that owns the screen until Esc.
     file_preview: Option<FilePreviewState>,
@@ -2713,10 +2713,10 @@ pub struct TuiState {
     secondary_diff_scroll_max: std::cell::Cell<usize>,
     diff_pane_visible: std::cell::Cell<bool>,
     side_chat_of: Option<String>,
-    adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
+    adapter_lifecycles: std::collections::HashMap<baton::types::ProviderKey, AdapterLifecycle>,
     /// Configured agents added during this TUI session. The config file has
     /// them, but the engine built its adapter map at startup.
-    new_agents: std::collections::HashSet<crate::types::ProviderKey>,
+    new_agents: std::collections::HashSet<baton::types::ProviderKey>,
     history: Vec<MessageRow>,
     /// The oldest loaded message id while older pages may exist. The transcript
     /// loads one page at the top edge instead of the whole thread.
@@ -2740,8 +2740,8 @@ pub struct TuiState {
     submit_pending: bool,
     /// The provider whose runtime was already asked to warm. The first draw
     /// and every provider change queue one warm request.
-    warmed_provider: Option<crate::types::ProviderKey>,
-    queued_provider: Option<crate::types::ProviderKey>,
+    warmed_provider: Option<baton::types::ProviderKey>,
+    queued_provider: Option<baton::types::ProviderKey>,
     streaming_text: String,
     /// Text that closed before a tool started, keyed by the tool index it
     /// precedes. The renderer interleaves these blocks with the tool rows.
@@ -2756,7 +2756,7 @@ pub struct TuiState {
     /// is not currently visible.
     background_tasks_by_thread: std::collections::HashMap<String, Vec<BackgroundTask>>,
     /// Held while any tracked thread reports a live background task.
-    background_keep_awake: Option<crate::keep_awake::KeepAwake>,
+    background_keep_awake: Option<baton::keep_awake::KeepAwake>,
     overlay: Overlay,
     approvals: Vec<ApprovalState>,
     /// Threads whose current turn the user stopped. A steer rejected after the
@@ -2779,12 +2779,12 @@ pub struct TuiState {
     review: Option<ReviewState>,
     plans: std::collections::HashMap<
         String,
-        std::collections::HashMap<crate::types::ProviderKey, PlanSnapshot>,
+        std::collections::HashMap<baton::types::ProviderKey, PlanSnapshot>,
     >,
     plan_scroll_max: std::cell::Cell<usize>,
-    rate_limits: std::collections::HashMap<ProviderId, crate::types::RateLimitInfo>,
+    rate_limits: std::collections::HashMap<ProviderId, baton::types::RateLimitInfo>,
     live_rate_limits:
-        std::collections::HashMap<crate::types::ProviderKey, crate::types::RateLimitInfo>,
+        std::collections::HashMap<baton::types::ProviderKey, baton::types::RateLimitInfo>,
     /// Highest spend warning level already shown per provider, limit, and period.
     spend_warnings: std::collections::HashMap<String, i64>,
     /// Automatic retries waiting for a provider limit reset.
@@ -2841,7 +2841,7 @@ pub struct TuiState {
     /// later run never adopts an earlier run's worker tabs.
     orchestration_source: Option<String>,
     orchestration_generation: u64,
-    orchestration_cancel: Arc<crate::orchestrate::OrchestrationCancel>,
+    orchestration_cancel: Arc<baton::orchestrate::OrchestrationCancel>,
     orchestration_cancelling: bool,
     orchestration_workers: Vec<OrchestrationWorkerView>,
     orchestration_planner: Option<OrchestrationPlannerView>,
@@ -2882,7 +2882,7 @@ pub struct TuiState {
     doctor_receiver: std::sync::mpsc::Receiver<DoctorReportEvent>,
     doctor_request: u64,
     doctor_focus: Option<ProviderId>,
-    doctor_report: Option<crate::doctor::DoctorReport>,
+    doctor_report: Option<baton::doctor::DoctorReport>,
     doctor_after_load: Option<DoctorAfterLoad>,
     doctor_update_sender: std::sync::mpsc::Sender<DoctorUpdateEvent>,
     doctor_update_receiver: std::sync::mpsc::Receiver<DoctorUpdateEvent>,
@@ -2917,13 +2917,13 @@ pub struct TuiState {
     remote_request: u64,
     remote_composing: bool,
     remote_draft: String,
-    remote_live: Option<crate::attach::RemoteLiveMessage>,
+    remote_live: Option<baton::attach::RemoteLiveMessage>,
     /// A focus event asks the loop to clear the terminal and repaint the
     /// frame, so content the terminal dropped while unfocused is restored.
     focus_repaint: bool,
     /// The palette choice from `/settings` and the background the terminal
     /// reported at startup. `background` is the one the frame is drawn with.
-    theme_choice: crate::config::ThemeChoice,
+    theme_choice: baton::config::ThemeChoice,
     detected_background: capability::Background,
     background: capability::Background,
     /// A theme change asks the loop to swap the backend palette and clear the
@@ -2939,10 +2939,10 @@ pub struct TuiState {
     trust_requests_checked_at: Instant,
     /// The last page read for each (grant, thread), so reopening a remote
     /// thread paints the stored transcript before the refresh returns.
-    remote_pages: std::collections::HashMap<(String, String), Vec<crate::attach::RemoteMessage>>,
+    remote_pages: std::collections::HashMap<(String, String), Vec<baton::attach::RemoteMessage>>,
     /// A prompt submitted while the page was still loading, sent once the
     /// page for the same pairing and thread arrives.
-    remote_pending_send: Option<(crate::attach::PairingCredential, String, String)>,
+    remote_pending_send: Option<(baton::attach::PairingCredential, String, String)>,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
@@ -2955,7 +2955,7 @@ pub struct TuiState {
     shell_thread_id: Option<String>,
     shell_command: Option<String>,
     shell_running: bool,
-    shell_output: Option<crate::shell::ShellResult>,
+    shell_output: Option<baton::shell::ShellResult>,
     setup_sender: std::sync::mpsc::Sender<SetupEvent>,
     setup_receiver: std::sync::mpsc::Receiver<SetupEvent>,
     setup_request: u64,
@@ -2974,7 +2974,7 @@ pub struct TuiState {
     worktree_project_only: bool,
     /// The machine policy loaded at startup. A cap below the requested mode
     /// clamps every mode change.
-    policy: Option<crate::policy::LoadedPolicy>,
+    policy: Option<baton::policy::LoadedPolicy>,
     ship_sender: std::sync::mpsc::Sender<ShipEvent>,
     ship_receiver: std::sync::mpsc::Receiver<ShipEvent>,
     ship_request: u64,
@@ -2986,13 +2986,13 @@ pub struct TuiLaunch {
     pub cursor_home: std::path::PathBuf,
     pub grok_home: std::path::PathBuf,
     pub thread: ThreadRow,
-    pub adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
+    pub adapter_lifecycles: std::collections::HashMap<baton::types::ProviderKey, AdapterLifecycle>,
     pub engine_command_sender: tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     pub engine_event_receiver: std::sync::mpsc::Receiver<EngineEvent>,
     pub turn_event_receiver: std::sync::mpsc::Receiver<(String, TurnEvent)>,
     pub initial_prompt: Option<String>,
     pub permission_override: Option<PermissionMode>,
-    pub policy: Option<crate::policy::LoadedPolicy>,
+    pub policy: Option<baton::policy::LoadedPolicy>,
     pub client_refusal: Option<String>,
 }
 
@@ -3084,8 +3084,8 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (project_clone_sender, project_clone_receiver) = std::sync::mpsc::channel();
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
     let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
-    let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
-    let (keymap, keymap_error) = crate::keymap::load(&home, policy.as_ref());
+    let bell_enabled = baton::config::bell_enabled_with(&home, policy.as_ref());
+    let (keymap, keymap_error) = baton::keymap::load(&home, policy.as_ref());
     let side_chat_of = store
         .lock()
         .unwrap()
@@ -3101,7 +3101,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let rate_limits = store.lock().unwrap().load_rate_limits().unwrap_or_default();
     let live_rate_limits = rate_limits
         .iter()
-        .map(|(provider, info)| (crate::types::ProviderKey::from(*provider), info.clone()))
+        .map(|(provider, info)| (baton::types::ProviderKey::from(*provider), info.clone()))
         .collect();
     let mut state = TuiState {
         bell_enabled,
@@ -3114,12 +3114,12 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         host_pressure: None,
         view_transition_guard: None,
         host_pressure_levels: (
-            crate::resources::Level::None,
-            crate::resources::Level::None,
-            crate::resources::Level::None,
+            baton::resources::Level::None,
+            baton::resources::Level::None,
+            baton::resources::Level::None,
         ),
         last_pressure_sample: None,
-        bell: crate::notify::BellLimiter::new(),
+        bell: baton::notify::BellLimiter::new(),
         store: store.clone(),
         prompt_history,
         prompt_history_index: None,
@@ -3131,10 +3131,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         goal_paused,
         custom_commands,
         home,
-        keychain: crate::keychain::Keychain::system(),
+        keychain: baton::keychain::Keychain::system(),
         cursor_home,
         grok_home,
-        memory_environment: crate::memory_files::MemoryEnvironment::from_env(),
+        memory_environment: baton::memory_files::MemoryEnvironment::from_env(),
         thread,
         open_tabs,
         tab_hits: std::cell::RefCell::new(Vec::new()),
@@ -3244,7 +3244,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         orchestration_pending: false,
         orchestration_source: None,
         orchestration_generation: 0,
-        orchestration_cancel: Arc::new(crate::orchestrate::OrchestrationCancel::new()),
+        orchestration_cancel: Arc::new(baton::orchestrate::OrchestrationCancel::new()),
         orchestration_cancelling: false,
         orchestration_workers: Vec::new(),
         orchestration_planner: None,
@@ -3317,7 +3317,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         remote_draft: String::new(),
         remote_live: None,
         focus_repaint: false,
-        theme_choice: crate::config::ThemeChoice::Auto,
+        theme_choice: baton::config::ThemeChoice::Auto,
         detected_background: capability::Background::Dark,
         background: capability::Background::Dark,
         background_repaint: false,
@@ -3331,7 +3331,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         grep_picker_sender,
         grep_picker_receiver,
         grep_picker_request: 0,
-        shell_bin: crate::shell::default_shell(),
+        shell_bin: baton::shell::default_shell(),
         shell_sender,
         shell_receiver,
         shell_request: 0,
@@ -3488,7 +3488,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     )?;
     // Win32 input reporting breaks VT editors and Baton reads console input
     // records directly, so the whole session runs with the mode off.
-    crate::windows_console::disable_input_reporting()?;
+    baton::windows_console::disable_input_reporting()?;
     // Let terminals report Shift+Enter distinctly from Enter and report key
     // releases. A release ends the view transition guard at once, so a released
     // Enter followed by a new Enter acts immediately while a held Enter still
@@ -3503,7 +3503,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     );
     let detected_background = background_probe.finish();
     state.detected_background = detected_background;
-    let theme_choice = crate::config::theme_choice(&state.home);
+    let theme_choice = baton::config::theme_choice(&state.home);
     state.theme_choice = theme_choice;
     state.background = resolve_background(state.theme_choice, detected_background);
     let backend = capability::ColorBackend::new(
@@ -3665,7 +3665,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                     state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
                     state.notice = Some(match run_result {
                         Ok(()) => format!("opened {}", open.label),
-                        Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                        Err(error) => baton::sanitize::sanitize_terminal_text(&format!(
                             "editor failed: {error}"
                         ))
                         .into_owned(),
@@ -3674,7 +3674,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                 Err(error) => {
                     let _ = resume_tui(&mut terminal);
                     state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
+                        baton::sanitize::sanitize_terminal_text(&format!(
                             "editor launch failed: {error}"
                         ))
                         .into_owned(),
@@ -3691,11 +3691,11 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                             println!("running: {}", command.join(" "));
                             let mut child = std::process::Command::new(command[0]);
                             child.args(&command[1..]);
-                            for name in crate::cli::login_env_removals(provider) {
+                            for name in baton::cli::login_env_removals(provider) {
                                 child.env_remove(name);
                             }
                             let run_result = child.status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
+                            baton::sanitize::sanitize_terminal_text(&match run_result {
                                 Ok(status) if status.success() => {
                                     format!("{provider} login finished")
                                 }
@@ -3706,9 +3706,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                         }
                         PendingLogin::Antigravity => {
                             println!("opening Antigravity Google sign-in...");
-                            match crate::antigravity_profile::login(&state.home) {
+                            match baton::antigravity_profile::login(&state.home) {
                                 Ok(summary) => summary,
-                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                                Err(error) => baton::sanitize::sanitize_terminal_text(&format!(
                                     "Antigravity login failed: {error}"
                                 ))
                                 .into_owned(),
@@ -3719,7 +3719,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                             let run_result = std::process::Command::new(command[0])
                                 .args(&command[1..])
                                 .status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
+                            baton::sanitize::sanitize_terminal_text(&match run_result {
                                 Ok(status) if status.success() => format!(
                                     "{provider} logout finished{}",
                                     clear_signed_out_provider_sessions(
@@ -3739,7 +3739,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                             let run_result = std::process::Command::new(&command[0])
                                 .args(&command[1..])
                                 .status();
-                            crate::sanitize::sanitize_terminal_text(&match run_result {
+                            baton::sanitize::sanitize_terminal_text(&match run_result {
                                 Ok(status) if status.success() => {
                                     format!("MCP login for {server} finished")
                                 }
@@ -3753,7 +3753,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                             .into_owned()
                         }
                         PendingLogin::AntigravityLogout => {
-                            match crate::antigravity_profile::logout(&state.home) {
+                            match baton::antigravity_profile::logout(&state.home) {
                                 Ok(summary) => format!(
                                     "{summary}{}",
                                     clear_signed_out_provider_sessions(
@@ -3761,7 +3761,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                                         ProviderId::Antigravity
                                     )
                                 ),
-                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                                Err(error) => baton::sanitize::sanitize_terminal_text(&format!(
                                     "Antigravity logout failed: {error}"
                                 ))
                                 .into_owned(),
@@ -3776,7 +3776,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                 Err(error) => {
                     let _ = resume_tui(&mut terminal);
                     state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
+                        baton::sanitize::sanitize_terminal_text(&format!(
                             "login launch failed: {error}"
                         ))
                         .into_owned(),
@@ -3876,7 +3876,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
             .is_some_and(|at| Instant::now() >= at)
         {
             state.background_probe_at = None;
-            if state.theme_choice == crate::config::ThemeChoice::Auto && !state.monochrome {
+            if state.theme_choice == baton::config::ThemeChoice::Auto && !state.monochrome {
                 let detected = background::Probe::start().finish();
                 if apply_detected_background(&mut state, detected) {
                     redraw = true;
@@ -4143,7 +4143,7 @@ fn suspend_tui<W: std::io::Write>(
     terminal.backend_mut().flush()?;
     // An editor is a VT application: ConPTY can still report Win32 input
     // reporting as on, and the mode breaks its Enter and Backspace.
-    let _ = crate::windows_console::disable_input_reporting();
+    let _ = baton::windows_console::disable_input_reporting();
     Ok(())
 }
 
@@ -4711,7 +4711,7 @@ fn copy_transcript_select(state: &mut TuiState, range: bool) {
         state.notice = Some("nothing to copy from the selected transcript lines".into());
         return;
     };
-    match crate::clipboard::copy(&text) {
+    match baton::clipboard::copy(&text) {
         Ok(()) => exit_transcript_select(
             state,
             Some(format!(
@@ -4815,8 +4815,8 @@ fn transcript_line_url(line: &str) -> Result<String, TranscriptUrlError> {
         if rest[..authority_end].is_empty()
             || url.chars().any(|character| {
                 character.is_whitespace()
-                    || character == crate::sanitize::REPLACEMENT
-                    || crate::sanitize::is_forbidden_control(character)
+                    || character == baton::sanitize::REPLACEMENT
+                    || baton::sanitize::is_forbidden_control(character)
             })
         {
             invalid = true;
@@ -4951,8 +4951,8 @@ fn spawn_file_reveal_with(
 }
 
 fn transcript_open_notice(state: &mut TuiState, notice: String) {
-    let stripped = crate::sanitize::strip_terminal_sequences(&notice);
-    state.notice = Some(crate::sanitize::sanitize_single_line(&stripped));
+    let stripped = baton::sanitize::strip_terminal_sequences(&notice);
+    state.notice = Some(baton::sanitize::sanitize_single_line(&stripped));
 }
 
 fn open_transcript_select_url(state: &mut TuiState) {
@@ -5133,7 +5133,7 @@ fn copy_transcript_selection(state: &mut TuiState) {
     let Some((text, lines, chars)) = transcript_selection_text(state) else {
         return;
     };
-    match crate::clipboard::copy(&text) {
+    match baton::clipboard::copy(&text) {
         Ok(()) => {
             state.notice = Some(format!(
                 "copied {chars} character{} from {lines} transcript line{}",
@@ -5629,7 +5629,7 @@ fn apply_engine_event(
                     record_profile_cooldown(state, provider, profile.as_deref(), &info, true);
                     state
                         .live_rate_limits
-                        .insert(crate::types::ProviderKey::from(provider), (*info).clone());
+                        .insert(baton::types::ProviderKey::from(provider), (*info).clone());
                     state.rate_limits.insert(provider, *info);
                     state.limits_error = None;
                 }
@@ -6755,7 +6755,7 @@ fn adopt_pending_user_message(
     state: &mut TuiState,
     text: &str,
     turn: i64,
-    provider: crate::types::ProviderKey,
+    provider: baton::types::ProviderKey,
     model: Option<String>,
 ) -> bool {
     let Some(row) = state
@@ -6882,7 +6882,7 @@ fn maybe_auto_review(
     {
         return;
     }
-    match crate::roles::load(&state.home) {
+    match baton::roles::load(&state.home) {
         Ok(registry) if registry.review => {}
         _ => return,
     }
@@ -6893,7 +6893,7 @@ fn maybe_auto_review(
     let Some(position) = position else {
         return;
     };
-    let source_root = crate::worktree::project_identity_root(std::path::Path::new(cwd))
+    let source_root = baton::worktree::project_identity_root(std::path::Path::new(cwd))
         .unwrap_or_else(|| std::path::PathBuf::from(cwd));
     start_review_run(
         state,
@@ -7006,8 +7006,8 @@ fn load_orchestration_coordinator(
     home: &std::path::Path,
     goal: &str,
     plan_path: Option<&std::path::Path>,
-) -> anyhow::Result<crate::roles::RoleSpec> {
-    let registry = crate::roles::load(home)?;
+) -> anyhow::Result<baton::roles::RoleSpec> {
+    let registry = baton::roles::load(home)?;
     Ok(registry
         .get(orchestrate::coordinator_role_for(goal, plan_path))
         .clone())
@@ -7052,9 +7052,9 @@ fn start_orchestration_preview(
     let provider = planner.provider;
     let model = orchestrate::role_model(&planner, &home);
     let permission_mode = state.permission_mode;
-    let dirty_source = crate::worktree::repo_root(std::path::Path::new(&cwd))
+    let dirty_source = baton::worktree::repo_root(std::path::Path::new(&cwd))
         .ok()
-        .and_then(|root| crate::worktree::is_dirty(&root).ok())
+        .and_then(|root| baton::worktree::is_dirty(&root).ok())
         .unwrap_or(false);
     state.orchestration_pending = true;
     state.orchestration_cancelling = false;
@@ -7068,7 +7068,7 @@ fn start_orchestration_preview(
     });
     state.orchestration_source = Some(state.thread.id.clone());
     state.orchestration_generation = state.orchestration_generation.wrapping_add(1);
-    let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
+    let cancel = Arc::new(baton::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
     state.notice = Some("planning preview...".into());
     let sender = state.orchestration_sender.clone();
@@ -7145,9 +7145,9 @@ fn request_orchestration(
         state.notice = Some(ORCHESTRATE_USAGE.into());
         return;
     }
-    let dirty = crate::worktree::repo_root(std::path::Path::new(&state.thread.cwd))
+    let dirty = baton::worktree::repo_root(std::path::Path::new(&state.thread.cwd))
         .ok()
-        .and_then(|root| crate::worktree::is_dirty(&root).ok())
+        .and_then(|root| baton::worktree::is_dirty(&root).ok())
         .unwrap_or(false);
     if dirty {
         state.overlay = Overlay::DirtyConfirm {
@@ -7208,7 +7208,7 @@ fn start_orchestration(
         return;
     }
     if state.thread.title == "New thread" {
-        let title = crate::handoff::derive_title(&effective_goal);
+        let title = baton::handoff::derive_title(&effective_goal);
         state.thread.title = title.clone();
         let _ = state
             .store
@@ -7237,7 +7237,7 @@ fn start_orchestration(
         activity: Vec::new(),
         started: std::time::Instant::now(),
     });
-    let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
+    let cancel = Arc::new(baton::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
     state.orchestration_workers.clear();
     state.orchestration_report = None;
@@ -7318,7 +7318,7 @@ fn pre_tool_block_lines(state: &TuiState, text: &str, width: usize) -> Vec<Line<
     ) {
         lines.extend(assistant_identity_lines(&label, width));
     }
-    let text = crate::sanitize::sanitize_for_terminal(text);
+    let text = baton::sanitize::sanitize_for_terminal(text);
     lines.extend(
         markdown::render(&text, width.saturating_sub(4).max(1))
             .into_iter()
@@ -7335,7 +7335,7 @@ fn push_text_delta(streaming_text: &mut String, text: &str) {
 
 fn set_terminal_text(streaming_text: &mut String, final_text: String) {
     if !final_text.is_empty() {
-        *streaming_text = crate::sanitize::sanitize_for_terminal(&final_text).into_owned();
+        *streaming_text = baton::sanitize::sanitize_for_terminal(&final_text).into_owned();
     }
 }
 
@@ -7532,15 +7532,15 @@ fn track_subagent_finished(
 
 const PLAN_LINE_ID: &str = "__baton_plan__";
 
-fn plan_transcript_label(entries: &[crate::types::PlanEntry]) -> String {
+fn plan_transcript_label(entries: &[baton::types::PlanEntry]) -> String {
     let total = entries.len();
     let done = entries
         .iter()
-        .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "completed")
+        .filter(|entry| baton::types::normalize_plan_status(&entry.status) == "completed")
         .count();
     let active = entries
         .iter()
-        .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "in_progress")
+        .filter(|entry| baton::types::normalize_plan_status(&entry.status) == "in_progress")
         .count();
     let mut label = format!("plan {done}/{total} done");
     if active > 0 {
@@ -7553,11 +7553,11 @@ fn plan_transcript_label(entries: &[crate::types::PlanEntry]) -> String {
 /// One live row per active plan in the transcript. Updates replace the row
 /// instead of appending, and the row leaves with the turn while `/plan` keeps
 /// the stored snapshot.
-fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntry]) {
+fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[baton::types::PlanEntry]) {
     let label = plan_transcript_label(entries);
     let done = entries
         .iter()
-        .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "completed")
+        .filter(|entry| baton::types::normalize_plan_status(&entry.status) == "completed")
         .count();
     let status = if !entries.is_empty() && done == entries.len() {
         ToolStatus::Done
@@ -8759,10 +8759,10 @@ fn model_filter_indices(models: &[String], filter: &str) -> Vec<usize> {
 }
 
 fn split_line_target(query: &str) -> (String, Option<u64>) {
-    crate::files::split_line_target(query)
+    baton::files::split_line_target(query)
 }
 
-fn grep_filter_indices(matches: &[crate::grep::ContentMatch], query: &str) -> Vec<usize> {
+fn grep_filter_indices(matches: &[baton::grep::ContentMatch], query: &str) -> Vec<usize> {
     let tokens = query
         .trim()
         .to_lowercase()
@@ -8788,7 +8788,7 @@ fn files_filter_indices(entries: &[String], query: &str, recent: &[String]) -> V
     if query.trim().is_empty() {
         return (0..entries.len()).collect();
     }
-    crate::files::ranked_indices_with_recent(entries, query, recent)
+    baton::files::ranked_indices_with_recent(entries, query, recent)
 }
 
 /// Opens a bounded, read-only snapshot of a project file. The preview owns the
@@ -8818,7 +8818,7 @@ fn open_file_preview(state: &mut TuiState, raw: &str) -> bool {
         }
         Err(error) => {
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("preview: {error}")).into_owned(),
+                baton::sanitize::sanitize_terminal_text(&format!("preview: {error}")).into_owned(),
             );
             false
         }
@@ -8838,7 +8838,7 @@ fn open_files_picker(
             "--ignored" => include_ignored = true,
             flag if flag.starts_with("--") => {
                 state.overlay = Overlay::None;
-                let flag = crate::sanitize::sanitize_terminal_text(flag);
+                let flag = baton::sanitize::sanitize_terminal_text(flag);
                 state.notice = Some(format!(
                     "files: unknown flag {flag} | /files [--ignored] [query] [:<line>]"
                 ));
@@ -8852,11 +8852,11 @@ fn open_files_picker(
     state.files_picker_request = request;
     state.files_picker_include_ignored = include_ignored;
     state.files_picker_attach = attach;
-    let project = crate::files::recent_project_key(&state.thread.cwd);
+    let project = baton::files::recent_project_key(&state.thread.cwd);
     let recent = store
         .lock()
         .unwrap()
-        .list_recent_files(&project, crate::store::RECENT_FILE_LIMIT)
+        .list_recent_files(&project, baton::store::RECENT_FILE_LIMIT)
         .unwrap_or_default();
     state.overlay = Overlay::FilesPicker {
         selected: 0,
@@ -8874,13 +8874,13 @@ fn open_files_picker(
     let cwd = state.thread.cwd.clone();
     let sender = state.files_picker_sender.clone();
     std::thread::spawn(move || {
-        let options = crate::files::FileOptions {
+        let options = baton::files::FileOptions {
             query: (!base_query.is_empty()).then_some(base_query.as_str()),
             limit: FILES_PICKER_LIMIT,
             include_ignored,
             recent: &recent,
         };
-        let result = crate::files::list_files(std::path::Path::new(&cwd), options)
+        let result = baton::files::list_files(std::path::Path::new(&cwd), options)
             .map_err(|error| error.to_string());
         let _ = sender.send(FilesPickerEvent::Loaded {
             request,
@@ -8988,7 +8988,7 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
         return suggestions;
     }
     if !query.trim().is_empty() {
-        for directory in crate::files::directory_candidates(
+        for directory in baton::files::directory_candidates(
             &state.file_ref.entries,
             &query,
             FILE_REF_DIRECTORY_SUGGESTIONS,
@@ -9002,7 +9002,7 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     }
     let remaining = FILE_REF_SUGGESTIONS.saturating_sub(suggestions.len());
     suggestions.extend(
-        crate::files::ranked_indices(&state.file_ref.entries, &query)
+        baton::files::ranked_indices(&state.file_ref.entries, &query)
             .into_iter()
             .take(remaining)
             .filter_map(|index| state.file_ref.entries.get(index))
@@ -9039,9 +9039,9 @@ fn ensure_file_reference_index(state: &mut TuiState) {
     let sender = state.file_ref_sender.clone();
     std::thread::spawn(move || {
         let index_root = root.clone();
-        let result = crate::files::list_files(
+        let result = baton::files::list_files(
             std::path::Path::new(&index_root),
-            crate::files::FileOptions {
+            baton::files::FileOptions {
                 query: None,
                 limit: FILE_REF_LIMIT,
                 include_ignored: false,
@@ -9271,7 +9271,7 @@ fn retry_choices(
 }
 
 fn retry_preview(input: &str, limit: usize) -> String {
-    crate::sanitize::sanitize_terminal_text(input)
+    baton::sanitize::sanitize_terminal_text(input)
         .chars()
         .map(|character| match character {
             '\n' | '\t' => ' ',
@@ -9494,12 +9494,12 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 "--split",
                 "run the terminal beside the transcript",
             );
-            for agent in crate::config::load_terminal_config(&state.home)
+            for agent in baton::config::load_terminal_config(&state.home)
                 .agents
                 .iter()
             {
-                if !crate::config::is_safe_terminal_agent_id(&agent.id)
-                    || !crate::config::is_safe_terminal_command(&agent.command)
+                if !baton::config::is_safe_terminal_agent_id(&agent.id)
+                    || !baton::config::is_safe_terminal_command(&agent.command)
                 {
                     continue;
                 }
@@ -9520,7 +9520,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     provider.as_str(),
                     format!("single harness: {provider}"),
                 );
-                for model in crate::models::catalog(provider) {
+                for model in baton::models::catalog(provider) {
                     push_suggestion(
                         &mut suggestions,
                         command,
@@ -9529,7 +9529,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     );
                 }
             }
-            if let Ok(agents) = crate::config::configured_agents(&state.home) {
+            if let Ok(agents) = baton::config::configured_agents(&state.home) {
                 for (key, agent) in agents {
                     let model = agent.model.unwrap_or_else(|| "default".to_string());
                     push_suggestion(
@@ -9629,7 +9629,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         "/model" => {
             let provider = state.thread.current_provider;
             let mut seen = Vec::new();
-            for model in crate::models::catalog(provider).iter().copied() {
+            for model in baton::models::catalog(provider).iter().copied() {
                 seen.push(model);
                 push_suggestion(
                     &mut suggestions,
@@ -9685,7 +9685,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             }
         }
         "/profile" => {
-            let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+            let file = baton::config::load_config_file(&state.home).unwrap_or_default();
             for provider in PROVIDERS {
                 let active = effective_profile_choice(state, &file, provider);
                 push_suggestion(
@@ -9698,7 +9698,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         active.as_deref().unwrap_or("default")
                     ),
                 );
-                for name in crate::config::profile_names(&file, provider) {
+                for name in baton::config::profile_names(&file, provider) {
                     push_suggestion(
                         &mut suggestions,
                         command,
@@ -9722,7 +9722,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     provider.as_str(),
-                    match crate::cli::login_command(provider) {
+                    match baton::cli::login_command(provider) {
                         Some(command) => format!("run {}", command.join(" ")),
                         None => "Google sign-in or API key".to_string(),
                     },
@@ -9735,7 +9735,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     provider.as_str(),
-                    match crate::cli::logout_command(provider) {
+                    match baton::cli::logout_command(provider) {
                         Some(command) => format!("run {}", command.join(" ")),
                         None => "remove the isolated sign-in".to_string(),
                     },
@@ -9787,7 +9787,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         "/move" => {
             let rows = {
                 let store = state.store.lock().unwrap();
-                crate::projects::list(&store, 10).unwrap_or_default()
+                baton::projects::list(&store, 10).unwrap_or_default()
             };
             for row in rows {
                 if row.root != state.thread.cwd {
@@ -9835,7 +9835,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 );
             }
             let mut offered = 0;
-            for index in crate::files::ranked_indices(&state.file_ref.entries, query) {
+            for index in baton::files::ranked_indices(&state.file_ref.entries, query) {
                 if offered >= 8 {
                     break;
                 }
@@ -10001,7 +10001,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 "start a Linear issue by identifier",
             );
             for (number, title) in state.known_issues.iter().take(20) {
-                let title = crate::sanitize::sanitize_single_line(title);
+                let title = baton::sanitize::sanitize_single_line(title);
                 let title: String = title.chars().take(60).collect();
                 push_suggestion(
                     &mut suggestions,
@@ -10087,7 +10087,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     );
                 }
             }
-            if let Ok(registry) = crate::sync::load_mcp_registry(&state.home) {
+            if let Ok(registry) = baton::sync::load_mcp_registry(&state.home) {
                 for (name, server) in registry.servers.iter().take(10) {
                     push_suggestion(
                         &mut suggestions,
@@ -10343,7 +10343,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             }
         }
         "/snooze" => {
-            for preset in crate::snooze::PRESETS {
+            for preset in baton::snooze::PRESETS {
                 push_suggestion(
                     &mut suggestions,
                     command,
@@ -10536,8 +10536,8 @@ fn rate_limit_outline(state: &TuiState) -> String {
     if let Some(local) = info.local_usage.as_ref() {
         parts.push(format!(
             "input {} | output {} | cost {}",
-            crate::usage::format_token_count(local.input_tokens as i64),
-            crate::usage::format_token_count(local.output_tokens as i64),
+            baton::usage::format_token_count(local.input_tokens as i64),
+            baton::usage::format_token_count(local.output_tokens as i64),
             local.total_cost
         ));
     }
@@ -10705,10 +10705,10 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
             ));
             lines.push(format!(
                 "  tokens | input {} | output {} | cache read {} | cache write {}",
-                crate::usage::format_token_count(local.input_tokens as i64),
-                crate::usage::format_token_count(local.output_tokens as i64),
-                crate::usage::format_token_count(local.cache_read_tokens as i64),
-                crate::usage::format_token_count(local.cache_write_tokens as i64)
+                baton::usage::format_token_count(local.input_tokens as i64),
+                baton::usage::format_token_count(local.output_tokens as i64),
+                baton::usage::format_token_count(local.cache_read_tokens as i64),
+                baton::usage::format_token_count(local.cache_write_tokens as i64)
             ));
             lines.push(format!("  cost | {}", local.total_cost));
         }
@@ -10749,7 +10749,7 @@ fn rate_limit_length(minutes: Option<i64>) -> String {
 fn note_spend_warning(
     state: &mut TuiState,
     provider: ProviderId,
-    info: &crate::types::RateLimitInfo,
+    info: &baton::types::RateLimitInfo,
 ) {
     let Some(spend) = info.spend.as_ref() else {
         return;
@@ -10803,7 +10803,7 @@ fn rate_limit_spend_unit(unit: &str) -> &str {
     }
 }
 
-fn rate_limit_spend_outline(spend: &crate::types::RateLimitSpend) -> String {
+fn rate_limit_spend_outline(spend: &baton::types::RateLimitSpend) -> String {
     let unit = rate_limit_spend_unit(&spend.unit);
     let mut line = if spend.limit == "unlimited" {
         format!("spend {} {unit} used | unlimited", spend.used)
@@ -10820,7 +10820,7 @@ fn rate_limit_spend_outline(spend: &crate::types::RateLimitSpend) -> String {
 }
 
 fn rate_limit_spend_line(
-    spend: &crate::types::RateLimitSpend,
+    spend: &baton::types::RateLimitSpend,
     now: chrono::DateTime<chrono::Utc>,
 ) -> String {
     let unit = rate_limit_spend_unit(&spend.unit);
@@ -10847,7 +10847,7 @@ fn rate_limit_reset(resets_at: Option<i64>, now: chrono::DateTime<chrono::Utc>) 
     let countdown = rate_limit_countdown((stamp - now).num_seconds().max(0));
     format!(
         " | resets {} ({countdown})",
-        crate::snooze::wake_label(stamp, now)
+        baton::snooze::wake_label(stamp, now)
     )
 }
 
@@ -10996,7 +10996,7 @@ fn apply_snooze_command(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, va
         }
         return;
     }
-    let preset = match crate::snooze::parse_preset(value) {
+    let preset = match baton::snooze::parse_preset(value) {
         Ok(preset) => preset,
         Err(error) => {
             state.notice = Some(error.to_string());
@@ -11019,13 +11019,13 @@ fn apply_snooze_command(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, va
                 state.thread.snoozed_at = fresh.snoozed_at;
             }
             state.thread.snoozed_until = Some(stamp);
-            state.notice = Some(if preset == crate::snooze::SnoozePreset::Indefinite {
+            state.notice = Some(if preset == baton::snooze::SnoozePreset::Indefinite {
                 "snoozed until woken".to_string()
             } else {
                 format!(
                     "snoozed {} | until {}",
                     preset.label(),
-                    crate::snooze::wake_label(until, now)
+                    baton::snooze::wake_label(until, now)
                 )
             });
         }
@@ -11036,13 +11036,13 @@ fn apply_snooze_command(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, va
 fn record_schedule_change(
     store: &Arc<Mutex<BatonStore>>,
     state: &TuiState,
-    action: crate::audit::AuditAction,
-    row: &crate::store::ScheduleRow,
+    action: baton::audit::AuditAction,
+    row: &baton::store::ScheduleRow,
     payload: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(&row.id),
         Some(&row.thread_id),
         action,
@@ -11074,7 +11074,7 @@ fn submit_schedule_add(
     let thread_id = if thread_prefix.is_empty() {
         state.thread.id.clone()
     } else {
-        let matches: Vec<crate::store::ThreadRow> = store
+        let matches: Vec<baton::store::ThreadRow> = store
             .lock()
             .unwrap()
             .list_threads(None)
@@ -11088,8 +11088,8 @@ fn submit_schedule_add(
             _ => return Err(format!("thread prefix {thread_prefix} is ambiguous")),
         }
     };
-    let expression = crate::schedule::parse(cron).map_err(|error| error.to_string())?;
-    let next = crate::schedule::next_after_in(&expression, chrono::Local::now())
+    let expression = baton::schedule::parse(cron).map_err(|error| error.to_string())?;
+    let next = baton::schedule::next_after_in(&expression, chrono::Local::now())
         .map_err(|error| error.to_string())?;
     let next_run_at = next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let row = store
@@ -11100,7 +11100,7 @@ fn submit_schedule_add(
     let audit = record_schedule_change(
         store,
         state,
-        crate::audit::AuditAction::ScheduleAdd,
+        baton::audit::AuditAction::ScheduleAdd,
         &row,
         serde_json::json!({
             "thread_id": thread_id,
@@ -11142,7 +11142,7 @@ fn snippets_notice(state: &TuiState) -> String {
             .label
             .as_deref()
             .unwrap_or_else(|| command.template.lines().next().unwrap_or_default());
-        let first: String = crate::sanitize::sanitize_single_line(text)
+        let first: String = baton::sanitize::sanitize_single_line(text)
             .chars()
             .take(60)
             .collect();
@@ -11154,13 +11154,13 @@ fn snippets_notice(state: &TuiState) -> String {
 fn record_snippet(
     store: &Arc<Mutex<BatonStore>>,
     state: &TuiState,
-    action: crate::audit::AuditAction,
+    action: baton::audit::AuditAction,
     name: &str,
     payload: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(name),
         Some(&state.thread.id),
         action,
@@ -11232,7 +11232,7 @@ fn write_snippet(
     let audit = record_snippet(
         store,
         state,
-        crate::audit::AuditAction::SnippetAdd,
+        baton::audit::AuditAction::SnippetAdd,
         name,
         serde_json::json!({
             "name": name,
@@ -11268,7 +11268,7 @@ fn remove_snippet(
     let audit = record_snippet(
         store,
         state,
-        crate::audit::AuditAction::SnippetRemove,
+        baton::audit::AuditAction::SnippetRemove,
         name,
         serde_json::json!({
             "name": name,
@@ -11323,7 +11323,7 @@ fn apply_schedule_verb(
     prefix: &str,
 ) -> String {
     let rows = store.lock().unwrap().list_schedules().unwrap_or_default();
-    let matches: Vec<crate::store::ScheduleRow> = rows
+    let matches: Vec<baton::store::ScheduleRow> = rows
         .into_iter()
         .filter(|row| row.id.starts_with(prefix))
         .collect();
@@ -11341,7 +11341,7 @@ fn apply_schedule_verb(
                     let audit = record_schedule_change(
                         store,
                         state,
-                        crate::audit::AuditAction::SchedulePause,
+                        baton::audit::AuditAction::SchedulePause,
                         &row,
                         serde_json::json!({
                             "thread_id": row.thread_id,
@@ -11361,11 +11361,11 @@ fn apply_schedule_verb(
             if row.enabled {
                 return format!("schedule {short} is already running");
             }
-            let expression = match crate::schedule::parse(&row.expression) {
+            let expression = match baton::schedule::parse(&row.expression) {
                 Ok(expression) => expression,
                 Err(error) => return error.to_string(),
             };
-            let next = match crate::schedule::next_after_in(&expression, chrono::Local::now()) {
+            let next = match baton::schedule::next_after_in(&expression, chrono::Local::now()) {
                 Ok(next) => next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 Err(error) => return error.to_string(),
             };
@@ -11375,7 +11375,7 @@ fn apply_schedule_verb(
                     let audit = record_schedule_change(
                         store,
                         state,
-                        crate::audit::AuditAction::ScheduleResume,
+                        baton::audit::AuditAction::ScheduleResume,
                         &row,
                         serde_json::json!({
                             "thread_id": row.thread_id,
@@ -11401,7 +11401,7 @@ fn apply_schedule_verb(
                     let audit = record_schedule_change(
                         store,
                         state,
-                        crate::audit::AuditAction::ScheduleRemove,
+                        baton::audit::AuditAction::ScheduleRemove,
                         &row,
                         serde_json::json!({ "thread_id": row.thread_id }),
                     );
@@ -11520,15 +11520,15 @@ fn prepare_editor_open(
     path: &str,
     line: Option<u64>,
 ) -> Result<PendingEditorOpen, String> {
-    let editor = crate::files::editor_from_env().ok_or_else(|| {
+    let editor = baton::files::editor_from_env().ok_or_else(|| {
         "no editor configured; set VISUAL or EDITOR before launching from a picker".to_string()
     })?;
     let target =
-        crate::files::resolve_project_file(std::path::Path::new(cwd), std::path::Path::new(path))
+        baton::files::resolve_project_file(std::path::Path::new(cwd), std::path::Path::new(path))
             .map_err(|error| error.to_string())?;
-    let command = crate::files::build_open_command_at_line(&editor, &target, line)
+    let command = baton::files::build_open_command_at_line(&editor, &target, line)
         .map_err(|error| error.to_string())?;
-    if crate::doctor::find_executable(&command.program).is_none() {
+    if baton::doctor::find_executable(&command.program).is_none() {
         return Err(format!(
             "editor {} is not on PATH; set VISUAL or EDITOR to an installed editor",
             command.program
@@ -11538,7 +11538,7 @@ fn prepare_editor_open(
         Some(line) => format!("{path}:{line}"),
         None => path.to_string(),
     };
-    let label = crate::sanitize::sanitize_terminal_text(&label).into_owned();
+    let label = baton::sanitize::sanitize_terminal_text(&label).into_owned();
     Ok(PendingEditorOpen { command, label })
 }
 
@@ -11551,7 +11551,7 @@ fn launch_picker_editor(
 ) -> bool {
     match prepare_editor_open(&state.thread.cwd, path, line) {
         Ok(open) => {
-            let project = crate::files::recent_project_key(&state.thread.cwd);
+            let project = baton::files::recent_project_key(&state.thread.cwd);
             let _ = store.lock().unwrap().record_recent_file(&project, path);
             state.notice = Some(format!("opening {}", open.label));
             state.pending_editor_open = Some(open);
@@ -11559,7 +11559,7 @@ fn launch_picker_editor(
         }
         Err(error) => {
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("{surface}: {error}"))
+                baton::sanitize::sanitize_terminal_text(&format!("{surface}: {error}"))
                     .into_owned(),
             );
             false
@@ -11571,18 +11571,18 @@ fn prepare_absolute_editor_open(
     path: &std::path::Path,
     line: Option<u64>,
 ) -> std::result::Result<PendingEditorOpen, String> {
-    let editor = crate::files::editor_from_env().ok_or_else(|| {
+    let editor = baton::files::editor_from_env().ok_or_else(|| {
         "no editor configured; set VISUAL or EDITOR before opening memory".to_string()
     })?;
-    let command = crate::files::build_open_command_at_line(&editor, path, line)
+    let command = baton::files::build_open_command_at_line(&editor, path, line)
         .map_err(|error| error.to_string())?;
-    if crate::doctor::find_executable(&command.program).is_none() {
+    if baton::doctor::find_executable(&command.program).is_none() {
         return Err(format!(
             "editor {} is not on PATH; set VISUAL or EDITOR to an installed editor",
             command.program
         ));
     }
-    let label = crate::sanitize::sanitize_terminal_text(&path.display().to_string()).into_owned();
+    let label = baton::sanitize::sanitize_terminal_text(&path.display().to_string()).into_owned();
     Ok(PendingEditorOpen { command, label })
 }
 
@@ -11601,7 +11601,7 @@ fn open_role_editor(
             }
             Err(error) => {
                 state.notice = Some(
-                    crate::sanitize::sanitize_terminal_text(&format!("roles: {error}"))
+                    baton::sanitize::sanitize_terminal_text(&format!("roles: {error}"))
                         .into_owned(),
                 );
                 false
@@ -11609,19 +11609,19 @@ fn open_role_editor(
         },
         Err(error) => {
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("roles: {error}")).into_owned(),
+                baton::sanitize::sanitize_terminal_text(&format!("roles: {error}")).into_owned(),
             );
             false
         }
     }
 }
 
-fn memory_listing(state: &TuiState) -> crate::memory_files::MemoryListing {
-    let mut listing = crate::memory_files::discover(
+fn memory_listing(state: &TuiState) -> baton::memory_files::MemoryListing {
+    let mut listing = baton::memory_files::discover(
         std::path::Path::new(&state.thread.cwd),
         &state.memory_environment,
     );
-    crate::memory_files::apply_policy(&mut listing, state.policy.as_ref());
+    baton::memory_files::apply_policy(&mut listing, state.policy.as_ref());
     listing
 }
 
@@ -11636,7 +11636,7 @@ fn open_memory_picker(state: &mut TuiState, selected: usize) {
 
 /// The first row of the Memory settings section, or the first row when no
 /// settings file exists.
-fn memory_settings_row(listing: &crate::memory_files::MemoryListing) -> usize {
+fn memory_settings_row(listing: &baton::memory_files::MemoryListing) -> usize {
     let mut index = 0;
     for section in &listing.sections {
         if section.title == "Memory settings" && !section.rows.is_empty() {
@@ -11660,13 +11660,13 @@ fn apply_memory_action(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     selected: usize,
-    listing: crate::memory_files::MemoryListing,
+    listing: baton::memory_files::MemoryListing,
 ) {
     let Some((_, row)) = listing.row(selected) else {
         return;
     };
     match row.action.clone() {
-        crate::memory_files::MemoryAction::ToggleAutoMemory => {
+        baton::memory_files::MemoryAction::ToggleAutoMemory => {
             if !listing.auto_memory.can_toggle {
                 let reason = listing
                     .auto_memory
@@ -11674,7 +11674,7 @@ fn apply_memory_action(
                     .as_deref()
                     .unwrap_or("this session cannot change auto memory");
                 state.notice = Some(
-                    crate::sanitize::sanitize_terminal_text(&format!(
+                    baton::sanitize::sanitize_terminal_text(&format!(
                         "auto-memory is read-only: {reason}"
                     ))
                     .into_owned(),
@@ -11686,13 +11686,13 @@ fn apply_memory_action(
                 return;
             }
             let desired = !listing.auto_memory.user_enabled.unwrap_or(true);
-            match crate::memory_files::toggle_auto_memory(&state.memory_environment, desired) {
+            match baton::memory_files::toggle_auto_memory(&state.memory_environment, desired) {
                 Ok(paths) => {
-                    let mut refreshed = crate::memory_files::discover(
+                    let mut refreshed = baton::memory_files::discover(
                         std::path::Path::new(&state.thread.cwd),
                         &state.memory_environment,
                     );
-                    crate::memory_files::apply_policy(&mut refreshed, state.policy.as_ref());
+                    baton::memory_files::apply_policy(&mut refreshed, state.policy.as_ref());
                     let effective = refreshed.auto_memory.enabled;
                     let mut notice = format!(
                         "auto-memory user setting {} | saved in {} and {}",
@@ -11708,7 +11708,7 @@ fn apply_memory_action(
                         ));
                     }
                     state.notice =
-                        Some(crate::sanitize::sanitize_terminal_text(&notice).into_owned());
+                        Some(baton::sanitize::sanitize_terminal_text(&notice).into_owned());
                     let selected = selected.min(refreshed.row_count().saturating_sub(1));
                     state.overlay = Overlay::MemoryPicker {
                         selected,
@@ -11717,7 +11717,7 @@ fn apply_memory_action(
                 }
                 Err(error) => {
                     state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!(
+                        baton::sanitize::sanitize_terminal_text(&format!(
                             "cannot update auto-memory: {error}"
                         ))
                         .into_owned(),
@@ -11729,9 +11729,9 @@ fn apply_memory_action(
                 }
             }
         }
-        crate::memory_files::MemoryAction::OpenFile { path } => {
+        baton::memory_files::MemoryAction::OpenFile { path } => {
             if row.external_import {
-                let project_root = crate::memory::project_key(&state.thread.cwd);
+                let project_root = baton::memory::project_key(&state.thread.cwd);
                 let decision = store
                     .lock()
                     .unwrap()
@@ -11764,7 +11764,7 @@ fn apply_memory_action(
                 Ok(open) => open,
                 Err(error) => {
                     state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!("memory: {error}"))
+                        baton::sanitize::sanitize_terminal_text(&format!("memory: {error}"))
                             .into_owned(),
                     );
                     state.overlay = Overlay::MemoryPicker {
@@ -11774,9 +11774,9 @@ fn apply_memory_action(
                     return;
                 }
             };
-            if let Err(error) = crate::memory_files::ensure_memory_file(&path) {
+            if let Err(error) = baton::memory_files::ensure_memory_file(&path) {
                 state.notice = Some(
-                    crate::sanitize::sanitize_terminal_text(&format!(
+                    baton::sanitize::sanitize_terminal_text(&format!(
                         "cannot create memory file: {error}"
                     ))
                     .into_owned(),
@@ -11791,12 +11791,12 @@ fn apply_memory_action(
             state.pending_editor_open = Some(open);
             state.overlay = Overlay::None;
         }
-        crate::memory_files::MemoryAction::OpenFolder { path } => {
+        baton::memory_files::MemoryAction::OpenFolder { path } => {
             let open = match prepare_absolute_editor_open(&path, None) {
                 Ok(open) => open,
                 Err(error) => {
                     state.notice = Some(
-                        crate::sanitize::sanitize_terminal_text(&format!("memory: {error}"))
+                        baton::sanitize::sanitize_terminal_text(&format!("memory: {error}"))
                             .into_owned(),
                     );
                     state.overlay = Overlay::MemoryPicker {
@@ -11806,9 +11806,9 @@ fn apply_memory_action(
                     return;
                 }
             };
-            if let Err(error) = crate::memory_files::ensure_memory_dir(&path) {
+            if let Err(error) = baton::memory_files::ensure_memory_dir(&path) {
                 state.notice = Some(
-                    crate::sanitize::sanitize_terminal_text(&format!(
+                    baton::sanitize::sanitize_terminal_text(&format!(
                         "cannot create memory folder: {error}"
                     ))
                     .into_owned(),
@@ -11868,7 +11868,7 @@ fn git_cwd(state: &TuiState) -> std::path::PathBuf {
 fn open_git_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     if state.git_cwd.is_none() {
         if let Some(Ok(record)) =
-            crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+            baton::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
         {
             if record.state == "ready" {
                 let rows = record
@@ -11877,7 +11877,7 @@ fn open_git_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
                     .map(|repository| {
                         let path = std::path::PathBuf::from(&repository.path);
                         let missing = !path.is_dir();
-                        let dirty = !missing && crate::worktree::is_dirty(&path).unwrap_or(true);
+                        let dirty = !missing && baton::worktree::is_dirty(&path).unwrap_or(true);
                         TaskFolderGitRow {
                             label: path
                                 .file_name()
@@ -11895,7 +11895,7 @@ fn open_git_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
             }
         }
     }
-    match crate::git_workflow::inspect(&git_cwd(state)) {
+    match baton::git_workflow::inspect(&git_cwd(state)) {
         Ok(status) => {
             let blocked = git_open_work(state, store, &status.root);
             state.overlay = Overlay::GitPicker {
@@ -11913,11 +11913,11 @@ fn open_git_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
 fn open_git_confirm(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    mode: crate::git_workflow::CommitMode,
+    mode: baton::git_workflow::CommitMode,
     message: Option<&str>,
 ) {
     let cwd = git_cwd(state);
-    let root = match crate::git_workflow::inspect(&cwd) {
+    let root = match baton::git_workflow::inspect(&cwd) {
         Ok(status) => status.root,
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
@@ -11930,7 +11930,7 @@ fn open_git_confirm(
         )));
         return;
     }
-    match crate::git_workflow::plan_commit(&cwd, mode, message) {
+    match baton::git_workflow::plan_commit(&cwd, mode, message) {
         Ok(plan) => {
             state.overlay = Overlay::GitConfirm {
                 plan: Box::new(plan),
@@ -11945,7 +11945,7 @@ fn open_git_confirm(
 }
 
 fn open_git_status(state: &mut TuiState) {
-    match crate::git_workflow::inspect(&git_cwd(state)) {
+    match baton::git_workflow::inspect(&git_cwd(state)) {
         Ok(status) => {
             state.overlay = Overlay::GitStatus {
                 status: Box::new(status),
@@ -11962,7 +11962,7 @@ fn apply_git_picker(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     selected: usize,
-    status: crate::git_workflow::GitStatus,
+    status: baton::git_workflow::GitStatus,
 ) {
     match selected {
         0 => open_git_status(state),
@@ -11979,9 +11979,9 @@ fn apply_git_picker(
                 return;
             }
             let mode = if selected == 1 {
-                crate::git_workflow::CommitMode::All
+                baton::git_workflow::CommitMode::All
             } else {
-                crate::git_workflow::CommitMode::Staged
+                baton::git_workflow::CommitMode::Staged
             };
             open_git_confirm(state, store, mode, None);
         }
@@ -11999,7 +11999,7 @@ fn apply_git_picker(
 }
 
 fn open_git_checks(state: &mut TuiState) {
-    match crate::git_workflow::checks(&git_cwd(state)) {
+    match baton::git_workflow::checks(&git_cwd(state)) {
         Ok(report) => {
             state.overlay = Overlay::GitChecks {
                 report: Box::new(report),
@@ -12015,7 +12015,7 @@ fn open_git_checks(state: &mut TuiState) {
 fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, title: Option<&str>) {
     state.overlay = Overlay::None;
     let cwd = git_cwd(state);
-    let (root, noun) = match crate::git_workflow::inspect(&cwd) {
+    let (root, noun) = match baton::git_workflow::inspect(&cwd) {
         Ok(status) => (status.root, status.forge.request_noun()),
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
@@ -12028,7 +12028,7 @@ fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, tit
         )));
         return;
     }
-    match crate::git_workflow::plan_pr(&cwd, title) {
+    match baton::git_workflow::plan_pr(&cwd, title) {
         Ok(plan) => {
             state.overlay = Overlay::GitPrConfirm {
                 plan: Box::new(plan),
@@ -12042,8 +12042,8 @@ fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, tit
     }
 }
 
-fn open_git_merge_confirm(state: &mut TuiState, method: crate::git_workflow::PrMergeMethod) {
-    match crate::git_workflow::plan_merge(&git_cwd(state), method) {
+fn open_git_merge_confirm(state: &mut TuiState, method: baton::git_workflow::PrMergeMethod) {
+    match baton::git_workflow::plan_merge(&git_cwd(state), method) {
         Ok(plan) => {
             state.overlay = Overlay::GitMergeConfirm {
                 plan: Box::new(plan),
@@ -12061,14 +12061,14 @@ fn open_git_merge_confirm(state: &mut TuiState, method: crate::git_workflow::PrM
 fn create_git_merge(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    plan: crate::git_workflow::PrMergePlan,
+    plan: baton::git_workflow::PrMergePlan,
 ) {
-    match crate::git_workflow::merge(&plan) {
+    match baton::git_workflow::merge(&plan) {
         Ok(()) => {
             let note = git_audit_note(record_git_action(
                 store,
                 state,
-                crate::audit::AuditAction::GitMerge,
+                baton::audit::AuditAction::GitMerge,
                 &plan.number.to_string(),
                 serde_json::json!({
                     "number": plan.number,
@@ -12095,10 +12095,10 @@ fn create_git_merge(
 
 fn open_git_review_confirm(
     state: &mut TuiState,
-    action: crate::git_workflow::PrReviewAction,
+    action: baton::git_workflow::PrReviewAction,
     body: Option<&str>,
 ) {
-    match crate::git_workflow::plan_review(&git_cwd(state), action, body) {
+    match baton::git_workflow::plan_review(&git_cwd(state), action, body) {
         Ok(plan) => {
             state.overlay = Overlay::GitReviewConfirm {
                 plan: Box::new(plan),
@@ -12117,14 +12117,14 @@ fn open_git_review_confirm(
 fn create_git_review(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    plan: crate::git_workflow::PrReviewPlan,
+    plan: baton::git_workflow::PrReviewPlan,
 ) {
-    match crate::git_workflow::review(&plan) {
+    match baton::git_workflow::review(&plan) {
         Ok(()) => {
             let note = git_audit_note(record_git_action(
                 store,
                 state,
-                crate::audit::AuditAction::GitReview,
+                baton::audit::AuditAction::GitReview,
                 &plan.number.to_string(),
                 serde_json::json!({
                     "number": plan.number,
@@ -12133,17 +12133,17 @@ fn create_git_review(
                 }),
             ));
             let notice = match plan.action {
-                crate::git_workflow::PrReviewAction::Approve => {
+                baton::git_workflow::PrReviewAction::Approve => {
                     format!("approved {} #{}", plan.forge.request_noun(), plan.number)
                 }
-                crate::git_workflow::PrReviewAction::RequestChanges => {
+                baton::git_workflow::PrReviewAction::RequestChanges => {
                     format!(
                         "requested changes on {} #{}",
                         plan.forge.request_noun(),
                         plan.number
                     )
                 }
-                crate::git_workflow::PrReviewAction::Comment => {
+                baton::git_workflow::PrReviewAction::Comment => {
                     format!(
                         "commented on {} #{}",
                         plan.forge.request_noun(),
@@ -12164,7 +12164,7 @@ fn create_git_review(
 fn create_git_pr(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    plan: crate::git_workflow::PullRequestPlan,
+    plan: baton::git_workflow::PullRequestPlan,
 ) {
     if let Some(reason) = git_open_work(state, store, &plan.root) {
         state.notice = Some(git_line(&format!(
@@ -12174,12 +12174,12 @@ fn create_git_pr(
         open_git_picker(state, store);
         return;
     }
-    match crate::git_workflow::create_pr(&plan) {
+    match baton::git_workflow::create_pr(&plan) {
         Ok(outcome) => {
             let note = git_audit_note(record_git_action(
                 store,
                 state,
-                crate::audit::AuditAction::GitPr,
+                baton::audit::AuditAction::GitPr,
                 &outcome.url,
                 serde_json::json!({
                     "url": &outcome.url,
@@ -12210,7 +12210,7 @@ fn create_git_pr(
 fn commit_git_plan(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    plan: crate::git_workflow::CommitPlan,
+    plan: baton::git_workflow::CommitPlan,
 ) {
     if let Some(reason) = git_open_work(state, store, &plan.root) {
         state.notice = Some(git_line(&format!(
@@ -12219,12 +12219,12 @@ fn commit_git_plan(
         open_git_picker(state, store);
         return;
     }
-    match crate::git_workflow::commit(&plan) {
+    match baton::git_workflow::commit(&plan) {
         Ok(outcome) => {
             let note = git_audit_note(record_git_action(
                 store,
                 state,
-                crate::audit::AuditAction::GitCommit,
+                baton::audit::AuditAction::GitCommit,
                 &outcome.sha,
                 serde_json::json!({
                     "sha": &outcome.sha,
@@ -12248,7 +12248,7 @@ fn commit_git_plan(
 fn open_git_push_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     state.overlay = Overlay::None;
     let cwd = git_cwd(state);
-    let status = match crate::git_workflow::inspect(&cwd) {
+    let status = match baton::git_workflow::inspect(&cwd) {
         Ok(status) => status,
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
@@ -12261,7 +12261,7 @@ fn open_git_push_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         )));
         return;
     }
-    match crate::git_workflow::list_push_targets(&cwd) {
+    match baton::git_workflow::list_push_targets(&cwd) {
         Ok(targets) => {
             state.overlay = Overlay::GitPushPicker {
                 selected: 0,
@@ -12278,13 +12278,13 @@ fn apply_git_push_picker(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     selected: usize,
-    targets: Vec<crate::git_workflow::PushTarget>,
+    targets: Vec<baton::git_workflow::PushTarget>,
 ) {
     let Some(target) = targets.get(selected) else {
         state.overlay = Overlay::None;
         return;
     };
-    match crate::git_workflow::plan_push(&git_cwd(state), &target.remote) {
+    match baton::git_workflow::plan_push(&git_cwd(state), &target.remote) {
         Ok(plan) => {
             state.overlay = Overlay::GitPushConfirm {
                 plan: Box::new(plan),
@@ -12300,7 +12300,7 @@ fn apply_git_push_picker(
 fn push_git_plan(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    plan: crate::git_workflow::PushPlan,
+    plan: baton::git_workflow::PushPlan,
 ) {
     if let Some(reason) = git_open_work(state, store, &plan.root) {
         state.notice = Some(git_line(&format!(
@@ -12309,12 +12309,12 @@ fn push_git_plan(
         open_git_push_picker(state, store);
         return;
     }
-    match crate::git_workflow::push(&plan) {
+    match baton::git_workflow::push(&plan) {
         Ok(outcome) => {
             let note = git_audit_note(record_git_action(
                 store,
                 state,
-                crate::audit::AuditAction::GitPush,
+                baton::audit::AuditAction::GitPush,
                 &plan.remote_ref,
                 serde_json::json!({
                     "remote": &outcome.remote,
@@ -12431,7 +12431,7 @@ fn activate_thread(
         && thread.archived_at.is_some()
         && matches!(
             store.lock().unwrap().unarchive_thread(&thread.id),
-            Ok(crate::store::ArchiveOutcome::Unarchived)
+            Ok(baton::store::ArchiveOutcome::Unarchived)
         );
     let guard = store.lock().unwrap();
     state.side_chat_of = guard
@@ -12555,7 +12555,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
             action: PaletteAction::Command(command),
         })
         .collect();
-    let project = crate::files::recent_project_key(&state.thread.cwd);
+    let project = baton::files::recent_project_key(&state.thread.cwd);
     let (threads, recent) = {
         let guard = store.lock().unwrap();
         (
@@ -12631,7 +12631,7 @@ enum TerminalOutcome {
 /// detaching here.
 fn terminal_key(
     state: &mut TuiState,
-    pane: &mut crate::terminal::TerminalPane,
+    pane: &mut baton::terminal::TerminalPane,
     key: KeyEvent,
 ) -> TerminalOutcome {
     // Ctrl+G belongs to Baton; every other key, Ctrl+C included, belongs
@@ -12743,7 +12743,7 @@ fn terminal_key(
                     return TerminalOutcome::Handled;
                 }
                 let lines = text.lines().count();
-                match crate::clipboard::copy(&text) {
+                match baton::clipboard::copy(&text) {
                     Ok(()) => {
                         pane.leave_copy_mode();
                         state.notice = Some(format!("copied {lines} line(s) from the terminal"));
@@ -12848,7 +12848,7 @@ fn dispatch_terminal_event_inner(
             }
             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 let now = std::time::Instant::now();
-                let guarded = !crate::key_guard::is_interrupt(key)
+                let guarded = !baton::key_guard::is_interrupt(key)
                     && state
                         .view_transition_guard
                         .as_mut()
@@ -12877,10 +12877,10 @@ fn dispatch_terminal_event_inner(
                 }
                 let view_before = std::mem::discriminant(&state.overlay);
                 handle_key(state, store, engine_command_sender, key);
-                if !crate::key_guard::is_interrupt(key)
+                if !baton::key_guard::is_interrupt(key)
                     && std::mem::discriminant(&state.overlay) != view_before
                 {
-                    state.view_transition_guard = Some(crate::key_guard::KeyGuard::arm(
+                    state.view_transition_guard = Some(baton::key_guard::KeyGuard::arm(
                         key,
                         std::time::Instant::now(),
                     ));
@@ -12912,7 +12912,7 @@ fn open_agent_add(state: &mut TuiState) {
 /// Ranks registry rows by exact name, then name prefix, then name or
 /// description substring. Ties keep the registry's name order.
 fn skills_registry_filter_indices(
-    skills: &[crate::skills_registry::RegistrySkill],
+    skills: &[baton::skills_registry::RegistrySkill],
     filter: &str,
 ) -> Vec<usize> {
     let query = filter.trim().to_lowercase();
@@ -12943,10 +12943,10 @@ fn skills_registry_filter_indices(
 }
 
 fn open_skills_registry_picker(state: &mut TuiState) {
-    let Some(url) = crate::skills_registry::default_url() else {
+    let Some(url) = baton::skills_registry::default_url() else {
         state.notice = Some(format!(
             "set {} to browse the skill registry",
-            crate::skills_registry::REGISTRY_URL_ENV
+            baton::skills_registry::REGISTRY_URL_ENV
         ));
         return;
     };
@@ -12962,7 +12962,7 @@ fn open_skills_registry_picker(state: &mut TuiState) {
     };
     let sender = state.skills_registry_sender.clone();
     std::thread::spawn(move || {
-        let result = crate::skills_registry::fetch(&url)
+        let result = baton::skills_registry::fetch(&url)
             .map(|index| index.skills)
             .map_err(|error| error.to_string());
         let _ = sender.send(SkillsRegistryPickerEvent::Loaded { request, result });
@@ -12971,7 +12971,7 @@ fn open_skills_registry_picker(state: &mut TuiState) {
 
 fn install_skills_registry_skill(
     state: &mut TuiState,
-    skill: &crate::skills_registry::RegistrySkill,
+    skill: &baton::skills_registry::RegistrySkill,
     harness: Option<&str>,
     global: bool,
     update: bool,
@@ -13006,7 +13006,7 @@ fn install_skills_registry_skill(
     let sender = state.skills_registry_sender.clone();
     std::thread::spawn(move || {
         let result =
-            crate::skills_registry::install(&home, &skill, &harness, project.as_deref(), update)
+            baton::skills_registry::install(&home, &skill, &harness, project.as_deref(), update)
                 .map(|outcome| {
                     (
                         format!("{} into {}", outcome.version, outcome.path.display()),
@@ -13035,9 +13035,9 @@ fn open_registry_picker(state: &mut TuiState) {
         error: None,
     };
     let sender = state.registry_picker_sender.clone();
-    let url = crate::acp_registry::registry_url();
+    let url = baton::acp_registry::registry_url();
     std::thread::spawn(move || {
-        let result = crate::acp_registry::fetch(&url)
+        let result = baton::acp_registry::fetch(&url)
             .map(|index| index.agents)
             .map_err(|error| error.to_string());
         let _ = sender.send(RegistryPickerEvent::Loaded { request, result });
@@ -13095,7 +13095,7 @@ fn finish_worktree_fork(
         .clone()
         .unwrap_or_else(|| match source_provider.builtin() {
             Some(builtin) => resolved.for_provider(builtin).model.clone(),
-            None => crate::config::configured_agents(&state.home)
+            None => baton::config::configured_agents(&state.home)
                 .ok()
                 .and_then(|agents| {
                     agents
@@ -13104,12 +13104,12 @@ fn finish_worktree_fork(
                 })
                 .unwrap_or_default(),
         });
-    let audit = match crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let audit = match baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(&run_id),
         None,
-        crate::audit::AuditAction::OrchestrationStart,
+        baton::audit::AuditAction::OrchestrationStart,
         &serde_json::json!({
             "run_id": run_id,
             "coordinator_provider": source_provider.as_str(),
@@ -13592,11 +13592,11 @@ fn handle_key(
                 state.notice = Some(match spawn_file_reveal(&path) {
                     Ok(()) => format!(
                         "revealed {}",
-                        crate::sanitize::sanitize_single_line(&preview.preview.display)
+                        baton::sanitize::sanitize_single_line(&preview.preview.display)
                     ),
                     Err(error) => format!(
                         "cannot reveal {}: {error}",
-                        crate::sanitize::sanitize_single_line(&preview.preview.display)
+                        baton::sanitize::sanitize_single_line(&preview.preview.display)
                     ),
                 });
             }
@@ -13873,7 +13873,7 @@ fn handle_key(
                         if entry.task_folder.is_none() {
                             state.notice = Some("restore applies to task folders".to_string());
                         } else {
-                            match crate::worktree::restore_task_folder(&entry.path) {
+                            match baton::worktree::restore_task_folder(&entry.path) {
                                 Ok(outcome) if outcome.restored.is_empty() => {
                                     state.notice =
                                         Some(format!("{title} already has every checkout"));
@@ -13945,7 +13945,7 @@ fn handle_key(
                     if branch.is_empty() {
                         state.overlay = stay(value, Some("enter a branch name".into()));
                     } else {
-                        match crate::worktree::rename_task_folder_branch(&folder, &branch) {
+                        match baton::worktree::rename_task_folder_branch(&folder, &branch) {
                             Ok(record) => {
                                 state.notice =
                                     Some(format!("renamed {title} to {}", record.branch));
@@ -13962,10 +13962,10 @@ fn handle_key(
                     value.pop();
                     state.overlay = stay(value, None);
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, &mut value);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, &mut value);
                     state.overlay = stay(value, None);
                 }
                 KeyCode::Char(character)
@@ -14423,7 +14423,7 @@ fn handle_key(
                                 keep = false;
                                 open_thread_by_id(state, store, &thread_id);
                             } else {
-                                match crate::clipboard::copy(&entry.label) {
+                                match baton::clipboard::copy(&entry.label) {
                                     Ok(()) => {
                                         state.notice =
                                             Some(format!("copied subagent: {}", entry.label))
@@ -14435,7 +14435,7 @@ fn handle_key(
                                 }
                             }
                         } else {
-                            match crate::clipboard::copy(&entry.label) {
+                            match baton::clipboard::copy(&entry.label) {
                                 Ok(()) => {
                                     state.notice = Some(format!("copied subagent: {}", entry.label))
                                 }
@@ -14473,7 +14473,7 @@ fn handle_key(
                         commands.get(selected.min(commands.len().saturating_sub(1)))
                     {
                         let provider = message.provider.as_deref().unwrap_or("-");
-                        match crate::clipboard::copy(&format!(
+                        match baton::clipboard::copy(&format!(
                             "turn {} | {} | {}",
                             message.turn, provider, message.text
                         )) {
@@ -14546,7 +14546,7 @@ fn handle_key(
         }
         Overlay::SnoozePicker { mut selected } => {
             let choices: Vec<&str> = std::iter::once("off")
-                .chain(crate::snooze::PRESETS.iter().map(|preset| preset.as_str()))
+                .chain(baton::snooze::PRESETS.iter().map(|preset| preset.as_str()))
                 .collect();
             match key.code {
                 KeyCode::Esc => {
@@ -14718,10 +14718,10 @@ fn handle_key(
                         error,
                     };
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, active);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, active);
                     error = None;
                     state.overlay = Overlay::ScheduleAdd {
                         thread,
@@ -14791,7 +14791,7 @@ fn handle_key(
                         let resolved =
                             resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
                         let default_model = resolved.for_provider(provider).model.clone();
-                        let mut models: Vec<String> = crate::models::catalog(provider)
+                        let mut models: Vec<String> = baton::models::catalog(provider)
                             .iter()
                             .map(|model| model.to_string())
                             .collect();
@@ -14848,7 +14848,7 @@ fn handle_key(
                     }
                     if let Some(agent) = target.as_ref().filter(|target| target.builtin().is_none())
                     {
-                        let model = crate::config::configured_agents(&state.home)
+                        let model = baton::config::configured_agents(&state.home)
                             .ok()
                             .and_then(|agents| {
                                 agents.get(agent).and_then(|entry| entry.model.clone())
@@ -14911,10 +14911,10 @@ fn handle_key(
             }
             KeyCode::Backspace => {
                 query.pop();
-                filtered = crate::acp_registry::search_indices(
+                filtered = baton::acp_registry::search_indices(
                     &agents,
                     &query,
-                    crate::acp_registry::MAX_SEARCH_LIMIT,
+                    baton::acp_registry::MAX_SEARCH_LIMIT,
                 );
                 state.overlay = Overlay::RegistryPicker {
                     selected: 0,
@@ -14926,14 +14926,14 @@ fn handle_key(
                     error: None,
                 };
             }
-            _ if crate::keymap::line_edit_action(&key).is_some() => {
+            _ if baton::keymap::line_edit_action(&key).is_some() => {
                 let line_action =
-                    crate::keymap::composer_action(&key).expect("line edit action resolves");
-                crate::keymap::edit_line(line_action, &mut query);
-                filtered = crate::acp_registry::search_indices(
+                    baton::keymap::composer_action(&key).expect("line edit action resolves");
+                baton::keymap::edit_line(line_action, &mut query);
+                filtered = baton::acp_registry::search_indices(
                     &agents,
                     &query,
-                    crate::acp_registry::MAX_SEARCH_LIMIT,
+                    baton::acp_registry::MAX_SEARCH_LIMIT,
                 );
                 state.overlay = Overlay::RegistryPicker {
                     selected: 0,
@@ -14947,10 +14947,10 @@ fn handle_key(
             }
             KeyCode::Char(character) if is_text_input_key(key) => {
                 query.push(character);
-                filtered = crate::acp_registry::search_indices(
+                filtered = baton::acp_registry::search_indices(
                     &agents,
                     &query,
-                    crate::acp_registry::MAX_SEARCH_LIMIT,
+                    baton::acp_registry::MAX_SEARCH_LIMIT,
                 );
                 state.overlay = Overlay::RegistryPicker {
                     selected: 0,
@@ -14971,7 +14971,7 @@ fn handle_key(
                 if let Some(agent) = chosen {
                     if matches!(
                         agent.distribution,
-                        crate::acp_registry::Distribution::Binary { .. }
+                        baton::acp_registry::Distribution::Binary { .. }
                     ) {
                         match agent.binary_problem() {
                             Ok((target_key, _)) => {
@@ -14988,7 +14988,7 @@ fn handle_key(
                                 let sender = state.registry_picker_sender.clone();
                                 std::thread::spawn(move || {
                                     let result =
-                                        crate::acp_registry::install_configured(&agent, &home)
+                                        baton::acp_registry::install_configured(&agent, &home)
                                             .map_err(|error| error.to_string());
                                     let _ = sender.send(RegistryPickerEvent::Installed {
                                         request,
@@ -15005,7 +15005,7 @@ fn handle_key(
                     } else {
                         let result = agent.config_name().and_then(|name| {
                             agent.command().and_then(|command| {
-                                crate::config::add_configured_agent_with_env(
+                                baton::config::add_configured_agent_with_env(
                                     &state.home,
                                     name,
                                     &command.program,
@@ -15019,7 +15019,7 @@ fn handle_key(
                         });
                         match result {
                             Ok((name, command)) => {
-                                if let Some(key) = crate::types::ProviderKey::parse(&name) {
+                                if let Some(key) = baton::types::ProviderKey::parse(&name) {
                                     state.new_agents.insert(key);
                                 }
                                 state.overlay = Overlay::None;
@@ -15030,7 +15030,7 @@ fn handle_key(
                                 }
                                 state.notice = Some(format!(
                                     "agent {name} added; restart to load\n   {}",
-                                    crate::sanitize::sanitize_single_line(&preview)
+                                    baton::sanitize::sanitize_single_line(&preview)
                                 ));
                                 return;
                             }
@@ -15098,10 +15098,10 @@ fn handle_key(
                     match step {
                         AgentAddStep::Name => {
                             let trimmed = name.trim().to_string();
-                            let existing = crate::config::configured_agents(&state.home)
+                            let existing = baton::config::configured_agents(&state.home)
                                 .map(|agents| agents.keys().any(|key| key.as_str() == trimmed))
                                 .unwrap_or(false);
-                            match crate::types::ProviderKey::parse(&trimmed) {
+                            match baton::types::ProviderKey::parse(&trimmed) {
                                 Some(key) if key.builtin().is_none() && !existing => {
                                     name = trimmed;
                                     next_step = AgentAddStep::Command;
@@ -15123,7 +15123,7 @@ fn handle_key(
                         }
                         AgentAddStep::Command => {
                             let trimmed = command.trim().to_string();
-                            if crate::config::is_safe_agent_command(&trimmed) {
+                            if baton::config::is_safe_agent_command(&trimmed) {
                                 command = trimmed;
                                 next_step = AgentAddStep::Args;
                             } else {
@@ -15155,7 +15155,7 @@ fn handle_key(
                             };
                             let parsed_args: Vec<String> =
                                 args.split_whitespace().map(str::to_string).collect();
-                            match crate::config::add_configured_agent(
+                            match baton::config::add_configured_agent(
                                 &state.home,
                                 &name,
                                 &command,
@@ -15164,7 +15164,7 @@ fn handle_key(
                             ) {
                                 Ok(()) => {
                                     state.banner_cache.borrow_mut().take();
-                                    let key = crate::types::ProviderKey::parse(&name).unwrap();
+                                    let key = baton::types::ProviderKey::parse(&name).unwrap();
                                     state.new_agents.insert(key);
                                     state.notice = Some(format!(
                                         "added configured agent {name}; restart Baton to load it"
@@ -15194,16 +15194,16 @@ fn handle_key(
                     }
                     next_error = None;
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
                     match step {
-                        AgentAddStep::Name => crate::keymap::edit_line(line_action, &mut name),
+                        AgentAddStep::Name => baton::keymap::edit_line(line_action, &mut name),
                         AgentAddStep::Command => {
-                            crate::keymap::edit_line(line_action, &mut command)
+                            baton::keymap::edit_line(line_action, &mut command)
                         }
-                        AgentAddStep::Args => crate::keymap::edit_line(line_action, &mut args),
-                        AgentAddStep::Model => crate::keymap::edit_line(line_action, &mut model),
+                        AgentAddStep::Args => baton::keymap::edit_line(line_action, &mut args),
+                        AgentAddStep::Model => baton::keymap::edit_line(line_action, &mut model),
                     };
                     next_error = None;
                 }
@@ -15364,10 +15364,10 @@ fn handle_key(
                     filter.pop();
                     selected = 0;
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, &mut filter);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, &mut filter);
                     selected = 0;
                 }
                 KeyCode::Char(character) if is_text_input_key(key) => {
@@ -15931,10 +15931,10 @@ fn handle_key(
                 value.pop();
                 state.overlay = Overlay::McpSecretInput { name, value };
             }
-            _ if crate::keymap::line_edit_action(&key).is_some() => {
+            _ if baton::keymap::line_edit_action(&key).is_some() => {
                 let line_action =
-                    crate::keymap::composer_action(&key).expect("line edit action resolves");
-                crate::keymap::edit_line(line_action, &mut value);
+                    baton::keymap::composer_action(&key).expect("line edit action resolves");
+                baton::keymap::edit_line(line_action, &mut value);
                 state.overlay = Overlay::McpSecretInput { name, value };
             }
             KeyCode::Char(character) if is_text_input_key(key) && value.chars().count() < 4096 => {
@@ -16079,7 +16079,7 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 if let Some(reply) = replies.get(selected) {
-                    match crate::clipboard::copy(&reply.text) {
+                    match baton::clipboard::copy(&reply.text) {
                         Ok(()) => {
                             state.notice = Some(format!(
                                 "copied assistant reply {} ({} chars)",
@@ -16106,11 +16106,11 @@ fn handle_key(
             global,
         } => {
             let destinations: Vec<(&str, &str)> = if global {
-                crate::sync::global_skill_sources()
+                baton::sync::global_skill_sources()
                     .map(|source| (source, source))
                     .collect()
             } else {
-                crate::sync::project_skill_harnesses().collect()
+                baton::sync::project_skill_harnesses().collect()
             };
             let cancelled = format!("install of ${} cancelled", subject.name());
             match key.code {
@@ -16151,7 +16151,7 @@ fn handle_key(
                                 install_selected_skill(state, skill, mode, harness)
                             }
                             SkillInstallSubject::Registry(skill) => {
-                                let update = mode == crate::skills::SkillInstallMode::Update;
+                                let update = mode == baton::skills::SkillInstallMode::Update;
                                 install_skills_registry_skill(
                                     state,
                                     skill,
@@ -16281,7 +16281,7 @@ fn handle_key(
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected: 0,
                                 subject: SkillInstallSubject::Local(skill),
-                                mode: crate::skills::SkillInstallMode::Install,
+                                mode: baton::skills::SkillInstallMode::Install,
                                 global: false,
                             };
                         }
@@ -16300,7 +16300,7 @@ fn handle_key(
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected: 0,
                                 subject: SkillInstallSubject::Local(skill),
-                                mode: crate::skills::SkillInstallMode::Update,
+                                mode: baton::skills::SkillInstallMode::Update,
                                 global: false,
                             };
                         }
@@ -16340,13 +16340,13 @@ fn handle_key(
                     };
                     let project_root = skills_project_root(state);
                     let next = !disabled;
-                    let result = crate::audit::event(
-                        crate::audit::TUI_ACTOR,
-                        &crate::claim::installation_id(&state.home)
+                    let result = baton::audit::event(
+                        baton::audit::TUI_ACTOR,
+                        &baton::claim::installation_id(&state.home)
                             .unwrap_or_else(|| "unclaimed".into()),
                         Some(&name),
                         None,
-                        crate::audit::AuditAction::SkillToggle,
+                        baton::audit::AuditAction::SkillToggle,
                         &serde_json::json!({
                             "project_root": project_root,
                             "disabled": next,
@@ -16416,11 +16416,11 @@ fn handle_key(
                         };
                     }
                 }
-                _ if filter.is_some() && crate::keymap::line_edit_action(&key).is_some() => {
+                _ if filter.is_some() && baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
                     if let Some(text) = filter.as_mut() {
-                        crate::keymap::edit_line(line_action, text);
+                        baton::keymap::edit_line(line_action, text);
                     }
                     state.overlay = Overlay::SkillsPicker {
                         selected: 0,
@@ -16552,7 +16552,7 @@ fn handle_key(
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected: 0,
                                 subject: SkillInstallSubject::Registry(skill),
-                                mode: crate::skills::SkillInstallMode::Install,
+                                mode: baton::skills::SkillInstallMode::Install,
                                 global: false,
                             };
                         }
@@ -16578,7 +16578,7 @@ fn handle_key(
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected: 0,
                                 subject: SkillInstallSubject::Registry(skill),
-                                mode: crate::skills::SkillInstallMode::Update,
+                                mode: baton::skills::SkillInstallMode::Update,
                                 global: false,
                             };
                         }
@@ -16602,13 +16602,13 @@ fn handle_key(
                     match chosen {
                         Some(skill) => {
                             let current = state.thread.current_provider.as_str();
-                            let selected = crate::sync::global_skill_sources()
+                            let selected = baton::sync::global_skill_sources()
                                 .position(|source| source == current)
                                 .unwrap_or(0);
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected,
                                 subject: SkillInstallSubject::Registry(skill),
-                                mode: crate::skills::SkillInstallMode::Install,
+                                mode: baton::skills::SkillInstallMode::Install,
                                 global: true,
                             };
                         }
@@ -16627,11 +16627,11 @@ fn handle_key(
                 KeyCode::Char('r') if filter.is_none() && !chord => {
                     open_skills_registry_picker(state);
                 }
-                _ if filter.is_some() && crate::keymap::line_edit_action(&key).is_some() => {
+                _ if filter.is_some() && baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
                     if let Some(text) = filter.as_mut() {
-                        crate::keymap::edit_line(line_action, text);
+                        baton::keymap::edit_line(line_action, text);
                     }
                     state.overlay = Overlay::SkillsRegistryPicker {
                         selected: 0,
@@ -16804,7 +16804,7 @@ fn handle_key(
             path,
         } => match key.code {
             KeyCode::Char('y') => {
-                let project_root = crate::memory::project_key(&state.thread.cwd);
+                let project_root = baton::memory::project_key(&state.thread.cwd);
                 let decided_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let saved = store.lock().unwrap().set_memory_import_decision(
@@ -16828,7 +16828,7 @@ fn handle_key(
                 }
             }
             KeyCode::Char('n') => {
-                let project_root = crate::memory::project_key(&state.thread.cwd);
+                let project_root = baton::memory::project_key(&state.thread.cwd);
                 let decided_at =
                     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 let saved = store.lock().unwrap().set_memory_import_decision(
@@ -16894,7 +16894,7 @@ fn handle_key(
                 let toggle = listing
                     .row(selected)
                     .map(|(_, row)| {
-                        row.action == crate::memory_files::MemoryAction::ToggleAutoMemory
+                        row.action == baton::memory_files::MemoryAction::ToggleAutoMemory
                     })
                     .unwrap_or(false);
                 if toggle {
@@ -16919,7 +16919,7 @@ fn handle_key(
                 state.overlay = Overlay::TaskFolderGitPicker { selected, rows };
             }
             KeyCode::Char('P') => {
-                match crate::task_folder_pr::plan(std::path::Path::new(&state.thread.cwd), None) {
+                match baton::task_folder_pr::plan(std::path::Path::new(&state.thread.cwd), None) {
                     Ok(plan) => {
                         state.overlay = Overlay::PrConfirm {
                             plan: Box::new(plan),
@@ -16933,7 +16933,7 @@ fn handle_key(
                 }
             }
             KeyCode::Char('p') => {
-                match crate::task_folder_ship::plan(std::path::Path::new(&state.thread.cwd)) {
+                match baton::task_folder_ship::plan(std::path::Path::new(&state.thread.cwd)) {
                     Ok(plan) => {
                         state.overlay = Overlay::ShipConfirm {
                             plan: Box::new(plan),
@@ -17151,9 +17151,9 @@ fn handle_key(
             KeyCode::Enter => match selected {
                 0..=2 => {
                     let method = match selected {
-                        0 => crate::git_workflow::PrMergeMethod::Squash,
-                        1 => crate::git_workflow::PrMergeMethod::Merge,
-                        _ => crate::git_workflow::PrMergeMethod::Rebase,
+                        0 => baton::git_workflow::PrMergeMethod::Squash,
+                        1 => baton::git_workflow::PrMergeMethod::Merge,
+                        _ => baton::git_workflow::PrMergeMethod::Rebase,
                     };
                     open_git_merge_confirm(state, method);
                 }
@@ -17189,11 +17189,11 @@ fn handle_key(
             KeyCode::Enter => match selected {
                 0..=2 => {
                     let action = match selected {
-                        0 => crate::git_workflow::PrReviewAction::Approve,
-                        1 => crate::git_workflow::PrReviewAction::RequestChanges,
-                        _ => crate::git_workflow::PrReviewAction::Comment,
+                        0 => baton::git_workflow::PrReviewAction::Approve,
+                        1 => baton::git_workflow::PrReviewAction::RequestChanges,
+                        _ => baton::git_workflow::PrReviewAction::Comment,
                     };
-                    if action == crate::git_workflow::PrReviewAction::Approve {
+                    if action == baton::git_workflow::PrReviewAction::Approve {
                         open_git_review_confirm(state, action, None);
                     } else {
                         state.input = format!("/git review {} ", action.as_str());
@@ -17281,7 +17281,7 @@ fn handle_key(
                     .get(selected)
                     .map(|role| {
                         open_role_editor(state, &role.prompt_path, || {
-                            crate::roles::ensure_prompt_file(&role.prompt_path, &role.prompt)
+                            baton::roles::ensure_prompt_file(&role.prompt_path, &role.prompt)
                         })
                     })
                     .unwrap_or(false);
@@ -17294,7 +17294,7 @@ fn handle_key(
                     .get(selected)
                     .map(|role| {
                         open_role_editor(state, &role.config_path, || {
-                            crate::roles::ensure_config_file(&role.config_path)
+                            baton::roles::ensure_config_file(&role.config_path)
                         })
                     })
                     .unwrap_or(false);
@@ -17312,11 +17312,11 @@ fn handle_key(
                         .chars()
                         .take(160)
                         .collect();
-                    let preview = crate::sanitize::sanitize_terminal_text(&preview);
+                    let preview = baton::sanitize::sanitize_terminal_text(&preview);
                     let prompt_path = role.prompt_path.display().to_string();
-                    let prompt_path = crate::sanitize::sanitize_terminal_text(&prompt_path);
+                    let prompt_path = baton::sanitize::sanitize_terminal_text(&prompt_path);
                     let config_path = role.config_path.display().to_string();
-                    let config_path = crate::sanitize::sanitize_terminal_text(&config_path);
+                    let config_path = baton::sanitize::sanitize_terminal_text(&config_path);
                     let effort = role
                         .effort
                         .as_deref()
@@ -17378,9 +17378,9 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 let mode = if selected == 1 {
-                    crate::config::AuthMode::Api
+                    baton::config::AuthMode::Api
                 } else {
-                    crate::config::AuthMode::Subscription
+                    baton::config::AuthMode::Subscription
                 };
                 if !apply_auth_mode(state, provider, mode) {
                     state.overlay = Overlay::AuthProviderPicker { provider, selected };
@@ -17539,10 +17539,10 @@ fn handle_key(
                     error: None,
                 };
             }
-            _ if crate::keymap::line_edit_action(&key).is_some() => {
+            _ if baton::keymap::line_edit_action(&key).is_some() => {
                 let line_action =
-                    crate::keymap::composer_action(&key).expect("line edit action resolves");
-                crate::keymap::edit_line(line_action, &mut name);
+                    baton::keymap::composer_action(&key).expect("line edit action resolves");
+                baton::keymap::edit_line(line_action, &mut name);
                 state.overlay = Overlay::ProfileName {
                     provider,
                     template,
@@ -17632,10 +17632,10 @@ fn handle_key(
                     selected,
                 };
             }
-            _ if crate::keymap::line_edit_action(&key).is_some() => {
+            _ if baton::keymap::line_edit_action(&key).is_some() => {
                 let line_action =
-                    crate::keymap::composer_action(&key).expect("line edit action resolves");
-                crate::keymap::edit_line(line_action, &mut name);
+                    baton::keymap::composer_action(&key).expect("line edit action resolves");
+                baton::keymap::edit_line(line_action, &mut name);
                 state.overlay = Overlay::ProfileRename {
                     provider,
                     from,
@@ -17703,7 +17703,7 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 if field == ProfileField::Endpoint
-                    && !crate::models::capabilities(provider).custom_base_url
+                    && !baton::models::capabilities(provider).custom_base_url
                 {
                     state.notice = Some(format!(
                         "{} does not support a custom endpoint",
@@ -17773,7 +17773,7 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 let mode = PROFILE_MODES[choice % PROFILE_MODES.len()];
-                if mode == crate::config::AuthMode::Api {
+                if mode == baton::config::AuthMode::Api {
                     if profile_change_blocked(state) {
                         state.overlay = Overlay::ProfileModePicker {
                             provider,
@@ -17876,10 +17876,10 @@ fn handle_key(
                     selected,
                 };
             }
-            _ if crate::keymap::line_edit_action(&key).is_some() => {
+            _ if baton::keymap::line_edit_action(&key).is_some() => {
                 let line_action =
-                    crate::keymap::composer_action(&key).expect("line edit action resolves");
-                crate::keymap::edit_line(line_action, &mut value);
+                    baton::keymap::composer_action(&key).expect("line edit action resolves");
+                baton::keymap::edit_line(line_action, &mut value);
                 state.overlay = Overlay::ProfileEditValue {
                     provider,
                     name,
@@ -17988,7 +17988,7 @@ fn handle_key(
                         apply_saved_api_mode(state, provider, &target);
                     }
                     Some(AuthSourceRow::Source(source)) => {
-                        match crate::config::api_source_available(provider, source) {
+                        match baton::config::api_source_available(provider, source) {
                             Ok(()) => open_auth_value_form(state, provider, target.clone(), source),
                             Err(reason) => {
                                 state.notice = Some(format!("{}: {reason}", source.label()));
@@ -18101,10 +18101,10 @@ fn handle_key(
                     error: None,
                 };
             }
-            _ if crate::keymap::line_edit_action(&key).is_some() => {
+            _ if baton::keymap::line_edit_action(&key).is_some() => {
                 let line_action =
-                    crate::keymap::composer_action(&key).expect("line edit action resolves");
-                crate::keymap::edit_line(line_action, &mut value);
+                    baton::keymap::composer_action(&key).expect("line edit action resolves");
+                baton::keymap::edit_line(line_action, &mut value);
                 state.overlay = Overlay::AuthValue {
                     provider,
                     target,
@@ -18481,7 +18481,7 @@ fn handle_key(
                     state.overlay = back(threads);
                 }
                 KeyCode::Enter => {
-                    let title = crate::sanitize::sanitize_single_line(&value);
+                    let title = baton::sanitize::sanitize_single_line(&value);
                     let title: String = title.trim().chars().take(80).collect();
                     let title = title.trim().to_string();
                     if title.is_empty() {
@@ -18532,10 +18532,10 @@ fn handle_key(
                         error: None,
                     };
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, &mut value);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, &mut value);
                     state.overlay = Overlay::ThreadRename {
                         selected,
                         threads,
@@ -18598,14 +18598,14 @@ fn handle_key(
                     state.overlay = Overlay::SessionsPicker { selected, sessions };
                     return;
                 };
-                if let Err(error) = crate::scanner::hydrate_session(&mut session) {
+                if let Err(error) = baton::scanner::hydrate_session(&mut session) {
                     state.notice = Some(format!("import failed: {error}"));
                     state.overlay = Overlay::SessionsPicker { selected, sessions };
                     return;
                 }
                 let fallback_cwd = state.thread.cwd.clone();
                 let fallback_model = state.thread.current_model.clone().unwrap_or_else(|| {
-                    crate::config::resolve_config(&state.home, std::path::Path::new(&fallback_cwd))
+                    baton::config::resolve_config(&state.home, std::path::Path::new(&fallback_cwd))
                         .for_provider(session.provider)
                         .model
                         .clone()
@@ -18803,8 +18803,8 @@ fn handle_key(
                         state.remote_draft.push(character);
                     }
                     _ => {
-                        if let Some(line_action) = crate::keymap::line_edit_action(&key) {
-                            crate::keymap::edit_line(line_action, &mut state.remote_draft);
+                        if let Some(line_action) = baton::keymap::line_edit_action(&key) {
+                            baton::keymap::edit_line(line_action, &mut state.remote_draft);
                         }
                     }
                 }
@@ -19192,10 +19192,10 @@ fn handle_key(
                         items,
                     };
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, &mut query);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, &mut query);
                     state.overlay = Overlay::CommandPalette {
                         selected: 0,
                         query,
@@ -19359,7 +19359,7 @@ fn handle_key(
             KeyCode::Char('t') => {
                 if let Some(project) = projects.get(selected) {
                     let root = project.root.clone();
-                    match crate::project_config::read_trust(std::path::Path::new(&root)) {
+                    match baton::project_config::read_trust(std::path::Path::new(&root)) {
                         Ok(Some(trust)) => {
                             state.overlay = Overlay::ProjectTrustConfirm {
                                 root,
@@ -19415,7 +19415,7 @@ fn handle_key(
                     match &project.latest_thread {
                         Some(thread_id) => open_thread_by_id(state, store, thread_id),
                         None => {
-                            let name = crate::sanitize::sanitize_single_line(&project.name);
+                            let name = baton::sanitize::sanitize_single_line(&project.name);
                             let root = project.root.clone();
                             state.overlay = Overlay::None;
                             start_draft_thread(state, store, name.clone(), root);
@@ -19447,7 +19447,7 @@ fn handle_key(
         } => match key.code {
             KeyCode::Esc => refresh_projects_overlay(state, store, &root),
             KeyCode::Enter | KeyCode::Char('t') => {
-                match crate::project_config::read_trust(std::path::Path::new(&root)) {
+                match baton::project_config::read_trust(std::path::Path::new(&root)) {
                     Ok(Some(fresh)) if fresh.sha256 == sha256 => {
                         match confirm_project_trust(state, store, &root, &name, &sha256) {
                             Ok(notice) => {
@@ -19506,7 +19506,7 @@ fn handle_key(
         } => match key.code {
             KeyCode::Esc => open_trust_request_picker(state, store, 0, ""),
             KeyCode::Enter | KeyCode::Char('t') => {
-                match crate::project_config::read_trust(std::path::Path::new(&root)) {
+                match baton::project_config::read_trust(std::path::Path::new(&root)) {
                     Ok(Some(trust)) if trust.sha256 == sha256 => {
                         match decide_trust_request(state, store, id, &root, &sha256, &actor, true) {
                             Ok(notice) => {
@@ -19612,7 +19612,7 @@ fn handle_key(
         } => match key.code {
             KeyCode::Esc => refresh_projects_overlay(state, store, &root),
             KeyCode::Enter | KeyCode::Char('s') => {
-                match crate::project_config::read(std::path::Path::new(&root)) {
+                match baton::project_config::read(std::path::Path::new(&root)) {
                     Ok(fresh) if fresh.sha256 == sha256 => {
                         let trusted = store
                             .lock()
@@ -19664,7 +19664,7 @@ fn handle_key(
                 state.overlay = Overlay::None;
                 state.notice = Some(format!(
                     "project terminal for {} not trusted",
-                    crate::sanitize::sanitize_single_line(&name)
+                    baton::sanitize::sanitize_single_line(&name)
                 ));
             }
             KeyCode::Enter | KeyCode::Char('y') => {
@@ -19789,10 +19789,10 @@ fn handle_key(
                     selected = 0;
                     filtered = grep_filter_indices(&matches, &query);
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, &mut query);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, &mut query);
                     selected = 0;
                     filtered = grep_filter_indices(&matches, &query);
                 }
@@ -19837,12 +19837,12 @@ fn handle_key(
                 KeyCode::Enter => {
                     if let Some(index) = filtered.get(selected) {
                         if let Some(found) = matches.get(*index) {
-                            let project = crate::files::recent_project_key(&state.thread.cwd);
+                            let project = baton::files::recent_project_key(&state.thread.cwd);
                             let _ = store
                                 .lock()
                                 .unwrap()
                                 .record_recent_file(&project, &found.path);
-                            let target = crate::sanitize::sanitize_terminal_text(&format!(
+                            let target = baton::sanitize::sanitize_terminal_text(&format!(
                                 "{}:{}",
                                 found.path, found.line
                             ))
@@ -19889,7 +19889,7 @@ fn handle_key(
                     state.overlay = Overlay::ImagePicker { selected, entries };
                     return;
                 };
-                if let Err(error) = crate::attachments::validate_image_path(&path) {
+                if let Err(error) = baton::attachments::validate_image_path(&path) {
                     state.notice = Some(format!("cannot attach image: {error}"));
                     state.overlay = Overlay::ImagePicker { selected, entries };
                     return;
@@ -19986,7 +19986,7 @@ fn handle_key(
                             Some(line) => format!("{path}:{line}"),
                             None => path.clone(),
                         };
-                        let project = crate::files::recent_project_key(&state.thread.cwd);
+                        let project = baton::files::recent_project_key(&state.thread.cwd);
                         let _ = store.lock().unwrap().record_recent_file(&project, &path);
                         if open_file_preview(state, &raw) {
                             return;
@@ -19995,10 +19995,10 @@ fn handle_key(
                         state.notice = Some("files: no matches".into());
                     }
                 }
-                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                _ if baton::keymap::line_edit_action(&key).is_some() => {
                     let line_action =
-                        crate::keymap::composer_action(&key).expect("line edit action resolves");
-                    crate::keymap::edit_line(line_action, &mut query);
+                        baton::keymap::composer_action(&key).expect("line edit action resolves");
+                    baton::keymap::edit_line(line_action, &mut query);
                     selected = 0;
                     let (filter, typed_line) = split_line_target(&query);
                     line = typed_line.or(command_line);
@@ -20030,12 +20030,12 @@ fn handle_key(
                 KeyCode::Enter => {
                     if let Some(index) = filtered.get(selected) {
                         if let Some(path) = entries.get(*index).cloned() {
-                            let project = crate::files::recent_project_key(&state.thread.cwd);
+                            let project = baton::files::recent_project_key(&state.thread.cwd);
                             let _ = store.lock().unwrap().record_recent_file(&project, &path);
                             if state.files_picker_attach {
                                 let resolved = resolve_move_path(&state.thread.cwd, &path);
                                 if let Err(error) =
-                                    crate::attachments::validate_file_path(&resolved)
+                                    baton::attachments::validate_file_path(&resolved)
                                 {
                                     state.notice = Some(format!("cannot attach file: {error}"));
                                 } else if !state
@@ -20061,7 +20061,7 @@ fn handle_key(
                                 None => path.clone(),
                             };
                             let target =
-                                crate::sanitize::sanitize_terminal_text(&target).into_owned();
+                                baton::sanitize::sanitize_terminal_text(&target).into_owned();
                             state.insert_input_str(&format!("{target} "));
                             state.notice = Some(format!("inserted {target}"));
                             return;
@@ -20110,7 +20110,7 @@ fn handle_key(
                         begin_issue_task(
                             state,
                             store,
-                            crate::tasks::TaskPlan {
+                            baton::tasks::TaskPlan {
                                 root,
                                 repo: repo.clone(),
                                 issue,
@@ -20196,7 +20196,7 @@ fn handle_key(
                             .unwrap_or(None)
                     };
                     if let Some(checkpoint) = result {
-                        match crate::checkpoints::diff_checkpoint_against_worktree(
+                        match baton::checkpoints::diff_checkpoint_against_worktree(
                             &cwd,
                             &checkpoint.git_ref,
                         ) {
@@ -20379,7 +20379,7 @@ fn compact_harness_name(state: &TuiState) -> String {
 
 fn compact_native_reason(state: &TuiState) -> Option<String> {
     let provider = state.thread.current_provider;
-    if crate::provider_runtime::is_configured_droid_agent(&state.home, &state.thread.provider_key) {
+    if baton::provider_runtime::is_configured_droid_agent(&state.home, &state.thread.provider_key) {
         let name = compact_harness_name(state);
         return match state
             .store
@@ -20423,7 +20423,7 @@ fn compact_stored_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) 
         state.notice = Some("not enough conversation to compact".into());
         return;
     }
-    let summary = crate::memory::build_compact_summary(&messages, 8000);
+    let summary = baton::memory::build_compact_summary(&messages, 8000);
     let thread_id = state.thread.id.clone();
     let result = store.lock().unwrap().compact_thread(&thread_id, &summary);
     match result {
@@ -20457,15 +20457,15 @@ fn start_native_compact(state: &mut TuiState) {
     let source = state.thread.clone();
     let sender = state.compact_sender.clone();
     std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<crate::adapters::CompactOutcome> {
+        let result = (|| -> anyhow::Result<baton::adapters::CompactOutcome> {
             let store = BatonStore::open(&home.join("baton.sqlite"))?;
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
             let recorder_store =
                 Arc::new(Mutex::new(BatonStore::open(&home.join("baton.sqlite"))?));
-            let recorder = crate::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
-            runtime.block_on(crate::provider_runtime::compact_native_session(
+            let recorder = baton::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
+            runtime.block_on(baton::provider_runtime::compact_native_session(
                 &store, &home, &source, recorder,
             ))
         })();
@@ -20484,8 +20484,8 @@ fn apply_compact_event(state: &mut TuiState, event: CompactEvent) {
         Ok(outcome) => match (outcome.before, outcome.after) {
             (Some(before), Some(after)) if after < before => format!(
                 "native compaction finished | {} -> {} tokens",
-                crate::usage::format_token_count(before),
-                crate::usage::format_token_count(after)
+                baton::usage::format_token_count(before),
+                baton::usage::format_token_count(after)
             ),
             _ => "native compaction finished".into(),
         },
@@ -20582,9 +20582,9 @@ fn start_native_rewind(
                 .build()?;
             let recorder_store =
                 Arc::new(Mutex::new(BatonStore::open(&home.join("baton.sqlite"))?));
-            let recorder = crate::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
+            let recorder = baton::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
             let outcome = runtime.block_on(await_rewind(
-                crate::provider_runtime::rewind_to_turn(&store, &home, &source, turn, recorder),
+                baton::provider_runtime::rewind_to_turn(&store, &home, &source, turn, recorder),
                 native_rewind_timeout(),
             ))?;
             Ok(outcome.provider_retry_skipped)
@@ -20627,7 +20627,7 @@ fn apply_grep_picker_event(state: &mut TuiState, event: GrepPickerEvent) {
         Ok(listing) if listing.matches.is_empty() => {
             state.overlay = Overlay::None;
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!(
+                baton::sanitize::sanitize_terminal_text(&format!(
                     "grep: no matches for \"{base_query}\""
                 ))
                 .into_owned(),
@@ -20652,7 +20652,7 @@ fn apply_grep_picker_event(state: &mut TuiState, event: GrepPickerEvent) {
         Err(error) => {
             state.overlay = Overlay::None;
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("grep: {error}")).into_owned(),
+                baton::sanitize::sanitize_terminal_text(&format!("grep: {error}")).into_owned(),
             );
         }
     }
@@ -20679,10 +20679,10 @@ fn apply_registry_picker_event(state: &mut TuiState, event: RegistryPickerEvent)
             *loading = false;
             match result {
                 Ok(loaded) => {
-                    *filtered = crate::acp_registry::search_indices(
+                    *filtered = baton::acp_registry::search_indices(
                         &loaded,
                         "",
-                        crate::acp_registry::MAX_SEARCH_LIMIT,
+                        baton::acp_registry::MAX_SEARCH_LIMIT,
                     );
                     *selected = 0;
                     *agents = loaded;
@@ -20710,10 +20710,10 @@ fn apply_registry_picker_event(state: &mut TuiState, event: RegistryPickerEvent)
             }
             match result {
                 Ok(installed) => {
-                    if let Some(key) = crate::types::ProviderKey::parse(&agent_id) {
+                    if let Some(key) = baton::types::ProviderKey::parse(&agent_id) {
                         state.new_agents.insert(key);
                     }
-                    let program = crate::sanitize::sanitize_single_line(
+                    let program = baton::sanitize::sanitize_single_line(
                         &installed.program.display().to_string(),
                     );
                     state.overlay = Overlay::None;
@@ -20862,7 +20862,7 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
             } else {
                 format!("{surface}: no matches for \"{base_query}\"{line_note}")
             };
-            state.notice = Some(crate::sanitize::sanitize_terminal_text(&notice).into_owned());
+            state.notice = Some(baton::sanitize::sanitize_terminal_text(&notice).into_owned());
         }
         Ok(listing) => {
             let filtered = files_filter_indices(&listing.files, &filter, &recent);
@@ -20883,7 +20883,7 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
         Err(error) => {
             state.overlay = Overlay::None;
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("files: {error}")).into_owned(),
+                baton::sanitize::sanitize_terminal_text(&format!("files: {error}")).into_owned(),
             );
         }
     }
@@ -20907,7 +20907,7 @@ fn open_issue_picker(state: &mut TuiState) {
     let cwd = state.thread.cwd.clone();
     let sender = state.issue_picker_sender.clone();
     std::thread::spawn(move || {
-        let result = crate::tasks::list_open_issues(std::path::Path::new(&cwd), 30)
+        let result = baton::tasks::list_open_issues(std::path::Path::new(&cwd), 30)
             .map_err(|error| error.to_string());
         let _ = sender.send(IssuePickerEvent::Loaded { request, result });
     });
@@ -20948,7 +20948,7 @@ fn apply_issue_picker_event(state: &mut TuiState, event: IssuePickerEvent) {
                     }
                 }
                 Err(error) => {
-                    let error = crate::sanitize::sanitize_terminal_text(&error).into_owned();
+                    let error = baton::sanitize::sanitize_terminal_text(&error).into_owned();
                     state.overlay = Overlay::None;
                     state.notice = Some(format!("task: {error}; use /task <issue-number>"));
                     return;
@@ -20977,7 +20977,7 @@ fn apply_issue_picker_event(state: &mut TuiState, event: IssuePickerEvent) {
                     error: None,
                 },
                 Err(error) => {
-                    let error = crate::sanitize::sanitize_terminal_text(&error).into_owned();
+                    let error = baton::sanitize::sanitize_terminal_text(&error).into_owned();
                     state.notice = Some(format!("task: {error}; use /task linear <ENG-123>"));
                     Overlay::None
                 }
@@ -21002,7 +21002,7 @@ fn open_linear_issue_picker(state: &mut TuiState) {
     let home = state.home.clone();
     let sender = state.issue_picker_sender.clone();
     std::thread::spawn(move || {
-        let result = crate::linear::fetch_issues(&home).map_err(|error| error.to_string());
+        let result = baton::linear::fetch_issues(&home).map_err(|error| error.to_string());
         let _ = sender.send(IssuePickerEvent::LinearLoaded { request, result });
     });
 }
@@ -21012,7 +21012,7 @@ fn remote_label(grant: &str) -> String {
 }
 
 fn request_remote_threads(state: &mut TuiState, url: &str) {
-    let credential = match crate::attach::parse_pairing_url(url) {
+    let credential = match baton::attach::parse_pairing_url(url) {
         Ok(credential) => credential,
         Err(error) => {
             state.notice = Some(format!("remote: {error}"));
@@ -21028,10 +21028,10 @@ fn request_remote_threads(state: &mut TuiState, url: &str) {
     let grant_for_event = grant.clone();
     state.notice = Some(format!("remote: asking grant {grant} for its threads"));
     std::thread::spawn(move || {
-        let result = crate::attach::query_threads(
+        let result = baton::attach::query_threads(
             &home,
             &credential_for_call,
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Threads {
@@ -21048,16 +21048,16 @@ fn remote_view_overlay(
     thread_id: String,
     title: String,
     grant: String,
-    credential: crate::attach::PairingCredential,
-    messages: Vec<crate::attach::RemoteMessage>,
+    credential: baton::attach::PairingCredential,
+    messages: Vec<baton::attach::RemoteMessage>,
     scroll: usize,
     loading: bool,
     error: Option<String>,
     running_turns: u64,
     follow: bool,
-    approvals: Vec<crate::attach::RemoteApproval>,
+    approvals: Vec<baton::attach::RemoteApproval>,
     approvals_note: Option<String>,
-    questions: Vec<crate::attach::RemoteQuestion>,
+    questions: Vec<baton::attach::RemoteQuestion>,
     questions_note: Option<String>,
 ) -> Overlay {
     Overlay::RemoteView {
@@ -21080,7 +21080,7 @@ fn remote_view_overlay(
 
 fn request_remote_messages(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     _grant: String,
     thread_id: String,
     _title: String,
@@ -21092,7 +21092,7 @@ fn request_remote_messages(
 /// host is not polled faster than once per second.
 fn schedule_remote_messages(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     thread_id: String,
     delay: std::time::Duration,
 ) {
@@ -21105,13 +21105,13 @@ fn schedule_remote_messages(
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        let result = crate::attach::query_messages(
+        let result = baton::attach::query_messages(
             &home,
             &credential_for_call,
             &thread_id,
             0,
             200,
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Messages {
@@ -21124,7 +21124,7 @@ fn schedule_remote_messages(
 
 fn schedule_remote_approvals(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     thread_id: String,
     delay: std::time::Duration,
 ) {
@@ -21134,11 +21134,11 @@ fn schedule_remote_approvals(
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        let result = crate::attach::query_approvals(
+        let result = baton::attach::query_approvals(
             &home,
             &credential,
             Some(&thread_id),
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Approvals { thread_id, result });
@@ -21147,7 +21147,7 @@ fn schedule_remote_approvals(
 
 fn answer_remote_approval(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     request_id: String,
     choice: String,
 ) {
@@ -21155,13 +21155,13 @@ fn answer_remote_approval(
     let sender = state.remote_sender.clone();
     std::thread::spawn(move || {
         let key = uuid::Uuid::new_v4().to_string();
-        let result = crate::attach::respond(
+        let result = baton::attach::respond(
             &home,
             &credential,
             &request_id,
             &choice,
             &key,
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::ApprovalAnswered { request_id, result });
@@ -21170,7 +21170,7 @@ fn answer_remote_approval(
 
 fn schedule_remote_questions(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     thread_id: String,
     delay: std::time::Duration,
 ) {
@@ -21180,11 +21180,11 @@ fn schedule_remote_questions(
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        let result = crate::attach::query_questions(
+        let result = baton::attach::query_questions(
             &home,
             &credential,
             Some(&thread_id),
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Questions { thread_id, result });
@@ -21193,7 +21193,7 @@ fn schedule_remote_questions(
 
 fn answer_remote_question(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     request_id: String,
     prompt_id: String,
     answer: String,
@@ -21203,13 +21203,13 @@ fn answer_remote_question(
     std::thread::spawn(move || {
         let key = uuid::Uuid::new_v4().to_string();
         let answers = serde_json::json!({ prompt_id: answer });
-        let result = crate::attach::answer_questions(
+        let result = baton::attach::answer_questions(
             &home,
             &credential,
             &request_id,
             &answers,
             &key,
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::QuestionAnswered { request_id, result });
@@ -21218,7 +21218,7 @@ fn answer_remote_question(
 
 fn submit_remote_prompt(
     state: &mut TuiState,
-    credential: crate::attach::PairingCredential,
+    credential: baton::attach::PairingCredential,
     thread_id: String,
     text: String,
 ) {
@@ -21227,13 +21227,13 @@ fn submit_remote_prompt(
     state.notice = Some("remote: sending the prompt".to_string());
     std::thread::spawn(move || {
         let key = uuid::Uuid::new_v4().to_string();
-        let result = crate::attach::submit(
+        let result = baton::attach::submit(
             &home,
             &credential,
             &thread_id,
             &text,
             &key,
-            crate::attach::ATTACH_TIMEOUT,
+            baton::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::SubmitDone { result });
@@ -21600,7 +21600,7 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
 }
 
 fn start_issue_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, number: u64) {
-    start_issue_task_with(state, store, number, &crate::git_workflow::gh_binary());
+    start_issue_task_with(state, store, number, &baton::git_workflow::gh_binary());
 }
 
 fn start_issue_task_with(
@@ -21614,11 +21614,11 @@ fn start_issue_task_with(
         return;
     }
     let plan =
-        match crate::tasks::plan_task_with(std::path::Path::new(&state.thread.cwd), number, gh) {
+        match baton::tasks::plan_task_with(std::path::Path::new(&state.thread.cwd), number, gh) {
             Ok(plan) => plan,
             Err(error) => {
                 state.notice = Some(
-                    crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
+                    baton::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
                 );
                 return;
             }
@@ -21637,7 +21637,7 @@ struct TaskSeed {
 fn begin_issue_task(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    plan: crate::tasks::TaskPlan,
+    plan: baton::tasks::TaskPlan,
 ) {
     begin_task(
         state,
@@ -21657,15 +21657,15 @@ fn start_linear_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, ident
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
-    if let Err(error) = crate::linear::validate_identifier(identifier) {
+    if let Err(error) = baton::linear::validate_identifier(identifier) {
         state.notice = Some(format!("task: {error}"));
         return;
     }
-    match crate::linear::fetch_issue(&state.home, identifier) {
+    match baton::linear::fetch_issue(&state.home, identifier) {
         Ok(issue) => begin_linear_task(state, store, issue),
         Err(error) => {
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
+                baton::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
             );
         }
     }
@@ -21674,7 +21674,7 @@ fn start_linear_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, ident
 fn begin_linear_task(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    issue: crate::linear::LinearIssue,
+    issue: baton::linear::LinearIssue,
 ) {
     if state.running {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
@@ -21693,11 +21693,11 @@ fn begin_linear_task(
         return;
     }
     let cwd = state.thread.cwd.clone();
-    let root = match crate::worktree::repo_root(std::path::Path::new(&cwd)) {
+    let root = match baton::worktree::repo_root(std::path::Path::new(&cwd)) {
         Ok(root) => root,
         Err(error) => {
             state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
+                baton::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
             );
             return;
         }
@@ -21722,7 +21722,7 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
     }
     let provider = state.thread.current_provider;
     auto_advance_cooling_profile(state, provider);
-    let worktree = match crate::tasks::create_branch_worktree(&state.home, &seed.root, &seed.branch)
+    let worktree = match baton::tasks::create_branch_worktree(&state.home, &seed.root, &seed.branch)
     {
         Ok(worktree) => worktree,
         Err(error) => {
@@ -21731,7 +21731,7 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
         }
     };
     let setup_root =
-        crate::worktree::project_identity_root(&seed.root).unwrap_or_else(|| seed.root.clone());
+        baton::worktree::project_identity_root(&seed.root).unwrap_or_else(|| seed.root.clone());
     state.stash_composer();
     state.save_run_state();
     state.thread = {
@@ -21972,7 +21972,7 @@ fn run_shell_command(state: &mut TuiState, command: String) {
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
     let shell = state.shell_bin.clone();
     std::thread::spawn(move || {
-        let result = crate::shell::run_with_shell(
+        let result = baton::shell::run_with_shell(
             &shell,
             &cwd,
             &command,
@@ -21987,7 +21987,7 @@ fn run_shell_command(state: &mut TuiState, command: String) {
     });
 }
 
-fn shell_status(result: &crate::shell::ShellResult) -> String {
+fn shell_status(result: &baton::shell::ShellResult) -> String {
     let exit = match result.exit_code {
         Some(code) => format!("exit {code}"),
         None => "signal".to_string(),
@@ -22023,7 +22023,7 @@ fn terminal_command_lines(thread_mode: &str, command: &str, width: usize) -> Vec
 }
 
 fn terminal_command_body_lines(command: &str, width: usize) -> Vec<Line<'static>> {
-    let command = crate::sanitize::sanitize_terminal_text(command);
+    let command = baton::sanitize::sanitize_terminal_text(command);
     let mut lines = Vec::new();
     for (line_index, line) in command.lines().enumerate() {
         for (row_index, row) in wrap_transcript_text(line, width.saturating_sub(4).max(1))
@@ -22053,7 +22053,7 @@ fn terminal_command_body_lines(command: &str, width: usize) -> Vec<Line<'static>
 
 fn terminal_output_lines(status: &str, output: &str, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let output = crate::sanitize::sanitize_terminal_text(output);
+    let output = baton::sanitize::sanitize_terminal_text(output);
     let output = output.trim_end_matches('\n');
     if output.trim().is_empty() {
         lines.push(Line::styled(
@@ -22267,7 +22267,7 @@ fn background_needs_input(tasks: &[BackgroundTask]) -> bool {
 /// Tasks with a live process. A failed receipt stays visible but is not
 /// running, so it neither holds the machine awake nor counts in the status.
 fn background_running(tasks: &[BackgroundTask]) -> usize {
-    crate::adapters::running_background_tasks(tasks)
+    baton::adapters::running_background_tasks(tasks)
 }
 
 fn background_keep_awake_needed(
@@ -22279,7 +22279,7 @@ fn background_keep_awake_needed(
 fn sync_background_keep_awake(state: &mut TuiState) {
     let live = background_keep_awake_needed(&state.background_tasks_by_thread);
     if live && state.background_keep_awake.is_none() {
-        state.background_keep_awake = Some(crate::keep_awake::KeepAwake::acquire());
+        state.background_keep_awake = Some(baton::keep_awake::KeepAwake::acquire());
     } else if !live {
         state.background_keep_awake = None;
     }
@@ -22335,7 +22335,7 @@ fn background_task_rows(tasks: &[BackgroundTask], width: usize) -> Vec<Line<'sta
         {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                crate::sanitize::sanitize_terminal_text(description).into_owned(),
+                baton::sanitize::sanitize_terminal_text(description).into_owned(),
                 Style::default().fg(COLORS.muted),
             ));
         }
@@ -22543,11 +22543,11 @@ fn dispatch_message_with_drain(
         let mut marked = text.trim_end().to_string();
         for path in state.pending_images.drain(..) {
             marked.push('\n');
-            marked.push_str(&crate::attachments::image_marker(&path));
+            marked.push_str(&baton::attachments::image_marker(&path));
         }
         for path in state.pending_files.drain(..) {
             marked.push('\n');
-            marked.push_str(&crate::attachments::file_marker_for(
+            marked.push_str(&baton::attachments::file_marker_for(
                 std::path::Path::new(&state.thread.cwd),
                 &path,
             ));
@@ -22593,7 +22593,7 @@ fn dispatch_message_with_drain(
             submit_with_drain(state, store, engine_command_sender, text, drain_queued);
             return;
         }
-        if crate::worktree::repo_root(std::path::Path::new(&state.thread.cwd)).is_err() {
+        if baton::worktree::repo_root(std::path::Path::new(&state.thread.cwd)).is_err() {
             state.notice = Some(
                 "orchestrate needs a git repository; this prompt runs on a single harness".into(),
             );
@@ -22701,7 +22701,7 @@ fn handle_activity_key(
         KeyCode::Enter => view.expanded = !view.expanded,
         KeyCode::Char('y') => {
             if let Some(row) = view.rows.get(view.selected) {
-                match crate::clipboard::copy(&crate::activity::summary(row)) {
+                match baton::clipboard::copy(&baton::activity::summary(row)) {
                     Ok(()) => state.notice = Some("activity summary copied".into()),
                     Err(error) => state.notice = Some(format!("cannot copy activity: {error}")),
                 }
@@ -22741,8 +22741,8 @@ fn handle_review_key(
     };
 
     if let Some(input) = review.search_input.as_mut() {
-        if let Some(line_action) = crate::keymap::line_edit_action(&key) {
-            crate::keymap::edit_line(line_action, input);
+        if let Some(line_action) = baton::keymap::line_edit_action(&key) {
+            baton::keymap::edit_line(line_action, input);
             state.review = Some(review);
             return;
         }
@@ -22835,7 +22835,7 @@ fn handle_review_key(
                 input.pop();
             }
             KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                match crate::clipboard::copy(input) {
+                match baton::clipboard::copy(input) {
                     Ok(()) => state.notice = Some("note copied".into()),
                     Err(error) => state.notice = Some(format!("cannot copy note: {error}")),
                 }
@@ -22890,7 +22890,7 @@ fn handle_review_key(
                     " "
                 };
                 let text = format!("{}:{} {} {}", row.path, row.line_number, sign, row.text);
-                match crate::clipboard::copy(&text) {
+                match baton::clipboard::copy(&text) {
                     Ok(()) => state.notice = Some("review row copied".into()),
                     Err(error) => state.notice = Some(format!("cannot copy review row: {error}")),
                 }
@@ -23286,12 +23286,12 @@ fn settle_run_from_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, 
         return;
     };
     let verdict = RunVerdict::ALL[index.min(RunVerdict::ALL.len() - 1)];
-    let audit = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let audit = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(&run_id),
         None,
-        crate::audit::AuditAction::OrchestrationSettle,
+        baton::audit::AuditAction::OrchestrationSettle,
         &serde_json::json!({
             "run_id": run_id,
             "verdict": verdict.as_str(),
@@ -23413,16 +23413,16 @@ fn handle_composer_key_inner(
         return;
     }
 
-    if let Some(action) = crate::keymap::composer_action(&key) {
+    if let Some(action) = baton::keymap::composer_action(&key) {
         match action {
-            crate::keymap::ComposerAction::LineStart => {
+            baton::keymap::ComposerAction::LineStart => {
                 let (start, _) = state.cursor_line_bounds();
                 state.input_cursor = start;
             }
-            crate::keymap::ComposerAction::DeleteWord => state.delete_word_before_cursor(),
-            crate::keymap::ComposerAction::ClearLine => state.set_input(String::new()),
-            crate::keymap::ComposerAction::WordLeft => state.move_word_left(),
-            crate::keymap::ComposerAction::WordRight => state.move_word_right(),
+            baton::keymap::ComposerAction::DeleteWord => state.delete_word_before_cursor(),
+            baton::keymap::ComposerAction::ClearLine => state.set_input(String::new()),
+            baton::keymap::ComposerAction::WordLeft => state.move_word_left(),
+            baton::keymap::ComposerAction::WordRight => state.move_word_right(),
         }
         state.suggestion_index = 0;
         state.esc_primed = false;
@@ -23935,10 +23935,10 @@ fn handoff_target(state: &TuiState, store: &Arc<Mutex<BatonStore>>) -> Option<(P
     let target_profile = match thread_profile(state, state.thread.current_provider) {
         Some(name) if name.is_empty() => None,
         Some(name) => Some(name),
-        None => crate::config::load_config_file(&state.home)
+        None => baton::config::load_config_file(&state.home)
             .as_ref()
             .and_then(|file| {
-                crate::config::active_profile_name(file, state.thread.current_provider)
+                baton::config::active_profile_name(file, state.thread.current_provider)
             }),
     };
     // A preview asks the user to approve context for another harness or
@@ -24116,7 +24116,7 @@ fn retry_blocked_reason(
                 .flatten()
                 .filter(|run| {
                     run.owner_pid.is_none_or(|pid| {
-                        !crate::process::process_identity_alive(pid, run.owner_start.as_deref())
+                        !baton::process::process_identity_alive(pid, run.owner_start.as_deref())
                     })
                 });
             return Ok(Some(match stale {
@@ -24156,7 +24156,7 @@ fn retry_turn_state_notice(store: &Arc<Mutex<BatonStore>>, thread_id: &str, turn
 
 /// The earliest future reset among windows that already report a reached
 /// limit. A stale reset in the past is not a reason to retry.
-fn limit_reset_after(info: Option<&crate::types::RateLimitInfo>, now: i64) -> Option<i64> {
+fn limit_reset_after(info: Option<&baton::types::RateLimitInfo>, now: i64) -> Option<i64> {
     let info = info?;
     let mut resets = Vec::new();
     let mut collect = |used_percent: i64, resets_at: Option<i64>| {
@@ -24187,7 +24187,7 @@ fn limit_reset_after(info: Option<&crate::types::RateLimitInfo>, now: i64) -> Op
 
 /// The latest future reset among windows that already report a reached
 /// limit. A profile stays cooling until every reached window resets.
-fn limit_cooldown_after(info: &crate::types::RateLimitInfo, now: i64) -> Option<i64> {
+fn limit_cooldown_after(info: &baton::types::RateLimitInfo, now: i64) -> Option<i64> {
     let mut resets = Vec::new();
     let mut collect = |used_percent: i64, resets_at: Option<i64>| {
         if used_percent >= 100 {
@@ -24232,8 +24232,8 @@ fn profile_cooldown_target(
             .flatten()
             .and_then(|session| session.profile)
             .or_else(|| {
-                crate::config::load_config_file(&state.home)
-                    .and_then(|file| crate::config::active_profile_name(&file, provider))
+                baton::config::load_config_file(&state.home)
+                    .and_then(|file| baton::config::active_profile_name(&file, provider))
             }),
     }
 }
@@ -24242,7 +24242,7 @@ fn record_profile_cooldown(
     state: &mut TuiState,
     provider: ProviderId,
     profile: Option<&str>,
-    info: &crate::types::RateLimitInfo,
+    info: &baton::types::RateLimitInfo,
     show_notice: bool,
 ) {
     let now = chrono::Utc::now();
@@ -24350,19 +24350,19 @@ fn queue_limit_resume(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     let saved = store
         .lock()
         .unwrap()
-        .save_pending_resume(&crate::store::PendingResumeRow {
+        .save_pending_resume(&baton::store::PendingResumeRow {
             thread_id: pending.thread_id.clone(),
             turn: pending.turn,
             provider: pending.provider.clone(),
             prompt: pending.prompt.clone(),
             due_at: pending.due_at,
             reset_stamp: pending.reset_stamp,
-            created_at: crate::store::now_iso(),
+            created_at: baton::store::now_iso(),
         })
         .is_ok();
     state.pending_resumes.push(pending);
     let label = chrono::DateTime::from_timestamp(reset, 0)
-        .map(|until| crate::snooze::wake_label(until, chrono::Utc::now()));
+        .map(|until| baton::snooze::wake_label(until, chrono::Utc::now()));
     let suffix = if saved { "" } else { " (not saved)" };
     state.notice = Some(match label {
         Some(label) => format!("limit reached; retry queued for {label}{suffix}"),
@@ -24655,41 +24655,41 @@ fn retry_turn(
         prompt,
         SubmitOptions {
             skip_handoff: true,
-            expected_provider: Some(crate::types::ProviderKey::from(choice.current_provider_id)),
+            expected_provider: Some(baton::types::ProviderKey::from(choice.current_provider_id)),
             retry: true,
             ..Default::default()
         },
     );
 }
 
-fn effective_default_session_mode(state: &TuiState) -> crate::types::SessionMode {
-    crate::config::default_session_mode_with(&state.home, state.policy.as_ref())
+fn effective_default_session_mode(state: &TuiState) -> baton::types::SessionMode {
+    baton::config::default_session_mode_with(&state.home, state.policy.as_ref())
 }
 
 /// `/task` keeps its single-harness fallback, but a locked or explicit default
 /// still wins over it.
-fn task_default_session_mode(state: &TuiState) -> crate::types::SessionMode {
+fn task_default_session_mode(state: &TuiState) -> baton::types::SessionMode {
     if let Some(locked) = state
         .policy
         .as_ref()
-        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
-        .and_then(crate::types::SessionMode::parse)
+        .and_then(|policy| policy.locked_string(baton::policy::SETTING_DEFAULT_MODE))
+        .and_then(baton::types::SessionMode::parse)
     {
         return locked;
     }
-    if let Some(configured) = crate::config::configured_session_mode(&state.home) {
+    if let Some(configured) = baton::config::configured_session_mode(&state.home) {
         return configured;
     }
     state
         .policy
         .as_ref()
-        .and_then(|policy| policy.setting_string(crate::policy::SETTING_DEFAULT_MODE))
-        .and_then(crate::types::SessionMode::parse)
+        .and_then(|policy| policy.setting_string(baton::policy::SETTING_DEFAULT_MODE))
+        .and_then(baton::types::SessionMode::parse)
         .unwrap_or(SessionMode::Single)
 }
 
-fn effective_missed_run_policy(state: &TuiState) -> crate::config::MissedRunPolicy {
-    crate::config::missed_run_policy_with(&state.home, state.policy.as_ref())
+fn effective_missed_run_policy(state: &TuiState) -> baton::config::MissedRunPolicy {
+    baton::config::missed_run_policy_with(&state.home, state.policy.as_ref())
 }
 
 fn locked_setting_label(state: &TuiState, action: SettingsAction) -> Option<String> {
@@ -24706,13 +24706,13 @@ fn locked_setting_label(state: &TuiState, action: SettingsAction) -> Option<Stri
 }
 
 fn resolve_background(
-    choice: crate::config::ThemeChoice,
+    choice: baton::config::ThemeChoice,
     detected: capability::Background,
 ) -> capability::Background {
     match choice {
-        crate::config::ThemeChoice::Auto => detected,
-        crate::config::ThemeChoice::Light => capability::Background::Light,
-        crate::config::ThemeChoice::Dark => capability::Background::Dark,
+        baton::config::ThemeChoice::Auto => detected,
+        baton::config::ThemeChoice::Light => capability::Background::Light,
+        baton::config::ThemeChoice::Dark => capability::Background::Dark,
     }
 }
 
@@ -24720,7 +24720,7 @@ fn resolve_background(
 /// terminal, and only a change requests a repaint.
 fn apply_detected_background(state: &mut TuiState, detected: capability::Background) -> bool {
     state.detected_background = detected;
-    if state.theme_choice != crate::config::ThemeChoice::Auto {
+    if state.theme_choice != baton::config::ThemeChoice::Auto {
         return false;
     }
     let next = resolve_background(state.theme_choice, detected);
@@ -24742,7 +24742,7 @@ fn background_theme_label(background: capability::Background) -> &'static str {
 fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
     let mode_values = ["orchestrate", "single"];
     let default_mode = effective_default_session_mode(state);
-    let bell = crate::config::bell_enabled_with(&state.home, state.policy.as_ref());
+    let bell = baton::config::bell_enabled_with(&state.home, state.policy.as_ref());
     let missed_run = effective_missed_run_policy(state);
     let mut categories = vec![
         SettingsCategory {
@@ -24767,12 +24767,12 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
         SettingsCategory {
             label: "schedule missed run".to_string(),
             values: vec![
-                crate::config::MissedRunPolicy::Coalesce
+                baton::config::MissedRunPolicy::Coalesce
                     .as_str()
                     .to_string(),
-                crate::config::MissedRunPolicy::Skip.as_str().to_string(),
+                baton::config::MissedRunPolicy::Skip.as_str().to_string(),
             ],
-            current: usize::from(missed_run == crate::config::MissedRunPolicy::Skip),
+            current: usize::from(missed_run == baton::config::MissedRunPolicy::Skip),
             action: SettingsAction::ScheduleMissedRun,
             locked: locked_setting_label(state, SettingsAction::ScheduleMissedRun),
             hint: None,
@@ -24781,9 +24781,9 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             label: "theme".to_string(),
             values: vec!["auto".to_string(), "light".to_string(), "dark".to_string()],
             current: match state.theme_choice {
-                crate::config::ThemeChoice::Auto => 0,
-                crate::config::ThemeChoice::Light => 1,
-                crate::config::ThemeChoice::Dark => 2,
+                baton::config::ThemeChoice::Auto => 0,
+                baton::config::ThemeChoice::Light => 1,
+                baton::config::ThemeChoice::Dark => 2,
             },
             action: SettingsAction::Theme,
             locked: locked_setting_label(state, SettingsAction::Theme),
@@ -24833,19 +24833,19 @@ fn write_global_setting(
             format!("notifications bell {}", if enabled { "on" } else { "off" })
         }
         SettingsAction::ScheduleMissedRun => {
-            let policy = crate::config::MissedRunPolicy::parse(value)
+            let policy = baton::config::MissedRunPolicy::parse(value)
                 .ok_or_else(|| "invalid missed-run choice".to_string())?;
             format!("schedule missed run set to {}", policy.as_str())
         }
         SettingsAction::Theme => {
-            let choice = crate::config::ThemeChoice::parse(value)
+            let choice = baton::config::ThemeChoice::parse(value)
                 .ok_or_else(|| "invalid theme choice".to_string())?;
             let effective = resolve_background(choice, state.detected_background);
             if effective != state.background {
                 state.background = effective;
                 state.background_repaint = true;
             }
-            if choice == crate::config::ThemeChoice::Auto {
+            if choice == baton::config::ThemeChoice::Auto {
                 format!(
                     "theme set to auto; the terminal background is {}",
                     background_theme_label(effective)
@@ -24856,7 +24856,7 @@ fn write_global_setting(
         }
         SettingsAction::ReadOnly => unreachable!(),
     };
-    crate::config::update_config_file(&state.home, true, |file| {
+    baton::config::update_config_file(&state.home, true, |file| {
         match action {
             SettingsAction::DefaultMode => {
                 let mode = SessionMode::parse(value).expect("validated above");
@@ -24864,12 +24864,12 @@ fn write_global_setting(
             }
             SettingsAction::Bell => file.notifications.bell = Some(value == "on"),
             SettingsAction::ScheduleMissedRun => {
-                let policy = crate::config::MissedRunPolicy::parse(value).expect("validated above");
+                let policy = baton::config::MissedRunPolicy::parse(value).expect("validated above");
                 file.schedule.missed_run =
                     Some(serde_json::Value::String(policy.as_str().to_string()));
             }
             SettingsAction::Theme => {
-                let choice = crate::config::ThemeChoice::parse(value).expect("validated above");
+                let choice = baton::config::ThemeChoice::parse(value).expect("validated above");
                 file.theme = Some(choice.as_str().to_string());
             }
             SettingsAction::ReadOnly => unreachable!(),
@@ -24881,7 +24881,7 @@ fn write_global_setting(
         state.bell_enabled = value == "on";
     }
     if action == SettingsAction::Theme {
-        state.theme_choice = crate::config::ThemeChoice::parse(value).expect("validated above");
+        state.theme_choice = baton::config::ThemeChoice::parse(value).expect("validated above");
     }
     let note = match record_settings_write(store, state, action, value) {
         Ok(()) => String::new(),
@@ -24895,7 +24895,7 @@ fn write_global_setting(
 fn switch_thread_worktree(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    entry: &crate::worktree::ManagedWorktree,
+    entry: &baton::worktree::ManagedWorktree,
 ) -> Result<(), String> {
     if state.running || state.orchestration_pending || state.submit_pending {
         return Err("wait for the current work to finish before switching worktrees".into());
@@ -24957,15 +24957,15 @@ fn reopen_worktree_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) 
 /// project, so its own picker stays unscoped.
 fn worktree_project_scope(state: &TuiState) -> Option<String> {
     let cwd = std::path::Path::new(&state.thread.cwd);
-    if crate::worktree::read_task_folder(cwd).is_some() {
+    if baton::worktree::read_task_folder(cwd).is_some() {
         return None;
     }
-    crate::worktree::project_identity_root(cwd).map(|root| root.to_string_lossy().to_string())
+    baton::worktree::project_identity_root(cwd).map(|root| root.to_string_lossy().to_string())
 }
 
 fn spawn_worktree_cleanup(
     state: &mut TuiState,
-    entry: crate::worktree::ManagedWorktree,
+    entry: baton::worktree::ManagedWorktree,
     shipped: Vec<String>,
 ) {
     let title = worktree_entry_title(&entry);
@@ -24974,13 +24974,13 @@ fn spawn_worktree_cleanup(
     state.worktree_cleanup = Some(title.clone());
     state.notice = Some(format!("cleaning {title} in the background..."));
     std::thread::spawn(move || {
-        let result = (|| -> Result<crate::worktree::WorktreeCleanup, String> {
-            let store = crate::store::BatonStore::open(&home.join("baton.sqlite"))
+        let result = (|| -> Result<baton::worktree::WorktreeCleanup, String> {
+            let store = baton::store::BatonStore::open(&home.join("baton.sqlite"))
                 .map_err(|error| format!("{error:#}"))?;
-            Ok(crate::worktree::clean_managed_entry_with_teardown(
+            Ok(baton::worktree::clean_managed_entry_with_teardown(
                 &store,
                 &home,
-                crate::audit::TUI_ACTOR,
+                baton::audit::TUI_ACTOR,
                 &entry,
                 false,
                 &shipped,
@@ -25037,8 +25037,8 @@ fn list_worktree_picker_entries(
     store: &Arc<Mutex<BatonStore>>,
     project: Option<&str>,
     project_only: bool,
-) -> anyhow::Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>)> {
-    let mut entries = crate::worktree::list_managed(home)?;
+) -> anyhow::Result<(Vec<baton::worktree::ManagedWorktree>, Vec<String>)> {
+    let mut entries = baton::worktree::list_managed(home)?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     if let Some(project) = project {
         if project_only {
@@ -25058,7 +25058,7 @@ fn list_worktree_picker_entries(
 fn load_worktree_picker(
     state: &TuiState,
     store: &Arc<Mutex<BatonStore>>,
-) -> anyhow::Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>)> {
+) -> anyhow::Result<(Vec<baton::worktree::ManagedWorktree>, Vec<String>)> {
     list_worktree_picker_entries(
         &state.home,
         store,
@@ -25090,12 +25090,12 @@ fn open_worktree_picker_async(state: &mut TuiState) {
 }
 
 fn doctor_report_lines(
-    report: &crate::doctor::DoctorReport,
+    report: &baton::doctor::DoctorReport,
     focus: Option<ProviderId>,
 ) -> Vec<String> {
     let text = match focus {
-        Some(provider) => crate::doctor::render_provider(report, provider),
-        None => crate::doctor::render(report),
+        Some(provider) => baton::doctor::render_provider(report, provider),
+        None => baton::doctor::render(report),
     };
     text.lines().map(str::to_string).collect()
 }
@@ -25136,9 +25136,9 @@ fn open_doctor_report(
     let store = Arc::clone(&state.store);
     let sender = state.doctor_sender.clone();
     std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<crate::doctor::DoctorReport> {
-            let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
-            crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)
+        let result = (|| -> anyhow::Result<baton::doctor::DoctorReport> {
+            let snapshot = baton::doctor::snapshot(&store.lock().unwrap())?;
+            baton::doctor::build_from_snapshot(&home, &cwd, &snapshot)
         })()
         .map_err(|error| error.to_string());
         let _ = sender.send(DoctorReportEvent {
@@ -25229,10 +25229,10 @@ fn start_doctor_latest(state: &mut TuiState, focus: Option<ProviderId>) {
     let store = Arc::clone(&state.store);
     let sender = state.doctor_sender.clone();
     std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<crate::doctor::DoctorReport> {
-            let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
-            let mut report = crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)?;
-            crate::doctor::fill_latest(&mut report);
+        let result = (|| -> anyhow::Result<baton::doctor::DoctorReport> {
+            let snapshot = baton::doctor::snapshot(&store.lock().unwrap())?;
+            let mut report = baton::doctor::build_from_snapshot(&home, &cwd, &snapshot)?;
+            baton::doctor::fill_latest(&mut report);
             Ok(report)
         })()
         .map_err(|error| error.to_string());
@@ -25335,11 +25335,11 @@ fn start_doctor_update(state: &mut TuiState, provider: ProviderId) {
     let store = Arc::clone(&state.store);
     let sender = state.doctor_update_sender.clone();
     std::thread::spawn(move || {
-        let run = crate::doctor::run_harness_update(provider, &executable, &update, &cwd)
+        let run = baton::doctor::run_harness_update(provider, &executable, &update, &cwd)
             .map_err(|error| error.to_string());
-        let report = (|| -> anyhow::Result<crate::doctor::DoctorReport> {
-            let snapshot = crate::doctor::snapshot(&store.lock().unwrap())?;
-            crate::doctor::build_from_snapshot(&home, &cwd, &snapshot)
+        let report = (|| -> anyhow::Result<baton::doctor::DoctorReport> {
+            let snapshot = baton::doctor::snapshot(&store.lock().unwrap())?;
+            baton::doctor::build_from_snapshot(&home, &cwd, &snapshot)
         })()
         .map_err(|error| error.to_string());
         let _ = sender.send(DoctorUpdateEvent {
@@ -25555,7 +25555,7 @@ fn open_image_picker(state: &mut TuiState) {
     if let Ok(read) = std::fs::read_dir(root) {
         for entry in read.flatten() {
             let path = entry.path();
-            if path.is_file() && crate::attachments::is_image_path(&path) {
+            if path.is_file() && baton::attachments::is_image_path(&path) {
                 entries.push(path);
             }
         }
@@ -25585,7 +25585,7 @@ fn paste_clipboard_image(state: &mut TuiState) {
         state.notice = Some("at most four images per prompt".into());
         return;
     }
-    match crate::clipboard::read_image(&state.home) {
+    match baton::clipboard::read_image(&state.home) {
         Ok(Some(path)) => {
             state.pending_images.push(path.clone());
             state.notice = Some(format!(
@@ -25612,7 +25612,7 @@ fn file_attachments_allowed(state: &TuiState) -> bool {
 }
 
 fn stage_file(state: &mut TuiState, path: std::path::PathBuf) {
-    if let Err(error) = crate::attachments::validate_file_path(&path) {
+    if let Err(error) = baton::attachments::validate_file_path(&path) {
         state.notice = Some(format!("cannot attach file: {error}"));
         return;
     }
@@ -25799,7 +25799,7 @@ fn handle_command(
                 .filter(|message| message.role == "assistant")
                 .nth(index - 1);
             match reply {
-                Some(reply) => match crate::clipboard::copy(&reply.text) {
+                Some(reply) => match baton::clipboard::copy(&reply.text) {
                     Ok(()) => {
                         state.notice = Some(format!(
                             "copied assistant reply {} ({} chars)",
@@ -25845,7 +25845,7 @@ fn handle_command(
             };
             if parsed.worktrees {
                 if let Err(error) =
-                    crate::worktree::repo_root(std::path::Path::new(&state.thread.cwd))
+                    baton::worktree::repo_root(std::path::Path::new(&state.thread.cwd))
                 {
                     state.notice = Some(format!(
                         "/multi --worktrees needs a git repository: {error}"
@@ -25887,7 +25887,7 @@ fn handle_command(
                     let resolved =
                         resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
                     let model = resolved.for_provider(provider).model.clone();
-                    let mut thread = guard.draft_thread(crate::store::NewThread {
+                    let mut thread = guard.draft_thread(baton::store::NewThread {
                         title: format!("[multi] {prompt}"),
                         cwd: state.thread.cwd.clone(),
                         provider_key: None,
@@ -26041,7 +26041,7 @@ fn handle_command(
             let turn_count = turns.len();
             let latest = turns.into_iter().last();
             let profile = thread_profile(state, state.thread.current_provider);
-            let provider_config = crate::config::resolve_provider_config_pinned(
+            let provider_config = baton::config::resolve_provider_config_pinned(
                 state.thread.current_provider,
                 &state.home,
                 std::path::Path::new(&state.thread.cwd),
@@ -26071,11 +26071,11 @@ fn handle_command(
             if let Some(role) = &state.thread.role {
                 text.push_str(&format!("\nrole: {role}"));
             }
-            text.push_str(&format!("\n{}", crate::resources::status_line(&state.home)));
+            text.push_str(&format!("\n{}", baton::resources::status_line(&state.home)));
             text.push_str(&format!(
                 "\nlaunch log: {}",
-                crate::sanitize::sanitize_terminal_text(
-                    &crate::launch_log::path(&state.home).display().to_string()
+                baton::sanitize::sanitize_terminal_text(
+                    &baton::launch_log::path(&state.home).display().to_string()
                 )
             ));
             let tracked = state
@@ -26086,19 +26086,19 @@ fn handle_command(
                 .unwrap_or_default();
             let tracked = tracked
                 .iter()
-                .filter(|row| crate::process::probe(row).alive)
+                .filter(|row| baton::process::probe(row).alive)
                 .map(|row| (row.provider.as_str().to_string(), row.pid))
                 .collect::<Vec<_>>();
-            let agent_usage = crate::resources::rank_agents(&tracked);
+            let agent_usage = baton::resources::rank_agents(&tracked);
             if !agent_usage.is_empty() {
                 text.push_str(&format!(
                     "\nagents: {}",
-                    crate::resources::describe_agents(&agent_usage)
+                    baton::resources::describe_agents(&agent_usage)
                 ));
             }
             match &state.goal {
                 Some(goal) => {
-                    let clock = crate::store::GoalClock {
+                    let clock = baton::store::GoalClock {
                         started_at: state.thread.goal_started_at.clone(),
                         paused_at: state.thread.goal_paused_at.clone(),
                     };
@@ -26126,7 +26126,7 @@ fn handle_command(
                 .take(3)
             {
                 let detail = task.description.as_deref().unwrap_or(&task.id);
-                let detail = crate::sanitize::sanitize_terminal_text(detail);
+                let detail = baton::sanitize::sanitize_terminal_text(detail);
                 text.push_str(&format!("\n  needs input: {detail}"));
             }
             let open_turn = latest
@@ -26210,7 +26210,7 @@ fn handle_command(
                     .unwrap_or_default();
                 let messages = store.list_messages(&state.thread.id).unwrap_or_default();
                 let usage = store.list_usage(Some(&state.thread.id)).unwrap_or_default();
-                crate::activity::build(&state.thread, &turns, &messages, &usage)
+                baton::activity::build(&state.thread, &turns, &messages, &usage)
             };
             if rows.is_empty() {
                 state.notice = Some("no turns yet; run a turn, then /activity".into());
@@ -26445,9 +26445,9 @@ fn handle_command(
                 let mut rest = args[1..].to_vec();
                 let mode = if rest.first().map(String::as_str) == Some("--staged") {
                     rest.remove(0);
-                    crate::git_workflow::CommitMode::Staged
+                    baton::git_workflow::CommitMode::Staged
                 } else {
-                    crate::git_workflow::CommitMode::All
+                    baton::git_workflow::CommitMode::All
                 };
                 if rest.first().map(String::as_str) == Some("--") {
                     rest.remove(0);
@@ -26475,7 +26475,7 @@ fn handle_command(
             Some("review") => {
                 let Some(action) = args
                     .get(1)
-                    .and_then(|value| crate::git_workflow::PrReviewAction::parse(value))
+                    .and_then(|value| baton::git_workflow::PrReviewAction::parse(value))
                 else {
                     state.overlay = Overlay::GitReviewPicker { selected: 0 };
                     return;
@@ -26490,7 +26490,7 @@ fn handle_command(
             Some("merge") => {
                 let Some(method) = args
                     .get(1)
-                    .and_then(|value| crate::git_workflow::PrMergeMethod::parse(value))
+                    .and_then(|value| baton::git_workflow::PrMergeMethod::parse(value))
                 else {
                     state.overlay = Overlay::GitMergePicker { selected: 0 };
                     return;
@@ -26535,8 +26535,8 @@ fn handle_command(
             });
             let reported_window = state.context_windows.get(&state.thread.id).copied();
             let configured_window = {
-                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-                crate::config::context_window_override(
+                let file = baton::config::load_config_file(&state.home).unwrap_or_default();
+                baton::config::context_window_override(
                     &file,
                     state.thread.current_provider,
                     &effective_model,
@@ -26564,19 +26564,19 @@ fn handle_command(
             let window_line = match (latest_context, window) {
                 (Some(tokens), Some(window)) if window > 0 => format!(
                     "context window: {} used of {} ({:.1}%{})",
-                    crate::usage::format_token_count(tokens),
-                    crate::usage::format_token_count(window),
+                    baton::usage::format_token_count(tokens),
+                    baton::usage::format_token_count(window),
                     tokens as f64 / window as f64 * 100.0,
                     if configured { ", configured" } else { "" }
                 ),
                 (Some(tokens), _) => format!(
                     "context window: {} used, window unknown (this harness has not reported one)",
-                    crate::usage::format_token_count(tokens)
+                    baton::usage::format_token_count(tokens)
                 ),
                 (None, Some(window)) => format!(
                     "context window: no turn usage yet, {}window {}",
                     if configured { "configured " } else { "" },
-                    crate::usage::format_token_count(window)
+                    baton::usage::format_token_count(window)
                 ),
                 (None, None) => "context window: unknown".to_string(),
             };
@@ -26587,7 +26587,7 @@ fn handle_command(
                 streaming_chars as f64 / 1000.0
             ));
         }
-        "/init" => match crate::memory::init_memory_file(std::path::Path::new(&state.thread.cwd)) {
+        "/init" => match baton::memory::init_memory_file(std::path::Path::new(&state.thread.cwd)) {
             Ok(result) => state.notice = Some(result),
             Err(error) => state.notice = Some(format!("cannot create memory file: {error}")),
         },
@@ -26620,7 +26620,7 @@ fn handle_command(
                 }
             }
         }
-        "/roles" => match crate::roles::load(&state.home) {
+        "/roles" => match baton::roles::load(&state.home) {
             Ok(registry) => {
                 state.overlay = Overlay::RolesPicker {
                     selected: 0,
@@ -26653,7 +26653,7 @@ fn handle_command(
                 }
                 return;
             }
-            let Some(id) = crate::roles::RoleId::parse(name) else {
+            let Some(id) = baton::roles::RoleId::parse(name) else {
                 state.notice = Some(format!(
                     "unknown role {name}; use orchestrator, planner, implementor, reviewer, or off"
                 ));
@@ -26673,14 +26673,14 @@ fn handle_command(
                 );
                 return;
             }
-            let spec = match crate::roles::load(&state.home) {
+            let spec = match baton::roles::load(&state.home) {
                 Ok(registry) => registry.get(id).clone(),
                 Err(error) => {
                     state.notice = Some(format!("cannot read roles: {error}"));
                     return;
                 }
             };
-            let model = crate::orchestrate::role_model(&spec, &state.home);
+            let model = baton::orchestrate::role_model(&spec, &state.home);
             let result = {
                 let guard = store.lock().unwrap();
                 ensure_persisted(&guard, &mut state.thread).and_then(|()| {
@@ -26748,7 +26748,7 @@ fn handle_command(
                     value_index,
                 };
             }
-            Some(value) if crate::config::ThemeChoice::parse(value).is_some() => {
+            Some(value) if baton::config::ThemeChoice::parse(value).is_some() => {
                 let notice = match write_global_setting(state, store, SettingsAction::Theme, value)
                 {
                     Ok(notice) => notice,
@@ -26811,7 +26811,7 @@ fn handle_command(
             // A crash between install renames leaves the project without its
             // skill, so opening the picker is the first moment the user would
             // notice. Repair before the listing is read.
-            let repaired = crate::skills::reconcile_project_skills(&cwd)
+            let repaired = baton::skills::reconcile_project_skills(&cwd)
                 .ok()
                 .filter(|outcome| !outcome.is_empty());
             let skills = match skills_picker_rows(state, store) {
@@ -26848,7 +26848,7 @@ fn handle_command(
         }
         "/term" => {
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
-            let terminal = crate::config::load_terminal_config(&state.home);
+            let terminal = baton::config::load_terminal_config(&state.home);
             let requested_split = args.first().map(String::as_str) == Some("--split");
             let args = if requested_split {
                 &args[1..]
@@ -26856,8 +26856,8 @@ fn handle_command(
                 &args[..]
             };
             if args.is_empty() {
-                let project_root = crate::worktree::repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
-                match crate::project_config::read_terminal(&project_root) {
+                let project_root = baton::worktree::repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
+                match baton::project_config::read_terminal(&project_root) {
                     Ok(Some(project)) => {
                         let (program, program_args) = project
                             .config
@@ -26962,9 +26962,9 @@ fn handle_command(
                 Some(value) => match ProviderId::parse(value) {
                     Some(provider) => perform_switch(state, store, provider, args.get(1).cloned()),
                     None => {
-                        let key = crate::types::ProviderKey::parse(value);
+                        let key = baton::types::ProviderKey::parse(value);
                         let configured = key.as_ref().is_some_and(|key| {
-                            crate::config::configured_agents(&state.home)
+                            baton::config::configured_agents(&state.home)
                                 .map(|agents| agents.contains_key(key))
                                 .unwrap_or(false)
                         });
@@ -27004,7 +27004,7 @@ fn handle_command(
                 return;
             };
             let path = resolve_move_path(&state.thread.cwd, &raw);
-            if let Err(error) = crate::attachments::validate_image_path(&path) {
+            if let Err(error) = baton::attachments::validate_image_path(&path) {
                 state.notice = Some(format!("cannot attach image: {error}"));
                 return;
             }
@@ -27185,7 +27185,7 @@ fn handle_command(
                             return;
                         }
                     };
-                    let mode = match crate::config::AuthMode::parse(mode) {
+                    let mode = match baton::config::AuthMode::parse(mode) {
                         Some(mode) => mode,
                         None => {
                             state.notice = Some(format!("usage: /{}", auth_usage()));
@@ -27197,8 +27197,8 @@ fn handle_command(
                 (Some(provider), None) => match ProviderId::parse(provider) {
                     Some(parsed) => {
                         let selected = match resolved.for_provider(parsed).mode {
-                            crate::config::AuthMode::Api => 1,
-                            crate::config::AuthMode::Subscription => 0,
+                            baton::config::AuthMode::Api => 1,
+                            baton::config::AuthMode::Subscription => 0,
                         };
                         state.overlay = Overlay::AuthProviderPicker {
                             provider: parsed,
@@ -27358,7 +27358,7 @@ fn handle_command(
             }
         }
         "/rename" => {
-            let title = crate::sanitize::sanitize_single_line(&args.join(" "));
+            let title = baton::sanitize::sanitize_single_line(&args.join(" "));
             let title: String = title.trim().chars().take(80).collect();
             let title = title.trim().to_string();
             if title.is_empty() {
@@ -27533,7 +27533,7 @@ fn handle_command(
                 .unwrap()
                 .list_messages(&side_id)
                 .unwrap_or_default();
-            let delta: Vec<crate::store::MessageRow> = messages
+            let delta: Vec<baton::store::MessageRow> = messages
                 .into_iter()
                 .filter(|message| message.created_at > forked_at)
                 .collect();
@@ -27543,21 +27543,21 @@ fn handle_command(
                 return;
             }
             let config = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-            let secrets = crate::redact::collect(
+            let secrets = baton::redact::collect(
                 config
                     .providers
                     .values()
                     .filter_map(|provider| provider.api_key.as_deref()),
             );
-            let redacted: Vec<crate::store::MessageRow> = delta
+            let redacted: Vec<baton::store::MessageRow> = delta
                 .into_iter()
                 .map(|mut message| {
-                    message.text = crate::redact::redact(&message.text, &secrets).into_owned();
+                    message.text = baton::redact::redact(&message.text, &secrets).into_owned();
                     message
                 })
                 .collect();
             let summary =
-                crate::side_chat::merge_back_summary(&source.id, &side_id, &side_title, &redacted);
+                baton::side_chat::merge_back_summary(&source.id, &side_id, &side_title, &redacted);
             let turn = store
                 .lock()
                 .unwrap()
@@ -27676,7 +27676,7 @@ fn handle_command(
             let run_id = uuid::Uuid::new_v4().to_string();
             let short_thread = source_id[..8.min(source_id.len())].to_string();
             if repos.is_empty() {
-                let repo_root = match crate::worktree::repo_root(std::path::Path::new(&source_cwd))
+                let repo_root = match baton::worktree::repo_root(std::path::Path::new(&source_cwd))
                 {
                     Ok(root) => root,
                     Err(error) => {
@@ -27684,17 +27684,17 @@ fn handle_command(
                         return;
                     }
                 };
-                if crate::worktree::is_dirty(&repo_root).unwrap_or(false) {
+                if baton::worktree::is_dirty(&repo_root).unwrap_or(false) {
                     state.notice = Some(
                         "source checkout has uncommitted changes; commit or stash before /worktree, or use /fork to stay in this checkout".into(),
                     );
                     return;
                 }
                 let setup_root = Some(
-                    crate::worktree::project_identity_root(&repo_root)
+                    baton::worktree::project_identity_root(&repo_root)
                         .unwrap_or_else(|| repo_root.clone()),
                 );
-                let target = match crate::worktree::create(
+                let target = match baton::worktree::create(
                     &state.home,
                     &repo_root,
                     &run_id,
@@ -27724,7 +27724,7 @@ fn handle_command(
                     target,
                 );
             } else {
-                let plan = match crate::worktree::plan_task_folder(
+                let plan = match baton::worktree::plan_task_folder(
                     &state.home,
                     &run_id,
                     &title,
@@ -27759,7 +27759,7 @@ fn handle_command(
                 state.notice = Some("creating task folder | ctrl+c cancels".into());
                 let sender = state.task_folder_sender.clone();
                 std::thread::spawn(move || {
-                    let result = crate::worktree::create_task_folder_cancel(plan, Some(&cancel))
+                    let result = baton::worktree::create_task_folder_cancel(plan, Some(&cancel))
                         .map_err(|error| error.to_string());
                     let _ = sender.send(TaskFolderEvent::Created { request, result });
                 });
@@ -27849,11 +27849,11 @@ fn handle_command(
                     return;
                 }
             };
-            let claude_projects = crate::paths::claude_global_settings_dir().join("projects");
-            let codex_sessions = crate::paths::codex_global_home().join("sessions");
+            let claude_projects = baton::paths::claude_global_settings_dir().join("projects");
+            let codex_sessions = baton::paths::codex_global_home().join("sessions");
             let cursor_home = state.cursor_home.clone();
             let grok_home = state.grok_home.clone();
-            let gemini_home = crate::paths::gemini_global_home();
+            let gemini_home = baton::paths::gemini_global_home();
             let imported = store
                 .lock()
                 .unwrap()
@@ -27862,10 +27862,10 @@ fn handle_command(
             let sender = state.sessions_picker_sender.clone();
             state.overlay = Overlay::SessionsLoading { provider };
             std::thread::spawn(move || {
-                let opencode = crate::scanner::opencode_binary();
-                let result = crate::scanner::recent_sessions_with_imported(
+                let opencode = baton::scanner::opencode_binary();
+                let result = baton::scanner::recent_sessions_with_imported(
                     &imported,
-                    crate::scanner::SessionSources {
+                    baton::scanner::SessionSources {
                         claude_projects: &claude_projects,
                         codex_sessions: &codex_sessions,
                         cursor_home: Some(&cursor_home),
@@ -27982,7 +27982,7 @@ fn handle_command(
             None => {
                 let projects = {
                     let guard = store.lock().unwrap();
-                    crate::projects::list(&guard, crate::projects::DEFAULT_LIMIT)
+                    baton::projects::list(&guard, baton::projects::DEFAULT_LIMIT)
                 };
                 match projects {
                     Ok(projects) if projects.is_empty() => {
@@ -28008,10 +28008,10 @@ fn handle_command(
                     } else {
                         std::path::PathBuf::from(&state.thread.cwd).join(path)
                     };
-                    match crate::projects::add_root(&path) {
+                    match baton::projects::add_root(&path) {
                         Ok(root) => {
                             let root_text = root.to_string_lossy().to_string();
-                            let name = crate::projects::project_name(&root_text);
+                            let name = baton::projects::project_name(&root_text);
                             let now = chrono::Utc::now()
                                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                             let added = store
@@ -28021,13 +28021,13 @@ fn handle_command(
                             state.notice = Some(match added {
                                 Ok(true) => format!(
                                     "added {} | {}",
-                                    crate::sanitize::sanitize_single_line(&name),
-                                    crate::sanitize::sanitize_single_line(&root_text)
+                                    baton::sanitize::sanitize_single_line(&name),
+                                    baton::sanitize::sanitize_single_line(&root_text)
                                 ),
                                 Ok(false) => format!(
                                     "already added {} | {}",
-                                    crate::sanitize::sanitize_single_line(&name),
-                                    crate::sanitize::sanitize_single_line(&root_text)
+                                    baton::sanitize::sanitize_single_line(&name),
+                                    baton::sanitize::sanitize_single_line(&root_text)
                                 ),
                                 Err(error) => format!("cannot add project: {error}"),
                             });
@@ -28055,7 +28055,7 @@ fn handle_command(
                             std::path::PathBuf::from(&state.thread.cwd).join(path)
                         }
                     } else {
-                        match crate::projects::clone_destination(
+                        match baton::projects::clone_destination(
                             &url,
                             std::path::Path::new(&state.thread.cwd),
                         ) {
@@ -28130,7 +28130,7 @@ fn handle_command(
             let mut texts: Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
             texts.extend(state.tool_lines.iter().map(|line| line.label.as_str()));
             let mut links =
-                crate::file_links::scan(texts, std::path::Path::new(&state.thread.cwd));
+                baton::file_links::scan(texts, std::path::Path::new(&state.thread.cwd));
             if !query.is_empty() {
                 links.retain(|link| link.path.to_lowercase().contains(&query));
             }
@@ -28157,7 +28157,7 @@ fn handle_command(
                     "--regex" => regex = true,
                     flag if flag.starts_with("--") => {
                         state.overlay = Overlay::None;
-                        let flag = crate::sanitize::sanitize_terminal_text(flag);
+                        let flag = baton::sanitize::sanitize_terminal_text(flag);
                         state.notice = Some(format!(
                             "grep: unknown flag {flag} | /grep [--case|--case-sensitive] [--word] [--regex] <query>"
                         ));
@@ -28192,9 +28192,9 @@ fn handle_command(
             let cwd = state.thread.cwd.clone();
             let sender = state.grep_picker_sender.clone();
             std::thread::spawn(move || {
-                let result = crate::grep::search(
+                let result = baton::grep::search(
                     std::path::Path::new(&cwd),
-                    crate::grep::ContentOptions {
+                    baton::grep::ContentOptions {
                         query: &base_query,
                         limit: GREP_PICKER_LIMIT,
                         case_sensitive,
@@ -28646,7 +28646,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
                 Style::default().fg(COLORS.secondary),
             ));
             lines.push(Line::styled(
-                crate::activity::summary(row),
+                baton::activity::summary(row),
                 Style::default().fg(COLORS.muted),
             ));
         }
@@ -28663,7 +28663,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
         };
         for (index, row) in view.rows.iter().enumerate().skip(start).take(visible) {
             let marker = if index == selected { "›" } else { " " };
-            let text = format!("{marker} {}", crate::activity::summary(row));
+            let text = format!("{marker} {}", baton::activity::summary(row));
             let style = if index == selected {
                 Style::default()
                     .fg(COLORS.accent)
@@ -28767,7 +28767,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             && review.notes.iter().any(|note| {
                 note.path == row.path && note.line == row.line_number && note.added == row.added
             });
-        let path = crate::sanitize::sanitize_terminal_text(&row.path);
+        let path = baton::sanitize::sanitize_terminal_text(&row.path);
         let path_label = format!("{}:{}", path, row.line_number);
         let max_path = (inner.width as usize).saturating_sub(12).max(12);
         let path_label = if path_label.chars().count() > max_path {
@@ -28796,7 +28796,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
         };
         let used = path_label.chars().count() + 5;
         let text_width = (inner.width as usize).saturating_sub(used).max(1);
-        let text_value = crate::sanitize::sanitize_terminal_text(&row.text);
+        let text_value = baton::sanitize::sanitize_terminal_text(&row.text);
         let text: String = text_value.chars().take(text_width).collect();
         let mut style = Style::default().fg(row_color);
         if selected {
@@ -28839,7 +28839,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             .map(|row| {
                 format!(
                     "{}:{}",
-                    crate::sanitize::sanitize_terminal_text(&row.path),
+                    baton::sanitize::sanitize_terminal_text(&row.path),
                     row.line_number
                 )
             })
@@ -29758,9 +29758,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SkillDestinationPicker { global, .. } => {
                 let count = if *global {
-                    crate::sync::global_skill_sources().count()
+                    baton::sync::global_skill_sources().count()
                 } else {
-                    crate::sync::project_skill_harnesses().count()
+                    baton::sync::project_skill_harnesses().count()
                 };
                 count.min(10) + 4
             }
@@ -29821,8 +29821,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     .unwrap_or(0)
                     + 8
                     + usize::from(
-                        plan.forge == crate::git_workflow::Forge::GitLab
-                            && plan.action == crate::git_workflow::PrReviewAction::RequestChanges,
+                        plan.forge == baton::git_workflow::Forge::GitLab
+                            && plan.action == baton::git_workflow::PrReviewAction::RequestChanges,
                     )
             }
             Overlay::RolesPicker { roles, .. } => roles.len() + 6,
@@ -29833,8 +29833,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::AuthProviderPicker { .. } => 5,
             Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 4,
             Overlay::ProfilePicker { provider, .. } => {
-                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-                crate::config::profile_names(&file, *provider).len() + 5
+                let file = baton::config::load_config_file(&state.home).unwrap_or_default();
+                baton::config::profile_names(&file, *provider).len() + 5
             }
             Overlay::AgentAdd(_) => 9,
             Overlay::ProfileName { .. } => 6,
@@ -30899,7 +30899,7 @@ fn discover_custom_commands(home: &std::path::Path, cwd: &str) -> Vec<CustomComm
                 if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
                     if let (Some(name), Ok(contents)) = (
                         path.file_stem().and_then(|name| name.to_str()),
-                        crate::text_input::read(&path),
+                        baton::text_input::read(&path),
                     ) {
                         let (label, template) = command_frontmatter(&contents);
                         commands.insert(
@@ -30950,8 +30950,8 @@ fn command_frontmatter(contents: &str) -> (Option<String>, String) {
         if !matches!(key.trim(), "description" | "label") {
             return None;
         }
-        crate::frontmatter::scalar_value(value).map(|value| {
-            crate::sanitize::sanitize_single_line(&value)
+        baton::frontmatter::scalar_value(value).map(|value| {
+            baton::sanitize::sanitize_single_line(&value)
                 .chars()
                 .take(120)
                 .collect()
@@ -31020,8 +31020,8 @@ fn mcp_skipped_summary(skipped: &[sync::SkippedMcpServer]) -> String {
         .map(|server| {
             format!(
                 "{}: {}",
-                crate::sanitize::sanitize_single_line(&server.name),
-                crate::sanitize::sanitize_single_line(&server.reason)
+                baton::sanitize::sanitize_single_line(&server.name),
+                baton::sanitize::sanitize_single_line(&server.reason)
             )
         })
         .collect::<Vec<_>>()
@@ -31342,7 +31342,7 @@ fn open_model_picker(
     } else {
         None
     };
-    let mut models: Vec<String> = crate::models::catalog(provider)
+    let mut models: Vec<String> = baton::models::catalog(provider)
         .iter()
         .map(|model| model.to_string())
         .collect();
@@ -31420,7 +31420,7 @@ fn open_run_report(state: &mut TuiState, report: orchestrate::RunReport) {
 fn apply_switch_agent(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    key: &crate::types::ProviderKey,
+    key: &baton::types::ProviderKey,
 ) {
     if let Some(reason) = state
         .policy
@@ -31450,7 +31450,7 @@ fn apply_switch_agent(
         state.overlay = Overlay::None;
         return;
     }
-    let model = crate::config::configured_agents(&state.home)
+    let model = baton::config::configured_agents(&state.home)
         .ok()
         .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()));
     let result = {
@@ -31493,7 +31493,7 @@ fn perform_switch(
         state.notice = Some(reason);
         return;
     }
-    if let Some(hint) = crate::doctor::missing_provider_hint(provider) {
+    if let Some(hint) = baton::doctor::missing_provider_hint(provider) {
         state.notice = Some(hint);
         return;
     }
@@ -31556,18 +31556,18 @@ fn provider_label_with(provider: ProviderId, installed: bool) -> String {
 fn provider_label(provider: ProviderId) -> String {
     provider_label_with(
         provider,
-        crate::doctor::find_executable(provider.binary_name()).is_some(),
+        baton::doctor::find_executable(provider.binary_name()).is_some(),
     )
 }
 
 /// Every harness `/switch` can target: the built-in order first, then each
 /// configured agent by name.
-fn switch_targets(state: &TuiState) -> Vec<crate::types::ProviderKey> {
-    let mut targets: Vec<crate::types::ProviderKey> = PROVIDERS
+fn switch_targets(state: &TuiState) -> Vec<baton::types::ProviderKey> {
+    let mut targets: Vec<baton::types::ProviderKey> = PROVIDERS
         .iter()
         .map(|provider| (*provider).into())
         .collect();
-    if let Ok(agents) = crate::config::configured_agents(&state.home) {
+    if let Ok(agents) = baton::config::configured_agents(&state.home) {
         targets.extend(agents.into_keys());
     }
     targets
@@ -31661,7 +31661,7 @@ fn fit_header_rows(
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
-    let agents = crate::config::configured_agents(&state.home).unwrap_or_default();
+    let agents = baton::config::configured_agents(&state.home).unwrap_or_default();
     let mut lines = Vec::new();
     for (index, target) in switch_targets(state).into_iter().enumerate() {
         let denial = state
@@ -31798,7 +31798,7 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
     ]));
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -31828,7 +31828,7 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             };
             let cursor = if row == *selected { "❯" } else { " " };
             let status = match &agent.distribution {
-                crate::acp_registry::Distribution::Binary { .. } => match agent.binary_problem() {
+                baton::acp_registry::Distribution::Binary { .. } => match agent.binary_problem() {
                     Ok((key, _)) => format!("binary {key}: enter installs"),
                     Err(problem) => format!("not importable: {problem}"),
                 },
@@ -31847,7 +31847,7 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             lines.push(Line::styled(
                 format!(
                     "{cursor} {} ({})  {}  {}  [{}]",
-                    crate::sanitize::sanitize_single_line(&agent.name),
+                    baton::sanitize::sanitize_single_line(&agent.name),
                     agent.id,
                     agent.version,
                     agent.distribution.label(),
@@ -31882,8 +31882,8 @@ fn draw_registry_installing(
         Line::styled(
             format!(
                 "{} | {}",
-                crate::sanitize::sanitize_single_line(agent_id),
-                crate::sanitize::sanitize_single_line(target)
+                baton::sanitize::sanitize_single_line(agent_id),
+                baton::sanitize::sanitize_single_line(target)
             ),
             Style::default()
                 .fg(COLORS.accent)
@@ -31892,7 +31892,7 @@ fn draw_registry_installing(
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
         lines.push(Line::styled(
@@ -31945,7 +31945,7 @@ fn draw_skills_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &T
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -31982,9 +31982,9 @@ fn draw_skills_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &T
             lines.push(Line::styled(
                 format!(
                     "{cursor} {} {}  {}",
-                    crate::sanitize::sanitize_single_line(&skill.name),
-                    crate::sanitize::sanitize_single_line(&skill.version),
-                    crate::sanitize::sanitize_single_line(&skill.description)
+                    baton::sanitize::sanitize_single_line(&skill.name),
+                    baton::sanitize::sanitize_single_line(&skill.version),
+                    baton::sanitize::sanitize_single_line(&skill.description)
                 ),
                 style,
             ));
@@ -32011,8 +32011,8 @@ fn draw_skills_registry_installing(
         Line::styled(
             format!(
                 "{} | {}",
-                crate::sanitize::sanitize_single_line(name),
-                crate::sanitize::sanitize_single_line(target)
+                baton::sanitize::sanitize_single_line(name),
+                baton::sanitize::sanitize_single_line(target)
             ),
             Style::default()
                 .fg(COLORS.accent)
@@ -32021,7 +32021,7 @@ fn draw_skills_registry_installing(
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     } else {
@@ -32367,7 +32367,7 @@ fn handle_keymap_capture(
     let Some((action, _)) = KEYMAP_ACTIONS.get(selected).copied() else {
         return;
     };
-    let Some(binding) = crate::keymap::Binding::from_key(&key) else {
+    let Some(binding) = baton::keymap::Binding::from_key(&key) else {
         state.notice = Some("use ctrl+<letter> to bind a key, or esc to cancel".into());
         return;
     };
@@ -32378,7 +32378,7 @@ fn handle_keymap_capture(
             return;
         }
     };
-    let config_result = crate::config::update_config_file(&state.home, true, |file| {
+    let config_result = baton::config::update_config_file(&state.home, true, |file| {
         file.keymap.insert(action.to_string(), binding.spec());
         Ok(())
     })
@@ -32395,12 +32395,12 @@ fn handle_keymap_capture(
         capturing: false,
     };
     let mut notice = format!("{action} bound to {}", binding.label());
-    let audit = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let audit = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(&format!("keymap.{action}")),
         None,
-        crate::audit::AuditAction::SettingsWrite,
+        baton::audit::AuditAction::SettingsWrite,
         &serde_json::json!({ "key": format!("keymap.{action}"), "value": binding.spec() }),
     );
     let recorded = audit.and_then(|event| store.lock().unwrap().append_audit_event(&event));
@@ -32434,7 +32434,7 @@ fn modifier_label(modifiers: KeyModifiers) -> String {
 }
 
 struct KeymapPickerView<'a> {
-    keymap: &'a crate::keymap::Keymap,
+    keymap: &'a baton::keymap::Keymap,
     error: Option<&'a str>,
     selected: usize,
     capturing: bool,
@@ -32546,7 +32546,7 @@ fn draw_keymap_picker(frame: &mut ratatui::Frame, area: Rect, view: KeymapPicker
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_single_line(error),
+            baton::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.error),
         ));
     }
@@ -32602,7 +32602,7 @@ fn draw_mcp_toggle_picker(
         lines.push(Line::styled(
             format!(
                 "{cursor} {} | {state}",
-                crate::sanitize::sanitize_single_line(name)
+                baton::sanitize::sanitize_single_line(name)
             ),
             style,
         ));
@@ -32611,7 +32611,7 @@ fn draw_mcp_toggle_picker(
         lines.push(Line::styled(
             format!(
                 "  {} | project .mcp.json",
-                crate::sanitize::sanitize_single_line(name)
+                baton::sanitize::sanitize_single_line(name)
             ),
             Style::default().fg(COLORS.muted),
         ));
@@ -32658,7 +32658,7 @@ fn draw_mcp_remove_picker(
         lines.push(Line::styled(
             format!(
                 "{cursor} {} | {scope}",
-                crate::sanitize::sanitize_single_line(&row.name)
+                baton::sanitize::sanitize_single_line(&row.name)
             ),
             style,
         ));
@@ -32706,7 +32706,7 @@ fn draw_mcp_secrets_picker(
         lines.push(Line::styled(
             format!(
                 "{cursor} {} | {}",
-                crate::sanitize::sanitize_single_line(name),
+                baton::sanitize::sanitize_single_line(name),
                 if *stored { "stored" } else { "missing" }
             ),
             style,
@@ -32753,7 +32753,7 @@ fn draw_mcp_secret_input(frame: &mut ratatui::Frame, area: Rect, name: &str, val
 fn draw_roles_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    roles: &[crate::roles::RoleSpec],
+    roles: &[baton::roles::RoleSpec],
     selected: usize,
 ) {
     let selected_role = roles.get(selected);
@@ -32800,7 +32800,7 @@ fn draw_roles_picker(
     }
     if let Some(role) = selected_role {
         let config_path = role.config_path.display().to_string();
-        let config_path = crate::sanitize::sanitize_terminal_text(&config_path);
+        let config_path = baton::sanitize::sanitize_terminal_text(&config_path);
         lines.push(Line::styled(
             format!("config file: {}", config_path),
             Style::default().fg(COLORS.muted),
@@ -32951,15 +32951,15 @@ fn draw_copy_picker(
 }
 
 fn is_insertable_skill_name(name: &str) -> bool {
-    crate::skills::is_safe_skill_name(name)
+    baton::skills::is_safe_skill_name(name)
 }
 
 fn skill_label(value: &str, max_chars: usize) -> String {
-    let sanitized = crate::sanitize::sanitize_terminal_text(value);
+    let sanitized = baton::sanitize::sanitize_terminal_text(value);
     let mapped: String = sanitized
         .chars()
         .map(|character| match character {
-            '\n' | '\t' => crate::sanitize::REPLACEMENT,
+            '\n' | '\t' => baton::sanitize::REPLACEMENT,
             other => other,
         })
         .collect();
@@ -33009,7 +33009,7 @@ fn insert_skill(state: &mut TuiState, name: &str, source: &str) -> bool {
 }
 
 fn publish_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
-    use crate::skills::SkillPublishOutcome;
+    use baton::skills::SkillPublishOutcome;
 
     if !skill.project {
         state.notice = Some(format!("${} is already a global skill", skill.name));
@@ -33022,7 +33022,7 @@ fn publish_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
         ));
         return false;
     };
-    match crate::skills::publish_skill(&skill.path, root) {
+    match baton::skills::publish_skill(&skill.path, root) {
         Ok(SkillPublishOutcome::Published(destination)) => {
             state.overlay = Overlay::None;
             state.notice = Some(format!(
@@ -33048,9 +33048,9 @@ fn publish_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
 }
 
 fn publish_selected_skill_to(state: &mut TuiState, skill: &SkillChoice, harness: &str) -> bool {
-    use crate::skills::SkillPublishOutcome;
+    use baton::skills::SkillPublishOutcome;
 
-    let root = match crate::sync::global_skill_root(harness) {
+    let root = match baton::sync::global_skill_root(harness) {
         Ok(root) => root,
         Err(error) => {
             state.notice = Some(format!(
@@ -33059,7 +33059,7 @@ fn publish_selected_skill_to(state: &mut TuiState, skill: &SkillChoice, harness:
             return false;
         }
     };
-    match crate::skills::publish_skill(&skill.path, &root) {
+    match baton::skills::publish_skill(&skill.path, &root) {
         Ok(SkillPublishOutcome::Published(destination)) => {
             state.overlay = Overlay::None;
             state.notice = Some(format!(
@@ -33087,10 +33087,10 @@ fn publish_selected_skill_to(state: &mut TuiState, skill: &SkillChoice, harness:
 fn install_selected_skill(
     state: &mut TuiState,
     skill: &SkillChoice,
-    mode: crate::skills::SkillInstallMode,
+    mode: baton::skills::SkillInstallMode,
     harness: &str,
 ) -> bool {
-    use crate::skills::{SkillInstallMode, SkillInstallOutcome};
+    use baton::skills::{SkillInstallMode, SkillInstallOutcome};
 
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
     let source = if mode == SkillInstallMode::Update && skill.project {
@@ -33110,7 +33110,7 @@ fn install_selected_skill(
     } else {
         skill.path.clone()
     };
-    match crate::skills::install_skill(&cwd, &source, harness, mode) {
+    match baton::skills::install_skill(&cwd, &source, harness, mode) {
         Ok(SkillInstallOutcome::Installed {
             destination,
             updated,
@@ -33154,7 +33154,7 @@ fn install_selected_skill(
 }
 
 fn remove_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
-    use crate::skills::SkillRemoveOutcome;
+    use baton::skills::SkillRemoveOutcome;
 
     if !skill.project {
         state.notice = Some(format!(
@@ -33164,7 +33164,7 @@ fn remove_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
         return false;
     }
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
-    match crate::skills::remove_skill(&cwd, &skill.source, &skill.name) {
+    match baton::skills::remove_skill(&cwd, &skill.source, &skill.name) {
         Ok(SkillRemoveOutcome::Removed(destination)) => {
             state.overlay = Overlay::None;
             let relative = destination
@@ -33271,7 +33271,7 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
         let prefix = format!("{cursor} {:<18} {:<14} ", command.name, scope);
         let preview_budget = inner_width.saturating_sub(prefix.chars().count());
         let preview = if preview_budget >= 4 {
-            truncate_chars(&crate::sanitize::sanitize_single_line(text), preview_budget)
+            truncate_chars(&baton::sanitize::sanitize_single_line(text), preview_budget)
         } else {
             String::new()
         };
@@ -33355,13 +33355,13 @@ fn draw_skill_destination_picker(
     area: Rect,
     selected: usize,
     subject: &SkillInstallSubject,
-    mode: crate::skills::SkillInstallMode,
+    mode: baton::skills::SkillInstallMode,
     global: bool,
 ) {
     let width = area.width.saturating_sub(2) as usize;
     let verb = match mode {
-        crate::skills::SkillInstallMode::Install => "install",
-        crate::skills::SkillInstallMode::Update => "update",
+        baton::skills::SkillInstallMode::Install => "install",
+        baton::skills::SkillInstallMode::Update => "update",
     };
     let scope = if global { " globally" } else { "" };
     let mut lines = vec![Line::styled(
@@ -33376,11 +33376,11 @@ fn draw_skill_destination_picker(
         Style::default().fg(COLORS.muted),
     )];
     let destinations: Vec<(&str, &str)> = if global {
-        crate::sync::global_skill_sources()
+        baton::sync::global_skill_sources()
             .map(|source| (source, source))
             .collect()
     } else {
-        crate::sync::project_skill_harnesses().collect()
+        baton::sync::project_skill_harnesses().collect()
     };
     let (start, visible) = picker_window(destinations.len(), selected, 10);
     for (index, (folder, harness)) in destinations.iter().enumerate().skip(start).take(visible) {
@@ -33585,14 +33585,14 @@ fn draw_memory_import_confirm(
         Line::styled(
             format!(
                 "path: {}",
-                crate::sanitize::sanitize_single_line(&path.display().to_string())
+                baton::sanitize::sanitize_single_line(&path.display().to_string())
             ),
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
             format!(
                 "project: {}",
-                crate::sanitize::sanitize_single_line(&state.thread.cwd)
+                baton::sanitize::sanitize_single_line(&state.thread.cwd)
             ),
             Style::default().fg(COLORS.muted),
         ),
@@ -33619,7 +33619,7 @@ fn draw_memory_import_confirm(
 fn draw_memory_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    listing: &crate::memory_files::MemoryListing,
+    listing: &baton::memory_files::MemoryListing,
     selected: usize,
 ) {
     let rows = listing.iter();
@@ -33634,7 +33634,7 @@ fn draw_memory_picker(
     let read_only_toggle = listing
         .row(selected)
         .map(|(_, row)| {
-            row.action == crate::memory_files::MemoryAction::ToggleAutoMemory
+            row.action == baton::memory_files::MemoryAction::ToggleAutoMemory
                 && !listing.auto_memory.can_toggle
         })
         .unwrap_or(false);
@@ -33686,8 +33686,8 @@ fn draw_memory_picker(
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        let label = crate::sanitize::sanitize_terminal_text(&row.label);
-        let detail = crate::sanitize::sanitize_terminal_text(&row.detail);
+        let label = baton::sanitize::sanitize_terminal_text(&row.label);
+        let detail = baton::sanitize::sanitize_terminal_text(&row.detail);
         let inner_width = area.width.saturating_sub(2) as usize;
         lines.push(Line::styled(
             fit_labeled_row(cursor, &label, &detail, inner_width),
@@ -33695,7 +33695,7 @@ fn draw_memory_picker(
         ));
     }
     for warning in listing.warnings.iter().take(3) {
-        let warning = crate::sanitize::sanitize_terminal_text(warning);
+        let warning = baton::sanitize::sanitize_terminal_text(warning);
         lines.push(Line::styled(
             format!("! {warning}"),
             Style::default().fg(COLORS.warning),
@@ -33714,7 +33714,7 @@ fn draw_memory_picker(
 }
 
 fn memory_picker_window(
-    listing: &crate::memory_files::MemoryListing,
+    listing: &baton::memory_files::MemoryListing,
     selected: usize,
     height: u16,
 ) -> (usize, usize) {
@@ -33758,7 +33758,7 @@ fn git_line(value: &str) -> String {
             }
         })
         .collect::<String>();
-    crate::sanitize::sanitize_terminal_text(&flattened).into_owned()
+    baton::sanitize::sanitize_terminal_text(&flattened).into_owned()
 }
 
 fn git_scroll_key(code: KeyCode, scroll: usize, max: usize) -> Option<usize> {
@@ -33801,7 +33801,7 @@ fn draw_git_merge_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn merge_confirmation_width(plan: &crate::git_workflow::PrMergePlan) -> usize {
+fn merge_confirmation_width(plan: &baton::git_workflow::PrMergePlan) -> usize {
     let header = format!(
         "{} #{} | {} | enter confirms | esc cancels",
         plan.forge.request_title(),
@@ -33815,7 +33815,7 @@ fn merge_confirmation_width(plan: &crate::git_workflow::PrMergePlan) -> usize {
     )
 }
 
-fn merge_confirmation_fits(area: Rect, plan: &crate::git_workflow::PrMergePlan) -> bool {
+fn merge_confirmation_fits(area: Rect, plan: &baton::git_workflow::PrMergePlan) -> bool {
     area.height >= 8 && area.width.saturating_sub(2) as usize >= merge_confirmation_width(plan)
 }
 
@@ -33823,7 +33823,7 @@ fn draw_git_merge_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
     state: &TuiState,
-    plan: &crate::git_workflow::PrMergePlan,
+    plan: &baton::git_workflow::PrMergePlan,
 ) {
     let fits = merge_confirmation_fits(area, plan);
     state.merge_confirm_fits.set(fits);
@@ -33925,7 +33925,7 @@ fn draw_git_review_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
     state: &TuiState,
-    plan: &crate::git_workflow::PrReviewPlan,
+    plan: &baton::git_workflow::PrReviewPlan,
     scroll: usize,
 ) {
     let width = area.width.saturating_sub(2) as usize;
@@ -33983,8 +33983,8 @@ fn draw_git_review_confirm(
     } else {
         state.git_pr_scroll_max.set(0);
     }
-    if plan.forge == crate::git_workflow::Forge::GitLab
-        && plan.action == crate::git_workflow::PrReviewAction::RequestChanges
+    if plan.forge == baton::git_workflow::Forge::GitLab
+        && plan.action == baton::git_workflow::PrReviewAction::RequestChanges
     {
         lines.push(Line::styled(
             "GitLab records this as a resolvable discussion that blocks merge when required",
@@ -34051,7 +34051,7 @@ fn draw_task_folder_git_picker(
 fn draw_pr_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
-    plan: &crate::task_folder_pr::PrPlan,
+    plan: &baton::task_folder_pr::PrPlan,
     scroll: usize,
 ) {
     let mut lines = vec![
@@ -34099,7 +34099,7 @@ fn draw_pr_confirm(
 fn draw_ship_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
-    plan: &crate::task_folder_ship::ShipPlan,
+    plan: &baton::task_folder_ship::ShipPlan,
     scroll: usize,
 ) {
     let mut lines = vec![
@@ -34162,8 +34162,8 @@ fn draw_ship_report(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, sc
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "{} | {} | {}/{} | {status} | ↑↓ scroll | esc close",
-            crate::sanitize::sanitize_single_line(&run.kind),
-            crate::sanitize::sanitize_single_line(&run.name),
+            baton::sanitize::sanitize_single_line(&run.kind),
+            baton::sanitize::sanitize_single_line(&run.name),
             run.completed,
             run.total
         ),
@@ -34184,7 +34184,7 @@ fn draw_ship_report(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, sc
 fn draw_git_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    status: &crate::git_workflow::GitStatus,
+    status: &baton::git_workflow::GitStatus,
     selected: usize,
     blocked: Option<&str>,
 ) {
@@ -34214,7 +34214,7 @@ fn draw_git_picker(
             } else {
                 format!(
                     "whole repo | {} | {} file(s)",
-                    git_line(&crate::git_workflow::generate_message(&files)),
+                    git_line(&baton::git_workflow::generate_message(&files)),
                     files.len()
                 )
             },
@@ -34308,7 +34308,7 @@ fn draw_git_picker(
 fn draw_git_status(
     frame: &mut ratatui::Frame,
     area: Rect,
-    status: &crate::git_workflow::GitStatus,
+    status: &baton::git_workflow::GitStatus,
     scroll: usize,
 ) {
     let changes = status.display_changes();
@@ -34386,7 +34386,7 @@ fn draw_git_status(
 fn draw_git_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
-    plan: &crate::git_workflow::CommitPlan,
+    plan: &baton::git_workflow::CommitPlan,
     scroll: usize,
 ) {
     let visible = (area.height.saturating_sub(7) as usize).max(1);
@@ -34398,10 +34398,10 @@ fn draw_git_confirm(
         format!(" | files {}-{}/{}", start + 1, end, plan.files.len())
     };
     let warning = match plan.mode {
-        crate::git_workflow::CommitMode::All => {
+        baton::git_workflow::CommitMode::All => {
             "! stages all changes in this worktree; untracked ignored files stay out; force-added ignored files are included | no push or PR"
         }
-        crate::git_workflow::CommitMode::Staged => {
+        baton::git_workflow::CommitMode::Staged => {
             "! commits only the staged index; force-added ignored files are included | no push or PR"
         }
     };
@@ -34445,7 +34445,7 @@ fn draw_git_confirm(
 fn draw_git_push_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    targets: &[crate::git_workflow::PushTarget],
+    targets: &[baton::git_workflow::PushTarget],
     selected: usize,
 ) {
     let count = targets.len() + 1;
@@ -34497,7 +34497,7 @@ fn draw_git_push_picker(
 fn draw_git_push_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
-    plan: &crate::git_workflow::PushPlan,
+    plan: &baton::git_workflow::PushPlan,
 ) {
     let tracking = if plan.upstream {
         format!("ahead {} | behind {}", plan.ahead, plan.behind)
@@ -34724,7 +34724,7 @@ fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
 
 fn draw_snooze_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let now = chrono::Utc::now();
-    let active = crate::snooze::active_until(state.thread.snoozed_until.as_deref(), now);
+    let active = baton::snooze::active_until(state.thread.snoozed_until.as_deref(), now);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!("snooze | {} | enter apply | esc close", state.thread.title),
         Style::default().fg(COLORS.muted),
@@ -34732,26 +34732,26 @@ fn draw_snooze_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
     let choices: Vec<(&str, String)> = std::iter::once((
         "off",
         match active {
-            Some(until) if crate::snooze::is_indefinite_time(until) => {
+            Some(until) if baton::snooze::is_indefinite_time(until) => {
                 "wake now | currently until woken".to_string()
             }
             Some(until) => format!(
                 "wake now | currently until {}",
-                crate::snooze::wake_label(until, now)
+                baton::snooze::wake_label(until, now)
             ),
             None => "wake now | not snoozed".to_string(),
         },
     ))
-    .chain(crate::snooze::PRESETS.iter().map(|preset| {
+    .chain(baton::snooze::PRESETS.iter().map(|preset| {
         (
             preset.as_str(),
-            if *preset == crate::snooze::SnoozePreset::Indefinite {
+            if *preset == baton::snooze::SnoozePreset::Indefinite {
                 "until woken".to_string()
             } else {
                 format!(
                     "{} | until {}",
                     preset.label(),
-                    crate::snooze::wake_label(preset.until(now), now)
+                    baton::snooze::wake_label(preset.until(now), now)
                 )
             },
         )
@@ -34780,7 +34780,7 @@ fn draw_snooze_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
 fn draw_schedule_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    rows: &[crate::store::ScheduleRow],
+    rows: &[baton::store::ScheduleRow],
     selected: usize,
     remove_armed: bool,
 ) {
@@ -34814,7 +34814,7 @@ fn draw_schedule_picker(
             format!(
                 "{cursor} {state} {}  next {}  thread {}  {}  {}",
                 &row.id[..8.min(row.id.len())],
-                crate::schedule::local_stamp(&row.next_run_at),
+                baton::schedule::local_stamp(&row.next_run_at),
                 &row.thread_id[..8.min(row.thread_id.len())],
                 row.expression,
                 prompt
@@ -35101,11 +35101,11 @@ fn draw_command_list(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn auth_choices() -> impl Iterator<Item = (ProviderId, crate::config::AuthMode)> {
+fn auth_choices() -> impl Iterator<Item = (ProviderId, baton::config::AuthMode)> {
     PROVIDERS.into_iter().flat_map(|provider| {
         [
-            (provider, crate::config::AuthMode::Subscription),
-            (provider, crate::config::AuthMode::Api),
+            (provider, baton::config::AuthMode::Subscription),
+            (provider, baton::config::AuthMode::Api),
         ]
     })
 }
@@ -35144,28 +35144,28 @@ fn logout_usage() -> String {
 /// The exact command and browser step a sign-in row names. The harness owns the
 /// window; Baton hands it the terminal and resumes after it exits.
 fn login_handoff(provider: ProviderId) -> String {
-    match crate::cli::login_command(provider) {
+    match baton::cli::login_command(provider) {
         Some(command) => format!(
             "{} | {}",
             command.join(" "),
-            crate::cli::login_browser_note(provider)
+            baton::cli::login_browser_note(provider)
         ),
         None => format!(
             "ACP Google sign-in | {}",
-            crate::cli::login_browser_note(provider)
+            baton::cli::login_browser_note(provider)
         ),
     }
 }
 
 /// The exact command and credential effect a sign-out row names.
 fn logout_handoff(provider: ProviderId) -> String {
-    match crate::cli::logout_command(provider) {
+    match baton::cli::logout_command(provider) {
         Some(command) => format!(
             "{} | {}",
             command.join(" "),
-            crate::cli::logout_note(provider)
+            baton::cli::logout_note(provider)
         ),
-        None => format!("isolated profile | {}", crate::cli::logout_note(provider)),
+        None => format!("isolated profile | {}", baton::cli::logout_note(provider)),
     }
 }
 
@@ -35178,7 +35178,7 @@ fn start_login(state: &mut TuiState, provider: ProviderId) {
         state.notice = Some("interrupt the running turn before signing in".into());
         return;
     }
-    match crate::cli::login_command(provider) {
+    match baton::cli::login_command(provider) {
         Some(command) => state.pending_login = Some(PendingLogin::Command { provider, command }),
         None => state.pending_login = Some(PendingLogin::Antigravity),
     }
@@ -35193,7 +35193,7 @@ fn start_logout(state: &mut TuiState, provider: ProviderId) {
         state.notice = Some("wait for the current work to finish before signing out".into());
         return;
     }
-    match crate::cli::logout_command(provider) {
+    match baton::cli::logout_command(provider) {
         Some(command) => state.pending_login = Some(PendingLogin::Logout { provider, command }),
         None => state.pending_login = Some(PendingLogin::AntigravityLogout),
     }
@@ -35211,7 +35211,7 @@ fn clear_signed_out_provider_sessions(store: &BatonStore, provider: ProviderId) 
         Ok(0) => String::new(),
         Ok(1) => "; cleared 1 stored session".to_string(),
         Ok(cleared) => format!("; cleared {cleared} stored sessions"),
-        Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+        Err(error) => baton::sanitize::sanitize_terminal_text(&format!(
             "; could not clear stored sessions: {error}"
         ))
         .into_owned(),
@@ -35222,9 +35222,9 @@ fn resolved_provider_config_for_target(
     state: &TuiState,
     provider: ProviderId,
     target: &AuthTarget,
-) -> crate::config::EffectiveProviderConfig {
+) -> baton::config::EffectiveProviderConfig {
     let profile = target.mode_target();
-    crate::config::resolve_provider_config_pinned(
+    baton::config::resolve_provider_config_pinned(
         provider,
         &state.home,
         std::path::Path::new(&state.thread.cwd),
@@ -35240,7 +35240,7 @@ fn resolved_provider_config_for_target(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AuthSourceRow {
     Saved,
-    Source(crate::config::ApiSource),
+    Source(baton::config::ApiSource),
 }
 
 fn auth_source_rows(
@@ -35249,13 +35249,13 @@ fn auth_source_rows(
     target: &AuthTarget,
 ) -> Vec<AuthSourceRow> {
     let mut rows = Vec::new();
-    if crate::config::api_recipe_ready(&resolved_provider_config_for_target(
+    if baton::config::api_recipe_ready(&resolved_provider_config_for_target(
         state, provider, target,
     )) {
         rows.push(AuthSourceRow::Saved);
     }
     rows.extend(
-        crate::config::API_SOURCES
+        baton::config::API_SOURCES
             .into_iter()
             .map(AuthSourceRow::Source),
     );
@@ -35298,15 +35298,15 @@ impl AuthTarget {
 fn auth_target(
     state: &TuiState,
     provider: ProviderId,
-    file: &crate::config::BatonConfigFile,
+    file: &baton::config::BatonConfigFile,
 ) -> AuthTarget {
     match thread_profile(state, provider) {
         Some(name) if name.is_empty() => AuthTarget::Provider,
-        Some(name) if crate::config::profile_entry(file, provider, &name).is_some() => {
+        Some(name) if baton::config::profile_entry(file, provider, &name).is_some() => {
             AuthTarget::Profile(name)
         }
         Some(_) => AuthTarget::Provider,
-        None => crate::config::active_profile_name(file, provider)
+        None => baton::config::active_profile_name(file, provider)
             .map(AuthTarget::Profile)
             .unwrap_or(AuthTarget::Provider),
     }
@@ -35316,23 +35316,23 @@ fn auth_entry_for_target(
     state: &TuiState,
     provider: ProviderId,
     target: &AuthTarget,
-) -> Option<crate::config::ProviderAuthFile> {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    crate::config::scoped_auth_entry(&file, provider, target.name()).cloned()
+) -> Option<baton::config::ProviderAuthFile> {
+    let file = baton::config::load_config_file(&state.home).unwrap_or_default();
+    baton::config::scoped_auth_entry(&file, provider, target.name()).cloned()
 }
 
 fn auth_field_prefill(
     state: &TuiState,
     provider: ProviderId,
     target: &AuthTarget,
-    source: crate::config::ApiSource,
+    source: baton::config::ApiSource,
     field: AuthField,
 ) -> String {
     let entry = auth_entry_for_target(state, provider, target);
     let same_source = entry
         .as_ref()
         .and_then(|entry| entry.api_source.as_deref())
-        .and_then(crate::config::ApiSource::parse)
+        .and_then(baton::config::ApiSource::parse)
         == Some(source);
     match field {
         AuthField::Key => String::new(),
@@ -35350,15 +35350,15 @@ fn auth_field_prefill(
             .as_ref()
             .and_then(|entry| {
                 entry.api_base_url.clone().or_else(|| {
-                    crate::config::api_endpoint_env(provider)
+                    baton::config::api_endpoint_env(provider)
                         .and_then(|name| entry.api_env.get(name).cloned())
                 })
             })
             .unwrap_or_else(|| {
-                crate::config::api_source_default_endpoint(provider, source).to_string()
+                baton::config::api_source_default_endpoint(provider, source).to_string()
             }),
         AuthField::Endpoint => {
-            crate::config::api_source_default_endpoint(provider, source).to_string()
+            baton::config::api_source_default_endpoint(provider, source).to_string()
         }
         _ => String::new(),
     }
@@ -35368,7 +35368,7 @@ fn open_auth_value_form(
     state: &mut TuiState,
     provider: ProviderId,
     target: AuthTarget,
-    source: crate::config::ApiSource,
+    source: baton::config::ApiSource,
 ) {
     let fields = auth_source_fields(source);
     let field = fields[0];
@@ -35392,12 +35392,12 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId, target: &Aut
         return false;
     }
     let profile = target.mode_target();
-    let saved = crate::config::update_config_file(&state.home, true, |file| {
-        crate::config::set_provider_mode_for_profile(
+    let saved = baton::config::update_config_file(&state.home, true, |file| {
+        baton::config::set_provider_mode_for_profile(
             file,
             provider,
             profile.as_deref(),
-            crate::config::AuthMode::Api,
+            baton::config::AuthMode::Api,
         );
         Ok(())
     });
@@ -35410,7 +35410,7 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId, target: &Aut
     state.notice = Some(format!(
         "{} {}",
         provider_label(provider),
-        crate::config::describe_auth(&resolved_provider_config_for_target(
+        baton::config::describe_auth(&resolved_provider_config_for_target(
             state, provider, target,
         ))
     ));
@@ -35423,10 +35423,10 @@ fn apply_api_source(
     state: &mut TuiState,
     provider: ProviderId,
     target: &AuthTarget,
-    source: crate::config::ApiSource,
+    source: baton::config::ApiSource,
     values: &[String],
 ) -> Result<(), String> {
-    use crate::config::ApiSource;
+    use baton::config::ApiSource;
     if auth_change_blocked(state) {
         return Err("wait for the current work to finish before changing billing".into());
     }
@@ -35439,9 +35439,9 @@ fn apply_api_source(
             .map(|value| value.trim().to_string())
             .unwrap_or_default()
     };
-    let key = crate::config::normalize_inline_api_key(&field_value(AuthField::Key))
+    let key = baton::config::normalize_inline_api_key(&field_value(AuthField::Key))
         .map_err(|error| error.to_string())?;
-    let endpoint = crate::config::normalize_custom_endpoint(&field_value(AuthField::Endpoint))
+    let endpoint = baton::config::normalize_custom_endpoint(&field_value(AuthField::Endpoint))
         .map_err(|error| error.to_string())?;
     let region = field_value(AuthField::Region);
     let aws_profile = field_value(AuthField::Profile);
@@ -35466,16 +35466,16 @@ fn apply_api_source(
         }
     }
     let (profile, name) = (target.mode_target(), target.name().to_string());
-    let old_account = crate::config::load_config_file(&state.home).and_then(|file| {
-        crate::config::scoped_auth_entry(&file, provider, &name)
+    let old_account = baton::config::load_config_file(&state.home).and_then(|file| {
+        baton::config::scoped_auth_entry(&file, provider, &name)
             .and_then(|entry| entry.api_key_keychain.clone())
     });
     let key_write =
-        crate::keychain::store_api_key(state.keychain.as_ref(), provider, key.as_deref());
+        baton::keychain::store_api_key(state.keychain.as_ref(), provider, key.as_deref());
     let inline_key = key_write.inline.clone();
     let keychain_account = key_write.account.clone();
-    let saved = crate::config::update_config_file(&state.home, true, |file| {
-        let entry = crate::config::scoped_auth_entry_mut(file, provider, &name)
+    let saved = baton::config::update_config_file(&state.home, true, |file| {
+        let entry = baton::config::scoped_auth_entry_mut(file, provider, &name)
             .ok_or_else(|| anyhow::anyhow!("{} has no profile {name}", provider_label(provider)))?;
         entry.api_key = inline_key;
         entry.api_key_keychain = keychain_account;
@@ -35497,7 +35497,7 @@ fn apply_api_source(
             }
             ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
                 let endpoint = endpoint.ok_or_else(|| anyhow::anyhow!("enter the endpoint"))?;
-                if let Some(env_name) = crate::config::api_endpoint_env(provider) {
+                if let Some(env_name) = baton::config::api_endpoint_env(provider) {
                     entry.api_env.insert(env_name.to_string(), endpoint.clone());
                 } else {
                     entry.api_base_url = Some(endpoint.clone());
@@ -35509,23 +35509,23 @@ fn apply_api_source(
                 }
             }
         }
-        crate::config::set_provider_mode_for_profile(
+        baton::config::set_provider_mode_for_profile(
             file,
             provider,
             profile.as_deref(),
-            crate::config::AuthMode::Api,
+            baton::config::AuthMode::Api,
         );
         Ok(())
     });
     if let Err(error) = saved {
         if let Some(account) = key_write.account.as_deref() {
-            let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+            let _ = baton::keychain::delete_account(state.keychain.as_ref(), account);
         }
         return Err(format!("cannot save config: {error}"));
     }
     if let Some(account) = old_account.as_deref() {
         if key_write.account.as_deref() != Some(account) {
-            let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+            let _ = baton::keychain::delete_account(state.keychain.as_ref(), account);
         }
     }
     state.banner_cache.borrow_mut().take();
@@ -35544,7 +35544,7 @@ fn apply_api_source(
 fn apply_auth_mode(
     state: &mut TuiState,
     provider: ProviderId,
-    mode: crate::config::AuthMode,
+    mode: baton::config::AuthMode,
 ) -> bool {
     if auth_change_blocked(state) {
         state.notice = Some("wait for the current work to finish before changing billing".into());
@@ -35558,7 +35558,7 @@ fn apply_auth_mode(
         }
     };
     let target = auth_target(state, provider, &file);
-    if mode == crate::config::AuthMode::Api {
+    if mode == baton::config::AuthMode::Api {
         // API setup is interactive: choose where the credential lives, then
         // fill the fields that recipe needs. No mode is written until then.
         state.overlay = Overlay::AuthSourcePicker {
@@ -35572,10 +35572,10 @@ fn apply_auth_mode(
         ));
         return true;
     }
-    if let Err(error) = crate::config::update_config_file(&state.home, true, |file| {
+    if let Err(error) = baton::config::update_config_file(&state.home, true, |file| {
         let target = auth_target(state, provider, file);
         let profile = target.mode_target();
-        crate::config::set_provider_mode_for_profile(file, provider, profile.as_deref(), mode);
+        baton::config::set_provider_mode_for_profile(file, provider, profile.as_deref(), mode);
         Ok(())
     }) {
         state.notice = Some(format!("cannot save config: {error}"));
@@ -35602,9 +35602,9 @@ fn thread_profile(state: &TuiState, provider: ProviderId) -> Option<String> {
 fn thread_provider_config(
     state: &TuiState,
     provider: ProviderId,
-) -> crate::config::EffectiveProviderConfig {
+) -> baton::config::EffectiveProviderConfig {
     let profile = thread_profile(state, provider);
-    crate::config::resolve_provider_config_pinned(
+    baton::config::resolve_provider_config_pinned(
         provider,
         &state.home,
         std::path::Path::new(&state.thread.cwd),
@@ -35628,39 +35628,39 @@ fn profile_usage() -> String {
 /// The default entry is always first so the picker can always return to it.
 fn effective_profile_choice(
     state: &TuiState,
-    file: &crate::config::BatonConfigFile,
+    file: &baton::config::BatonConfigFile,
     provider: ProviderId,
 ) -> Option<String> {
     if state.thread.current_provider != provider {
-        return crate::config::active_profile_entry(file, provider)
+        return baton::config::active_profile_entry(file, provider)
             .map(|(name, _)| name.to_string());
     }
     match thread_profile(state, provider) {
         Some(profile) if profile.is_empty() => None,
         Some(profile) => Some(profile),
         None => {
-            crate::config::active_profile_entry(file, provider).map(|(name, _)| name.to_string())
+            baton::config::active_profile_entry(file, provider).map(|(name, _)| name.to_string())
         }
     }
 }
 
 fn profile_rows(state: &TuiState, provider: ProviderId) -> (Vec<String>, Option<String>) {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let file = baton::config::load_config_file(&state.home).unwrap_or_default();
     let mut rows = vec!["default".to_string()];
-    rows.extend(crate::config::profile_names(&file, provider));
+    rows.extend(baton::config::profile_names(&file, provider));
     let active = effective_profile_choice(state, &file, provider);
     (rows, active)
 }
 
 fn profile_key(name: &str) -> &str {
-    crate::profile_cooldown::key(name)
+    baton::profile_cooldown::key(name)
 }
 
 fn first_usable_profile(
     rows: &[String],
     unusable: &std::collections::HashSet<String>,
 ) -> Option<usize> {
-    crate::profile_cooldown::first_usable(rows, unusable)
+    baton::profile_cooldown::first_usable(rows, unusable)
 }
 
 fn profile_cooling_keys(
@@ -35704,7 +35704,7 @@ fn profile_cooldowns(
         .ok()
         .and_then(|guard| guard.list_profile_cooldowns().ok())
         .unwrap_or_default();
-    crate::profile_cooldown::active(&rows, provider, chrono::Utc::now().timestamp())
+    baton::profile_cooldown::active(&rows, provider, chrono::Utc::now().timestamp())
 }
 
 fn profile_cooldown_until(state: &TuiState, provider: ProviderId, name: &str) -> Option<i64> {
@@ -35733,21 +35733,21 @@ fn open_profile_picker(state: &mut TuiState, provider: ProviderId) {
 fn auto_advance_cooling_profile(state: &mut TuiState, provider: ProviderId) {
     let signed_out = profile_sign_out_keys(state, provider);
     let outcome = match state.store.lock() {
-        Ok(store) => crate::profile_cooldown::advance(&state.home, &store, provider, &signed_out),
+        Ok(store) => baton::profile_cooldown::advance(&state.home, &store, provider, &signed_out),
         Err(_) => return,
     };
     match outcome {
-        Ok(crate::profile_cooldown::Advance::NotNeeded) => {}
-        Ok(crate::profile_cooldown::Advance::Moved { from, to, reason }) => {
+        Ok(baton::profile_cooldown::Advance::NotNeeded) => {}
+        Ok(baton::profile_cooldown::Advance::Moved { from, to, reason }) => {
             let cause = match reason {
-                crate::profile_cooldown::MoveReason::Cooling => "cooling",
-                crate::profile_cooldown::MoveReason::SignedOut => "signed out",
+                baton::profile_cooldown::MoveReason::Cooling => "cooling",
+                baton::profile_cooldown::MoveReason::SignedOut => "signed out",
             };
             state.notice = Some(format!(
                 "{provider} profile {from} {cause}; using {to} for new threads"
             ));
         }
-        Ok(crate::profile_cooldown::Advance::AllUnusable { active }) => {
+        Ok(baton::profile_cooldown::Advance::AllUnusable { active }) => {
             state.notice = Some(format!(
                 "every {provider} profile is cooling or signed out; keeping {active}"
             ));
@@ -35780,7 +35780,7 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         return false;
     }
     let selection = if name == "default" { None } else { Some(name) };
-    let mut transaction = match crate::config::ConfigTransaction::begin(&state.home, true) {
+    let mut transaction = match baton::config::ConfigTransaction::begin(&state.home, true) {
         Ok(transaction) => transaction,
         Err(error) => {
             state.notice = Some(format!("cannot read config: {error}"));
@@ -35788,9 +35788,9 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         }
     };
     if let Err(error) =
-        crate::config::set_active_profile(transaction.file_mut(), provider, selection)
+        baton::config::set_active_profile(transaction.file_mut(), provider, selection)
     {
-        let names = crate::config::profile_names(transaction.file(), provider);
+        let names = baton::config::profile_names(transaction.file(), provider);
         let choices = if names.is_empty() {
             format!(
                 "no profiles for {provider}; add profiles.{} in config.json",
@@ -35860,12 +35860,12 @@ fn create_profile_from(
     name: &str,
 ) -> Result<String, String> {
     let name = name.trim();
-    if !crate::config::is_safe_profile_name(name) {
+    if !baton::config::is_safe_profile_name(name) {
         return Err(
             "profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved".into(),
         );
     }
-    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+    let mut transaction = baton::config::ConfigTransaction::begin(&state.home, true)
         .map_err(|error| format!("cannot read config: {error}"))?;
     let entry = if template == "default" {
         transaction
@@ -35918,11 +35918,11 @@ fn profile_target_label(provider: ProviderId, name: &str) -> String {
 /// variable when the harness takes its endpoint there.
 fn profile_entry_endpoint(
     provider: ProviderId,
-    entry: Option<&crate::config::ProviderAuthFile>,
+    entry: Option<&baton::config::ProviderAuthFile>,
 ) -> Option<String> {
     entry.and_then(|entry| {
         entry.api_base_url.clone().or_else(|| {
-            crate::config::api_endpoint_env(provider)
+            baton::config::api_endpoint_env(provider)
                 .and_then(|name| entry.api_env.get(name).cloned())
         })
     })
@@ -35932,9 +35932,9 @@ fn profile_entry_endpoint(
 /// gateway source and the harness reads a base-URL variable.
 fn profile_entry_endpoint_env(
     provider: ProviderId,
-    entry: Option<&crate::config::ProviderAuthFile>,
+    entry: Option<&baton::config::ProviderAuthFile>,
 ) -> Option<&'static str> {
-    use crate::config::ApiSource;
+    use baton::config::ApiSource;
     let entry = entry?;
     let source = entry.api_source.as_deref().and_then(ApiSource::parse)?;
     if !matches!(
@@ -35943,7 +35943,7 @@ fn profile_entry_endpoint_env(
     ) {
         return None;
     }
-    crate::config::api_endpoint_env(provider)
+    baton::config::api_endpoint_env(provider)
 }
 
 fn profile_field_value(
@@ -35952,8 +35952,8 @@ fn profile_field_value(
     name: &str,
     field: ProfileField,
 ) -> String {
-    let file = crate::config::load_config_file(home).unwrap_or_default();
-    let entry = crate::config::scoped_auth_entry(&file, provider, name);
+    let file = baton::config::load_config_file(home).unwrap_or_default();
+    let entry = baton::config::scoped_auth_entry(&file, provider, name);
     match field {
         ProfileField::KeyVariable => entry.and_then(|auth| auth.api_key_env.clone()),
         ProfileField::ApiKey => entry.and_then(|auth| auth.api_key.clone()),
@@ -35966,7 +35966,7 @@ fn profile_field_value(
 }
 
 fn profile_field_detail(
-    entry: Option<&crate::config::ProviderAuthFile>,
+    entry: Option<&baton::config::ProviderAuthFile>,
     provider: ProviderId,
     field: ProfileField,
 ) -> String {
@@ -35975,8 +35975,8 @@ fn profile_field_detail(
             .and_then(|auth| auth.api_key_env.as_deref())
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|value| crate::sanitize::sanitize_terminal_text(value).into_owned())
-            .unwrap_or_else(|| format!("default ({})", crate::models::api_key_env(provider))),
+            .map(|value| baton::sanitize::sanitize_terminal_text(value).into_owned())
+            .unwrap_or_else(|| format!("default ({})", baton::models::api_key_env(provider))),
         ProfileField::ApiKey => {
             let set = entry
                 .and_then(|auth| auth.api_key.as_deref())
@@ -35993,9 +35993,9 @@ fn profile_field_detail(
                 if value.is_empty() {
                     "none".to_string()
                 } else {
-                    crate::sanitize::sanitize_terminal_text(value).into_owned()
+                    baton::sanitize::sanitize_terminal_text(value).into_owned()
                 }
-            } else if crate::models::capabilities(provider).custom_base_url
+            } else if baton::models::capabilities(provider).custom_base_url
                 || profile_entry_endpoint_env(provider, entry).is_some()
             {
                 "none".to_string()
@@ -36020,13 +36020,13 @@ fn edit_profile_field(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+    let mut transaction = baton::config::ConfigTransaction::begin(&state.home, true)
         .map_err(|error| format!("cannot read config: {error}"))?;
     let endpoint_env = profile_entry_endpoint_env(
         provider,
-        crate::config::scoped_auth_entry(transaction.file(), provider, name),
+        baton::config::scoped_auth_entry(transaction.file(), provider, name),
     );
-    let old_account = crate::config::scoped_auth_entry(transaction.file(), provider, name)
+    let old_account = baton::config::scoped_auth_entry(transaction.file(), provider, name)
         .and_then(|entry| entry.api_key_keychain.clone());
     let (stored, notice, keychain_account) = match field {
         ProfileField::Mode => {
@@ -36034,7 +36034,7 @@ fn edit_profile_field(
         }
         ProfileField::KeyVariable => {
             let stored =
-                crate::config::normalize_key_variable(raw).map_err(|error| error.to_string())?;
+                baton::config::normalize_key_variable(raw).map_err(|error| error.to_string())?;
             let notice = match &stored {
                 Some(value) => format!("key variable set to {value}"),
                 None => "key variable cleared".to_string(),
@@ -36043,8 +36043,8 @@ fn edit_profile_field(
         }
         ProfileField::ApiKey => {
             let stored =
-                crate::config::normalize_inline_api_key(raw).map_err(|error| error.to_string())?;
-            let key_write = crate::keychain::store_api_key(
+                baton::config::normalize_inline_api_key(raw).map_err(|error| error.to_string())?;
+            let key_write = baton::keychain::store_api_key(
                 state.keychain.as_ref(),
                 provider,
                 stored.as_deref(),
@@ -36062,7 +36062,7 @@ fn edit_profile_field(
         ProfileField::Endpoint => {
             if !raw.trim().is_empty()
                 && endpoint_env.is_none()
-                && !crate::models::capabilities(provider).custom_base_url
+                && !baton::models::capabilities(provider).custom_base_url
             {
                 return Err(format!(
                     "{} does not support a custom endpoint",
@@ -36070,18 +36070,18 @@ fn edit_profile_field(
                 ));
             }
             let stored =
-                crate::config::normalize_custom_endpoint(raw).map_err(|error| error.to_string())?;
+                baton::config::normalize_custom_endpoint(raw).map_err(|error| error.to_string())?;
             let notice = match &stored {
                 Some(value) => format!(
                     "endpoint set to {}",
-                    crate::sanitize::sanitize_terminal_text(value)
+                    baton::sanitize::sanitize_terminal_text(value)
                 ),
                 None => "endpoint cleared".to_string(),
             };
             (stored, notice, None)
         }
     };
-    let entry = crate::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
+    let entry = baton::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
         .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
     match field {
         ProfileField::KeyVariable => entry.api_key_env = stored,
@@ -36095,8 +36095,8 @@ fn edit_profile_field(
                     || entry
                         .api_source
                         .as_deref()
-                        .and_then(crate::config::ApiSource::parse)
-                        == Some(crate::config::ApiSource::Azure)
+                        .and_then(baton::config::ApiSource::parse)
+                        == Some(baton::config::ApiSource::Azure)
                 {
                     entry
                         .api_env
@@ -36113,21 +36113,21 @@ fn edit_profile_field(
         ProfileField::Mode => {}
     }
     let new_account = if field == ProfileField::ApiKey {
-        crate::config::scoped_auth_entry(transaction.file(), provider, name)
+        baton::config::scoped_auth_entry(transaction.file(), provider, name)
             .and_then(|entry| entry.api_key_keychain.clone())
     } else {
         None
     };
     if let Err(error) = transaction.commit() {
         if let Some(account) = new_account.as_deref() {
-            let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+            let _ = baton::keychain::delete_account(state.keychain.as_ref(), account);
         }
         return Err(format!("cannot save config: {error}"));
     }
     if field == ProfileField::ApiKey {
         if let Some(account) = old_account.as_deref() {
             if new_account.as_deref() != Some(account) {
-                let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+                let _ = baton::keychain::delete_account(state.keychain.as_ref(), account);
             }
         }
     }
@@ -36137,9 +36137,9 @@ fn edit_profile_field(
 }
 
 fn profile_mode_choice(home: &std::path::Path, provider: ProviderId, name: &str) -> usize {
-    let file = crate::config::load_config_file(home).unwrap_or_default();
-    match crate::config::scoped_auth_entry(&file, provider, name).and_then(|auth| auth.mode) {
-        Some(crate::config::AuthMode::Api) => 1,
+    let file = baton::config::load_config_file(home).unwrap_or_default();
+    match baton::config::scoped_auth_entry(&file, provider, name).and_then(|auth| auth.mode) {
+        Some(baton::config::AuthMode::Api) => 1,
         _ => 0,
     }
 }
@@ -36148,24 +36148,24 @@ fn set_profile_mode(
     state: &mut TuiState,
     provider: ProviderId,
     name: &str,
-    mode: crate::config::AuthMode,
+    mode: baton::config::AuthMode,
 ) -> Result<(), String> {
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+    let mut transaction = baton::config::ConfigTransaction::begin(&state.home, true)
         .map_err(|error| format!("cannot read config: {error}"))?;
     if name != "default"
-        && crate::config::scoped_auth_entry(transaction.file(), provider, name).is_none()
+        && baton::config::scoped_auth_entry(transaction.file(), provider, name).is_none()
     {
         return Err(format!(
             "{} has no profile {name}",
             provider_label(provider)
         ));
     }
-    if mode == crate::config::AuthMode::Api {
+    if mode == baton::config::AuthMode::Api {
         let profile = if name == "default" { None } else { Some(name) };
-        let config = crate::config::resolve_provider_config_pinned(
+        let config = baton::config::resolve_provider_config_pinned(
             provider,
             &state.home,
             std::path::Path::new(&state.thread.cwd),
@@ -36174,21 +36174,21 @@ fn set_profile_mode(
             None,
             profile,
         );
-        if !crate::config::api_credentials_present(&config) {
+        if !baton::config::api_credentials_present(&config) {
             return Err(format!(
                 "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
                 provider_label(provider),
                 config.api_key_env_name
             ));
         }
-        if !crate::config::api_recipe_ready(&config) {
+        if !baton::config::api_recipe_ready(&config) {
             return Err(format!(
                 "the {} {name} recipe is missing its endpoint. Run `/auth {provider} api` and finish the form.",
                 provider_label(provider)
             ));
         }
     }
-    let entry = crate::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
+    let entry = baton::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
         .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
     entry.mode = Some(mode);
     transaction
@@ -36209,8 +36209,8 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     }
     let mut was_active = false;
     let mut cleared = None;
-    let old_account = crate::config::load_config_file(&state.home).and_then(|file| {
-        crate::config::scoped_auth_entry(&file, provider, name)
+    let old_account = baton::config::load_config_file(&state.home).and_then(|file| {
+        baton::config::scoped_auth_entry(&file, provider, name)
             .and_then(|entry| entry.api_key_keychain.clone())
     });
     let old_cooldown = state
@@ -36218,8 +36218,8 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
         .lock()
         .ok()
         .and_then(|store| store.get_profile_cooldown(provider, name).ok().flatten());
-    let saved = crate::config::update_config_file(&state.home, true, |file| {
-        was_active = crate::config::remove_profile(file, provider, name)
+    let saved = baton::config::update_config_file(&state.home, true, |file| {
+        was_active = baton::config::remove_profile(file, provider, name)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let (pins, sessions) = state
             .store
@@ -36249,12 +36249,12 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
             });
         }
     };
-    let cache_error = crate::models::remove_cached_catalog_for(&state.home, provider, name)
+    let cache_error = baton::models::remove_cached_catalog_for(&state.home, provider, name)
         .err()
         .map(|error| error.to_string());
     let keychain_error = old_account
         .as_deref()
-        .and_then(|account| crate::keychain::delete_account(state.keychain.as_ref(), account).err())
+        .and_then(|account| baton::keychain::delete_account(state.keychain.as_ref(), account).err())
         .map(|error| error.to_string());
     state.banner_cache.borrow_mut().take();
     if state.thread.current_provider == provider {
@@ -36286,9 +36286,9 @@ fn rename_profile_action(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before renaming a profile".into());
     }
-    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+    let mut transaction = baton::config::ConfigTransaction::begin(&state.home, true)
         .map_err(|error| format!("cannot read config: {error}"))?;
-    crate::config::rename_profile(transaction.file_mut(), provider, from, to)
+    baton::config::rename_profile(transaction.file_mut(), provider, from, to)
         .map_err(|error| error.to_string())?;
     let (pins, sessions) = state
         .store
@@ -36308,7 +36308,7 @@ fn rename_profile_action(
         };
         return Err(format!("cannot save config: {error}; {rollback_note}"));
     }
-    let cache_error = crate::models::rename_cached_catalog_for(&state.home, provider, from, to)
+    let cache_error = baton::models::rename_cached_catalog_for(&state.home, provider, from, to)
         .err()
         .map(|error| error.to_string());
     state.banner_cache.borrow_mut().take();
@@ -36322,7 +36322,7 @@ fn rename_profile_action(
     Ok(to.to_string())
 }
 
-fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
+fn describe_auth_entry(auth: &baton::config::ProviderAuthFile) -> String {
     let mode = auth.mode.map(|mode| mode.as_str()).unwrap_or("auto");
     let mut parts = vec![format!("mode {mode}")];
     let env = auth
@@ -36333,7 +36333,7 @@ fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
     if let Some(env) = env {
         parts.push(format!(
             "key {}",
-            crate::sanitize::sanitize_terminal_text(env)
+            baton::sanitize::sanitize_terminal_text(env)
         ));
     } else if auth
         .api_key
@@ -36379,10 +36379,10 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         } else {
             resolved.for_provider(provider)
         };
-        let is_api = mode == crate::config::AuthMode::Api;
+        let is_api = mode == baton::config::AuthMode::Api;
         let marker = if config.mode == mode { "●" } else { " " };
         let detail = if is_api {
-            let env_name = crate::sanitize::sanitize_terminal_text(&config.api_key_env_name);
+            let env_name = baton::sanitize::sanitize_terminal_text(&config.api_key_env_name);
             if config.api_key.is_some() {
                 format!("key {env_name}")
             } else {
@@ -36432,7 +36432,7 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
-        let detail = match crate::cli::login_command(*provider) {
+        let detail = match baton::cli::login_command(*provider) {
             Some(_) => format!("run {}", login_handoff(*provider)),
             None => login_handoff(*provider),
         };
@@ -36474,7 +36474,7 @@ fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
-        let detail = match crate::cli::logout_command(*provider) {
+        let detail = match baton::cli::logout_command(*provider) {
             Some(_) => format!("run {}", logout_handoff(*provider)),
             None => logout_handoff(*provider),
         };
@@ -36502,14 +36502,14 @@ fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn api_source_detail(provider: ProviderId, source: crate::config::ApiSource) -> String {
-    use crate::config::ApiSource;
+fn api_source_detail(provider: ProviderId, source: baton::config::ApiSource) -> String {
+    use baton::config::ApiSource;
     match source {
-        ApiSource::Direct => format!("key {} or inline", crate::models::api_key_env(provider)),
+        ApiSource::Direct => format!("key {} or inline", baton::models::api_key_env(provider)),
         ApiSource::Bedrock => "AWS credential chain, region required".to_string(),
         ApiSource::Vercel => format!(
             "key + endpoint ({}), enter key first",
-            crate::config::api_source_default_endpoint(provider, source)
+            baton::config::api_source_default_endpoint(provider, source)
         ),
         ApiSource::Azure => "key + OpenAI-compatible endpoint, enter key first".to_string(),
         ApiSource::ThirdParty => "key + endpoint, enter key first".to_string(),
@@ -36524,7 +36524,7 @@ fn draw_auth_source_picker(
     target: &AuthTarget,
     selected: usize,
 ) {
-    use crate::config::ApiSource;
+    use baton::config::ApiSource;
     let rows = auth_source_rows(state, provider, target);
     let selected = selected.min(rows.len().saturating_sub(1));
     let entry = auth_entry_for_target(state, provider, target);
@@ -36546,13 +36546,13 @@ fn draw_auth_source_picker(
             AuthSourceRow::Saved => (
                 "●",
                 "use saved credentials".to_string(),
-                crate::config::describe_auth(&resolved_provider_config_for_target(
+                baton::config::describe_auth(&resolved_provider_config_for_target(
                     state, provider, target,
                 )),
                 true,
             ),
             AuthSourceRow::Source(source) => {
-                let availability = crate::config::api_source_available(provider, *source);
+                let availability = baton::config::api_source_available(provider, *source);
                 let marker = if current == Some(*source) { "●" } else { " " };
                 let detail = match availability {
                     Ok(()) => api_source_detail(provider, *source),
@@ -36595,13 +36595,13 @@ fn auth_value_display(field: AuthField, value: &str) -> String {
             "*".repeat(value.chars().count().min(64))
         }
     } else {
-        crate::sanitize::sanitize_terminal_text(value).into_owned()
+        baton::sanitize::sanitize_terminal_text(value).into_owned()
     }
 }
 
 struct AuthValueView<'a> {
     provider: ProviderId,
-    source: crate::config::ApiSource,
+    source: baton::config::ApiSource,
     field: AuthField,
     collected: &'a [String],
     value: &'a str,
@@ -36656,7 +36656,7 @@ fn draw_auth_value(frame: &mut ratatui::Frame, area: Rect, view: AuthValueView<'
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -36746,18 +36746,18 @@ fn open_account_usage(
 
 /// The lines a signed-in member sees: the provider's own summary, then the
 /// most recent daily buckets with a bar scaled to the busiest day shown.
-fn account_usage_lines(provider: ProviderId, info: &crate::types::AccountUsageInfo) -> Vec<String> {
+fn account_usage_lines(provider: ProviderId, info: &baton::types::AccountUsageInfo) -> Vec<String> {
     let mut lines = vec![format!("{provider} account usage")];
     if let Some(tokens) = info.lifetime_tokens {
         lines.push(format!(
             "lifetime tokens   {}",
-            crate::usage::format_token_count(tokens)
+            baton::usage::format_token_count(tokens)
         ));
     }
     if let Some(tokens) = info.peak_daily_tokens {
         lines.push(format!(
             "peak day          {}",
-            crate::usage::format_token_count(tokens)
+            baton::usage::format_token_count(tokens)
         ));
     }
     if let Some(seconds) = info.longest_turn_secs {
@@ -36782,7 +36782,7 @@ fn account_usage_lines(provider: ProviderId, info: &crate::types::AccountUsageIn
     if !info.daily.is_empty() {
         lines.push(String::new());
         lines.push("recent days (newest first)".to_string());
-        let recent: Vec<&crate::types::AccountUsageDay> =
+        let recent: Vec<&baton::types::AccountUsageDay> =
             info.daily.iter().rev().take(14).collect();
         let peak = recent
             .iter()
@@ -36800,7 +36800,7 @@ fn account_usage_lines(provider: ProviderId, info: &crate::types::AccountUsageIn
                 "{}  {:<20} {}",
                 day.date,
                 "█".repeat(width),
-                crate::usage::format_token_count(day.tokens)
+                baton::usage::format_token_count(day.tokens)
             ));
         }
     }
@@ -36844,7 +36844,7 @@ fn open_runs_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, includ
         .map(|run| {
             let stale = run.status == "running"
                 && run.owner_pid.is_none_or(|pid| {
-                    !crate::process::process_identity_alive(pid, run.owner_start.as_deref())
+                    !baton::process::process_identity_alive(pid, run.owner_start.as_deref())
                 });
             let marker = if run.archived_at.is_some() {
                 "(archived)"
@@ -36923,7 +36923,7 @@ fn draw_orchestrate_picker(
 }
 
 fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let clock = crate::store::GoalClock {
+    let clock = baton::store::GoalClock {
         started_at: state.thread.goal_started_at.clone(),
         paused_at: state.thread.goal_paused_at.clone(),
     };
@@ -37055,14 +37055,14 @@ fn draw_auth_provider_picker(
         Style::default().fg(COLORS.muted),
     )];
     let modes = [
-        crate::config::AuthMode::Subscription,
-        crate::config::AuthMode::Api,
+        baton::config::AuthMode::Subscription,
+        baton::config::AuthMode::Api,
     ];
     for (index, mode) in modes.into_iter().enumerate() {
-        let is_api = mode == crate::config::AuthMode::Api;
+        let is_api = mode == baton::config::AuthMode::Api;
         let marker = if config.mode == mode { "●" } else { " " };
         let detail = if is_api {
-            let env_name = crate::sanitize::sanitize_terminal_text(&config.api_key_env_name);
+            let env_name = baton::sanitize::sanitize_terminal_text(&config.api_key_env_name);
             if config.api_key.is_some() {
                 format!("key {env_name}")
             } else {
@@ -37097,7 +37097,7 @@ fn draw_profile_provider_picker(
     state: &TuiState,
     selected: usize,
 ) {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let file = baton::config::load_config_file(&state.home).unwrap_or_default();
     let count = PROVIDERS.len();
     let selected = selected.min(count.saturating_sub(1));
     let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
@@ -37153,7 +37153,7 @@ fn draw_profile_picker(
     provider: ProviderId,
     selected: usize,
 ) {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let file = baton::config::load_config_file(&state.home).unwrap_or_default();
     let (rows, active) = profile_rows(state, provider);
     let cooling = profile_cooldowns(state, provider);
     let signed_out = profile_sign_out_keys(state, provider);
@@ -37230,7 +37230,7 @@ fn draw_profile_name(
     name: &str,
     error: Option<&str>,
 ) {
-    let shown = crate::sanitize::sanitize_terminal_text(name);
+    let shown = baton::sanitize::sanitize_terminal_text(name);
     let mut lines = vec![
         Line::styled(
             format!("new {} profile from {template}", provider_label(provider)),
@@ -37252,7 +37252,7 @@ fn draw_profile_name(
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -37268,7 +37268,7 @@ fn draw_profile_delete_confirm(
     provider: ProviderId,
     name: &str,
 ) {
-    let name = crate::sanitize::sanitize_terminal_text(name);
+    let name = baton::sanitize::sanitize_terminal_text(name);
     let lines = vec![
         Line::styled(
             format!("delete {} profile {name}?", provider_label(provider)),
@@ -37332,7 +37332,7 @@ fn draw_agent_add(frame: &mut ratatui::Frame, area: Rect, form: &AgentAddForm) {
         let shown = if value.is_empty() && !active {
             format!("({placeholder})")
         } else {
-            crate::sanitize::sanitize_terminal_text(value).into_owned()
+            baton::sanitize::sanitize_terminal_text(value).into_owned()
         };
         let cursor = if active { "█" } else { "" };
         let style = if active {
@@ -37349,7 +37349,7 @@ fn draw_agent_add(frame: &mut ratatui::Frame, area: Rect, form: &AgentAddForm) {
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -37367,7 +37367,7 @@ fn draw_profile_rename(
     name: &str,
     error: Option<&str>,
 ) {
-    let shown = crate::sanitize::sanitize_terminal_text(name);
+    let shown = baton::sanitize::sanitize_terminal_text(name);
     let mut lines = vec![
         Line::styled(
             format!("rename {} profile {from}", provider_label(provider)),
@@ -37389,7 +37389,7 @@ fn draw_profile_rename(
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -37407,10 +37407,10 @@ fn draw_profile_edit(
     name: &str,
     field: ProfileField,
 ) {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let entry = crate::config::scoped_auth_entry(&file, provider, name);
+    let file = baton::config::load_config_file(&state.home).unwrap_or_default();
+    let entry = baton::config::scoped_auth_entry(&file, provider, name);
     let target =
-        crate::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
+        baton::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
     let mut lines: Vec<Line> = vec![Line::styled(
         format!("{target} | ↑↓ select | enter edit | esc close"),
         Style::default().fg(COLORS.muted),
@@ -37445,11 +37445,11 @@ fn draw_profile_mode_picker(
     choice: usize,
     error: Option<&str>,
 ) {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let file = baton::config::load_config_file(&state.home).unwrap_or_default();
     let current =
-        crate::config::scoped_auth_entry(&file, provider, name).and_then(|auth| auth.mode);
+        baton::config::scoped_auth_entry(&file, provider, name).and_then(|auth| auth.mode);
     let target =
-        crate::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
+        baton::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
     let mut lines: Vec<Line> = vec![Line::styled(
         format!("{target} | auth mode | ↑↓ select | enter save | esc cancel"),
         Style::default().fg(COLORS.muted),
@@ -37457,8 +37457,8 @@ fn draw_profile_mode_picker(
     for (index, mode) in PROFILE_MODES.iter().enumerate() {
         let cursor = if index == choice { "❯" } else { " " };
         let detail = match mode {
-            crate::config::AuthMode::Subscription => {
-                if current == Some(crate::config::AuthMode::Api) {
+            baton::config::AuthMode::Subscription => {
+                if current == Some(baton::config::AuthMode::Api) {
                     "harness login"
                 } else if current.is_none() {
                     "harness login (default)"
@@ -37466,8 +37466,8 @@ fn draw_profile_mode_picker(
                     "harness login (current)"
                 }
             }
-            crate::config::AuthMode::Api => {
-                if current == Some(crate::config::AuthMode::Api) {
+            baton::config::AuthMode::Api => {
+                if current == Some(baton::config::AuthMode::Api) {
                     "key required (current)"
                 } else {
                     "key required"
@@ -37488,7 +37488,7 @@ fn draw_profile_mode_picker(
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -37508,7 +37508,7 @@ fn draw_profile_edit_value(
     error: Option<&str>,
 ) {
     let target =
-        crate::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
+        baton::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
     let shown = match field {
         ProfileField::ApiKey => {
             let count = value.chars().count();
@@ -37518,7 +37518,7 @@ fn draw_profile_edit_value(
                 "*".repeat(count.min(64))
             }
         }
-        _ => crate::sanitize::sanitize_terminal_text(value).into_owned(),
+        _ => baton::sanitize::sanitize_terminal_text(value).into_owned(),
     };
     let hint = match field {
         ProfileField::ApiKey => "type a key | ctrl+u clears | enter save | esc cancel",
@@ -37542,7 +37542,7 @@ fn draw_profile_edit_value(
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -37555,7 +37555,7 @@ fn draw_profile_edit_value(
 fn draw_git_checks(
     frame: &mut ratatui::Frame,
     area: Rect,
-    report: &crate::git_workflow::PullRequestChecks,
+    report: &baton::git_workflow::PullRequestChecks,
     scroll: usize,
 ) {
     let pr = &report.pr;
@@ -37635,7 +37635,7 @@ fn draw_git_pr_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
     state: &TuiState,
-    plan: &crate::git_workflow::PullRequestPlan,
+    plan: &baton::git_workflow::PullRequestPlan,
     scroll: usize,
 ) {
     let width = area.width.saturating_sub(2).max(1) as usize;
@@ -37737,7 +37737,7 @@ fn session_age(last_active_ms: i64) -> String {
 fn draw_remote_threads_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    threads: &[crate::attach::RemoteThread],
+    threads: &[baton::attach::RemoteThread],
     selected: usize,
     grant: &str,
 ) {
@@ -37767,13 +37767,13 @@ fn draw_remote_threads_picker(
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        let title = crate::sanitize::sanitize_terminal_text(&thread.title);
+        let title = baton::sanitize::sanitize_terminal_text(&thread.title);
         let state = if thread.running_turns > 0 {
             format!("{} running", thread.running_turns)
         } else {
             "idle".to_string()
         };
-        let provider = crate::sanitize::sanitize_single_line(&thread.provider);
+        let provider = baton::sanitize::sanitize_single_line(&thread.provider);
         lines.push(Line::styled(
             format!(
                 "{cursor} {}  {}  {}  {}",
@@ -37798,21 +37798,21 @@ fn draw_remote_view(
     thread_id: &str,
     title: &str,
     grant: &str,
-    messages: &[crate::attach::RemoteMessage],
+    messages: &[baton::attach::RemoteMessage],
     scroll: usize,
     loading: bool,
     error: Option<&str>,
     running_turns: u64,
     follow: bool,
-    approvals: &[crate::attach::RemoteApproval],
+    approvals: &[baton::attach::RemoteApproval],
     approvals_note: Option<&str>,
-    questions: &[crate::attach::RemoteQuestion],
+    questions: &[baton::attach::RemoteQuestion],
     questions_note: Option<&str>,
-    live: Option<&crate::attach::RemoteLiveMessage>,
+    live: Option<&baton::attach::RemoteLiveMessage>,
     composing: bool,
     draft: &str,
 ) {
-    let title = crate::sanitize::sanitize_terminal_text(title);
+    let title = baton::sanitize::sanitize_terminal_text(title);
     let state = if running_turns > 0 {
         format!("running {running_turns}")
     } else {
@@ -37830,14 +37830,14 @@ fn draw_remote_view(
         lines.push(Line::styled(
             format!(
                 "send: {} | enter send | esc cancel",
-                crate::sanitize::sanitize_terminal_text(draft)
+                baton::sanitize::sanitize_terminal_text(draft)
             ),
             Style::default().fg(COLORS.accent),
         ));
     }
     if let Some(note) = approvals_note {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(note),
+            baton::sanitize::sanitize_terminal_text(note),
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -37845,7 +37845,7 @@ fn draw_remote_view(
         lines.push(Line::styled(
             format!(
                 "approval: {}",
-                crate::sanitize::sanitize_terminal_text(&approval.summary)
+                baton::sanitize::sanitize_terminal_text(&approval.summary)
             ),
             Style::default().fg(COLORS.warning),
         ));
@@ -37857,7 +37857,7 @@ fn draw_remote_view(
                 format!(
                     "{} {}",
                     index + 1,
-                    crate::sanitize::sanitize_single_line(&choice.label)
+                    baton::sanitize::sanitize_single_line(&choice.label)
                 )
             })
             .collect::<Vec<_>>()
@@ -37869,7 +37869,7 @@ fn draw_remote_view(
     }
     if let Some(note) = questions_note {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(note),
+            baton::sanitize::sanitize_terminal_text(note),
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -37879,7 +37879,7 @@ fn draw_remote_view(
             lines.push(Line::styled(
                 format!(
                     "question: {}",
-                    crate::sanitize::sanitize_terminal_text(&prompt.question)
+                    baton::sanitize::sanitize_terminal_text(&prompt.question)
                 ),
                 Style::default().fg(COLORS.warning),
             ));
@@ -37887,7 +37887,7 @@ fn draw_remote_view(
                 lines.push(Line::styled(
                     format!(
                         "question needs several answers or custom text; use baton attach --answer {}",
-                        crate::sanitize::sanitize_single_line(&question.request_id)
+                        baton::sanitize::sanitize_single_line(&question.request_id)
                     ),
                     Style::default().fg(COLORS.muted),
                 ));
@@ -37900,7 +37900,7 @@ fn draw_remote_view(
                         format!(
                             "{} {}",
                             index + 1,
-                            crate::sanitize::sanitize_single_line(&option.label)
+                            baton::sanitize::sanitize_single_line(&option.label)
                         )
                     })
                     .collect::<Vec<_>>()
@@ -37915,7 +37915,7 @@ fn draw_remote_view(
                 format!(
                     "question has {} prompts; use baton attach --answer {}",
                     question.questions.len(),
-                    crate::sanitize::sanitize_single_line(&question.request_id)
+                    baton::sanitize::sanitize_single_line(&question.request_id)
                 ),
                 Style::default().fg(COLORS.warning),
             ));
@@ -37927,7 +37927,7 @@ fn draw_remote_view(
             Style::default().fg(COLORS.muted),
         ));
     } else if let Some(error) = error {
-        let error = crate::sanitize::sanitize_terminal_text(error);
+        let error = baton::sanitize::sanitize_terminal_text(error);
         lines.push(Line::styled(
             format!("remote read failed: {error}"),
             Style::default().fg(COLORS.warning),
@@ -37939,8 +37939,8 @@ fn draw_remote_view(
         ));
     } else {
         for message in messages.iter().skip(scroll) {
-            let speaker = crate::sanitize::sanitize_single_line(&message.role);
-            let text = crate::sanitize::sanitize_for_terminal(&message.text);
+            let speaker = baton::sanitize::sanitize_single_line(&message.role);
+            let text = baton::sanitize::sanitize_for_terminal(&message.text);
             lines.push(Line::styled(
                 format!("{speaker} | {text}"),
                 Style::default().fg(COLORS.text),
@@ -37952,18 +37952,18 @@ fn draw_remote_view(
         let provider = live
             .provider
             .as_deref()
-            .map(crate::sanitize::sanitize_single_line)
+            .map(baton::sanitize::sanitize_single_line)
             .unwrap_or_else(|| "-".to_string());
         let model = live
             .model
             .as_deref()
-            .map(crate::sanitize::sanitize_single_line)
+            .map(baton::sanitize::sanitize_single_line)
             .unwrap_or_else(|| "default".to_string());
         lines.push(Line::styled(
             format!("streaming turn {} ({provider}/{model})", live.turn),
             Style::default().fg(COLORS.accent),
         ));
-        let text = crate::sanitize::sanitize_terminal_text(&live.text);
+        let text = baton::sanitize::sanitize_terminal_text(&live.text);
         for line in text.lines() {
             lines.push(Line::styled(
                 line.to_string(),
@@ -38020,7 +38020,7 @@ fn draw_sessions_loading(frame: &mut ratatui::Frame, area: Rect, provider: Optio
 fn draw_sessions_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    sessions: &[crate::scanner::DiscoveredSession],
+    sessions: &[baton::scanner::DiscoveredSession],
     selected: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
@@ -38053,7 +38053,7 @@ fn draw_sessions_picker(
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        let title = crate::sanitize::sanitize_terminal_text(&session.title);
+        let title = baton::sanitize::sanitize_terminal_text(&session.title);
         let cwd = session
             .cwd
             .as_deref()
@@ -38147,7 +38147,7 @@ fn draw_thread_picker(
 }
 
 fn draw_thread_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error: Option<&str>) {
-    let shown = crate::sanitize::sanitize_terminal_text(value);
+    let shown = baton::sanitize::sanitize_terminal_text(value);
     let mut lines = vec![
         Line::styled(
             "rename thread | enter save | esc cancel",
@@ -38171,7 +38171,7 @@ fn draw_thread_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -38182,7 +38182,7 @@ fn draw_thread_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error
 }
 
 fn draw_worktree_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error: Option<&str>) {
-    let shown = crate::sanitize::sanitize_terminal_text(value);
+    let shown = baton::sanitize::sanitize_terminal_text(value);
     let mut lines = vec![
         Line::styled(
             "rename task branch | enter save | esc cancel",
@@ -38206,7 +38206,7 @@ fn draw_worktree_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, err
     ];
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error),
+            baton::sanitize::sanitize_terminal_text(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -38217,7 +38217,7 @@ fn draw_worktree_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, err
 }
 
 struct GrepPickerView<'a> {
-    matches: &'a [crate::grep::ContentMatch],
+    matches: &'a [baton::grep::ContentMatch],
     filtered: &'a [usize],
     selected: usize,
     query: &'a str,
@@ -38262,9 +38262,9 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
         loading,
         spinner,
     } = view;
-    let base_query = crate::sanitize::sanitize_terminal_text(base_query);
+    let base_query = baton::sanitize::sanitize_terminal_text(base_query);
     let base_query = base_query.as_ref();
-    let filter = crate::sanitize::sanitize_terminal_text(query.trim());
+    let filter = baton::sanitize::sanitize_terminal_text(query.trim());
     let filter = filter.as_ref();
     let options = grep_options_label(case_sensitive, word, regex);
     let filter_label = if filter.is_empty() {
@@ -38339,7 +38339,7 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
             let cursor = if position == selected { "❯" } else { " " };
             let matched = &matches[*index];
             let raw = format!("{}:{}  {}", matched.path, matched.line, matched.text);
-            let label = crate::sanitize::sanitize_terminal_text(&raw);
+            let label = baton::sanitize::sanitize_terminal_text(&raw);
             lines.push(file_row(cursor, &label, highlight, style));
         }
     }
@@ -38405,7 +38405,7 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn persist_plan(state: &TuiState, thread_id: &str, provider: &crate::types::ProviderKey) {
+fn persist_plan(state: &TuiState, thread_id: &str, provider: &baton::types::ProviderKey) {
     let Some(plan) = state
         .plans
         .get(thread_id)
@@ -38413,7 +38413,7 @@ fn persist_plan(state: &TuiState, thread_id: &str, provider: &crate::types::Prov
     else {
         return;
     };
-    let stored = crate::store::StoredPlan {
+    let stored = baton::store::StoredPlan {
         provider: provider.clone(),
         plan_id: plan.plan_id.clone(),
         turn_id: plan.turn_id.clone(),
@@ -38448,7 +38448,7 @@ fn hydrate_plans(state: &mut TuiState, thread_id: &str) {
 }
 
 fn current_plan(state: &TuiState) -> Option<&PlanSnapshot> {
-    let provider = crate::types::ProviderKey::from(state.thread.current_provider);
+    let provider = baton::types::ProviderKey::from(state.thread.current_provider);
     state
         .plans
         .get(&state.thread.id)
@@ -38524,7 +38524,7 @@ fn draw_changes_view(
 }
 
 fn plan_preview_rows(plan: &PlanSnapshot) -> usize {
-    use crate::types::PlanKind;
+    use baton::types::PlanKind;
     plan.entries
         .iter()
         .map(|entry| match entry.kind {
@@ -38553,7 +38553,7 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
         );
         return;
     };
-    use crate::types::PlanKind;
+    use baton::types::PlanKind;
     let item_entries = plan
         .entries
         .iter()
@@ -38573,7 +38573,7 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
     let width = inner.width as usize;
     let mut content: Vec<Line> = Vec::new();
     if let Some(explanation) = &plan.explanation {
-        let safe = crate::sanitize::sanitize_terminal_text(explanation);
+        let safe = baton::sanitize::sanitize_terminal_text(explanation);
         for row in wrap_plan_text(&safe, width) {
             content.push(Line::styled(row, Style::default().fg(COLORS.muted)));
         }
@@ -38581,12 +38581,12 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
     for entry in &plan.entries {
         match entry.kind {
             PlanKind::Markdown => {
-                let safe = crate::sanitize::sanitize_terminal_text(&entry.content);
-                content.extend(crate::tui::markdown::render(&safe, width));
+                let safe = baton::sanitize::sanitize_terminal_text(&entry.content);
+                content.extend(markdown::render(&safe, width));
             }
             PlanKind::File => {
                 let uri = entry.uri.as_deref().unwrap_or("(missing file URI)");
-                let safe = crate::sanitize::sanitize_terminal_text(uri);
+                let safe = baton::sanitize::sanitize_terminal_text(uri);
                 for row in wrap_plan_text(&format!("file plan: {safe}"), width) {
                     content.push(Line::styled(row, Style::default().fg(COLORS.secondary)));
                 }
@@ -38597,11 +38597,11 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
                     "in_progress" => ("▸", COLORS.accent),
                     _ => ("○", COLORS.muted),
                 };
-                let mut safe = crate::sanitize::sanitize_terminal_text(&entry.content).into_owned();
+                let mut safe = baton::sanitize::sanitize_terminal_text(&entry.content).into_owned();
                 if let Some(priority) = entry.priority.as_deref() {
                     safe.push_str(&format!(
                         " ({})",
-                        crate::sanitize::sanitize_terminal_text(priority)
+                        baton::sanitize::sanitize_terminal_text(priority)
                     ));
                 }
                 let indent = " ".repeat(marker.chars().count() + 1);
@@ -38687,7 +38687,7 @@ fn draw_usage_report(
     };
     let mut rendered = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for line in lines.iter().skip(start).take(visible) {
-        let safe = crate::sanitize::sanitize_terminal_text(line);
+        let safe = baton::sanitize::sanitize_terminal_text(line);
         rendered.push(fit_picker_row(
             Line::styled(safe.into_owned(), Style::default().fg(COLORS.text)),
             inner.width as usize,
@@ -38802,7 +38802,7 @@ fn draw_limits_provider_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn worktree_entry_title(entry: &crate::worktree::ManagedWorktree) -> String {
+fn worktree_entry_title(entry: &baton::worktree::ManagedWorktree) -> String {
     entry
         .task_folder
         .as_ref()
@@ -38810,7 +38810,7 @@ fn worktree_entry_title(entry: &crate::worktree::ManagedWorktree) -> String {
         .unwrap_or_else(|| entry.task.clone())
 }
 
-fn worktree_state_labels(entry: &crate::worktree::ManagedWorktree, shipped: &[String]) -> String {
+fn worktree_state_labels(entry: &baton::worktree::ManagedWorktree, shipped: &[String]) -> String {
     let mut labels = Vec::new();
     if entry.dirty {
         labels.push("dirty");
@@ -38835,7 +38835,7 @@ fn worktree_state_labels(entry: &crate::worktree::ManagedWorktree, shipped: &[St
 }
 
 struct WorktreePickerView<'a> {
-    entries: &'a [crate::worktree::ManagedWorktree],
+    entries: &'a [baton::worktree::ManagedWorktree],
     shipped: &'a [String],
     selected: usize,
     project: Option<&'a str>,
@@ -39071,7 +39071,7 @@ fn draw_issue_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
     selected: usize,
-    issues: &[crate::tasks::Issue],
+    issues: &[baton::tasks::Issue],
     repo: &str,
     loading: bool,
     error: Option<&str>,
@@ -39085,7 +39085,7 @@ fn draw_issue_picker(
             .saturating_sub(visible / 2)
             .min(issues.len() - visible)
     };
-    let repo = crate::sanitize::sanitize_terminal_text(repo);
+    let repo = baton::sanitize::sanitize_terminal_text(repo);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "issues | {} | {} open | ↑↓ select | enter start | esc close",
@@ -39106,7 +39106,7 @@ fn draw_issue_picker(
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error).into_owned(),
+            baton::sanitize::sanitize_terminal_text(error).into_owned(),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -39125,7 +39125,7 @@ fn draw_issue_picker(
         } else {
             Style::default().fg(COLORS.muted)
         };
-        let title = crate::sanitize::sanitize_terminal_text(&issue.title);
+        let title = baton::sanitize::sanitize_terminal_text(&issue.title);
         lines.push(Line::styled(
             format!(
                 "{cursor} #{:<4} {}{}",
@@ -39146,7 +39146,7 @@ fn draw_linear_issue_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
     selected: usize,
-    issues: &[crate::linear::LinearIssue],
+    issues: &[baton::linear::LinearIssue],
     loading: bool,
     error: Option<&str>,
 ) {
@@ -39174,7 +39174,7 @@ fn draw_linear_issue_picker(
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error).into_owned(),
+            baton::sanitize::sanitize_terminal_text(error).into_owned(),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -39193,7 +39193,7 @@ fn draw_linear_issue_picker(
         } else {
             Style::default().fg(COLORS.muted)
         };
-        let title = crate::sanitize::sanitize_terminal_text(&issue.title);
+        let title = baton::sanitize::sanitize_terminal_text(&issue.title);
         let state = if issue.state_name.is_empty() {
             issue.state_type.as_str()
         } else {
@@ -39202,9 +39202,9 @@ fn draw_linear_issue_picker(
         lines.push(Line::styled(
             format!(
                 "{cursor} {:<10} {} [{}]",
-                crate::sanitize::sanitize_terminal_text(&issue.identifier),
+                baton::sanitize::sanitize_terminal_text(&issue.identifier),
                 title,
-                crate::sanitize::sanitize_terminal_text(state)
+                baton::sanitize::sanitize_terminal_text(state)
             ),
             style,
         ));
@@ -39322,10 +39322,10 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         spinner,
         preview,
     } = view;
-    let base_query = crate::sanitize::sanitize_terminal_text(base_query);
+    let base_query = baton::sanitize::sanitize_terminal_text(base_query);
     let base_query = base_query.as_ref();
     let (filter, _) = split_line_target(query);
-    let filter = crate::sanitize::sanitize_terminal_text(&filter);
+    let filter = baton::sanitize::sanitize_terminal_text(&filter);
     let filter = filter.as_ref();
     let highlight = if filter.is_empty() {
         base_query.trim()
@@ -39451,7 +39451,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
                 Style::default().fg(COLORS.muted)
             };
             let cursor = if position == selected { "❯" } else { " " };
-            let path = crate::sanitize::sanitize_terminal_text(&entries[*index]).into_owned();
+            let path = baton::sanitize::sanitize_terminal_text(&entries[*index]).into_owned();
             lines.push(file_row(cursor, &path, highlight, style));
         }
     }
@@ -39522,7 +39522,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
 }
 
 fn file_row(cursor: &str, path: &str, filter: &str, style: Style) -> Line<'static> {
-    let marks = crate::files::match_positions(path, filter);
+    let marks = baton::files::match_positions(path, filter);
     let highlight = Style::default()
         .fg(COLORS.accent)
         .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
@@ -39586,7 +39586,7 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
 fn draw_trust_request_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    rows: &[crate::store::TrustRequestRow],
+    rows: &[baton::store::TrustRequestRow],
     selected: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
@@ -39615,10 +39615,10 @@ fn draw_trust_request_picker(
             Line::styled(
                 format!(
                     "{cursor} {}  [{}]  {}  {}",
-                    crate::sanitize::sanitize_single_line(&project_name_for_trust(&row.project)),
+                    baton::sanitize::sanitize_single_line(&project_name_for_trust(&row.project)),
                     digest,
-                    crate::sanitize::sanitize_single_line(&row.actor),
-                    crate::sanitize::sanitize_single_line(&row.requested_at),
+                    baton::sanitize::sanitize_single_line(&row.actor),
+                    baton::sanitize::sanitize_single_line(&row.requested_at),
                 ),
                 style,
             ),
@@ -39640,7 +39640,7 @@ fn open_terminal_pane(
     requested_split: bool,
 ) {
     let split = requested_split && state.secondary_pane_fits.get();
-    match crate::terminal::TerminalPane::open_with_env(
+    match baton::terminal::TerminalPane::open_with_env(
         &program,
         &program_args,
         &pane_cwd,
@@ -39732,9 +39732,9 @@ fn open_trust_request_picker(
     }
 }
 
-fn trust_request_confirm_overlay(row: &crate::store::TrustRequestRow) -> Result<Overlay, String> {
+fn trust_request_confirm_overlay(row: &baton::store::TrustRequestRow) -> Result<Overlay, String> {
     let root = std::path::Path::new(&row.project);
-    match crate::project_config::read_trust(root) {
+    match baton::project_config::read_trust(root) {
         Ok(Some(trust)) if trust.sha256 == row.config_sha256 => Ok(Overlay::TrustRequestConfirm {
             id: row.id,
             root: row.project.clone(),
@@ -39750,12 +39750,12 @@ fn trust_request_confirm_overlay(row: &crate::store::TrustRequestRow) -> Result<
         }),
         Ok(Some(_)) => Err(format!(
             "{} changed since request {} was queued; press d to deny it",
-            crate::project_config::CONFIG_FILE,
+            baton::project_config::CONFIG_FILE,
             row.id
         )),
         Ok(None) => Err(format!(
             "no {} at {}; press d to deny request {}",
-            crate::project_config::CONFIG_FILE,
+            baton::project_config::CONFIG_FILE,
             row.project,
             row.id
         )),
@@ -39773,25 +39773,25 @@ fn decide_trust_request(
     approve: bool,
 ) -> Result<String, String> {
     let action = if approve {
-        crate::audit::AuditAction::ProjectTrust
+        baton::audit::AuditAction::ProjectTrust
     } else {
-        crate::audit::AuditAction::ProjectTrustDenied
+        baton::audit::AuditAction::ProjectTrustDenied
     };
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(project),
         None,
         action,
         &serde_json::json!({ "config_sha256": digest }),
     )
     .map_err(|error| error.to_string())?;
-    let now = crate::store::now_iso();
+    let now = baton::store::now_iso();
     let current = if approve { Some(digest) } else { None };
     let (decided, _) = store
         .lock()
         .unwrap()
-        .decide_trust_request(id, approve, current, crate::audit::TUI_ACTOR, &now, &event)
+        .decide_trust_request(id, approve, current, baton::audit::TUI_ACTOR, &now, &event)
         .map_err(|error| error.to_string())?;
     let name = project_name_for_trust(project);
     Ok(if decided.status == "approved" {
@@ -39808,16 +39808,16 @@ fn confirm_project_trust(
     name: &str,
     sha256: &str,
 ) -> Result<String, String> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(root),
         None,
-        crate::audit::AuditAction::ProjectTrust,
+        baton::audit::AuditAction::ProjectTrust,
         &serde_json::json!({ "config_sha256": sha256 }),
     )
     .map_err(|error| error.to_string())?;
-    let now = crate::store::now_iso();
+    let now = baton::store::now_iso();
     store
         .lock()
         .unwrap()
@@ -39825,7 +39825,7 @@ fn confirm_project_trust(
         .map_err(|error| error.to_string())?;
     Ok(format!(
         "trusted {} | config {}",
-        crate::sanitize::sanitize_single_line(name),
+        baton::sanitize::sanitize_single_line(name),
         &sha256[..12]
     ))
 }
@@ -39837,16 +39837,16 @@ fn confirm_project_terminal_trust(
     name: &str,
     sha256: &str,
 ) -> Result<String, String> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(root),
         None,
-        crate::audit::AuditAction::ProjectTerminalTrust,
+        baton::audit::AuditAction::ProjectTerminalTrust,
         &serde_json::json!({ "config_sha256": sha256 }),
     )
     .map_err(|error| error.to_string())?;
-    let now = crate::store::now_iso();
+    let now = baton::store::now_iso();
     store
         .lock()
         .unwrap()
@@ -39854,7 +39854,7 @@ fn confirm_project_terminal_trust(
         .map_err(|error| error.to_string())?;
     Ok(format!(
         "trusted terminal for {} | config {}",
-        crate::sanitize::sanitize_single_line(name),
+        baton::sanitize::sanitize_single_line(name),
         &sha256[..12]
     ))
 }
@@ -39865,23 +39865,23 @@ fn untrust_project(
     root: &str,
     name: &str,
 ) -> Result<String, String> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(root),
         None,
-        crate::audit::AuditAction::ProjectUntrust,
+        baton::audit::AuditAction::ProjectUntrust,
         &serde_json::json!({}),
     )
     .map_err(|error| error.to_string())?;
-    let now = crate::store::now_iso();
+    let now = baton::store::now_iso();
     let changed = store
         .lock()
         .unwrap()
         .set_project_trust(root, None, &now, &event)
         .map_err(|error| error.to_string())?
         .0;
-    let name = crate::sanitize::sanitize_single_line(name);
+    let name = baton::sanitize::sanitize_single_line(name);
     if changed {
         Ok(format!("untrusted {name}"))
     } else {
@@ -39892,9 +39892,9 @@ fn untrust_project(
 fn open_project_setup_confirm(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    project: &crate::projects::ProjectRow,
+    project: &baton::projects::ProjectRow,
 ) -> Result<(), String> {
-    let setup = crate::project_config::read(std::path::Path::new(&project.root))
+    let setup = baton::project_config::read(std::path::Path::new(&project.root))
         .map_err(|error| format!("{error:#}"))?;
     let trusted = store
         .lock()
@@ -39941,11 +39941,11 @@ fn spawn_project_clone(state: &mut TuiState, url: String, destination: std::path
     state.project_clone_running = true;
     state.notice = Some(format!(
         "cloning {}...",
-        crate::sanitize::sanitize_single_line(&url)
+        baton::sanitize::sanitize_single_line(&url)
     ));
     std::thread::spawn(move || {
         let result =
-            crate::projects::clone_repo(&url, &destination, std::time::Duration::from_secs(300))
+            baton::projects::clone_repo(&url, &destination, std::time::Duration::from_secs(300))
                 .map_err(|error| error.to_string());
         let _ = sender.send(ProjectCloneEvent::Done { url, result });
     });
@@ -39961,7 +39961,7 @@ fn apply_project_clone_event(
     match result {
         Ok(root) => {
             let root_text = root.to_string_lossy().to_string();
-            let name = crate::projects::project_name(&root_text);
+            let name = baton::projects::project_name(&root_text);
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let registered = store
                 .lock()
@@ -39974,9 +39974,9 @@ fn apply_project_clone_event(
             };
             state.notice = Some(format!(
                 "cloned {} from {} | {} {detail}",
-                crate::sanitize::sanitize_single_line(&name),
-                crate::sanitize::sanitize_single_line(&url),
-                crate::sanitize::sanitize_single_line(&root_text)
+                baton::sanitize::sanitize_single_line(&name),
+                baton::sanitize::sanitize_single_line(&url),
+                baton::sanitize::sanitize_single_line(&root_text)
             ));
             if matches!(
                 state.overlay,
@@ -39988,7 +39988,7 @@ fn apply_project_clone_event(
         Err(error) => {
             state.notice = Some(format!(
                 "clone failed: {}",
-                crate::sanitize::sanitize_single_line(&error)
+                baton::sanitize::sanitize_single_line(&error)
             ));
         }
     }
@@ -39999,7 +39999,7 @@ fn spawn_project_setup(
     store: Arc<Mutex<BatonStore>>,
     root: String,
     name: String,
-    setup: crate::project_config::ProjectSetup,
+    setup: baton::project_config::ProjectSetup,
 ) {
     let root = std::path::PathBuf::from(root);
     spawn_setup_run(state, store, root.clone(), root, name, setup, None);
@@ -40021,14 +40021,14 @@ fn spawn_worktree_setup(
     }
     let decision = {
         let guard = store.lock().unwrap();
-        crate::project_setup::trusted_setup(&guard, source_root)
+        baton::project_setup::trusted_setup(&guard, source_root)
     };
     match decision {
-        Ok(crate::project_setup::SetupDecision::Trusted(setup)) => {
+        Ok(baton::project_setup::SetupDecision::Trusted(setup)) => {
             let prior = state
                 .notice
                 .clone()
-                .unwrap_or_else(|| crate::sanitize::sanitize_single_line(label));
+                .unwrap_or_else(|| baton::sanitize::sanitize_single_line(label));
             state.notice = Some(format!("{prior} | running trusted setup"));
             spawn_setup_run(
                 state,
@@ -40041,23 +40041,23 @@ fn spawn_worktree_setup(
             );
             {}
         }
-        Ok(crate::project_setup::SetupDecision::Untrusted { .. }) => {
+        Ok(baton::project_setup::SetupDecision::Untrusted { .. }) => {
             let prior = state
                 .notice
                 .clone()
-                .unwrap_or_else(|| crate::sanitize::sanitize_single_line(label));
+                .unwrap_or_else(|| baton::sanitize::sanitize_single_line(label));
             state.notice = Some(format!("{prior} | setup skipped: config is not trusted"));
             {}
         }
-        Ok(crate::project_setup::SetupDecision::NoConfig) => {}
+        Ok(baton::project_setup::SetupDecision::NoConfig) => {}
         Err(error) => {
             let prior = state
                 .notice
                 .clone()
-                .unwrap_or_else(|| crate::sanitize::sanitize_single_line(label));
+                .unwrap_or_else(|| baton::sanitize::sanitize_single_line(label));
             state.notice = Some(format!(
                 "{prior} | cannot check setup trust: {}",
-                crate::sanitize::sanitize_single_line(&error.to_string())
+                baton::sanitize::sanitize_single_line(&error.to_string())
             ));
             {}
         }
@@ -40072,12 +40072,12 @@ struct PreparedSetup {
     project_root: std::path::PathBuf,
     run_dir: std::path::PathBuf,
     worktree: Option<std::path::PathBuf>,
-    setup: crate::project_config::ProjectSetup,
+    setup: baton::project_config::ProjectSetup,
 }
 
 fn setup_row_prefix(repository: Option<&str>) -> String {
     repository
-        .map(|label| format!("[{}] ", crate::sanitize::sanitize_single_line(label)))
+        .map(|label| format!("[{}] ", baton::sanitize::sanitize_single_line(label)))
         .unwrap_or_default()
 }
 
@@ -40086,7 +40086,7 @@ fn setup_row_prefix(repository: Option<&str>) -> String {
 fn spawn_task_folder_setup(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    record: &crate::worktree::TaskFolderRecord,
+    record: &baton::worktree::TaskFolderRecord,
     name: &str,
 ) {
     if state.setup_run.as_ref().is_some_and(|run| run.running) {
@@ -40098,17 +40098,17 @@ fn spawn_task_folder_setup(
     let mut errors: Vec<String> = Vec::new();
     for repository in &record.repositories {
         let source = std::path::PathBuf::from(&repository.source);
-        let source_root = crate::worktree::project_identity_root(&source).unwrap_or(source);
+        let source_root = baton::worktree::project_identity_root(&source).unwrap_or(source);
         let label = std::path::Path::new(&repository.path)
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| repository.source.clone());
         let decision = {
             let guard = store.lock().unwrap();
-            crate::project_setup::trusted_setup(&guard, &source_root)
+            baton::project_setup::trusted_setup(&guard, &source_root)
         };
         match decision {
-            Ok(crate::project_setup::SetupDecision::Trusted(setup)) => {
+            Ok(baton::project_setup::SetupDecision::Trusted(setup)) => {
                 prepared.push(PreparedSetup {
                     label: Some(label),
                     project_root: source_root,
@@ -40117,18 +40117,18 @@ fn spawn_task_folder_setup(
                     setup,
                 });
             }
-            Ok(crate::project_setup::SetupDecision::Untrusted { .. }) => skipped += 1,
-            Ok(crate::project_setup::SetupDecision::NoConfig) => {}
+            Ok(baton::project_setup::SetupDecision::Untrusted { .. }) => skipped += 1,
+            Ok(baton::project_setup::SetupDecision::NoConfig) => {}
             Err(error) => errors.push(format!(
                 "{label}: {}",
-                crate::sanitize::sanitize_single_line(&error.to_string())
+                baton::sanitize::sanitize_single_line(&error.to_string())
             )),
         }
     }
     let prior = state
         .notice
         .clone()
-        .unwrap_or_else(|| crate::sanitize::sanitize_single_line(name));
+        .unwrap_or_else(|| baton::sanitize::sanitize_single_line(name));
     if !errors.is_empty() {
         state.notice = Some(format!(
             "{prior} | cannot check repository setup trust: {}",
@@ -40169,7 +40169,7 @@ fn spawn_setup_run(
     project_root: std::path::PathBuf,
     run_dir: std::path::PathBuf,
     name: String,
-    setup: crate::project_config::ProjectSetup,
+    setup: baton::project_config::ProjectSetup,
     worktree: Option<std::path::PathBuf>,
 ) {
     let prepared = vec![PreparedSetup {
@@ -40204,12 +40204,12 @@ fn spawn_prepared_setups(
         lines.push(match item.label.as_deref() {
             Some(label) => format!(
                 "setup | {} | {} | config {short}",
-                crate::sanitize::sanitize_single_line(&name),
-                crate::sanitize::sanitize_single_line(label)
+                baton::sanitize::sanitize_single_line(&name),
+                baton::sanitize::sanitize_single_line(label)
             ),
             None => format!(
                 "setup | {} | config {short}",
-                crate::sanitize::sanitize_single_line(&name)
+                baton::sanitize::sanitize_single_line(&name)
             ),
         });
     }
@@ -40233,19 +40233,19 @@ fn spawn_prepared_setups(
             let repository = item.label.clone();
             let started = repository.clone();
             let report =
-                crate::project_setup::run(
+                baton::project_setup::run(
                     &shell,
                     &item.run_dir,
                     &item.setup,
                     |event| match event {
-                        crate::project_setup::SetupProgress::Started { command, .. } => {
+                        baton::project_setup::SetupProgress::Started { command, .. } => {
                             let _ = sender.send(SetupEvent::Started {
                                 request,
                                 repository: started.clone(),
                                 command,
                             });
                         }
-                        crate::project_setup::SetupProgress::Finished { result, .. } => {
+                        baton::project_setup::SetupProgress::Finished { result, .. } => {
                             let _ = sender.send(SetupEvent::Finished {
                                 request,
                                 repository: repository.clone(),
@@ -40256,10 +40256,10 @@ fn spawn_prepared_setups(
                 );
             let warning = {
                 let guard = store.lock().unwrap();
-                crate::project_setup::write_audit(
+                baton::project_setup::write_audit(
                     &guard,
                     &home,
-                    crate::audit::TUI_ACTOR,
+                    baton::audit::TUI_ACTOR,
                     &item.project_root,
                     &report,
                     item.worktree.as_deref(),
@@ -40273,9 +40273,9 @@ fn spawn_prepared_setups(
             }
             if let Some(worktree) = item.worktree.as_deref() {
                 let pending_warning = if report.status == "completed" {
-                    crate::project_setup::clear_pending(&home, worktree)
+                    baton::project_setup::clear_pending(&home, worktree)
                 } else {
-                    crate::project_setup::mark_pending(&home, &item.project_root, worktree)
+                    baton::project_setup::mark_pending(&home, &item.project_root, worktree)
                 };
                 if let Some(warning) = pending_warning {
                     warnings.push(match item.label.as_deref() {
@@ -40305,13 +40305,13 @@ fn ship_audit(
     store: &Arc<Mutex<BatonStore>>,
     home: &std::path::Path,
     thread_id: &str,
-    action: crate::audit::AuditAction,
+    action: baton::audit::AuditAction,
     target: &str,
     payload: serde_json::Value,
 ) -> Option<String> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
         Some(target),
         Some(thread_id),
         action,
@@ -40329,7 +40329,7 @@ fn ship_audit(
 fn spawn_ship_run(
     state: &mut TuiState,
     store: Arc<Mutex<BatonStore>>,
-    plan: crate::task_folder_ship::ShipPlan,
+    plan: baton::task_folder_ship::ShipPlan,
 ) {
     if state.ship_run.as_ref().is_some_and(|run| run.running) {
         state.notice = Some("another ship is still running".into());
@@ -40348,8 +40348,8 @@ fn spawn_ship_run(
         .map(|(label, reason)| {
             format!(
                 "{} | skipped | {}",
-                crate::sanitize::sanitize_single_line(label),
-                crate::sanitize::sanitize_single_line(reason)
+                baton::sanitize::sanitize_single_line(label),
+                baton::sanitize::sanitize_single_line(reason)
             )
         })
         .collect::<Vec<_>>();
@@ -40370,7 +40370,7 @@ fn spawn_ship_run(
     let thread_id = state.thread.id.clone();
     std::thread::spawn(move || {
         let mut warnings: Vec<String> = Vec::new();
-        let results = crate::task_folder_ship::execute(&plan, |step| {
+        let results = baton::task_folder_ship::execute(&plan, |step| {
             if let Some(sha) = step.commit_sha {
                 let files = step
                     .repo
@@ -40382,7 +40382,7 @@ fn spawn_ship_run(
                     &store,
                     &home,
                     &thread_id,
-                    crate::audit::AuditAction::GitCommit,
+                    baton::audit::AuditAction::GitCommit,
                     sha,
                     serde_json::json!({
                         "sha": sha,
@@ -40399,7 +40399,7 @@ fn spawn_ship_run(
                     &store,
                     &home,
                     &thread_id,
-                    crate::audit::AuditAction::GitPush,
+                    baton::audit::AuditAction::GitPush,
                     &target,
                     serde_json::json!({
                         "remote": step.repo.remote,
@@ -40412,7 +40412,7 @@ fn spawn_ship_run(
                 }
             }
             let detail = match step.status {
-                crate::task_folder_ship::ShipStatus::CommittedAndPushed => {
+                baton::task_folder_ship::ShipStatus::CommittedAndPushed => {
                     let sha = step.commit_sha.unwrap_or_default();
                     let sha = &sha[..12.min(sha.len())];
                     format!(
@@ -40420,16 +40420,16 @@ fn spawn_ship_run(
                         step.repo.remote, step.repo.branch
                     )
                 }
-                crate::task_folder_ship::ShipStatus::Pushed => {
+                baton::task_folder_ship::ShipStatus::Pushed => {
                     format!("pushed {}/{}", step.repo.remote, step.repo.branch)
                 }
-                crate::task_folder_ship::ShipStatus::Skipped => {
+                baton::task_folder_ship::ShipStatus::Skipped => {
                     format!("skipped | {}", step.error.unwrap_or_default())
                 }
-                crate::task_folder_ship::ShipStatus::Failed => {
+                baton::task_folder_ship::ShipStatus::Failed => {
                     format!("failed | {}", step.error.unwrap_or_default())
                 }
-                crate::task_folder_ship::ShipStatus::NotRun => "not run".to_string(),
+                baton::task_folder_ship::ShipStatus::NotRun => "not run".to_string(),
             };
             let _ = sender.send(ShipEvent::Repo {
                 request,
@@ -40437,12 +40437,12 @@ fn spawn_ship_run(
                 detail,
                 terminal: !matches!(
                     step.status,
-                    crate::task_folder_ship::ShipStatus::Skipped
-                        | crate::task_folder_ship::ShipStatus::NotRun
+                    baton::task_folder_ship::ShipStatus::Skipped
+                        | baton::task_folder_ship::ShipStatus::NotRun
                 ),
             });
         });
-        let status = crate::task_folder_ship::status(&results);
+        let status = baton::task_folder_ship::status(&results);
         let _ = sender.send(ShipEvent::Done {
             request,
             status: status.to_string(),
@@ -40458,7 +40458,7 @@ fn spawn_ship_run(
 fn spawn_pr_run(
     state: &mut TuiState,
     store: Arc<Mutex<BatonStore>>,
-    plan: crate::task_folder_pr::PrPlan,
+    plan: baton::task_folder_pr::PrPlan,
 ) {
     if state.ship_run.as_ref().is_some_and(|run| run.running) {
         state.notice = Some("another batch is still running".into());
@@ -40477,8 +40477,8 @@ fn spawn_pr_run(
         .map(|(label, reason)| {
             format!(
                 "{} | skipped | {}",
-                crate::sanitize::sanitize_single_line(label),
-                crate::sanitize::sanitize_single_line(reason)
+                baton::sanitize::sanitize_single_line(label),
+                baton::sanitize::sanitize_single_line(reason)
             )
         })
         .collect::<Vec<_>>();
@@ -40499,7 +40499,7 @@ fn spawn_pr_run(
     let thread_id = state.thread.id.clone();
     std::thread::spawn(move || {
         let mut warnings: Vec<String> = Vec::new();
-        let results = crate::task_folder_pr::execute(&plan, |step| {
+        let results = baton::task_folder_pr::execute(&plan, |step| {
             if let Some(outcome) = step.outcome {
                 let payload = serde_json::json!({
                     "url": &outcome.url,
@@ -40512,7 +40512,7 @@ fn spawn_pr_run(
                     &store,
                     &home,
                     &thread_id,
-                    crate::audit::AuditAction::GitPr,
+                    baton::audit::AuditAction::GitPr,
                     &outcome.url,
                     payload,
                 ) {
@@ -40520,19 +40520,19 @@ fn spawn_pr_run(
                 }
             }
             let detail = match step.status {
-                crate::task_folder_pr::PrStatus::Created => format!(
+                baton::task_folder_pr::PrStatus::Created => format!(
                     "opened {}",
                     step.outcome
                         .map(|outcome| outcome.url.as_str())
                         .unwrap_or("")
                 ),
-                crate::task_folder_pr::PrStatus::Skipped => {
+                baton::task_folder_pr::PrStatus::Skipped => {
                     format!("skipped | {}", step.error.unwrap_or_default())
                 }
-                crate::task_folder_pr::PrStatus::Failed => {
+                baton::task_folder_pr::PrStatus::Failed => {
                     format!("failed | {}", step.error.unwrap_or_default())
                 }
-                crate::task_folder_pr::PrStatus::NotRun => "not run".to_string(),
+                baton::task_folder_pr::PrStatus::NotRun => "not run".to_string(),
             };
             let _ = sender.send(ShipEvent::Repo {
                 request,
@@ -40540,12 +40540,12 @@ fn spawn_pr_run(
                 detail,
                 terminal: matches!(
                     step.status,
-                    crate::task_folder_pr::PrStatus::Created
-                        | crate::task_folder_pr::PrStatus::Failed
+                    baton::task_folder_pr::PrStatus::Created
+                        | baton::task_folder_pr::PrStatus::Failed
                 ),
             });
         });
-        let status = crate::task_folder_pr::status(&results);
+        let status = baton::task_folder_pr::status(&results);
         let _ = sender.send(ShipEvent::Done {
             request,
             status: status.to_string(),
@@ -40571,7 +40571,7 @@ fn apply_ship_event(state: &mut TuiState, event: ShipEvent) {
         } if request == run.request => {
             run.lines.push(format!(
                 "{} | {detail}",
-                crate::sanitize::sanitize_single_line(&label)
+                baton::sanitize::sanitize_single_line(&label)
             ));
             if terminal {
                 run.completed += 1;
@@ -40606,7 +40606,7 @@ fn apply_setup_event(state: &mut TuiState, event: SetupEvent) {
             run.lines.push(format!(
                 "{}$ {}",
                 setup_row_prefix(repository.as_deref()),
-                crate::sanitize::sanitize_single_line(&command)
+                baton::sanitize::sanitize_single_line(&command)
             ));
         }
         SetupEvent::Finished {
@@ -40656,7 +40656,7 @@ fn apply_setup_event(state: &mut TuiState, event: SetupEvent) {
 fn refresh_projects_overlay(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, root: &str) {
     let refreshed = {
         let guard = store.lock().unwrap();
-        crate::projects::list(&guard, crate::projects::DEFAULT_LIMIT)
+        baton::projects::list(&guard, baton::projects::DEFAULT_LIMIT)
     };
     match refreshed {
         Ok(projects) => {
@@ -40708,7 +40708,7 @@ fn draw_project_trust_confirm(
         Line::styled(
             format!(
                 "trust project | {} | config {}",
-                crate::sanitize::sanitize_single_line(name),
+                baton::sanitize::sanitize_single_line(name),
                 &sha256[..12]
             ),
             Style::default()
@@ -40716,7 +40716,7 @@ fn draw_project_trust_confirm(
                 .add_modifier(Modifier::BOLD),
         ),
         Line::styled(
-            format!("from {}", crate::sanitize::sanitize_single_line(root)),
+            format!("from {}", baton::sanitize::sanitize_single_line(root)),
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -40729,7 +40729,7 @@ fn draw_project_trust_confirm(
         for command in commands.iter().take(12 - shown.min(12)) {
             shown += 1;
             lines.push(Line::styled(
-                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                format!("  $ {}", baton::sanitize::sanitize_single_line(command)),
                 Style::default().fg(COLORS.text),
             ));
         }
@@ -40741,7 +40741,7 @@ fn draw_project_trust_confirm(
         ));
         for command in teardown.iter().take(12 - shown) {
             lines.push(Line::styled(
-                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                format!("  $ {}", baton::sanitize::sanitize_single_line(command)),
                 Style::default().fg(COLORS.text),
             ));
         }
@@ -40754,7 +40754,7 @@ fn draw_project_trust_confirm(
         for command in turn_before.iter().take(12 - shown) {
             shown += 1;
             lines.push(Line::styled(
-                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                format!("  $ {}", baton::sanitize::sanitize_single_line(command)),
                 Style::default().fg(COLORS.text),
             ));
         }
@@ -40766,7 +40766,7 @@ fn draw_project_trust_confirm(
         ));
         for command in turn_after.iter().take(12 - shown) {
             lines.push(Line::styled(
-                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                format!("  $ {}", baton::sanitize::sanitize_single_line(command)),
                 Style::default().fg(COLORS.text),
             ));
         }
@@ -40782,8 +40782,8 @@ fn draw_project_trust_confirm(
         lines.push(Line::styled(
             format!(
                 "requested by {} / {}",
-                crate::sanitize::sanitize_single_line(grant),
-                crate::sanitize::sanitize_single_line(actor)
+                baton::sanitize::sanitize_single_line(grant),
+                baton::sanitize::sanitize_single_line(actor)
             ),
             Style::default().fg(COLORS.muted),
         ));
@@ -40799,7 +40799,7 @@ fn draw_project_trust_confirm(
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_single_line(error),
+            baton::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -40815,14 +40815,14 @@ fn remove_project_registration(
     root: &str,
     name: &str,
 ) {
-    let safe_name = crate::sanitize::sanitize_single_line(name);
+    let safe_name = baton::sanitize::sanitize_single_line(name);
     let result = store.lock().unwrap().remove_project(root);
     state.notice = Some(match result {
         Ok(true) => format!("removed project {safe_name}; threads and files stay"),
         Ok(false) => format!("project {safe_name} is not registered; threads and files stay"),
         Err(error) => format!("cannot remove project: {error}"),
     });
-    let projects = crate::projects::list(&store.lock().unwrap(), crate::projects::DEFAULT_LIMIT)
+    let projects = baton::projects::list(&store.lock().unwrap(), baton::projects::DEFAULT_LIMIT)
         .unwrap_or_default();
     if projects.is_empty() {
         state.overlay = Overlay::None;
@@ -40840,7 +40840,7 @@ fn draw_project_remove_confirm(frame: &mut ratatui::Frame, area: Rect, name: &st
         Line::styled(
             format!(
                 "remove project | {}",
-                crate::sanitize::sanitize_single_line(name)
+                baton::sanitize::sanitize_single_line(name)
             ),
             Style::default()
                 .fg(COLORS.warning)
@@ -40872,7 +40872,7 @@ fn draw_project_setup_confirm(
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "run setup | {} | config {}",
-            crate::sanitize::sanitize_single_line(name),
+            baton::sanitize::sanitize_single_line(name),
             &sha256[..12]
         ),
         Style::default()
@@ -40881,7 +40881,7 @@ fn draw_project_setup_confirm(
     )];
     for command in commands.iter().take(12) {
         lines.push(Line::styled(
-            format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+            format!("  $ {}", baton::sanitize::sanitize_single_line(command)),
             Style::default().fg(COLORS.text),
         ));
     }
@@ -40891,7 +40891,7 @@ fn draw_project_setup_confirm(
     ));
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_single_line(error),
+            baton::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -40926,7 +40926,7 @@ fn draw_project_terminal_trust(
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "trust project terminal | {}",
-            crate::sanitize::sanitize_single_line(name)
+            baton::sanitize::sanitize_single_line(name)
         ),
         Style::default()
             .fg(COLORS.accent)
@@ -40937,13 +40937,13 @@ fn draw_project_terminal_trust(
         .collect::<Vec<_>>()
         .join(" ");
     lines.push(Line::styled(
-        format!("  $ {}", crate::sanitize::sanitize_single_line(&command)),
+        format!("  $ {}", baton::sanitize::sanitize_single_line(&command)),
         Style::default().fg(COLORS.text),
     ));
     lines.push(Line::styled(
         format!(
             "  cwd: {}",
-            crate::sanitize::sanitize_single_line(&pane_cwd.display().to_string())
+            baton::sanitize::sanitize_single_line(&pane_cwd.display().to_string())
         ),
         Style::default().fg(COLORS.muted),
     ));
@@ -40965,7 +40965,7 @@ fn draw_project_terminal_trust(
     ));
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_single_line(error),
+            baton::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -40991,7 +40991,7 @@ fn draw_project_setup(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "setup | {} | {}/{} | {status} | ↑↓ scroll | esc close",
-            crate::sanitize::sanitize_single_line(&run.name),
+            baton::sanitize::sanitize_single_line(&run.name),
             run.completed,
             run.total
         ),
@@ -41012,7 +41012,7 @@ fn draw_project_setup(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
 fn draw_projects_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    projects: &[crate::projects::ProjectRow],
+    projects: &[baton::projects::ProjectRow],
     selected: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
@@ -41026,7 +41026,7 @@ fn draw_projects_picker(
         let title: Option<String> = project
             .latest_title
             .as_deref()
-            .map(crate::sanitize::sanitize_single_line)
+            .map(baton::sanitize::sanitize_single_line)
             .map(|title| title.chars().take(60).collect());
         lines.push(Line::styled(
             match title {
@@ -41036,7 +41036,7 @@ fn draw_projects_picker(
             Style::default().fg(COLORS.muted),
         ));
         let trust = match &project.config {
-            crate::projects::ProjectConfigSummary::Ready {
+            baton::projects::ProjectConfigSummary::Ready {
                 commands, teardown, ..
             } => format!(
                 "{} | {commands} setup command{}, {teardown} teardown command{}",
@@ -41048,8 +41048,8 @@ fn draw_projects_picker(
                 if *commands == 1 { "" } else { "s" },
                 if *teardown == 1 { "" } else { "s" }
             ),
-            crate::projects::ProjectConfigSummary::Missing => "no setup config".to_string(),
-            crate::projects::ProjectConfigSummary::Invalid => "invalid setup config".to_string(),
+            baton::projects::ProjectConfigSummary::Missing => "no setup config".to_string(),
+            baton::projects::ProjectConfigSummary::Invalid => "invalid setup config".to_string(),
         };
         lines.push(Line::styled(
             format!("trust: {trust}"),
@@ -41071,14 +41071,14 @@ fn draw_projects_picker(
         } else {
             Style::default().fg(COLORS.muted)
         };
-        let name = crate::sanitize::sanitize_single_line(&project.name);
-        let root = crate::sanitize::sanitize_single_line(&project.root);
+        let name = baton::sanitize::sanitize_single_line(&project.name);
+        let root = baton::sanitize::sanitize_single_line(&project.root);
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
             format!(
                 "{cursor} {name} | {} threads | {} | {root}",
                 project.threads,
-                crate::schedule::local_stamp(&project.last_active)
+                baton::schedule::local_stamp(&project.last_active)
             ),
             style,
         ));
@@ -41121,8 +41121,8 @@ fn draw_command_palette(
                 Style::default().fg(COLORS.text)
             };
             let cursor = if position == selected { "❯" } else { " " };
-            let label = crate::sanitize::sanitize_terminal_text(&item.label);
-            let detail = crate::sanitize::sanitize_terminal_text(&item.detail);
+            let label = baton::sanitize::sanitize_terminal_text(&item.label);
+            let detail = baton::sanitize::sanitize_terminal_text(&item.detail);
             lines.push(Line::from(vec![
                 Span::styled(format!("{cursor} "), Style::default().fg(COLORS.accent)),
                 Span::styled(label.into_owned(), style),
@@ -41144,7 +41144,7 @@ fn draw_command_palette(
 fn draw_question_inbox(
     frame: &mut ratatui::Frame,
     area: Rect,
-    items: &[crate::store::WorkerQuestionRow],
+    items: &[baton::store::WorkerQuestionRow],
     selected: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
@@ -41162,8 +41162,8 @@ fn draw_question_inbox(
             Style::default().fg(COLORS.muted)
         };
         let run: String = item.run_id.chars().take(8).collect();
-        let title = crate::sanitize::sanitize_terminal_text(&item.title);
-        let question = crate::sanitize::sanitize_terminal_text(
+        let title = baton::sanitize::sanitize_terminal_text(&item.title);
+        let question = baton::sanitize::sanitize_terminal_text(
             item.question.lines().next().unwrap_or_default(),
         );
         let cursor = if index == selected { "❯" } else { " " };
@@ -41364,7 +41364,7 @@ fn question_reply_display(text: &str) -> Option<QuestionReplyDisplay> {
 }
 
 fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
-    let text = crate::sanitize::sanitize_for_terminal(text);
+    let text = baton::sanitize::sanitize_for_terminal(text);
     let limit = width.saturating_sub(2).max(1);
     text.split('\n')
         .flat_map(|line| wrap_plain_line(line, limit))
@@ -41465,7 +41465,7 @@ fn draw_file_preview(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     // The preview takes the whole screen, so a notice raised here, such as a
     // reveal confirmation, replaces the key hints until the next action.
     let header = match state.notice.as_deref() {
-        Some(notice) => crate::sanitize::sanitize_single_line(notice),
+        Some(notice) => baton::sanitize::sanitize_single_line(notice),
         None => format!(
             "{} | {range} | ↑↓ scroll | o editor | r reload | f reveal | esc close{}",
             preview.preview.display, truncated
@@ -41736,7 +41736,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         ) {
             live.extend(assistant_identity_lines(&label, width));
         }
-        let streaming = crate::sanitize::sanitize_for_terminal(&state.streaming_text);
+        let streaming = baton::sanitize::sanitize_for_terminal(&state.streaming_text);
         live.extend(
             markdown::render(&streaming, width.saturating_sub(4).max(1))
                 .into_iter()
@@ -42126,7 +42126,7 @@ fn worker_quiet_for(state: &TuiState, thread_id: &str) -> Option<u64> {
 /// recorded; free-text answers are counted, never committed, because the log
 /// stores only a digest and a custom answer can carry a secret.
 fn question_answer_payload(question: &QuestionState) -> serde_json::Value {
-    crate::audit::question_answer_payload(&question.id, &question.questions, &question.answers)
+    baton::audit::question_answer_payload(&question.id, &question.questions, &question.answers)
 }
 
 /// Records the answers before they are sent, so an answer cannot reach the
@@ -42136,12 +42136,12 @@ fn record_question_answers(
     home: &std::path::Path,
     question: &QuestionState,
 ) -> anyhow::Result<()> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
         Some(&question.id),
         Some(&question.thread_id),
-        crate::audit::AuditAction::QuestionAnswer,
+        baton::audit::AuditAction::QuestionAnswer,
         &question_answer_payload(question),
     )?;
     store.lock().unwrap().append_audit_event(&event)?;
@@ -42194,13 +42194,13 @@ fn record_question_cancel(
     prompts: usize,
     cause: &str,
 ) {
-    let payload = crate::audit::question_cancel_payload(request_id, prompts, cause);
-    let event = crate::audit::event_with_result(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let payload = baton::audit::question_cancel_payload(request_id, prompts, cause);
+    let event = baton::audit::event_with_result(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(request_id),
         Some(thread_id),
-        crate::audit::AuditAction::QuestionCancel,
+        baton::audit::AuditAction::QuestionCancel,
         &payload,
         cause,
     );
@@ -42228,12 +42228,12 @@ fn record_settings_write(
     action: SettingsAction,
     value: &str,
 ) -> anyhow::Result<()> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(action.key()),
         None,
-        crate::audit::AuditAction::SettingsWrite,
+        baton::audit::AuditAction::SettingsWrite,
         &serde_json::json!({ "key": action.key(), "value": value }),
     )?;
     store.lock().unwrap().append_audit_event(&event)?;
@@ -42245,13 +42245,13 @@ fn record_settings_write(
 fn record_git_action(
     store: &Arc<Mutex<BatonStore>>,
     state: &TuiState,
-    action: crate::audit::AuditAction,
+    action: baton::audit::AuditAction,
     target: &str,
     payload: serde_json::Value,
 ) -> anyhow::Result<()> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
         Some(target),
         Some(&state.thread.id),
         action,
@@ -42281,12 +42281,12 @@ fn record_approval(
     decision: &ApprovalDecision,
     label: &str,
 ) -> anyhow::Result<()> {
-    let event = crate::audit::event(
-        crate::audit::TUI_ACTOR,
-        &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+    let event = baton::audit::event(
+        baton::audit::TUI_ACTOR,
+        &baton::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
         Some(&approval.id),
         Some(&approval.thread_id),
-        crate::audit::AuditAction::ApprovalDecide,
+        baton::audit::AuditAction::ApprovalDecide,
         &serde_json::json!({
             "request_id": approval.id,
             "kind": approval.kind,
@@ -43123,7 +43123,7 @@ fn draw_rewind_picker(
 fn draw_terminal(
     frame: &mut ratatui::Frame,
     area: Rect,
-    pane: &crate::terminal::TerminalPane,
+    pane: &baton::terminal::TerminalPane,
     notice: Option<&str>,
     covers_notice: bool,
 ) {
@@ -43213,7 +43213,7 @@ fn draw_terminal(
         }
         None => match notice {
             Some(notice) if !notice.trim().is_empty() => {
-                crate::sanitize::sanitize_terminal_text(notice)
+                baton::sanitize::sanitize_terminal_text(notice)
                     .chars()
                     .take(area.width as usize)
                     .collect::<String>()
@@ -43378,7 +43378,7 @@ fn draw_compact_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState,
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn file_link_label(link: &crate::file_links::FileLink) -> String {
+fn file_link_label(link: &baton::file_links::FileLink) -> String {
     match (link.line, link.column) {
         (Some(line), Some(column)) => format!("{}:{line}:{column}", link.path),
         (Some(line), None) => format!("{}:{line}", link.path),
@@ -43390,7 +43390,7 @@ fn draw_file_link_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
     selected: usize,
-    links: &[crate::file_links::FileLink],
+    links: &[baton::file_links::FileLink],
 ) {
     let mut lines = vec![Line::styled(
         format!(
@@ -44231,7 +44231,7 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     let mut labels = Vec::with_capacity(local_end - local_start);
     for (offset, tab) in state.open_tabs[local_start..local_end].iter().enumerate() {
         let index = local_start + offset;
-        let title = crate::sanitize::sanitize_terminal_text(tab.title());
+        let title = baton::sanitize::sanitize_terminal_text(tab.title());
         let running = if tab.id() == state.thread.id {
             state.running
         } else {
@@ -44396,7 +44396,7 @@ fn draw_secondary_body(
     };
     let run = state.background_runs.get(id);
     let running = run.is_some_and(|run| run.running);
-    let title = crate::sanitize::sanitize_terminal_text(tab.title());
+    let title = baton::sanitize::sanitize_terminal_text(tab.title());
     let marker = if running { " *" } else { "" };
     let header = Line::styled(
         format!(
@@ -44466,7 +44466,7 @@ fn draw_secondary_body(
                     ),
                     Style::default().fg(COLORS.muted),
                 ));
-                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
+                let sanitized = baton::sanitize::sanitize_for_terminal(&message.text);
                 let rendered = state
                     .markdown_cache
                     .borrow_mut()
@@ -44528,7 +44528,7 @@ fn draw_secondary_body(
             ));
         }
         if !run.streaming_text.is_empty() {
-            let streaming = crate::sanitize::sanitize_for_terminal(&run.streaming_text);
+            let streaming = baton::sanitize::sanitize_for_terminal(&run.streaming_text);
             lines.extend(markdown::render(&streaming, width.saturating_sub(2)));
         }
     }
@@ -44743,7 +44743,7 @@ fn format_goal_elapsed(seconds: i64) -> String {
 /// shows its name without a time rather than a made-up number.
 fn goal_status_label(state: &TuiState) -> Option<(String, ratatui::style::Color)> {
     state.goal.as_ref()?;
-    let clock = crate::store::GoalClock {
+    let clock = baton::store::GoalClock {
         started_at: state.thread.goal_started_at.clone(),
         paused_at: state.thread.goal_paused_at.clone(),
     };
@@ -44815,9 +44815,9 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         }
         if let Some(badge) = &state.host_pressure {
             let color = match badge.level {
-                crate::resources::Level::Severe => COLORS.error,
-                crate::resources::Level::Elevated => COLORS.warning,
-                crate::resources::Level::None => COLORS.muted,
+                baton::resources::Level::Severe => COLORS.error,
+                baton::resources::Level::Elevated => COLORS.warning,
+                baton::resources::Level::None => COLORS.muted,
             };
             spans.push(Span::styled(
                 format!(" | {}", badge.text),
@@ -44993,22 +44993,22 @@ impl TuiState {
             return;
         }
         self.last_pressure_sample = Some(now);
-        let resources = crate::resources::HostResources::sample(&self.home);
+        let resources = baton::resources::HostResources::sample(&self.home);
         let (previous_memory, previous_disk, previous_cpu) = self.host_pressure_levels;
-        let memory = crate::resources::grade_memory_with_previous(
+        let memory = baton::resources::grade_memory_with_previous(
             previous_memory,
             resources.memory_available_bytes,
             resources.memory_total_bytes,
         );
-        let disk = crate::resources::grade_disk_with_previous(
+        let disk = baton::resources::grade_disk_with_previous(
             previous_disk,
             resources.disk_free_bytes,
             resources.disk_total_bytes,
         );
-        let cpu = crate::resources::grade_cpu_with_previous(previous_cpu, resources.load_per_cpu());
+        let cpu = baton::resources::grade_cpu_with_previous(previous_cpu, resources.load_per_cpu());
         self.host_pressure_levels = (memory, disk, cpu);
-        crate::resources::observe_levels(&self.home, memory, disk, cpu, &crate::store::now_iso());
-        self.host_pressure = crate::resources::badge_with_levels(&resources, memory, disk, cpu);
+        baton::resources::observe_levels(&self.home, memory, disk, cpu, &baton::store::now_iso());
+        self.host_pressure = baton::resources::badge_with_levels(&resources, memory, disk, cpu);
     }
 
     /// Removes the in-memory and persisted plans for one thread.
@@ -45243,11 +45243,11 @@ impl TuiState {
                     }
                     continue;
                 }
-                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
+                let sanitized = baton::sanitize::sanitize_for_terminal(&message.text);
                 let mut first = true;
                 for raw in sanitized.lines() {
                     let prefix = if first { "› " } else { "  " };
-                    if let Some((kind, name)) = crate::attachments::attachment_marker(raw) {
+                    if let Some((kind, name)) = baton::attachments::attachment_marker(raw) {
                         all_lines.push(Line::from(vec![
                             Span::styled(
                                 prefix,
@@ -45262,7 +45262,7 @@ impl TuiState {
                         ]));
                         first = false;
                         if kind == "image" {
-                            if let Some(path) = crate::attachments::marker_path(raw) {
+                            if let Some(path) = baton::attachments::marker_path(raw) {
                                 let cells = body_width.min(26) as u32;
                                 if let Some(preview) =
                                     image_preview::preview(&path, cells, self.monochrome)
@@ -45321,7 +45321,7 @@ impl TuiState {
                     }
                     last_assistant_label = Some(label);
                 }
-                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
+                let sanitized = baton::sanitize::sanitize_for_terminal(&message.text);
                 let rendered = self
                     .markdown_cache
                     .borrow_mut()
@@ -45435,7 +45435,7 @@ impl TuiState {
                     if self.thread.title.trim().is_empty() {
                         "New thread".to_string()
                     } else {
-                        crate::sanitize::sanitize_single_line(self.thread.title.trim())
+                        baton::sanitize::sanitize_single_line(self.thread.title.trim())
                     }
                 ),
                 Style::default()
@@ -45503,7 +45503,7 @@ impl TuiState {
             ));
         }
         if builtin.is_some() {
-            if let Some(hint) = crate::doctor::missing_provider_hint(provider) {
+            if let Some(hint) = baton::doctor::missing_provider_hint(provider) {
                 lines.push(Line::styled(
                     format!("   {hint}"),
                     Style::default().fg(COLORS.warning),
@@ -45511,7 +45511,7 @@ impl TuiState {
             }
         }
         if provider == ProviderId::Claude
-            && provider_config.mode == crate::config::AuthMode::Subscription
+            && provider_config.mode == baton::config::AuthMode::Subscription
             && std::env::var("ANTHROPIC_API_KEY")
                 .map(|value| !value.trim().is_empty())
                 .unwrap_or(false)
@@ -45534,7 +45534,7 @@ impl TuiState {
     /// followed by a question does not ping twice within the interval.
     fn ring_attention(&mut self) {
         if self.bell.fire(self.bell_enabled, std::time::Instant::now()) {
-            let _ = crate::notify::emit_bell(&mut std::io::stdout());
+            let _ = baton::notify::emit_bell(&mut std::io::stdout());
         }
     }
 
@@ -45848,7 +45848,7 @@ impl TuiState {
             .clamp(1, 8)
     }
 
-    fn store_rows(&self) -> Option<Vec<crate::store::UsageRow>> {
+    fn store_rows(&self) -> Option<Vec<baton::store::UsageRow>> {
         self.store
             .lock()
             .unwrap()
@@ -45860,7 +45860,7 @@ impl TuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::ProviderProcess;
+    use baton::store::ProviderProcess;
 
     fn skill_choice(name: &str, source: &str) -> SkillChoice {
         SkillChoice {
@@ -45873,7 +45873,7 @@ mod tests {
             global_root: None,
         }
     }
-    use crate::types::QuestionOption;
+    use baton::types::QuestionOption;
     use ratatui::backend::TestBackend;
 
     static EDITOR_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -46287,12 +46287,12 @@ mod tests {
         let rate_limits = store.lock().unwrap().load_rate_limits().unwrap_or_default();
         let live_rate_limits = rate_limits
             .iter()
-            .map(|(provider, info)| (crate::types::ProviderKey::from(*provider), info.clone()))
+            .map(|(provider, info)| (baton::types::ProviderKey::from(*provider), info.clone()))
             .collect();
         TuiState {
-            bell_enabled: crate::config::notifications(home).bell_enabled(),
+            bell_enabled: baton::config::notifications(home).bell_enabled(),
             monochrome: false,
-            theme_choice: crate::config::ThemeChoice::Auto,
+            theme_choice: baton::config::ThemeChoice::Auto,
             detected_background: capability::Background::Dark,
             background: capability::Background::Dark,
             background_repaint: false,
@@ -46307,12 +46307,12 @@ mod tests {
             host_pressure: None,
             view_transition_guard: None,
             host_pressure_levels: (
-                crate::resources::Level::None,
-                crate::resources::Level::None,
-                crate::resources::Level::None,
+                baton::resources::Level::None,
+                baton::resources::Level::None,
+                baton::resources::Level::None,
             ),
             last_pressure_sample: None,
-            bell: crate::notify::BellLimiter::new(),
+            bell: baton::notify::BellLimiter::new(),
             store: store.clone(),
             prompt_history: Vec::new(),
             prompt_history_index: None,
@@ -46325,9 +46325,9 @@ mod tests {
             custom_commands: Vec::new(),
             home: home.to_path_buf(),
             keychain: None,
-            cursor_home: crate::paths::cursor_global_home(),
-            grok_home: crate::paths::grok_global_home(),
-            memory_environment: crate::memory_files::MemoryEnvironment::for_test(
+            cursor_home: baton::paths::cursor_global_home(),
+            grok_home: baton::paths::grok_global_home(),
+            memory_environment: baton::memory_files::MemoryEnvironment::for_test(
                 home.join("claude"),
                 home.join("codex"),
                 home.to_path_buf(),
@@ -46441,7 +46441,7 @@ mod tests {
             orchestration_pending: false,
             orchestration_source: None,
             orchestration_generation: 0,
-            orchestration_cancel: Arc::new(crate::orchestrate::OrchestrationCancel::new()),
+            orchestration_cancel: Arc::new(baton::orchestrate::OrchestrationCancel::new()),
             orchestration_cancelling: false,
             orchestration_workers: Vec::new(),
             orchestration_planner: None,
@@ -46521,7 +46521,7 @@ mod tests {
             grep_picker_sender,
             grep_picker_receiver,
             grep_picker_request: 0,
-            shell_bin: crate::shell::default_shell(),
+            shell_bin: baton::shell::default_shell(),
             shell_sender,
             shell_receiver,
             shell_request: 0,
@@ -46936,7 +46936,7 @@ mod tests {
                     .map(|v| v.to_string())
                     .collect(),
                 "/snooze" => {
-                    let mut values: Vec<String> = crate::snooze::PRESETS
+                    let mut values: Vec<String> = baton::snooze::PRESETS
                         .iter()
                         .map(|preset| preset.as_str().to_string())
                         .collect();
@@ -46966,8 +46966,8 @@ mod tests {
         state.input = "/auth ".to_string();
         let auth_modes: Vec<String> = auth_choices()
             .map(|(_, mode)| match mode {
-                crate::config::AuthMode::Subscription => "subscription".to_string(),
-                crate::config::AuthMode::Api => "api".to_string(),
+                baton::config::AuthMode::Subscription => "subscription".to_string(),
+                baton::config::AuthMode::Api => "api".to_string(),
             })
             .collect();
         let offered = all_args(&argument_suggestions(&state, "/auth"), "/auth");
@@ -47302,7 +47302,7 @@ mod tests {
                 assert!(skip_handoff, "a retry on the same harness skips handoff");
                 assert_eq!(
                     expected_provider,
-                    Some(crate::types::ProviderKey::from(ProviderId::Claude))
+                    Some(baton::types::ProviderKey::from(ProviderId::Claude))
                 );
                 assert!(retry);
             }
@@ -47406,7 +47406,7 @@ mod tests {
                 assert!(skip_handoff);
                 assert_eq!(
                     expected_provider,
-                    Some(crate::types::ProviderKey::from(ProviderId::Claude))
+                    Some(baton::types::ProviderKey::from(ProviderId::Claude))
                 );
                 assert!(retry);
             }
@@ -48078,7 +48078,7 @@ mod tests {
                 .get_thread(&thread_id)
                 .unwrap()
                 .expect("thread is persisted");
-            crate::handoff::preview_from_store(&guard, &thread, provider, home, &prompt).unwrap()
+            baton::handoff::preview_from_store(&guard, &thread, provider, home, &prompt).unwrap()
         };
         apply_engine_event(
             state,
@@ -48727,7 +48727,7 @@ mod tests {
         );
 
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"notifications":{"bell":true}}"#,
         )
         .unwrap();
@@ -48739,7 +48739,7 @@ mod tests {
     fn settings_picker_shows_global_and_read_only_harness_options() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"defaultMode":"single","notifications":{"bell":true}}"#,
         )
         .unwrap();
@@ -48783,7 +48783,7 @@ mod tests {
     fn settings_picker_writes_global_values_and_preserves_other_config() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"defaultModels":{"claude":"custom-model"}}"#,
         )
         .unwrap();
@@ -48807,7 +48807,7 @@ mod tests {
         );
 
         assert_eq!(
-            crate::config::get_default_session_mode(home.path()),
+            baton::config::get_default_session_mode(home.path()),
             SessionMode::Single
         );
         assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
@@ -48837,10 +48837,10 @@ mod tests {
         );
 
         assert!(state.bell_enabled);
-        assert!(crate::config::notifications(home.path()).bell_enabled());
+        assert!(baton::config::notifications(home.path()).bell_enabled());
         assert_eq!(state.notice.as_deref(), Some("notifications bell on"));
         let config: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(crate::config::config_path(home.path())).unwrap(),
+            &std::fs::read_to_string(baton::config::config_path(home.path())).unwrap(),
         )
         .unwrap();
         assert_eq!(config["defaultModels"]["claude"], "custom-model");
@@ -48854,10 +48854,10 @@ mod tests {
         assert!(events.iter().all(|event| event.action == "settings.write"));
         assert!(events
             .iter()
-            .all(|event| event.scope == crate::audit::SETTINGS_SCOPE));
+            .all(|event| event.scope == baton::audit::SETTINGS_SCOPE));
         assert!(events
             .iter()
-            .all(|event| event.actor == crate::audit::TUI_ACTOR));
+            .all(|event| event.actor == baton::audit::TUI_ACTOR));
         assert!(events.iter().all(|event| event.thread_id.is_none()));
         assert_eq!(events[0].target.as_deref(), Some("bell"));
         assert_eq!(events[1].target.as_deref(), Some("default_mode"));
@@ -48867,28 +48867,28 @@ mod tests {
     fn theme_choice_resolves_auto_to_the_detected_background() {
         assert_eq!(
             resolve_background(
-                crate::config::ThemeChoice::Auto,
+                baton::config::ThemeChoice::Auto,
                 capability::Background::Light
             ),
             capability::Background::Light
         );
         assert_eq!(
             resolve_background(
-                crate::config::ThemeChoice::Auto,
+                baton::config::ThemeChoice::Auto,
                 capability::Background::Dark
             ),
             capability::Background::Dark
         );
         assert_eq!(
             resolve_background(
-                crate::config::ThemeChoice::Dark,
+                baton::config::ThemeChoice::Dark,
                 capability::Background::Light
             ),
             capability::Background::Dark
         );
         assert_eq!(
             resolve_background(
-                crate::config::ThemeChoice::Light,
+                baton::config::ThemeChoice::Light,
                 capability::Background::Dark
             ),
             capability::Background::Light
@@ -48908,13 +48908,13 @@ mod tests {
         assert_eq!(values, ["/theme auto", "/theme light", "/theme dark"]);
 
         handle_command(&mut state, &store, &engine_command_sender, "/theme light");
-        assert_eq!(state.theme_choice, crate::config::ThemeChoice::Light);
+        assert_eq!(state.theme_choice, baton::config::ThemeChoice::Light);
         assert_eq!(state.background, capability::Background::Light);
         assert!(state.background_repaint);
         assert_eq!(state.notice.as_deref(), Some("theme set to light"));
         assert_eq!(
-            crate::config::theme_choice(home.path()),
-            crate::config::ThemeChoice::Light
+            baton::config::theme_choice(home.path()),
+            baton::config::ThemeChoice::Light
         );
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         assert_eq!(events[0].target.as_deref(), Some("theme"));
@@ -48974,13 +48974,13 @@ mod tests {
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        assert_eq!(state.theme_choice, crate::config::ThemeChoice::Light);
+        assert_eq!(state.theme_choice, baton::config::ThemeChoice::Light);
         assert_eq!(state.background, capability::Background::Light);
         assert!(state.background_repaint);
         assert_eq!(state.notice.as_deref(), Some("theme set to light"));
         assert_eq!(
-            crate::config::theme_choice(home.path()),
-            crate::config::ThemeChoice::Light
+            baton::config::theme_choice(home.path()),
+            baton::config::ThemeChoice::Light
         );
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
@@ -48994,8 +48994,8 @@ mod tests {
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         assert_eq!(
-            crate::config::missed_run_policy(home.path()),
-            crate::config::MissedRunPolicy::Coalesce
+            baton::config::missed_run_policy(home.path()),
+            baton::config::MissedRunPolicy::Coalesce
         );
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
         for _ in 0..2 {
@@ -49019,8 +49019,8 @@ mod tests {
             key(KeyCode::Enter),
         );
         assert_eq!(
-            crate::config::missed_run_policy(home.path()),
-            crate::config::MissedRunPolicy::Skip
+            baton::config::missed_run_policy(home.path()),
+            baton::config::MissedRunPolicy::Skip
         );
         assert_eq!(
             state.notice.as_deref(),
@@ -49086,7 +49086,7 @@ mod tests {
         );
         assert!(notice.contains("not recorded"), "{notice}");
         assert_eq!(
-            crate::config::get_default_session_mode(home.path()),
+            baton::config::get_default_session_mode(home.path()),
             SessionMode::Single
         );
         assert!(writable
@@ -49152,14 +49152,14 @@ mod tests {
             .unwrap_or("")
             .contains("claude api key option"));
         assert!(state.notice.as_deref().unwrap_or("").contains("read-only"));
-        assert!(!crate::config::config_path(home.path()).exists());
+        assert!(!baton::config::config_path(home.path()).exists());
     }
 
     #[test]
     fn settings_picker_refuses_to_overwrite_malformed_config() {
         let home = tempfile::tempdir().unwrap();
         let malformed = r#"{"providers":{"claude":{"api_key":"keep-me"},"#;
-        std::fs::write(crate::config::config_path(home.path()), malformed).unwrap();
+        std::fs::write(baton::config::config_path(home.path()), malformed).unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -49178,7 +49178,7 @@ mod tests {
             .unwrap_or("")
             .contains("cannot save config"));
         assert_eq!(
-            std::fs::read_to_string(crate::config::config_path(home.path())).unwrap(),
+            std::fs::read_to_string(baton::config::config_path(home.path())).unwrap(),
             malformed
         );
     }
@@ -49188,14 +49188,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let output = crate::shell::run_with_shell(
+        let output = baton::shell::run_with_shell(
             std::path::Path::new("/bin/sh"),
             home.path(),
             "printf 'ok\\033]0;spoofed\\007 \u{202e}gnp\\n'",
             std::time::Duration::from_secs(5),
         )
         .unwrap();
-        state.shell_output = Some(crate::shell::ShellResult {
+        state.shell_output = Some(baton::shell::ShellResult {
             command: "printf \u{202e}".into(),
             ..output
         });
@@ -49233,7 +49233,7 @@ mod tests {
             ShellEvent {
                 request: 7,
                 thread_id,
-                result: Ok(crate::shell::ShellResult {
+                result: Ok(baton::shell::ShellResult {
                     command: "echo \u{202e}evil".into(),
                     output: String::new(),
                     exit_code: Some(0),
@@ -49335,7 +49335,7 @@ mod tests {
     fn mcp_toggle_flips_enabled_and_persists() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::sync::mcp_registry_path(home.path()),
+            baton::sync::mcp_registry_path(home.path()),
             r#"{"alpha":{"command":"npx"},"beta":{"command":"run","enabled":false}}"#,
         )
         .unwrap();
@@ -49345,14 +49345,14 @@ mod tests {
         handle_mcp_command(&mut state, "toggle", &["alpha".to_string()]);
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("MCP server alpha disabled"), "{notice}");
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         assert!(!registry.servers["alpha"].enabled);
         assert!(!registry.servers["beta"].enabled);
 
         handle_mcp_command(&mut state, "toggle", &["beta".to_string()]);
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("MCP server beta enabled"), "{notice}");
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         assert!(registry.servers["beta"].enabled);
 
         handle_mcp_command(&mut state, "toggle", &["missing".to_string()]);
@@ -49410,7 +49410,7 @@ mod tests {
         .unwrap();
         assert!(value["mcpServers"].get("drop").is_none());
         assert_eq!(value["mcpServers"]["keep"]["command"], "keep");
-        assert!(!crate::sync::mcp_registry_path(home.path()).exists());
+        assert!(!baton::sync::mcp_registry_path(home.path()).exists());
     }
 
     #[test]
@@ -49434,7 +49434,7 @@ mod tests {
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("added project MCP server proj"), "{notice}");
         assert!(
-            !crate::sync::mcp_registry_path(home.path()).exists(),
+            !baton::sync::mcp_registry_path(home.path()).exists(),
             "the global registry is untouched"
         );
         let value: serde_json::Value = serde_json::from_str(
@@ -49486,7 +49486,7 @@ mod tests {
     fn mcp_toggle_picker_flips_the_selected_server() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::sync::mcp_registry_path(home.path()),
+            baton::sync::mcp_registry_path(home.path()),
             r#"{"alpha":{"command":"npx"}}"#,
         )
         .unwrap();
@@ -49501,7 +49501,7 @@ mod tests {
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("MCP server alpha disabled"), "{notice}");
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         assert!(!registry.servers["alpha"].enabled);
         let Overlay::McpTogglePicker { servers, .. } = &state.overlay else {
             panic!("the picker stays open after a flip");
@@ -49531,7 +49531,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::sync::mcp_registry_path(home.path()),
+            baton::sync::mcp_registry_path(home.path()),
             r#"{"alpha":{"command":"npx"}}"#,
         )
         .unwrap();
@@ -49613,7 +49613,7 @@ mod tests {
     fn mcp_remove_picker_removes_the_selected_global_server() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::sync::mcp_registry_path(home.path()),
+            baton::sync::mcp_registry_path(home.path()),
             r#"{"alpha":{"command":"npx"},"beta":{"command":"npx"}}"#,
         )
         .unwrap();
@@ -49636,7 +49636,7 @@ mod tests {
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("removed MCP server alpha"), "{notice}");
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         assert!(!registry.servers.contains_key("alpha"));
         assert!(registry.servers.contains_key("beta"));
         let Overlay::McpRemovePicker { rows, .. } = &state.overlay else {
@@ -49782,7 +49782,7 @@ mod tests {
     fn mcp_list_names_disabled_and_incomplete_servers() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::sync::mcp_registry_path(home.path()),
+            baton::sync::mcp_registry_path(home.path()),
             r#"{"alpha":{"command":"npx","args":["demo"],"enabled":false},"beta":{"command":"run","args":["${BATON_TEST_UNSET_MCP_VARIABLE_9F3C}"]}}"#,
         )
         .unwrap();
@@ -49806,7 +49806,7 @@ mod tests {
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("invalid MCP server name"), "{notice}");
 
-        let path = crate::sync::mcp_registry_path(home.path());
+        let path = baton::sync::mcp_registry_path(home.path());
         std::fs::write(&path, "{not json").unwrap();
         handle_mcp_command(&mut state, "add", &["good".to_string(), "npx".to_string()]);
         let notice = state.notice.clone().unwrap_or_default();
@@ -49893,7 +49893,7 @@ mod tests {
         );
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("added MCP server remote"), "{notice}");
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         let server = &registry.servers["remote"];
         assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
         assert_eq!(server.headers["Authorization"], "Bearer-${TOKEN}");
@@ -49910,7 +49910,7 @@ mod tests {
                 "pkg".to_string(),
             ],
         );
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         assert_eq!(registry.servers["flags"].command, "npx");
         assert_eq!(registry.servers["flags"].args, ["--yes", "pkg"]);
     }
@@ -49927,7 +49927,7 @@ mod tests {
             &sender,
             "/mcp add remote --url https://example.com/mcp --header Authorization=Bearer-${TOKEN}",
         );
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         let server = &registry.servers["remote"];
         assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
         assert_eq!(server.headers["Authorization"], "Bearer-${TOKEN}");
@@ -49971,7 +49971,7 @@ mod tests {
             let notice = state.notice.clone().unwrap_or_default();
             assert!(notice.contains(expected), "{args:?}: {notice}");
         }
-        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let registry = baton::sync::load_mcp_registry(home.path()).unwrap();
         assert!(registry.servers.is_empty(), "{:?}", registry.servers);
     }
 
@@ -50056,7 +50056,7 @@ mod tests {
         // in its COMMANDS list nor in its UNSWEPT table would go unexercised.
         // The sweep also checks this at run time; this test catches the gap in
         // CI before anyone runs a sweep.
-        let sweep = include_str!("../../.agents/skills/verify-baton/scripts/slash_sweep.py");
+        let sweep = include_str!("../../../../.agents/skills/verify-baton/scripts/slash_sweep.py");
         let mut uncovered = Vec::new();
         for (command, _) in SLASH_COMMANDS {
             let listed = sweep.contains(&format!("(\"{command}\""));
@@ -50263,10 +50263,10 @@ mod tests {
         assert!(events.iter().all(|event| event.action == "approval.decide"));
         assert!(events
             .iter()
-            .all(|event| event.actor == crate::audit::TUI_ACTOR));
+            .all(|event| event.actor == baton::audit::TUI_ACTOR));
         assert!(events
             .iter()
-            .all(|event| event.scope == crate::audit::APPROVE_SCOPE));
+            .all(|event| event.scope == baton::audit::APPROVE_SCOPE));
         assert_eq!(
             events[0].thread_id.as_deref(),
             Some(state.thread.id.as_str())
@@ -50546,7 +50546,7 @@ mod tests {
         record_git_action(
             &store,
             &state,
-            crate::audit::AuditAction::GitPush,
+            baton::audit::AuditAction::GitPush,
             "refs/heads/main",
             serde_json::json!({"remote": "origin", "branch": "main"}),
         )
@@ -50554,8 +50554,8 @@ mod tests {
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, "git.push");
-        assert_eq!(events[0].actor, crate::audit::TUI_ACTOR);
-        assert_eq!(events[0].scope, crate::audit::GIT_SCOPE);
+        assert_eq!(events[0].actor, baton::audit::TUI_ACTOR);
+        assert_eq!(events[0].scope, baton::audit::GIT_SCOPE);
         assert_eq!(
             events[0].thread_id.as_deref(),
             Some(state.thread.id.as_str())
@@ -50571,9 +50571,9 @@ mod tests {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = repo.path().to_string_lossy().to_string();
-        let plan = crate::git_workflow::plan_commit(
+        let plan = baton::git_workflow::plan_commit(
             repo.path(),
-            crate::git_workflow::CommitMode::All,
+            baton::git_workflow::CommitMode::All,
             Some("audit commit"),
         )
         .unwrap();
@@ -50587,7 +50587,7 @@ mod tests {
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].action, "git.commit");
-        assert_eq!(events[0].scope, crate::audit::GIT_SCOPE);
+        assert_eq!(events[0].scope, baton::audit::GIT_SCOPE);
         let head = std::process::Command::new("git")
             .args(["rev-parse", "--short", "HEAD"])
             .current_dir(repo.path())
@@ -50614,9 +50614,9 @@ mod tests {
         let mut state = test_state(home.path(), &writable, Vec::new());
         state.thread.cwd = repo.path().to_string_lossy().to_string();
         let read_only = Arc::new(Mutex::new(BatonStore::open_read_only(&db).unwrap()));
-        let plan = crate::git_workflow::plan_commit(
+        let plan = baton::git_workflow::plan_commit(
             repo.path(),
-            crate::git_workflow::CommitMode::All,
+            baton::git_workflow::CommitMode::All,
             Some("audit commit"),
         )
         .unwrap();
@@ -51113,8 +51113,8 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].action, "question.answer");
         assert_eq!(events[0].target.as_deref(), Some("question-request"));
-        assert_eq!(events[0].actor, crate::audit::TUI_ACTOR);
-        assert_eq!(events[0].scope, crate::audit::APPROVE_SCOPE);
+        assert_eq!(events[0].actor, baton::audit::TUI_ACTOR);
+        assert_eq!(events[0].scope, baton::audit::APPROVE_SCOPE);
         assert_eq!(
             events[0].thread_id.as_deref(),
             Some(state.thread.id.as_str())
@@ -51222,8 +51222,8 @@ mod tests {
             .expect("question.cancel row");
         assert_eq!(event.target.as_deref(), Some("question-request"));
         assert_eq!(event.result, "turnEnded");
-        assert_eq!(event.actor, crate::audit::TUI_ACTOR);
-        assert_eq!(event.scope, crate::audit::APPROVE_SCOPE);
+        assert_eq!(event.actor, baton::audit::TUI_ACTOR);
+        assert_eq!(event.scope, baton::audit::APPROVE_SCOPE);
         assert_eq!(event.thread_id.as_deref(), Some(thread_id.as_str()));
         assert_eq!(event.payload_digest.len(), 64);
         assert!(
@@ -53486,14 +53486,14 @@ mod tests {
         );
     }
 
-    fn provider_allowlist_policy(root: &std::path::Path) -> crate::policy::LoadedPolicy {
+    fn provider_allowlist_policy(root: &std::path::Path) -> baton::policy::LoadedPolicy {
         let path = root.join("policy.json");
         std::fs::write(
             &path,
             r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex"]}}"#,
         )
         .unwrap();
-        crate::policy::load_from(&path).unwrap()
+        baton::policy::load_from(&path).unwrap()
     }
 
     #[test]
@@ -53753,7 +53753,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
+        state.thread.provider_key = baton::types::ProviderKey::from_stored("my-agent");
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/effort high");
@@ -53842,7 +53842,7 @@ mod tests {
             model: None,
             text: format!(
                 "describe this\n{}",
-                crate::attachments::image_marker(&image)
+                baton::attachments::image_marker(&image)
             ),
             created_at: String::new(),
         }];
@@ -54160,9 +54160,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.host_pressure = Some(crate::resources::Badge {
+        state.host_pressure = Some(baton::resources::Badge {
             text: "! mem 6% | !! disk 4.0G".into(),
-            level: crate::resources::Level::Elevated,
+            level: baton::resources::Level::Elevated,
         });
         let lines = buffer_lines(&render_state(&state, 120, 34));
         assert!(
@@ -54187,7 +54187,7 @@ mod tests {
                 1,
                 ProviderId::Codex,
                 Some("gpt-test"),
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 2_910,
                     output_tokens: 10,
                     cache_read_tokens: 26_190,
@@ -54284,7 +54284,7 @@ mod tests {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.secondary_terminal = Some(Box::new(
-            crate::terminal::TerminalPane::open(
+            baton::terminal::TerminalPane::open(
                 "/bin/cat",
                 &[],
                 std::path::Path::new("/tmp"),
@@ -54342,13 +54342,13 @@ mod tests {
             &store,
             EngineEvent::TurnQueued {
                 thread_id: thread_id.clone(),
-                provider: crate::types::ProviderKey::from(ProviderId::Codex),
+                provider: baton::types::ProviderKey::from(ProviderId::Codex),
             },
             &command_sender,
         );
         assert_eq!(
             state.queued_provider,
-            Some(crate::types::ProviderKey::from(ProviderId::Codex))
+            Some(baton::types::ProviderKey::from(ProviderId::Codex))
         );
         assert!(state.running);
         assert!(state
@@ -54690,7 +54690,7 @@ mod tests {
     fn background_task(id: &str, description: &str, needs_user_action: bool) -> BackgroundTask {
         BackgroundTask {
             id: id.into(),
-            kind: crate::adapters::BackgroundTaskKind::Command,
+            kind: baton::adapters::BackgroundTaskKind::Command,
             description: Some(description.into()),
             awaited: needs_user_action,
             needs_user_action,
@@ -54704,7 +54704,7 @@ mod tests {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let mut failed = background_task("build", "Run the build", false);
-        failed.outcome = Some(crate::adapters::BackgroundOutcome::Exited(7));
+        failed.outcome = Some(baton::adapters::BackgroundOutcome::Exited(7));
         apply_turn_event(
             &mut state,
             TurnEvent::BackgroundTasks {
@@ -54732,7 +54732,7 @@ mod tests {
         );
 
         let mut signaled = background_task("server", "Run the server", false);
-        signaled.outcome = Some(crate::adapters::BackgroundOutcome::Signaled);
+        signaled.outcome = Some(baton::adapters::BackgroundOutcome::Signaled);
         let rows = background_task_rows(&[signaled], 80)
             .iter()
             .map(|line| {
@@ -55704,12 +55704,12 @@ mod tests {
         std::fs::write(repo.path().join("base.txt"), "base\n").unwrap();
         git(&["add", "."], repo.path());
         git(&["commit", "-q", "-m", "init"], repo.path());
-        let repo_root = crate::worktree::repo_root(repo.path()).unwrap();
+        let repo_root = baton::worktree::repo_root(repo.path()).unwrap();
 
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let worktree =
-            crate::worktree::create(home.path(), &repo_root, "run-followup", "worker task")
+            baton::worktree::create(home.path(), &repo_root, "run-followup", "worker task")
                 .unwrap();
         let worker = store
             .lock()
@@ -55808,7 +55808,7 @@ mod tests {
         assert!(task.pr_url.is_none(), "new work must be shipped again");
         assert_eq!(
             task.review_status.as_deref(),
-            Some(crate::orchestrate::REVIEW_PENDING),
+            Some(baton::orchestrate::REVIEW_PENDING),
             "new work must be reviewed again"
         );
         assert_eq!(
@@ -56206,7 +56206,7 @@ mod tests {
                 thread_id,
                 turn: 3,
                 text: "hello".into(),
-                provider: crate::types::ProviderKey::from(ProviderId::Codex),
+                provider: baton::types::ProviderKey::from(ProviderId::Codex),
                 model: Some("gpt-6.2-sol".into()),
             },
             &engine_command_sender,
@@ -56298,7 +56298,7 @@ mod tests {
         )
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let plan = crate::orchestrate::parse_plan(&text, 4).unwrap();
+        let plan = baton::orchestrate::parse_plan(&text, 4).unwrap();
         assert_eq!(plan.tasks.len(), 2);
         assert_eq!(plan.tasks[0].provider, "codex");
         assert_eq!(plan.tasks[1].provider, "opencode");
@@ -56669,7 +56669,7 @@ mod tests {
         state.overlay = Overlay::SkillDestinationPicker {
             selected: 0,
             subject: SkillInstallSubject::Local(filter_choice("probe", "claude", None)),
-            mode: crate::skills::SkillInstallMode::Install,
+            mode: baton::skills::SkillInstallMode::Install,
             global: false,
         };
         handle_key(&mut state, &store, &sender, key(KeyCode::Up));
@@ -57536,8 +57536,8 @@ mod tests {
         id: &str,
         title: &str,
         provider: ProviderId,
-    ) -> crate::scanner::DiscoveredSession {
-        crate::scanner::DiscoveredSession {
+    ) -> baton::scanner::DiscoveredSession {
+        baton::scanner::DiscoveredSession {
             provider,
             native_session_id: id.to_string(),
             title: title.to_string(),
@@ -57547,12 +57547,12 @@ mod tests {
             last_active_ms: 0,
             export: None,
             messages: vec![
-                crate::scanner::DiscoveredMessage {
+                baton::scanner::DiscoveredMessage {
                     role: "user".into(),
                     text: "first prompt".into(),
                     created_at: "2026-12-01T10:00:00.000Z".into(),
                 },
-                crate::scanner::DiscoveredMessage {
+                baton::scanner::DiscoveredMessage {
                     role: "assistant".into(),
                     text: "first reply".into(),
                     created_at: "2026-12-01T10:00:01.000Z".into(),
@@ -57561,15 +57561,15 @@ mod tests {
         }
     }
 
-    fn pairing_credential() -> crate::attach::PairingCredential {
-        crate::attach::PairingCredential {
+    fn pairing_credential() -> baton::attach::PairingCredential {
+        baton::attach::PairingCredential {
             grant_id: "00000000-0000-4000-8000-000000000000".into(),
             secret: "a".repeat(64),
         }
     }
 
-    fn remote_thread(id: &str, title: &str) -> crate::attach::RemoteThread {
-        crate::attach::RemoteThread {
+    fn remote_thread(id: &str, title: &str) -> baton::attach::RemoteThread {
+        baton::attach::RemoteThread {
             id: id.into(),
             title: title.into(),
             cwd: "/work/parser".into(),
@@ -57620,7 +57620,7 @@ mod tests {
                 request: 1,
                 credential: pairing_credential(),
                 grant: "00000000".into(),
-                result: Ok(crate::attach::AttachThreads {
+                result: Ok(baton::attach::AttachThreads {
                     threads: vec![remote_thread(
                         "11111111-2222-4333-8444-555555555555",
                         "parser work",
@@ -57663,11 +57663,11 @@ mod tests {
             RemoteEvent::Messages {
                 request: 2,
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                result: Ok(crate::attach::AttachMessages {
+                result: Ok(baton::attach::AttachMessages {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     cursor: 1,
                     running_turns: 0,
-                    messages: vec![crate::attach::RemoteMessage {
+                    messages: vec![baton::attach::RemoteMessage {
                         id: 1,
                         turn: 1,
                         role: "user".into(),
@@ -57676,7 +57676,7 @@ mod tests {
                         text: "first remote prompt".into(),
                         created_at: "2026-12-01T10:00:00.000Z".into(),
                     }],
-                    live: Some(crate::attach::RemoteLiveMessage {
+                    live: Some(baton::attach::RemoteLiveMessage {
                         turn: 1,
                         provider: Some("codex".into()),
                         model: Some("m".into()),
@@ -57711,11 +57711,11 @@ mod tests {
             RemoteEvent::Messages {
                 request: 1,
                 thread_id: thread_id.into(),
-                result: Ok(crate::attach::AttachMessages {
+                result: Ok(baton::attach::AttachMessages {
                     thread_id: thread_id.into(),
                     cursor: 1,
                     running_turns: 0,
-                    messages: vec![crate::attach::RemoteMessage {
+                    messages: vec![baton::attach::RemoteMessage {
                         id: 1,
                         turn: 1,
                         role: "user".into(),
@@ -57775,7 +57775,7 @@ mod tests {
             RemoteEvent::Messages {
                 request: 1,
                 thread_id: thread_id.into(),
-                result: Ok(crate::attach::AttachMessages {
+                result: Ok(baton::attach::AttachMessages {
                     thread_id: thread_id.into(),
                     cursor: 0,
                     running_turns: 0,
@@ -57835,7 +57835,7 @@ mod tests {
             RemoteEvent::Messages {
                 request: 3,
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                result: Ok(crate::attach::AttachMessages {
+                result: Ok(baton::attach::AttachMessages {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     cursor: 0,
                     running_turns: 0,
@@ -57865,19 +57865,19 @@ mod tests {
         assert!(text.contains("f pause"), "{text}");
     }
 
-    fn remote_approval() -> crate::attach::RemoteApproval {
-        crate::attach::RemoteApproval {
+    fn remote_approval() -> baton::attach::RemoteApproval {
+        baton::attach::RemoteApproval {
             request_id: "req-1".into(),
             thread_id: "11111111-2222-4333-8444-555555555555".into(),
             kind: "command".into(),
             summary: "run the test suite".into(),
             choices: vec![
-                crate::attach::RemoteApprovalChoice {
+                baton::attach::RemoteApprovalChoice {
                     id: "accept".into(),
                     label: "Allow once".into(),
                     kind: "allow_once".into(),
                 },
-                crate::attach::RemoteApprovalChoice {
+                baton::attach::RemoteApprovalChoice {
                     id: "deny".into(),
                     label: "Deny".into(),
                     kind: "reject_once".into(),
@@ -57896,7 +57896,7 @@ mod tests {
             &mut state,
             RemoteEvent::Approvals {
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                result: Ok(crate::attach::AttachApprovals {
+                result: Ok(baton::attach::AttachApprovals {
                     approvals: vec![remote_approval()],
                 }),
             },
@@ -57942,7 +57942,7 @@ mod tests {
             &mut state,
             RemoteEvent::ApprovalAnswered {
                 request_id: "req-1".into(),
-                result: Ok(crate::attach::AttachAnswer {
+                result: Ok(baton::attach::AttachAnswer {
                     request_id: "req-1".into(),
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     choice: "accept".into(),
@@ -57966,22 +57966,22 @@ mod tests {
         prompts: usize,
         multi_select: bool,
         allow_custom: bool,
-    ) -> crate::attach::RemoteQuestion {
-        crate::attach::RemoteQuestion {
+    ) -> baton::attach::RemoteQuestion {
+        baton::attach::RemoteQuestion {
             request_id: "q-1".into(),
             thread_id: "11111111-2222-4333-8444-555555555555".into(),
             questions: (0..prompts)
-                .map(|index| crate::attach::RemoteQuestionPrompt {
+                .map(|index| baton::attach::RemoteQuestionPrompt {
                     id: format!("prompt-{index}"),
                     header: "Features".into(),
                     question: "Which features?".into(),
                     options: vec![
-                        crate::attach::RemoteQuestionOption {
+                        baton::attach::RemoteQuestionOption {
                             id: "option-0".into(),
                             label: "CI".into(),
                             description: String::new(),
                         },
-                        crate::attach::RemoteQuestionOption {
+                        baton::attach::RemoteQuestionOption {
                             id: "option-1".into(),
                             label: "Installer".into(),
                             description: String::new(),
@@ -58005,7 +58005,7 @@ mod tests {
             &mut state,
             RemoteEvent::Questions {
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                result: Ok(crate::attach::AttachQuestions {
+                result: Ok(baton::attach::AttachQuestions {
                     questions: vec![remote_question(1, false, false)],
                 }),
             },
@@ -58038,7 +58038,7 @@ mod tests {
             &mut state,
             RemoteEvent::Questions {
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                result: Ok(crate::attach::AttachQuestions {
+                result: Ok(baton::attach::AttachQuestions {
                     questions: vec![remote_question(2, false, false)],
                 }),
             },
@@ -58061,7 +58061,7 @@ mod tests {
             &mut state,
             RemoteEvent::QuestionAnswered {
                 request_id: "q-1".into(),
-                result: Ok(crate::attach::AttachQuestionAnswer {
+                result: Ok(baton::attach::AttachQuestionAnswer {
                     request_id: "q-1".into(),
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     prompts: 1,
@@ -58111,7 +58111,7 @@ mod tests {
         apply_remote_event(
             &mut state,
             RemoteEvent::SubmitDone {
-                result: Ok(crate::attach::AttachSubmit {
+                result: Ok(baton::attach::AttachSubmit {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     accepted: true,
                     replayed: false,
@@ -58158,7 +58158,7 @@ mod tests {
             RemoteEvent::Messages {
                 request: 4,
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                result: Ok(crate::attach::AttachMessages {
+                result: Ok(baton::attach::AttachMessages {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     cursor: 0,
                     running_turns: 0,
@@ -58182,7 +58182,7 @@ mod tests {
                 request: 4,
                 credential: pairing_credential(),
                 grant: "00000000".into(),
-                result: Ok(crate::attach::AttachThreads {
+                result: Ok(baton::attach::AttachThreads {
                     threads: vec![remote_thread(
                         "11111111-2222-4333-8444-555555555555",
                         "stale",
@@ -58337,7 +58337,7 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         let mut session = discovered_session("ses_new", "placeholder", ProviderId::OpenCode);
         session.messages.clear();
-        session.export = Some(crate::scanner::OpenCodeExport {
+        session.export = Some(baton::scanner::OpenCodeExport {
             binary: fake.to_string_lossy().to_string(),
             session_id: "ses_new".into(),
         });
@@ -58454,8 +58454,8 @@ JSON
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
     }
 
-    fn registry_skill(name: &str, description: &str) -> crate::skills_registry::RegistrySkill {
-        crate::skills_registry::RegistrySkill {
+    fn registry_skill(name: &str, description: &str) -> baton::skills_registry::RegistrySkill {
+        baton::skills_registry::RegistrySkill {
             name: name.into(),
             version: "1.0.0".into(),
             description: description.into(),
@@ -58484,7 +58484,7 @@ JSON
             Overlay::SkillDestinationPicker {
                 selected,
                 subject: SkillInstallSubject::Registry(skill),
-                mode: crate::skills::SkillInstallMode::Install,
+                mode: baton::skills::SkillInstallMode::Install,
                 global: false,
             } => {
                 assert_eq!(*selected, 0);
@@ -58502,7 +58502,7 @@ JSON
         match &state.overlay {
             Overlay::SkillDestinationPicker {
                 subject: SkillInstallSubject::Registry(skill),
-                mode: crate::skills::SkillInstallMode::Update,
+                mode: baton::skills::SkillInstallMode::Update,
                 ..
             } => assert_eq!(skill.name, "probe"),
             _ => panic!("expected the registry update destination picker"),
@@ -58764,7 +58764,7 @@ JSON
                 text,
                 format!(
                     "describe this\n{}",
-                    crate::attachments::image_marker(&image)
+                    baton::attachments::image_marker(&image)
                 )
             ),
             _ => panic!("expected submit"),
@@ -58924,7 +58924,7 @@ JSON
         state.thread.current_provider = ProviderId::Codex;
         state.thread.session_mode = SessionMode::Single;
         let script = clipboard_seam(home.path(), CLIPBOARD_PNG, true);
-        let guard = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        let guard = baton::clipboard::TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", &script);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(
@@ -58952,7 +58952,7 @@ JSON
         state.thread.current_provider = ProviderId::Codex;
         state.thread.session_mode = SessionMode::Single;
         let script = clipboard_seam(home.path(), CLIPBOARD_PNG, false);
-        let guard = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        let guard = baton::clipboard::TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", &script);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/image paste");
@@ -59057,7 +59057,7 @@ JSON
             action: ThreadPickerAction::Open,
         };
         let script = clipboard_seam(home.path(), CLIPBOARD_PNG, true);
-        let guard = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        let guard = baton::clipboard::TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", &script);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(
@@ -59266,7 +59266,7 @@ JSON
                 text,
                 format!(
                     "read these\n{}\n{}",
-                    crate::attachments::image_marker(&image),
+                    baton::attachments::image_marker(&image),
                     "[file: report.pdf]"
                 )
             ),
@@ -60059,7 +60059,7 @@ JSON
             state.keymap.binding("expand_diffs").unwrap().spec(),
             "ctrl+x"
         );
-        let config = crate::config::load_config_file(home.path()).unwrap();
+        let config = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(config.keymap["expand_diffs"], "ctrl+x");
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         assert!(events.iter().any(|event| event.action == "settings.write"
@@ -60127,7 +60127,7 @@ JSON
             r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true}}}"#,
         )
         .unwrap();
-        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        state.policy = Some(baton::policy::load_from(&policy_path).unwrap());
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &sender, "/keymap");
@@ -61313,7 +61313,7 @@ JSON
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = baton::types::ProviderKey::parse("my-agent").unwrap();
         apply_switch_agent(&mut state, &store, &agent);
         let thread_id = state.thread.id.clone();
         {
@@ -61342,7 +61342,7 @@ JSON
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = baton::types::ProviderKey::parse("my-agent").unwrap();
         apply_switch_agent(&mut state, &store, &agent);
 
         handle_command(&mut state, &store, &engine_command_sender, "/model");
@@ -61404,7 +61404,7 @@ JSON
         }
     }
 
-    fn registry_picker_for(agents: Vec<crate::acp_registry::RegistryAgent>) -> Overlay {
+    fn registry_picker_for(agents: Vec<baton::acp_registry::RegistryAgent>) -> Overlay {
         let filtered = (0..agents.len()).collect();
         Overlay::RegistryPicker {
             selected: 0,
@@ -61419,9 +61419,9 @@ JSON
 
     fn sample_registry_agent(
         id: &str,
-        distribution: crate::acp_registry::Distribution,
-    ) -> crate::acp_registry::RegistryAgent {
-        crate::acp_registry::RegistryAgent {
+        distribution: baton::acp_registry::Distribution,
+    ) -> baton::acp_registry::RegistryAgent {
+        baton::acp_registry::RegistryAgent {
             id: id.to_string(),
             name: id.to_string(),
             version: "1.2.3".to_string(),
@@ -61432,7 +61432,7 @@ JSON
 
     #[test]
     fn registry_picker_filters_and_adds_an_npx_agent() {
-        use crate::acp_registry::Distribution;
+        use baton::acp_registry::Distribution;
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -61468,9 +61468,9 @@ JSON
             _ => panic!("expected the registry picker"),
         }
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        let agents = crate::config::configured_agents(home.path()).unwrap();
+        let agents = baton::config::configured_agents(home.path()).unwrap();
         let agent = agents
-            .get(&crate::types::ProviderKey::parse("alpha-acp").unwrap())
+            .get(&baton::types::ProviderKey::parse("alpha-acp").unwrap())
             .expect("the registry agent is saved");
         assert_eq!(agent.command, "npx");
         assert_eq!(agent.args, vec!["-y", "alpha@1.2.3", "--acp"]);
@@ -61486,12 +61486,12 @@ JSON
             .contains("agent alpha-acp added"));
         assert!(state
             .new_agents
-            .contains(&crate::types::ProviderKey::parse("alpha-acp").unwrap()));
+            .contains(&baton::types::ProviderKey::parse("alpha-acp").unwrap()));
     }
 
     #[test]
     fn registry_picker_refuses_a_binary_agent_with_a_reason() {
-        use crate::acp_registry::Distribution;
+        use baton::acp_registry::Distribution;
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -61509,14 +61509,14 @@ JSON
             }
             _ => panic!("expected the registry picker to stay open"),
         }
-        assert!(crate::config::configured_agents(home.path())
+        assert!(baton::config::configured_agents(home.path())
             .unwrap()
             .is_empty());
     }
 
-    fn binary_registry_agent() -> crate::acp_registry::RegistryAgent {
-        use crate::acp_registry::{BinaryTarget, Distribution};
-        let key = crate::acp_registry::current_platform_target().unwrap();
+    fn binary_registry_agent() -> baton::acp_registry::RegistryAgent {
+        use baton::acp_registry::{BinaryTarget, Distribution};
+        let key = baton::acp_registry::current_platform_target().unwrap();
         let mut targets = std::collections::BTreeMap::new();
         targets.insert(
             key.to_string(),
@@ -61549,7 +61549,7 @@ JSON
                 assert_eq!(agent_id, "binary-agent");
                 assert_eq!(
                     target,
-                    crate::acp_registry::current_platform_target().unwrap()
+                    baton::acp_registry::current_platform_target().unwrap()
                 );
             }
             _ => panic!("expected the install overlay"),
@@ -61561,7 +61561,7 @@ JSON
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let key = crate::acp_registry::current_platform_target().unwrap();
+        let key = baton::acp_registry::current_platform_target().unwrap();
         let directory = home
             .path()
             .join("acp-registry/binary-agent/1.2.3")
@@ -61577,7 +61577,7 @@ JSON
             RegistryPickerEvent::Installed {
                 request: 4,
                 agent_id: "binary-agent".into(),
-                result: Ok(crate::acp_registry::InstalledBinary {
+                result: Ok(baton::acp_registry::InstalledBinary {
                     directory: directory.clone(),
                     program: directory.join("bin/agent"),
                     args: vec!["--acp".into()],
@@ -61589,7 +61589,7 @@ JSON
         assert!(matches!(state.overlay, Overlay::None));
         assert!(state
             .new_agents
-            .contains(&crate::types::ProviderKey::parse("binary-agent").unwrap()));
+            .contains(&baton::types::ProviderKey::parse("binary-agent").unwrap()));
         assert!(state
             .notice
             .as_deref()
@@ -61647,7 +61647,7 @@ JSON
 
     #[test]
     fn registry_picker_event_fills_only_the_latest_request() {
-        use crate::acp_registry::Distribution;
+        use baton::acp_registry::Distribution;
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -61718,8 +61718,8 @@ JSON
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         type_agent_field(&mut state, &store, &sender, "m-1");
 
-        let agent_key = crate::types::ProviderKey::parse("my-agent").unwrap();
-        let agents = crate::config::configured_agents(home.path()).unwrap();
+        let agent_key = baton::types::ProviderKey::parse("my-agent").unwrap();
+        let agents = baton::config::configured_agents(home.path()).unwrap();
         assert!(agents.contains_key(&agent_key), "the agent was saved");
         assert!(
             state
@@ -61796,7 +61796,7 @@ JSON
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let targets = switch_targets(&state);
-        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = baton::types::ProviderKey::parse("my-agent").unwrap();
         assert!(
             targets.contains(&agent),
             "the picker lists the configured agent: {targets:?}"
@@ -61948,7 +61948,7 @@ JSON
                 assert!(skip_handoff);
                 assert_eq!(
                     expected_provider,
-                    Some(crate::types::ProviderKey::from(
+                    Some(baton::types::ProviderKey::from(
                         state.thread.current_provider
                     ))
                 );
@@ -61974,10 +61974,10 @@ JSON
         );
     }
 
-    fn limit_snapshot(used_percent: i64, resets_at: Option<i64>) -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn limit_snapshot(used_percent: i64, resets_at: Option<i64>) -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: Some("subscription".to_string()),
-            primary: Some(crate::types::RateLimitWindow {
+            primary: Some(baton::types::RateLimitWindow {
                 used_percent,
                 window_duration_mins: Some(300),
                 resets_at,
@@ -61996,7 +61996,7 @@ JSON
     fn limit_reset_after_returns_the_earliest_future_reached_reset() {
         let now = 1_000;
         let mut info = limit_snapshot(100, Some(now + 60));
-        info.windows.push(crate::types::NamedRateLimitWindow {
+        info.windows.push(baton::types::NamedRateLimitWindow {
             id: "weekly".to_string(),
             label: "week".to_string(),
             kind: "weekly".to_string(),
@@ -62015,7 +62015,7 @@ JSON
         );
         assert_eq!(limit_reset_after(None, now), None);
         let mut spent = limit_snapshot(10, None);
-        spent.spend = Some(crate::types::RateLimitSpend {
+        spent.spend = Some(baton::types::RateLimitSpend {
             unit: "usd".to_string(),
             limit: "10".to_string(),
             used: "10".to_string(),
@@ -62060,7 +62060,7 @@ JSON
     fn seed_failed_turn_with_provider(
         state: &TuiState,
         store: &Arc<Mutex<BatonStore>>,
-        provider: crate::types::ProviderKey,
+        provider: baton::types::ProviderKey,
     ) {
         let guard = store.lock().unwrap();
         guard
@@ -62091,7 +62091,7 @@ JSON
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = baton::types::ProviderKey::parse("my-agent").unwrap();
         state.thread.provider_key = agent.clone();
         state.thread.current_provider = ProviderId::Claude;
         seed_failed_turn_with_provider(&state, &store, agent.clone());
@@ -62110,7 +62110,7 @@ JSON
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = baton::types::ProviderKey::parse("my-agent").unwrap();
         apply_turn_event(
             &mut state,
             TurnEvent::RateLimits {
@@ -62131,18 +62131,18 @@ JSON
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let state = test_state(home.path(), &store, Vec::new());
-        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = baton::types::ProviderKey::parse("my-agent").unwrap();
         store
             .lock()
             .unwrap()
-            .save_pending_resume(&crate::store::PendingResumeRow {
+            .save_pending_resume(&baton::store::PendingResumeRow {
                 thread_id: state.thread.id.clone(),
                 turn: 1,
                 provider: agent.clone(),
                 prompt: "continue me".to_string(),
                 due_at: chrono::Utc::now().timestamp() + 60,
                 reset_stamp: 42,
-                created_at: crate::store::now_iso(),
+                created_at: baton::store::now_iso(),
             })
             .unwrap();
         let restarted = test_state(home.path(), &store, Vec::new());
@@ -62158,14 +62158,14 @@ JSON
         store
             .lock()
             .unwrap()
-            .save_pending_resume(&crate::store::PendingResumeRow {
+            .save_pending_resume(&baton::store::PendingResumeRow {
                 thread_id: state.thread.id.clone(),
                 turn: 1,
-                provider: crate::types::ProviderKey::from(ProviderId::Claude),
+                provider: baton::types::ProviderKey::from(ProviderId::Claude),
                 prompt: "continue me".to_string(),
                 due_at: chrono::Utc::now().timestamp() + 60,
                 reset_stamp: 42,
-                created_at: crate::store::now_iso(),
+                created_at: baton::store::now_iso(),
             })
             .unwrap();
         let restarted = test_state(home.path(), &store, Vec::new());
@@ -62173,7 +62173,7 @@ JSON
         assert_eq!(restarted.pending_resumes[0].prompt, "continue me");
         assert_eq!(
             restarted.pending_resumes[0].provider,
-            crate::types::ProviderKey::from(ProviderId::Claude)
+            baton::types::ProviderKey::from(ProviderId::Claude)
         );
     }
 
@@ -62207,7 +62207,7 @@ JSON
                 assert!(skip_handoff);
                 assert_eq!(
                     expected_provider,
-                    Some(crate::types::ProviderKey::from(
+                    Some(baton::types::ProviderKey::from(
                         state.thread.current_provider
                     ))
                 );
@@ -62254,14 +62254,14 @@ JSON
         store
             .lock()
             .unwrap()
-            .save_pending_resume(&crate::store::PendingResumeRow {
+            .save_pending_resume(&baton::store::PendingResumeRow {
                 thread_id: second.id.clone(),
                 turn: 1,
                 provider: second.provider_key.clone(),
                 prompt: "background continue".to_string(),
                 due_at: reset,
                 reset_stamp: reset,
-                created_at: crate::store::now_iso(),
+                created_at: baton::store::now_iso(),
             })
             .unwrap();
         state.pending_resumes.push(PendingResume {
@@ -62355,14 +62355,14 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         state.pending_resumes.push(PendingResume {
             thread_id: state.thread.id.clone(),
-            provider: crate::types::ProviderKey::from(ProviderId::Claude),
+            provider: baton::types::ProviderKey::from(ProviderId::Claude),
             prompt: "old prompt".to_string(),
             turn: 1,
             due_at: chrono::Utc::now().timestamp() - 1,
             reset_stamp: 42,
         });
         state.thread.current_provider = ProviderId::Codex;
-        state.thread.provider_key = crate::types::ProviderKey::from(ProviderId::Codex);
+        state.thread.provider_key = baton::types::ProviderKey::from(ProviderId::Codex);
         store
             .lock()
             .unwrap()
@@ -62628,7 +62628,7 @@ JSON
         lifecycle.starting("thread-1");
         lifecycle.turn_running("thread-1");
         state.adapter_lifecycles.insert(
-            crate::types::ProviderKey::from(ProviderId::Codex),
+            baton::types::ProviderKey::from(ProviderId::Codex),
             lifecycle,
         );
         {
@@ -62664,7 +62664,7 @@ JSON
         // A configured agent has no built-in enum value, so it reaches the
         // status line only when the map is keyed by the stored name.
         state.adapter_lifecycles.insert(
-            crate::types::ProviderKey::parse("my-agent").unwrap(),
+            baton::types::ProviderKey::parse("my-agent").unwrap(),
             AdapterLifecycle::new(),
         );
         handle_command(&mut state, &store, &engine_command_sender, "/status");
@@ -62680,7 +62680,7 @@ JSON
         assert!(
             notice.contains(&format!(
                 "launch log: {}",
-                crate::launch_log::path(&state.home).display()
+                baton::launch_log::path(&state.home).display()
             )),
             "launch log missing from status: {notice}"
         );
@@ -63153,7 +63153,7 @@ JSON
         let source_id = state.thread.id.clone();
         state.thread.cwd = repo.path().to_string_lossy().to_string();
         state.thread.session_mode = SessionMode::Orchestrate;
-        state.thread.provider_key = crate::types::ProviderKey::parse("my-agent").unwrap();
+        state.thread.provider_key = baton::types::ProviderKey::parse("my-agent").unwrap();
         {
             let guard = store.lock().unwrap();
             guard.set_thread_cwd(&source_id, &state.thread.cwd).unwrap();
@@ -63163,7 +63163,7 @@ JSON
             guard
                 .set_thread_provider(
                     &source_id,
-                    crate::types::ProviderKey::parse("my-agent").unwrap(),
+                    baton::types::ProviderKey::parse("my-agent").unwrap(),
                     None,
                 )
                 .unwrap();
@@ -63284,7 +63284,7 @@ JSON
         assert_ne!(state.thread.id, source_id);
         assert_eq!(state.thread.title, "Cross repo");
         assert_eq!(state.thread.session_mode, SessionMode::Single);
-        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+        let record = baton::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
             .expect("task folder marker")
             .expect("valid marker");
         assert_eq!(record.state, "ready");
@@ -63333,7 +63333,7 @@ JSON
             run(&["config", "user.name", "test"]);
             std::fs::write(repo.join("base.txt"), "base\n").unwrap();
             std::fs::write(
-                repo.join(crate::project_config::CONFIG_FILE),
+                repo.join(baton::project_config::CONFIG_FILE),
                 format!(r#"{{"worktree":{{"setup":["printf {name} > setup-{name}.txt"]}}}}"#),
             )
             .unwrap();
@@ -63347,24 +63347,24 @@ JSON
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut roots = Vec::new();
         for repo in [first.path(), second.path()] {
-            let setup = crate::project_config::read(repo).unwrap();
-            let root = crate::worktree::project_identity_root(repo)
+            let setup = baton::project_config::read(repo).unwrap();
+            let root = baton::worktree::project_identity_root(repo)
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
-            let event = crate::audit::event(
-                crate::audit::LOCAL_CLI_ACTOR,
+            let event = baton::audit::event(
+                baton::audit::LOCAL_CLI_ACTOR,
                 "test",
                 Some(&root),
                 None,
-                crate::audit::AuditAction::ProjectTrust,
+                baton::audit::AuditAction::ProjectTrust,
                 &serde_json::json!({ "config_sha256": setup.sha256 }),
             )
             .unwrap();
             store
                 .lock()
                 .unwrap()
-                .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+                .set_project_trust(&root, Some(&setup.sha256), &baton::store::now_iso(), &event)
                 .unwrap();
             roots.push(root);
         }
@@ -63384,7 +63384,7 @@ JSON
         assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
         drain_setup_events(&mut state);
 
-        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+        let record = baton::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
             .expect("task folder marker")
             .expect("valid marker");
         assert_eq!(
@@ -63424,7 +63424,7 @@ JSON
             assert!(
                 audit.iter().any(|event| {
                     event.action == "project.setup"
-                        && event.actor == crate::audit::TUI_ACTOR
+                        && event.actor == baton::audit::TUI_ACTOR
                         && event.result == "completed"
                         && event.target.as_deref() == Some(root.as_str())
                 }),
@@ -63474,7 +63474,7 @@ JSON
             ),
         );
         finish_task_folder_creation(&mut state, &store);
-        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+        let record = baton::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
             .expect("task folder marker")
             .expect("valid marker");
         std::fs::write(
@@ -63559,7 +63559,7 @@ JSON
             ),
         );
         finish_task_folder_creation(&mut state, &store);
-        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+        let record = baton::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
             .expect("task folder marker")
             .expect("valid marker");
         let missing = std::path::PathBuf::from(&record.repositories[1].path);
@@ -63622,7 +63622,7 @@ JSON
         };
         let (first, first_bare) = source("first");
         let (second, second_bare) = source("second");
-        let plan = crate::worktree::plan_task_folder(
+        let plan = baton::worktree::plan_task_folder(
             &root.path().join("home"),
             "run-1",
             "Ship task",
@@ -63630,7 +63630,7 @@ JSON
             None,
         )
         .unwrap();
-        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let record = baton::worktree::create_task_folder(plan).unwrap();
         let first_checkout = std::path::PathBuf::from(&record.repositories[0].path);
         std::fs::write(first_checkout.join("work.txt"), "work\n").unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -63683,7 +63683,7 @@ JSON
         let audit = store.lock().unwrap().list_audit_events(20).unwrap();
         assert!(
             audit.iter().any(|event| event.action == "git.commit"
-                && event.actor == crate::audit::TUI_ACTOR),
+                && event.actor == baton::audit::TUI_ACTOR),
             "{audit:?}"
         );
         assert!(
@@ -63737,7 +63737,7 @@ JSON
         };
         let first = source("first");
         let second = source("second");
-        let plan = crate::worktree::plan_task_folder(
+        let plan = baton::worktree::plan_task_folder(
             &root.path().join("home"),
             "run-1",
             "PR task",
@@ -63745,7 +63745,7 @@ JSON
             None,
         )
         .unwrap();
-        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let record = baton::worktree::create_task_folder(plan).unwrap();
         for repository in &record.repositories {
             let checkout = std::path::Path::new(&repository.path);
             std::fs::write(checkout.join("pr.txt"), "pr\n").unwrap();
@@ -63831,7 +63831,7 @@ exit 1
         assert_eq!(
             audit
                 .iter()
-                .filter(|event| event.action == "git.pr" && event.actor == crate::audit::TUI_ACTOR)
+                .filter(|event| event.action == "git.pr" && event.actor == baton::audit::TUI_ACTOR)
                 .count(),
             2,
             "{audit:?}"
@@ -63930,7 +63930,7 @@ exit 1
         git(&["config", "user.email", "test@test"]);
         git(&["config", "user.name", "test"]);
         std::fs::write(
-            repo.path().join(crate::project_config::CONFIG_FILE),
+            repo.path().join(baton::project_config::CONFIG_FILE),
             r#"{"worktree":{"setup":["printf worktree > from-worktree-setup.txt"]}}"#,
         )
         .unwrap();
@@ -63947,24 +63947,24 @@ exit 1
             .unwrap()
             .set_thread_cwd(&source_id, &state.thread.cwd)
             .unwrap();
-        let root = crate::worktree::project_identity_root(repo.path())
+        let root = baton::worktree::project_identity_root(repo.path())
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let setup = crate::project_config::read(repo.path()).unwrap();
-        let event = crate::audit::event(
-            crate::audit::LOCAL_CLI_ACTOR,
+        let setup = baton::project_config::read(repo.path()).unwrap();
+        let event = baton::audit::event(
+            baton::audit::LOCAL_CLI_ACTOR,
             "test",
             Some(&root),
             None,
-            crate::audit::AuditAction::ProjectTrust,
+            baton::audit::AuditAction::ProjectTrust,
             &serde_json::json!({ "config_sha256": setup.sha256 }),
         )
         .unwrap();
         store
             .lock()
             .unwrap()
-            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .set_project_trust(&root, Some(&setup.sha256), &baton::store::now_iso(), &event)
             .unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
@@ -63987,7 +63987,7 @@ exit 1
         assert!(
             audit.iter().any(|event| {
                 event.action == "project.setup"
-                    && event.actor == crate::audit::TUI_ACTOR
+                    && event.actor == baton::audit::TUI_ACTOR
                     && event.result == "completed"
                     && event.target.as_deref() == Some(root.as_str())
             }),
@@ -64004,7 +64004,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"default"}}"#,
         )
         .unwrap();
-        let policy = crate::policy::load_from(&path).unwrap();
+        let policy = baton::policy::load_from(&path).unwrap();
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -64046,7 +64046,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true},"notificationsBell":{"value":true,"locked":true},"scheduleMissedRun":{"value":"skip","locked":true}},"limits":{}}"#,
         )
         .unwrap();
-        let policy = crate::policy::load_from(&path).unwrap();
+        let policy = baton::policy::load_from(&path).unwrap();
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -64088,7 +64088,7 @@ exit 1
             .contains("locks default session mode at single"));
 
         handle_command(&mut state, &store, &sender, "/new");
-        assert_eq!(state.thread.session_mode, crate::types::SessionMode::Single);
+        assert_eq!(state.thread.session_mode, baton::types::SessionMode::Single);
     }
 
     #[test]
@@ -64100,7 +64100,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false},"notificationsBell":{"value":true,"locked":false},"scheduleMissedRun":{"value":"skip","locked":false}},"limits":{}}"#,
         )
         .unwrap();
-        let policy = crate::policy::load_from(&path).unwrap();
+        let policy = baton::policy::load_from(&path).unwrap();
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -64131,7 +64131,7 @@ exit 1
             "coalesce",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(file.default_mode.as_deref(), Some("orchestrate"));
         assert_eq!(file.notifications.bell, Some(false));
         assert!(!state.bell_enabled);
@@ -64323,9 +64323,9 @@ exit 1
         };
         init(first.path());
         init(second.path());
-        crate::worktree::create(home.path(), first.path(), "run-a", "first-task").unwrap();
-        crate::worktree::create(home.path(), second.path(), "run-b", "second-task").unwrap();
-        let folder = crate::worktree::plan_task_folder(
+        baton::worktree::create(home.path(), first.path(), "run-a", "first-task").unwrap();
+        baton::worktree::create(home.path(), second.path(), "run-b", "second-task").unwrap();
+        let folder = baton::worktree::plan_task_folder(
             home.path(),
             "run-c",
             "Shared task",
@@ -64333,8 +64333,8 @@ exit 1
             None,
         )
         .unwrap();
-        crate::worktree::create_task_folder(folder).unwrap();
-        let first_root = crate::worktree::project_identity_root(first.path())
+        baton::worktree::create_task_folder(folder).unwrap();
+        let first_root = baton::worktree::project_identity_root(first.path())
             .unwrap()
             .to_string_lossy()
             .to_string();
@@ -64419,7 +64419,7 @@ exit 1
         let second = home.path().join("repo-second");
         init_restore_repo(&first);
         init_restore_repo(&second);
-        let plan = crate::worktree::plan_task_folder(
+        let plan = baton::worktree::plan_task_folder(
             home.path(),
             "run-restore-tui",
             "Restore task",
@@ -64427,7 +64427,7 @@ exit 1
             None,
         )
         .unwrap();
-        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let record = baton::worktree::create_task_folder(plan).unwrap();
         let missing = record.repositories[1].clone();
         let removed = std::process::Command::new("git")
             .args(["worktree", "remove", "--force", &missing.path])
@@ -64460,7 +64460,7 @@ exit 1
         let second = home.path().join("repo-second");
         init_restore_repo(&first);
         init_restore_repo(&second);
-        let plan = crate::worktree::plan_task_folder(
+        let plan = baton::worktree::plan_task_folder(
             home.path(),
             "run-rename-tui",
             "Rename task",
@@ -64468,7 +64468,7 @@ exit 1
             None,
         )
         .unwrap();
-        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let record = baton::worktree::create_task_folder(plan).unwrap();
         let old_branch = record.branch.clone();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -64511,7 +64511,7 @@ exit 1
             "{notice}"
         );
         assert!(matches!(state.overlay, Overlay::WorktreePicker { .. }));
-        let stored = crate::worktree::read_task_folder(std::path::Path::new(&record.path))
+        let stored = baton::worktree::read_task_folder(std::path::Path::new(&record.path))
             .unwrap()
             .unwrap();
         assert_eq!(stored.branch, "feat/new");
@@ -64764,7 +64764,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let worktree =
-            crate::worktree::create(&state.home, repo.path(), "run-clean", "task-clean").unwrap();
+            baton::worktree::create(&state.home, repo.path(), "run-clean", "task-clean").unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
@@ -64821,7 +64821,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let worktree =
-            crate::worktree::create(&state.home, repo.path(), "run-switch", "task-switch").unwrap();
+            baton::worktree::create(&state.home, repo.path(), "run-switch", "task-switch").unwrap();
         {
             let guard = store.lock().unwrap();
             ensure_persisted(&guard, &mut state.thread).unwrap();
@@ -64874,7 +64874,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        crate::worktree::create(&state.home, repo.path(), "run-switch", "task-switch").unwrap();
+        baton::worktree::create(&state.home, repo.path(), "run-switch", "task-switch").unwrap();
         {
             let guard = store.lock().unwrap();
             ensure_persisted(&guard, &mut state.thread).unwrap();
@@ -64983,7 +64983,7 @@ exit 1
         git(&["config", "user.email", "test@test"]);
         git(&["config", "user.name", "test"]);
         std::fs::write(
-            repo.path().join(crate::project_config::CONFIG_FILE),
+            repo.path().join(baton::project_config::CONFIG_FILE),
             r#"{"worktree":{"setup":["printf untrusted > should-not-run.txt"]}}"#,
         )
         .unwrap();
@@ -65500,9 +65500,9 @@ exit 1
         store
             .lock()
             .unwrap()
-            .set_thread_snoozed(&thread_id, crate::snooze::INDEFINITE_UNTIL)
+            .set_thread_snoozed(&thread_id, baton::snooze::INDEFINITE_UNTIL)
             .unwrap();
-        state.thread.snoozed_until = Some(crate::snooze::INDEFINITE_UNTIL.to_string());
+        state.thread.snoozed_until = Some(baton::snooze::INDEFINITE_UNTIL.to_string());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/snooze");
         assert!(matches!(
@@ -65551,7 +65551,7 @@ exit 1
         assert!(text.contains("check the tests"), "{text}");
         assert!(text.contains("p pause/resume"), "{text}");
         assert!(
-            text.contains(&crate::schedule::local_stamp("2026-11-30T09:00:00.000Z")),
+            text.contains(&baton::schedule::local_stamp("2026-11-30T09:00:00.000Z")),
             "the row must show the next run in local time: {text}"
         );
 
@@ -65585,7 +65585,7 @@ exit 1
         let audit = store.lock().unwrap().list_audit_events(10).unwrap();
         let tui_rows: Vec<_> = audit
             .iter()
-            .filter(|event| event.actor == crate::audit::TUI_ACTOR)
+            .filter(|event| event.actor == baton::audit::TUI_ACTOR)
             .collect();
         assert_eq!(tui_rows.len(), 2, "{tui_rows:?}");
         assert!(tui_rows
@@ -65796,7 +65796,7 @@ exit 1
         assert!(
             audit.iter().any(|event| {
                 event.action == "schedule.add"
-                    && event.actor == crate::audit::TUI_ACTOR
+                    && event.actor == baton::audit::TUI_ACTOR
                     && event.target.as_deref() == Some(rows[0].id.as_str())
             }),
             "{audit:?}"
@@ -66326,7 +66326,7 @@ exit 1
                 1,
                 ProviderId::Claude,
                 Some("m"),
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 10_000,
                     output_tokens: 100,
                     cache_read_tokens: 50_000,
@@ -66361,7 +66361,7 @@ exit 1
                 1,
                 ProviderId::Claude,
                 Some("m"),
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 1_000,
                     output_tokens: 10,
                     cache_read_tokens: 0,
@@ -66397,7 +66397,7 @@ exit 1
                 1,
                 ProviderId::OpenCode,
                 Some("qwen"),
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 25_000,
                     output_tokens: 10,
                     cache_read_tokens: 0,
@@ -66465,7 +66465,7 @@ exit 1
                 1,
                 ProviderId::Claude,
                 Some("claude-model"),
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 90_000,
                     output_tokens: 10,
                     cache_read_tokens: 0,
@@ -66530,7 +66530,7 @@ exit 1
             &mut state,
             thread_id.clone(),
             TurnEvent::Usage {
-                usage: crate::types::TurnUsage {
+                usage: baton::types::TurnUsage {
                     input_tokens: 10,
                     output_tokens: 1,
                     cache_read_tokens: 20,
@@ -66544,7 +66544,7 @@ exit 1
             &mut state,
             thread_id.clone(),
             TurnEvent::Usage {
-                usage: crate::types::TurnUsage {
+                usage: baton::types::TurnUsage {
                     input_tokens: 5,
                     output_tokens: 1,
                     cache_read_tokens: 0,
@@ -66679,7 +66679,7 @@ exit 1
             .unwrap()
             .unwrap();
         let until = stored.snoozed_until.expect("stored until");
-        assert!(crate::snooze::parse_timestamp(&until).is_some(), "{until}");
+        assert!(baton::snooze::parse_timestamp(&until).is_some(), "{until}");
         assert!(stored.snoozed_at.is_some());
         assert_eq!(state.thread.snoozed_until.as_deref(), Some(until.as_str()));
 
@@ -66698,11 +66698,11 @@ exit 1
             .unwrap();
         assert_eq!(
             stored.snoozed_until.as_deref(),
-            Some(crate::snooze::INDEFINITE_UNTIL)
+            Some(baton::snooze::INDEFINITE_UNTIL)
         );
         assert_eq!(
             state.thread.snoozed_until.as_deref(),
-            Some(crate::snooze::INDEFINITE_UNTIL)
+            Some(baton::snooze::INDEFINITE_UNTIL)
         );
 
         handle_command(&mut state, &store, &engine_command_sender, "/snooze off");
@@ -66786,7 +66786,7 @@ exit 1
         store
             .lock()
             .unwrap()
-            .set_thread_snoozed(&other.id, crate::snooze::INDEFINITE_UNTIL)
+            .set_thread_snoozed(&other.id, baton::snooze::INDEFINITE_UNTIL)
             .unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/threads");
@@ -66869,15 +66869,15 @@ exit 1
         }
     }
 
-    fn codex_rate_limits() -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn codex_rate_limits() -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: Some("plus".into()),
-            primary: Some(crate::types::RateLimitWindow {
+            primary: Some(baton::types::RateLimitWindow {
                 used_percent: 12,
                 window_duration_mins: Some(300),
                 resets_at: Some(1_767_000_000),
             }),
-            secondary: Some(crate::types::RateLimitWindow {
+            secondary: Some(baton::types::RateLimitWindow {
                 used_percent: 48,
                 window_duration_mins: Some(10_080),
                 resets_at: None,
@@ -66891,10 +66891,10 @@ exit 1
         }
     }
 
-    fn reached_rate_limits(reset: i64) -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn reached_rate_limits(reset: i64) -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: None,
-            primary: Some(crate::types::RateLimitWindow {
+            primary: Some(baton::types::RateLimitWindow {
                 used_percent: 100,
                 window_duration_mins: Some(300),
                 resets_at: Some(reset),
@@ -66909,15 +66909,15 @@ exit 1
         }
     }
 
-    fn gateway_rate_limits() -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn gateway_rate_limits() -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: Some("Gateway".into()),
             primary: None,
             secondary: None,
             credits_balance: None,
             credits_unlimited: false,
             windows: Vec::new(),
-            spend: Some(crate::types::RateLimitSpend {
+            spend: Some(baton::types::RateLimitSpend {
                 unit: "usd".into(),
                 limit: "25000".into(),
                 used: "8000".into(),
@@ -66930,15 +66930,15 @@ exit 1
         }
     }
 
-    fn antigravity_rate_limits() -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn antigravity_rate_limits() -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: Some("subscription".into()),
             primary: None,
             secondary: None,
             credits_balance: None,
             credits_unlimited: false,
             windows: vec![
-                crate::types::NamedRateLimitWindow {
+                baton::types::NamedRateLimitWindow {
                     id: "gemini-5h".into(),
                     label: "Gemini | 5-hour".into(),
                     kind: "session".into(),
@@ -66946,7 +66946,7 @@ exit 1
                     window_duration_mins: Some(300),
                     resets_at: None,
                 },
-                crate::types::NamedRateLimitWindow {
+                baton::types::NamedRateLimitWindow {
                     id: "3p-weekly".into(),
                     label: "Claude & GPT | Weekly".into(),
                     kind: "weekly".into(),
@@ -66961,8 +66961,8 @@ exit 1
         }
     }
 
-    fn local_usage_rate_limits() -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn local_usage_rate_limits() -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: Some("local stats".into()),
             primary: None,
             secondary: None,
@@ -66970,7 +66970,7 @@ exit 1
             credits_unlimited: false,
             windows: Vec::new(),
             spend: None,
-            local_usage: Some(crate::types::LocalUsage {
+            local_usage: Some(baton::types::LocalUsage {
                 sessions: 20,
                 messages: 4,
                 days: 13,
@@ -67065,10 +67065,10 @@ exit 1
         assert_eq!(state.notice.as_deref(), Some("usage: /limits [provider]"));
     }
 
-    fn snapshot_with_reset(resets_at: i64) -> crate::types::RateLimitInfo {
-        crate::types::RateLimitInfo {
+    fn snapshot_with_reset(resets_at: i64) -> baton::types::RateLimitInfo {
+        baton::types::RateLimitInfo {
             plan_type: Some("probe".into()),
-            primary: Some(crate::types::RateLimitWindow {
+            primary: Some(baton::types::RateLimitWindow {
                 used_percent: 10,
                 window_duration_mins: Some(300),
                 resets_at: Some(resets_at),
@@ -67355,9 +67355,9 @@ exit 1
             scroll: 0,
         };
         state.doctor_report = Some(
-            crate::doctor::snapshot(&store.lock().unwrap())
+            baton::doctor::snapshot(&store.lock().unwrap())
                 .and_then(|snapshot| {
-                    crate::doctor::build_from_snapshot(home.path(), home.path(), &snapshot)
+                    baton::doctor::build_from_snapshot(home.path(), home.path(), &snapshot)
                 })
                 .unwrap(),
         );
@@ -67520,14 +67520,14 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         state.rate_limits.insert(
             ProviderId::Claude,
-            crate::types::RateLimitInfo {
+            baton::types::RateLimitInfo {
                 plan_type: Some("max_20x".into()),
-                primary: Some(crate::types::RateLimitWindow {
+                primary: Some(baton::types::RateLimitWindow {
                     used_percent: 42,
                     window_duration_mins: Some(300),
                     resets_at: None,
                 }),
-                secondary: Some(crate::types::RateLimitWindow {
+                secondary: Some(baton::types::RateLimitWindow {
                     used_percent: 17,
                     window_duration_mins: Some(10_080),
                     resets_at: None,
@@ -68296,7 +68296,7 @@ exit 1
         state.overlay = Overlay::InboxPicker {
             selected: 9,
             items: (0..10)
-                .map(|index| crate::inbox::InboxItem {
+                .map(|index| baton::inbox::InboxItem {
                     thread_id: format!("thread-{index}"),
                     title: format!("inbox {index:02}"),
                     status: "failed".into(),
@@ -68327,17 +68327,17 @@ exit 1
         assert_eq!(text.matches('❯').count(), 1, "{text}");
     }
 
-    fn role_spec(id: crate::roles::RoleId, model: &str) -> crate::roles::RoleSpec {
-        crate::roles::RoleSpec {
+    fn role_spec(id: baton::roles::RoleId, model: &str) -> baton::roles::RoleSpec {
+        baton::roles::RoleSpec {
             id,
             provider: ProviderId::Codex,
             model: model.to_string(),
             effort: None,
             hook_events: Vec::new(),
             prompt: "/tmp/role.md".into(),
-            config_source: crate::roles::RoleSource::Default,
+            config_source: baton::roles::RoleSource::Default,
             config_path: "/tmp/role.json".into(),
-            prompt_source: crate::roles::RoleSource::Default,
+            prompt_source: baton::roles::RoleSource::Default,
             prompt_path: "/tmp/role.md".into(),
         }
     }
@@ -68480,8 +68480,8 @@ exit 1
         state.overlay = Overlay::RolesPicker {
             selected: 1,
             roles: vec![
-                role_spec(crate::roles::RoleId::Orchestrator, "gpt-6.1-sol"),
-                role_spec(crate::roles::RoleId::Reviewer, "gpt-6-astra"),
+                role_spec(baton::roles::RoleId::Orchestrator, "gpt-6.1-sol"),
+                role_spec(baton::roles::RoleId::Reviewer, "gpt-6-astra"),
             ],
         };
         check(&mut state, "roles", "reviewer");
@@ -68499,14 +68499,14 @@ exit 1
                 .map(|turn| RetryChoice {
                     turn,
                     phase: TurnPhase::Failed,
-                    provider: crate::types::ProviderKey::from_stored("codex"),
+                    provider: baton::types::ProviderKey::from_stored("codex"),
                     model: Some("gpt-6.1-sol".into()),
                     error_preview: Some("boom".into()),
                     message_id: turn,
                     prompt_preview: format!("prompt {turn}"),
                     prompt_len: 8,
                     same_provider: true,
-                    current_provider: crate::types::ProviderKey::from_stored("codex"),
+                    current_provider: baton::types::ProviderKey::from_stored("codex"),
                     current_provider_id: state.thread.current_provider,
                     current_model: None,
                     effective_model: "gpt-6.1-sol".into(),
@@ -68611,7 +68611,7 @@ exit 1
             ("src/main.rs", "fn main() {\n    println!(\"hello\");\n}\n"),
             ("README.md", "# hello\n"),
         ]);
-        let project_key = crate::files::recent_project_key(project.path().to_str().unwrap());
+        let project_key = baton::files::recent_project_key(project.path().to_str().unwrap());
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = project.path().to_string_lossy().to_string();
@@ -68728,7 +68728,7 @@ exit 1
             ("src/parser.rs", "fn parse() {}\n"),
             ("README.md", "# readme\n"),
         ]);
-        let project_key = crate::files::recent_project_key(project.path().to_str().unwrap());
+        let project_key = baton::files::recent_project_key(project.path().to_str().unwrap());
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = project.path().to_string_lossy().to_string();
@@ -68783,7 +68783,7 @@ exit 1
         state.overlay = Overlay::GrepPicker {
             selected: 0,
             query: String::new(),
-            matches: vec![crate::grep::ContentMatch {
+            matches: vec![baton::grep::ContentMatch {
                 path: "src/parser.rs".into(),
                 line: 3,
                 text: "fn parse() {}".into(),
@@ -68974,12 +68974,12 @@ exit 1
             selected: 0,
             query: String::new(),
             matches: vec![
-                crate::grep::ContentMatch {
+                baton::grep::ContentMatch {
                     path: "src/alpha.rs".into(),
                     line: 3,
                     text: "fn alpha()".into(),
                 },
-                crate::grep::ContentMatch {
+                baton::grep::ContentMatch {
                     path: "src/beta.rs".into(),
                     line: 7,
                     text: "fn beta()".into(),
@@ -69086,8 +69086,8 @@ exit 1
                 case_sensitive: false,
                 word: false,
                 regex: false,
-                result: Ok(crate::grep::ContentListing {
-                    matches: vec![crate::grep::ContentMatch {
+                result: Ok(baton::grep::ContentListing {
+                    matches: vec![baton::grep::ContentMatch {
                         path: "stale.rs".into(),
                         line: 1,
                         text: "hello".into(),
@@ -69117,8 +69117,8 @@ exit 1
                 case_sensitive: false,
                 word: false,
                 regex: false,
-                result: Ok(crate::grep::ContentListing {
-                    matches: vec![crate::grep::ContentMatch {
+                result: Ok(baton::grep::ContentListing {
+                    matches: vec![baton::grep::ContentMatch {
                         path: "src/main.rs".into(),
                         line: 2,
                         text: "hello".into(),
@@ -69164,7 +69164,7 @@ exit 1
         state.overlay = Overlay::GrepPicker {
             selected: 0,
             query: "absent".into(),
-            matches: vec![crate::grep::ContentMatch {
+            matches: vec![baton::grep::ContentMatch {
                 path: "src/main.rs".into(),
                 line: 2,
                 text: "needle".into(),
@@ -69192,7 +69192,7 @@ exit 1
         state.overlay = Overlay::GrepPicker {
             selected: 0,
             query: "\u{1b}]0;filter\u{7}".into(),
-            matches: vec![crate::grep::ContentMatch {
+            matches: vec![baton::grep::ContentMatch {
                 path: "src/evil\u{1b}]0;spoof\u{7}.rs".into(),
                 line: 3,
                 text: "needle \u{1b}[2J".into(),
@@ -69230,7 +69230,7 @@ exit 1
             ("src/Main.rs", "fn main() {}\n"),
         ]);
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
-        let project_key = crate::files::recent_project_key(project.path().to_str().unwrap());
+        let project_key = baton::files::recent_project_key(project.path().to_str().unwrap());
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = project.path().to_string_lossy().to_string();
         let (engine_command_sender, _engine_command_receiver) =
@@ -69312,7 +69312,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let project = files_project(&[("src/parser.rs", "fn parse() {}\n")]);
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
-        let project_key = crate::files::recent_project_key(project.path().to_str().unwrap());
+        let project_key = baton::files::recent_project_key(project.path().to_str().unwrap());
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = project.path().to_string_lossy().to_string();
         let (engine_command_sender, _engine_command_receiver) =
@@ -70355,7 +70355,7 @@ exit 1
             FilesPickerEvent::Loaded {
                 request: 1,
                 base_query: "stale".into(),
-                result: Ok(crate::files::FileListing {
+                result: Ok(baton::files::FileListing {
                     files: vec!["stale.rs".into()],
                     truncated: false,
                     capped: false,
@@ -70380,7 +70380,7 @@ exit 1
             FilesPickerEvent::Loaded {
                 request: 2,
                 base_query: "second".into(),
-                result: Ok(crate::files::FileListing {
+                result: Ok(baton::files::FileListing {
                     files: vec!["second.rs".into()],
                     truncated: false,
                     capped: false,
@@ -70561,7 +70561,7 @@ exit 1
             FilesPickerEvent::Loaded {
                 request: 42,
                 base_query: String::new(),
-                result: Ok(crate::files::FileListing {
+                result: Ok(baton::files::FileListing {
                     files: Vec::new(),
                     truncated: false,
                     capped: false,
@@ -71486,7 +71486,7 @@ exit 1
         ));
         assert_eq!(state.activity.as_ref().unwrap().rows.len(), 1);
         assert!(
-            crate::activity::summary(&state.activity.as_ref().unwrap().rows[0])
+            baton::activity::summary(&state.activity.as_ref().unwrap().rows[0])
                 .contains("1 tool call")
         );
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
@@ -71999,14 +71999,14 @@ exit 1
         )
         .unwrap();
         let now = chrono::Utc::now().timestamp();
-        let info = crate::types::RateLimitInfo {
+        let info = baton::types::RateLimitInfo {
             plan_type: None,
-            primary: Some(crate::types::RateLimitWindow {
+            primary: Some(baton::types::RateLimitWindow {
                 used_percent: 100,
                 window_duration_mins: Some(300),
                 resets_at: Some(now + 900),
             }),
-            secondary: Some(crate::types::RateLimitWindow {
+            secondary: Some(baton::types::RateLimitWindow {
                 used_percent: 100,
                 window_duration_mins: Some(10_080),
                 resets_at: Some(now + 3600),
@@ -72648,9 +72648,9 @@ exit 1
         ));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("created from work"), "{notice}");
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let cloned = &file.profiles["codex"]["personal"];
-        assert_eq!(cloned.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(cloned.mode, Some(baton::config::AuthMode::Api));
         assert_eq!(cloned.api_key_env.as_deref(), Some("WORK_KEY"));
         assert_eq!(file.active_profiles["codex"], "work");
         assert_eq!(
@@ -72694,7 +72694,7 @@ exit 1
                 Some("work"),
             )
             .unwrap();
-        crate::models::write_cached_catalog_for(
+        baton::models::write_cached_catalog_for(
             home.path(),
             ProviderId::Codex,
             Some("work"),
@@ -72801,7 +72801,7 @@ exit 1
             "{notice}"
         );
 
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(!file.profiles["codex"].contains_key("work"));
         assert!(file.profiles["codex"].contains_key("personal"));
         assert!(!file.active_profiles.contains_key("codex"));
@@ -72820,7 +72820,7 @@ exit 1
             .get_provider_session(&state.thread.id, ProviderId::Codex)
             .unwrap()
             .is_none());
-        assert!(crate::models::read_cached_catalog_for(
+        assert!(baton::models::read_cached_catalog_for(
             home.path(),
             ProviderId::Codex,
             Some("work")
@@ -72848,7 +72848,7 @@ exit 1
             "{:?}",
             state.notice
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(
             file.profiles["codex"].contains_key("personal"),
             "the guard leaves the profile in place"
@@ -72882,7 +72882,7 @@ exit 1
             "{:?}",
             state.notice
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(
             file.profiles["codex"].contains_key("personal"),
             "a background turn also blocks deletion"
@@ -72919,7 +72919,7 @@ exit 1
                 Some("work"),
             )
             .unwrap();
-        crate::models::write_cached_catalog_for(
+        baton::models::write_cached_catalog_for(
             home.path(),
             ProviderId::Codex,
             Some("work"),
@@ -72986,7 +72986,7 @@ exit 1
         assert!(notice.contains("1 thread pin(s)"), "{notice}");
         assert!(notice.contains("1 native session(s)"), "{notice}");
 
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(!file.profiles["codex"].contains_key("work"));
         assert!(file.profiles["codex"].contains_key("office"));
         assert_eq!(file.active_profiles["codex"], "office");
@@ -73015,10 +73015,10 @@ exit 1
             Some("office")
         );
         assert_eq!(
-            crate::models::read_cached_catalog_for(home.path(), ProviderId::Codex, Some("office")),
+            baton::models::read_cached_catalog_for(home.path(), ProviderId::Codex, Some("office")),
             vec!["gateway-model".to_string()]
         );
-        assert!(crate::models::read_cached_catalog_for(
+        assert!(baton::models::read_cached_catalog_for(
             home.path(),
             ProviderId::Codex,
             Some("work")
@@ -73115,7 +73115,7 @@ exit 1
             } => assert!(error.contains("wait for the current work"), "{error}"),
             _ => panic!("expected the rename overlay"),
         }
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["codex"].contains_key("office"));
         assert!(!file.profiles["codex"].contains_key("next"));
 
@@ -73146,7 +73146,7 @@ exit 1
             } => assert!(error.contains("wait for the current work"), "{error}"),
             _ => panic!("expected the rename overlay"),
         }
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["codex"].contains_key("office"));
         assert!(!file.profiles["codex"].contains_key("background"));
     }
@@ -73240,7 +73240,7 @@ exit 1
             "{notice}"
         );
         assert!(!notice.contains("sk-live-secret"), "{notice}");
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.profiles["grok"]["work"].api_key.as_deref(),
             Some("sk-live-secret")
@@ -73284,7 +73284,7 @@ exit 1
             notice.contains("endpoint set to https://gateway.example/v1"),
             "{notice}"
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.profiles["grok"]["work"].api_base_url.as_deref(),
             Some("https://gateway.example/v1")
@@ -73326,7 +73326,7 @@ exit 1
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.profiles["grok"]["work"].api_key_env.as_deref(),
             Some("OFFICE_KEY")
@@ -73341,7 +73341,7 @@ exit 1
         );
         assert_eq!(
             file.profiles["grok"]["work"].mode,
-            Some(crate::config::AuthMode::Api)
+            Some(baton::config::AuthMode::Api)
         );
 
         handle_key(
@@ -73382,7 +73382,7 @@ exit 1
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["grok"]["work"].api_key_env.is_none());
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("key variable cleared"), "{notice}");
@@ -73419,7 +73419,7 @@ exit 1
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["grok"]["work"].api_key.is_none());
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("api key cleared"), "{notice}");
@@ -73449,7 +73449,7 @@ exit 1
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["grok"]["work"].api_base_url.is_none());
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("endpoint cleared"), "{notice}");
@@ -73576,10 +73576,10 @@ exit 1
             notice.contains("grok provider entry mode set to subscription"),
             "{notice}"
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["grok"].mode,
-            Some(crate::config::AuthMode::Subscription)
+            Some(baton::config::AuthMode::Subscription)
         );
     }
 
@@ -73633,7 +73633,7 @@ exit 1
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["codex"].api_key_env.as_deref(),
             Some("DEFAULT_KEY")
@@ -73664,7 +73664,7 @@ exit 1
             } => assert!(error.contains("key variables use"), "{error}"),
             _ => panic!("expected the edit value overlay"),
         }
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["codex"]["work"].api_key_env.is_none());
 
         state.overlay = Overlay::ProfileEditValue {
@@ -73790,7 +73790,7 @@ exit 1
             _ => panic!("expected the edit value overlay"),
         }
 
-        let auth = crate::config::ProviderAuthFile {
+        let auth = baton::config::ProviderAuthFile {
             api_key: Some("sk-hidden".into()),
             ..Default::default()
         };
@@ -74132,10 +74132,10 @@ exit 1
         assert!(matches!(state.overlay, Overlay::None));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("codex api"), "{notice}");
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["codex"].mode,
-            Some(crate::config::AuthMode::Api)
+            Some(baton::config::AuthMode::Api)
         );
     }
 
@@ -74190,7 +74190,7 @@ exit 1
             state.overlay,
             Overlay::AuthValue {
                 provider: ProviderId::Codex,
-                source: crate::config::ApiSource::Direct,
+                source: baton::config::ApiSource::Direct,
                 ..
             }
         );
@@ -74236,7 +74236,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.theme_choice = crate::config::ThemeChoice::Auto;
+        state.theme_choice = baton::config::ThemeChoice::Auto;
         state.detected_background = capability::Background::Dark;
         state.background = capability::Background::Dark;
         assert!(apply_detected_background(
@@ -74251,7 +74251,7 @@ exit 1
             capability::Background::Light
         ));
         assert!(!state.background_repaint);
-        state.theme_choice = crate::config::ThemeChoice::Dark;
+        state.theme_choice = baton::config::ThemeChoice::Dark;
         state.background = capability::Background::Dark;
         assert!(!apply_detected_background(
             &mut state,
@@ -74606,7 +74606,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
-        state.view_transition_guard = Some(crate::key_guard::KeyGuard::arm(
+        state.view_transition_guard = Some(baton::key_guard::KeyGuard::arm(
             enter,
             std::time::Instant::now(),
         ));
@@ -74641,7 +74641,7 @@ exit 1
                 assert_eq!(*provider, ProviderId::Claude);
                 assert_eq!(
                     command,
-                    &crate::cli::login_command(ProviderId::Claude).expect("claude login")
+                    &baton::cli::login_command(ProviderId::Claude).expect("claude login")
                 );
             }
             PendingLogin::Antigravity => panic!("expected the Claude login command"),
@@ -74651,10 +74651,10 @@ exit 1
                 panic!("expected a login")
             }
         }
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["claude"].mode,
-            Some(crate::config::AuthMode::Subscription)
+            Some(baton::config::AuthMode::Subscription)
         );
     }
 
@@ -74696,10 +74696,10 @@ exit 1
         assert!(matches!(state.overlay, Overlay::None));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("grok api"), "{notice}");
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["grok"].mode,
-            Some(crate::config::AuthMode::Api)
+            Some(baton::config::AuthMode::Api)
         );
     }
 
@@ -75246,7 +75246,7 @@ exit 1
             }
         }
         assert_eq!(
-            crate::config::resolve_provider_config_pinned(
+            baton::config::resolve_provider_config_pinned(
                 ProviderId::Codex,
                 home.path(),
                 home.path(),
@@ -75256,7 +75256,7 @@ exit 1
                 None,
             )
             .mode,
-            crate::config::AuthMode::Subscription
+            baton::config::AuthMode::Subscription
         );
     }
 
@@ -75344,7 +75344,7 @@ exit 1
                 field: AuthField::Key,
                 source,
                 ..
-            } => assert_eq!(*source, crate::config::ApiSource::Direct),
+            } => assert_eq!(*source, baton::config::ApiSource::Direct),
             _ => panic!("expected the key form"),
         }
         type_text(&mut state, &store, &sender, "probe-direct-key");
@@ -75363,9 +75363,9 @@ exit 1
             "{notice}"
         );
         assert!(!notice.contains("probe-direct-key"), "{notice}");
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
-        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.mode, Some(baton::config::AuthMode::Api));
         assert_eq!(entry.api_key.as_deref(), Some("probe-direct-key"));
         assert_eq!(entry.api_source.as_deref(), Some("direct"));
         assert!(entry.api_env.is_empty());
@@ -75383,9 +75383,9 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let keychain_root = tempfile::tempdir().unwrap();
-        let script = crate::keychain::fake_security(keychain_root.path());
-        state.keychain = Some(crate::keychain::Keychain::with_command(
-            crate::keychain::Kind::Security,
+        let script = baton::keychain::fake_security(keychain_root.path());
+        state.keychain = Some(baton::keychain::Keychain::with_command(
+            baton::keychain::Kind::Security,
             script,
         ));
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -75403,7 +75403,7 @@ exit 1
 
         let raw = std::fs::read_to_string(home.path().join("config.json")).unwrap();
         assert!(!raw.contains("probe-keychain-key"), "{raw}");
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
         assert!(entry.api_key.is_none());
         let first_account = entry
@@ -75416,8 +75416,8 @@ exit 1
             .join("store")
             .join(&first_account)
             .exists());
-        let secret = crate::config::provider_secret(ProviderId::Codex, home.path(), home.path());
-        assert_eq!(secret.key_source, crate::config::ApiKeySource::Keychain);
+        let secret = baton::config::provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, baton::config::ApiKeySource::Keychain);
         assert!(secret.key_present);
         assert!(!format!("{secret:?}").contains("probe-keychain-key"));
 
@@ -75425,11 +75425,11 @@ exit 1
             &mut state,
             ProviderId::Codex,
             &AuthTarget::Provider,
-            crate::config::ApiSource::Direct,
+            baton::config::ApiSource::Direct,
             &["second-keychain-key".to_string()],
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
         let second_account = entry
             .api_key_keychain
@@ -75459,9 +75459,9 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let keychain_root = tempfile::tempdir().unwrap();
-        let script = crate::keychain::fake_security(keychain_root.path());
-        state.keychain = Some(crate::keychain::Keychain::with_command(
-            crate::keychain::Kind::Security,
+        let script = baton::keychain::fake_security(keychain_root.path());
+        state.keychain = Some(baton::keychain::Keychain::with_command(
+            baton::keychain::Kind::Security,
             script,
         ));
 
@@ -75473,7 +75473,7 @@ exit 1
             "profile-keychain-key",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
         assert!(entry.api_key.is_none());
         let account = entry
@@ -75490,7 +75490,7 @@ exit 1
             "",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
         assert!(entry.api_key.is_none());
         assert!(entry.api_key_keychain.is_none());
@@ -75515,17 +75515,17 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let keychain_root = tempfile::tempdir().unwrap();
-        let script = crate::keychain::fake_security(keychain_root.path());
+        let script = baton::keychain::fake_security(keychain_root.path());
         let store_dir = keychain_root.path().join("store");
         std::fs::write(store_dir.join(account), "secret").unwrap();
-        state.keychain = Some(crate::keychain::Keychain::with_command(
-            crate::keychain::Kind::Security,
+        state.keychain = Some(baton::keychain::Keychain::with_command(
+            baton::keychain::Kind::Security,
             script,
         ));
 
         delete_profile(&mut state, ProviderId::Codex, "work").unwrap();
 
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file
             .profiles
             .get("codex")
@@ -75567,16 +75567,16 @@ exit 1
         }
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
-        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.mode, Some(baton::config::AuthMode::Api));
         assert_eq!(entry.api_source.as_deref(), Some("vercel"));
         assert_eq!(entry.api_key.as_deref(), Some("gateway-key"));
         assert_eq!(
             entry.api_env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("https://ai-gateway.vercel.sh/v1")
         );
-        let effective = crate::config::resolve_provider_config_pinned(
+        let effective = baton::config::resolve_provider_config_pinned(
             ProviderId::Codex,
             home.path(),
             home.path(),
@@ -75585,7 +75585,7 @@ exit 1
             None,
             None,
         );
-        let env = crate::config::provider_auth_env(&effective);
+        let env = baton::config::provider_auth_env(&effective);
         assert!(env.contains(&(
             "OPENAI_BASE_URL".to_string(),
             "https://ai-gateway.vercel.sh/v1".to_string()
@@ -75626,9 +75626,9 @@ exit 1
         }
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["claude"];
-        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.mode, Some(baton::config::AuthMode::Api));
         assert_eq!(entry.api_source.as_deref(), Some("bedrock"));
         assert!(entry.api_key.is_none());
         assert_eq!(
@@ -75643,7 +75643,7 @@ exit 1
             Some("us-east-1")
         );
         assert!(!entry.api_env.contains_key("AWS_PROFILE"));
-        let effective = crate::config::resolve_provider_config_pinned(
+        let effective = baton::config::resolve_provider_config_pinned(
             ProviderId::Claude,
             home.path(),
             home.path(),
@@ -75652,7 +75652,7 @@ exit 1
             None,
             None,
         );
-        assert!(crate::config::api_credentials_present(&effective));
+        assert!(baton::config::api_credentials_present(&effective));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(
             notice.contains("api credentials saved (Amazon Bedrock)"),
@@ -75697,7 +75697,7 @@ exit 1
         );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(!file.providers["claude"].api_env.contains_key("AWS_PROFILE"));
     }
 
@@ -75746,7 +75746,7 @@ exit 1
             panic!("expected the key form to stay open");
         };
         assert_eq!(error.as_deref(), Some("api key is required"));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(file.providers["codex"].mode.is_none());
         assert!(file.providers["codex"].api_key.is_none());
     }
@@ -75846,7 +75846,7 @@ exit 1
         type_text(&mut state, &store, &sender, "https://gw.test/v1");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let entry = &file.providers["codex"];
         assert_eq!(entry.api_key.as_deref(), Some("gateway-key"));
         assert_eq!(
@@ -75872,9 +75872,9 @@ exit 1
         type_text(&mut state, &store, &sender, "profile-key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let work = &file.profiles["codex"]["work"];
-        assert_eq!(work.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(work.mode, Some(baton::config::AuthMode::Api));
         assert_eq!(work.api_key.as_deref(), Some("profile-key"));
         assert_eq!(work.api_source.as_deref(), Some("direct"));
         assert!(
@@ -75894,7 +75894,7 @@ exit 1
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
             target: AuthTarget::Provider,
-            source: crate::config::ApiSource::Direct,
+            source: baton::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
             value: String::new(),
@@ -75909,7 +75909,7 @@ exit 1
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
             target: AuthTarget::Provider,
-            source: crate::config::ApiSource::Direct,
+            source: baton::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
             value: String::new(),
@@ -75930,7 +75930,7 @@ exit 1
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
             target: AuthTarget::Provider,
-            source: crate::config::ApiSource::Direct,
+            source: baton::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
             value: String::new(),
@@ -75978,7 +75978,7 @@ exit 1
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let state = test_state(home.path(), &store, Vec::new());
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         state
             .store
             .lock()
@@ -76029,7 +76029,7 @@ exit 1
             "https://new.openai.azure.com/openai/v1",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         for name in ["OPENAI_BASE_URL", "AZURE_OPENAI_ENDPOINT"] {
             assert_eq!(
                 file.providers["codex"]
@@ -76047,7 +76047,7 @@ exit 1
             "",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(!file.providers["codex"]
             .api_env
             .contains_key("OPENAI_BASE_URL"));
@@ -76064,7 +76064,7 @@ exit 1
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
             target: AuthTarget::Provider,
-            source: crate::config::ApiSource::Direct,
+            source: baton::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
             value: String::new(),
@@ -76074,7 +76074,7 @@ exit 1
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
             target: AuthTarget::Provider,
-            source: crate::config::ApiSource::Vercel,
+            source: baton::config::ApiSource::Vercel,
             field: AuthField::Endpoint,
             collected: Vec::new(),
             value: String::new(),
@@ -76111,9 +76111,9 @@ exit 1
             ),
             "https://old.test/v1"
         );
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let detail = profile_field_detail(
-            crate::config::scoped_auth_entry(&file, ProviderId::Codex, "default"),
+            baton::config::scoped_auth_entry(&file, ProviderId::Codex, "default"),
             ProviderId::Codex,
             ProfileField::Endpoint,
         );
@@ -76126,7 +76126,7 @@ exit 1
             "https://new.test/v1",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["codex"]
                 .api_env
@@ -76143,7 +76143,7 @@ exit 1
             "",
         )
         .unwrap();
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert!(!file.providers["codex"]
             .api_env
             .contains_key("OPENAI_BASE_URL"));
@@ -76201,7 +76201,7 @@ exit 1
         type_text(&mut state, &store, &sender, "default-key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["codex"].api_key.as_deref(),
             Some("default-key")
@@ -76229,7 +76229,7 @@ exit 1
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["codex"]
                 .api_env
@@ -76259,7 +76259,7 @@ exit 1
             &mut state,
             ProviderId::Codex,
             "default",
-            crate::config::AuthMode::Api,
+            baton::config::AuthMode::Api,
         )
         .unwrap_err();
         assert!(error.contains("missing its endpoint"), "{error}");
@@ -76294,9 +76294,9 @@ exit 1
         type_text(&mut state, &store, &sender, "work-key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
-        let file = crate::config::load_config_file(home.path()).unwrap();
+        let file = baton::config::load_config_file(home.path()).unwrap();
         let work = &file.profiles["codex"]["work"];
-        assert_eq!(work.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(work.mode, Some(baton::config::AuthMode::Api));
         assert_eq!(work.api_key.as_deref(), Some("work-key"));
         assert_eq!(work.api_source.as_deref(), Some("direct"));
         assert!(file.providers["codex"].api_key.is_none());
@@ -76364,7 +76364,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let mut env = crate::memory_files::MemoryEnvironment::for_test(
+        let mut env = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76483,7 +76483,7 @@ exit 1
         let (section, row) = listing.row(*selected).expect("a selected settings row");
         assert_eq!(section.title, "Memory settings");
         assert_eq!(row.label, "User settings");
-        let crate::memory_files::MemoryAction::OpenFile { path } = &row.action else {
+        let baton::memory_files::MemoryAction::OpenFile { path } = &row.action else {
             panic!("a settings row opens its file");
         };
         assert!(path.ends_with("settings.json"), "{}", path.display());
@@ -76496,7 +76496,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.memory_environment = crate::memory_files::MemoryEnvironment::for_test(
+        state.memory_environment = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76508,7 +76508,7 @@ exit 1
                 .rows()
                 .iter()
                 .position(|(_, row)| {
-                    row.action == crate::memory_files::MemoryAction::ToggleAutoMemory
+                    row.action == baton::memory_files::MemoryAction::ToggleAutoMemory
                 })
                 .expect("auto-memory toggle"),
             _ => panic!("expected memory picker"),
@@ -76558,7 +76558,7 @@ exit 1
             r#"{"autoMemoryEnabled":false}"#,
         )
         .unwrap();
-        state.memory_environment = crate::memory_files::MemoryEnvironment::for_test(
+        state.memory_environment = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76570,7 +76570,7 @@ exit 1
                 .rows()
                 .iter()
                 .position(|(_, row)| {
-                    row.action == crate::memory_files::MemoryAction::ToggleAutoMemory
+                    row.action == baton::memory_files::MemoryAction::ToggleAutoMemory
                 })
                 .expect("auto-memory toggle"),
             _ => panic!("expected memory picker"),
@@ -76618,7 +76618,7 @@ exit 1
         std::env::set_var("VISUAL", "true");
         std::env::remove_var("EDITOR");
 
-        state.memory_environment = crate::memory_files::MemoryEnvironment::for_test(
+        state.memory_environment = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76659,7 +76659,7 @@ exit 1
         std::env::set_var("VISUAL", home.path().join("missing-editor"));
         std::env::remove_var("EDITOR");
 
-        state.memory_environment = crate::memory_files::MemoryEnvironment::for_test(
+        state.memory_environment = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76691,18 +76691,18 @@ exit 1
         }
     }
 
-    fn external_memory_listing(path: std::path::PathBuf) -> crate::memory_files::MemoryListing {
-        crate::memory_files::MemoryListing {
-            sections: vec![crate::memory_files::MemorySection {
+    fn external_memory_listing(path: std::path::PathBuf) -> baton::memory_files::MemoryListing {
+        baton::memory_files::MemoryListing {
+            sections: vec![baton::memory_files::MemorySection {
                 title: "Claude",
-                rows: vec![crate::memory_files::MemoryRow {
+                rows: vec![baton::memory_files::MemoryRow {
                     label: "L outside.md".into(),
                     detail: "@-imported by CLAUDE.md | external import".into(),
-                    action: crate::memory_files::MemoryAction::OpenFile { path },
+                    action: baton::memory_files::MemoryAction::OpenFile { path },
                     external_import: true,
                 }],
             }],
-            auto_memory: crate::memory_files::AutoMemoryState {
+            auto_memory: baton::memory_files::AutoMemoryState {
                 enabled: false,
                 enabled_source: "default".into(),
                 user_enabled: None,
@@ -76731,7 +76731,7 @@ exit 1
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::MemoryImportConfirm { .. }));
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('n')));
-        let project_root = crate::memory::project_key(&state.thread.cwd);
+        let project_root = baton::memory::project_key(&state.thread.cwd);
         assert_eq!(
             store
                 .lock()
@@ -76787,7 +76787,7 @@ exit 1
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::MemoryImportConfirm { .. }));
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
-        let project_root = crate::memory::project_key(&state.thread.cwd);
+        let project_root = baton::memory::project_key(&state.thread.cwd);
         assert_eq!(
             store
                 .lock()
@@ -76824,7 +76824,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let env = crate::memory_files::MemoryEnvironment::for_test(
+        let env = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76871,7 +76871,7 @@ exit 1
         let editor = std::env::var_os("EDITOR");
         std::env::set_var("VISUAL", "true");
         std::env::remove_var("EDITOR");
-        state.memory_environment = crate::memory_files::MemoryEnvironment::for_test(
+        state.memory_environment = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -76886,7 +76886,7 @@ exit 1
                     .position(|(_, row)| {
                         matches!(
                             row.action,
-                            crate::memory_files::MemoryAction::OpenFolder { .. }
+                            baton::memory_files::MemoryAction::OpenFolder { .. }
                         )
                     })
                     .expect("auto-memory folder"),
@@ -76929,7 +76929,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"autoMemory":{"value":false,"locked":true}},"limits":{}}"#,
         )
         .unwrap();
-        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        state.policy = Some(baton::policy::load_from(&policy_path).unwrap());
         open_memory_picker(&mut state, 0);
         let Overlay::MemoryPicker { listing, .. } = &state.overlay else {
             panic!("memory picker did not open");
@@ -76939,7 +76939,7 @@ exit 1
         let row = listing
             .rows()
             .into_iter()
-            .find(|(_, row)| row.action == crate::memory_files::MemoryAction::ToggleAutoMemory)
+            .find(|(_, row)| row.action == baton::memory_files::MemoryAction::ToggleAutoMemory)
             .unwrap()
             .1;
         assert!(
@@ -76951,7 +76951,7 @@ exit 1
         let index = listing
             .rows()
             .iter()
-            .position(|(_, row)| row.action == crate::memory_files::MemoryAction::ToggleAutoMemory)
+            .position(|(_, row)| row.action == baton::memory_files::MemoryAction::ToggleAutoMemory)
             .unwrap();
         let listing = listing.clone();
         apply_memory_action(&mut state, &store, index, *listing);
@@ -76973,7 +76973,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"autoMemory":{"value":false,"locked":false}},"limits":{}}"#,
         )
         .unwrap();
-        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        state.policy = Some(baton::policy::load_from(&policy_path).unwrap());
         open_memory_picker(&mut state, 0);
         let Overlay::MemoryPicker { listing, .. } = &state.overlay else {
             panic!("memory picker did not open");
@@ -76991,7 +76991,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let mut env = crate::memory_files::MemoryEnvironment::for_test(
+        let mut env = baton::memory_files::MemoryEnvironment::for_test(
             home.path().join("claude"),
             home.path().join("codex"),
             home.path().to_path_buf(),
@@ -77005,7 +77005,7 @@ exit 1
                 .rows()
                 .iter()
                 .position(|(_, row)| {
-                    row.action == crate::memory_files::MemoryAction::ToggleAutoMemory
+                    row.action == baton::memory_files::MemoryAction::ToggleAutoMemory
                 })
                 .expect("auto-memory toggle"),
             _ => panic!("expected memory picker"),
@@ -77153,7 +77153,7 @@ exit 1
         let Overlay::GitConfirm { plan, .. } = &state.overlay else {
             panic!("expected git confirm");
         };
-        assert_eq!(plan.mode, crate::git_workflow::CommitMode::All);
+        assert_eq!(plan.mode, baton::git_workflow::CommitMode::All);
         assert_eq!(plan.files, vec!["dirty.txt".to_string()]);
         assert!(plan.message.starts_with("baton: update"));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
@@ -77166,7 +77166,7 @@ exit 1
             key(KeyCode::Esc),
         );
         assert_eq!(git_commit_count(repo.path()), before);
-        assert!(!crate::git_workflow::inspect(repo.path())
+        assert!(!baton::git_workflow::inspect(repo.path())
             .unwrap()
             .is_clean());
         assert!(matches!(state.overlay, Overlay::GitPicker { .. }));
@@ -77181,7 +77181,7 @@ exit 1
         assert_eq!(git_commit_count(repo.path()), before + 1);
         assert!(state.notice.as_deref().unwrap_or("").contains("committed"));
         assert!(matches!(state.overlay, Overlay::None));
-        assert!(crate::git_workflow::inspect(repo.path())
+        assert!(baton::git_workflow::inspect(repo.path())
             .unwrap()
             .is_clean());
 
@@ -77202,7 +77202,7 @@ exit 1
         let Overlay::GitConfirm { plan, .. } = &state.overlay else {
             panic!("expected git confirm for staged changes");
         };
-        assert_eq!(plan.mode, crate::git_workflow::CommitMode::Staged);
+        assert_eq!(plan.mode, baton::git_workflow::CommitMode::Staged);
         assert_eq!(plan.files, vec!["base.txt".to_string()]);
         handle_key(
             &mut state,
@@ -77220,7 +77220,7 @@ exit 1
         let Overlay::GitConfirm { plan, .. } = &state.overlay else {
             panic!("expected git confirm for a free-form message");
         };
-        assert_eq!(plan.mode, crate::git_workflow::CommitMode::All);
+        assert_eq!(plan.mode, baton::git_workflow::CommitMode::All);
         assert_eq!(plan.message, "fix --staged parsing");
     }
 
@@ -77272,31 +77272,31 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::GitMergeConfirm {
-            plan: Box::new(crate::git_workflow::PrMergePlan {
+            plan: Box::new(baton::git_workflow::PrMergePlan {
                 root: home.path().to_path_buf(),
                 number: 42,
                 url: "https://gitlab.com/example/repo/-/merge_requests/42".into(),
                 title: "Add merge".into(),
-                method: crate::git_workflow::PrMergeMethod::Squash,
+                method: baton::git_workflow::PrMergeMethod::Squash,
                 branch: "feat/pr".into(),
                 head_oid: "0123456789abcdef".into(),
-                forge: crate::git_workflow::Forge::GitLab,
+                forge: baton::git_workflow::Forge::GitLab,
             }),
         };
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(screen.contains("Merge request #42 | Squash"), "{screen}");
 
         state.overlay = Overlay::GitReviewConfirm {
-            plan: Box::new(crate::git_workflow::PrReviewPlan {
+            plan: Box::new(baton::git_workflow::PrReviewPlan {
                 root: home.path().to_path_buf(),
                 number: 42,
                 url: "https://gitlab.com/example/repo/-/merge_requests/42".into(),
                 title: "Add review".into(),
-                action: crate::git_workflow::PrReviewAction::RequestChanges,
+                action: baton::git_workflow::PrReviewAction::RequestChanges,
                 body: Some("Add a test.".into()),
                 branch: "feat/pr".into(),
                 head_oid: "0123456789abcdef".into(),
-                forge: crate::git_workflow::Forge::GitLab,
+                forge: baton::git_workflow::Forge::GitLab,
             }),
             scroll: 0,
         };
@@ -77314,15 +77314,15 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::GitMergeConfirm {
-            plan: Box::new(crate::git_workflow::PrMergePlan {
+            plan: Box::new(baton::git_workflow::PrMergePlan {
                 root: home.path().to_path_buf(),
                 number: 42,
                 url: "https://github.com/example/repo/pull/42".into(),
                 title: "Add merge".into(),
-                method: crate::git_workflow::PrMergeMethod::Squash,
+                method: baton::git_workflow::PrMergeMethod::Squash,
                 branch: "feat/pr".into(),
                 head_oid: "0123456789abcdef".into(),
-                forge: crate::git_workflow::Forge::GitHub,
+                forge: baton::git_workflow::Forge::GitHub,
             }),
         };
         let narrow = buffer_lines(&render_state(&state, 50, 20)).join("\n");
@@ -77576,7 +77576,7 @@ exit 1
         let Overlay::GitMergeConfirm { plan } = &state.overlay else {
             panic!("expected merge confirmation");
         };
-        assert_eq!(plan.method, crate::git_workflow::PrMergeMethod::Squash);
+        assert_eq!(plan.method, baton::git_workflow::PrMergeMethod::Squash);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
             text.contains("Pull request #42 | Squash and merge"),
@@ -77603,7 +77603,7 @@ exit 1
         let Overlay::GitMergeConfirm { plan } = &state.overlay else {
             panic!("expected rebase confirmation");
         };
-        assert_eq!(plan.method, crate::git_workflow::PrMergeMethod::Rebase);
+        assert_eq!(plan.method, baton::git_workflow::PrMergeMethod::Rebase);
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
         assert!(matches!(state.overlay, Overlay::GitPicker { .. }));
 
@@ -77677,7 +77677,7 @@ exit 1
             panic!("expected review confirmation");
         };
         assert_eq!(plan.number, 42);
-        assert_eq!(plan.action, crate::git_workflow::PrReviewAction::Approve);
+        assert_eq!(plan.action, baton::git_workflow::PrReviewAction::Approve);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("Pull request #42 | Approve"), "{text}");
         assert!(text.contains("head:"), "{text}");
@@ -78230,7 +78230,7 @@ exit 1
         let Overlay::GitConfirm { plan, .. } = &state.overlay else {
             panic!("exact /git commit should open the confirmation");
         };
-        assert_eq!(plan.mode, crate::git_workflow::CommitMode::All);
+        assert_eq!(plan.mode, baton::git_workflow::CommitMode::All);
     }
 
     #[test]
@@ -78401,8 +78401,8 @@ exit 1
         (repo, gh)
     }
 
-    fn task_issue() -> crate::tasks::Issue {
-        crate::tasks::Issue {
+    fn task_issue() -> baton::tasks::Issue {
+        baton::tasks::Issue {
             number: 12,
             title: "Fix the parser".to_string(),
             url: "https://github.com/example/repo/issues/12".to_string(),
@@ -78442,7 +78442,7 @@ exit 1
     fn linear_task_creates_a_worktree_thread_and_prompt() {
         let home = tempfile::tempdir().unwrap();
         let (repo, _gh) = task_repo();
-        let (endpoint, server) = crate::linear::mock_server(
+        let (endpoint, server) = baton::linear::mock_server(
             "200 OK",
             r#"{"data":{"issue":{"identifier":"ENG-123","title":"Fix parser","description":"Body text","url":"https://linear.app/x/ENG-123","state":{"name":"In Progress","type":"started"}}}}"#,
         );
@@ -78523,8 +78523,8 @@ exit 1
             .contains("task linear [identifier]"));
     }
 
-    fn linear_issue(identifier: &str, title: &str) -> crate::linear::LinearIssue {
-        crate::linear::LinearIssue {
+    fn linear_issue(identifier: &str, title: &str) -> baton::linear::LinearIssue {
+        baton::linear::LinearIssue {
             identifier: identifier.to_string(),
             title: title.to_string(),
             description: String::new(),
@@ -78652,7 +78652,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"orchestrate","locked":true}},"limits":{}}"#,
         )
         .unwrap();
-        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        state.policy = Some(baton::policy::load_from(&policy_path).unwrap());
         start_issue_task_with(&mut state, &store, 12, &gh);
         assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
     }
@@ -78674,7 +78674,7 @@ exit 1
             r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"orchestrate","locked":false}},"limits":{}}"#,
         )
         .unwrap();
-        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        state.policy = Some(baton::policy::load_from(&policy_path).unwrap());
         start_issue_task_with(&mut state, &store, 12, &gh);
         assert_eq!(state.thread.session_mode, SessionMode::Single);
     }
@@ -78684,7 +78684,7 @@ exit 1
     fn task_command_runs_a_trusted_source_setup_in_the_new_worktree() {
         let (repo, gh) = task_repo();
         std::fs::write(
-            repo.path().join(crate::project_config::CONFIG_FILE),
+            repo.path().join(baton::project_config::CONFIG_FILE),
             r#"{"worktree":{"setup":["printf task > from-task-setup.txt"]}}"#,
         )
         .unwrap();
@@ -78700,24 +78700,24 @@ exit 1
         git(&["commit", "-q", "-m", "setup config"]);
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(repo.path(), &store, Vec::new());
-        let root = crate::worktree::project_identity_root(repo.path())
+        let root = baton::worktree::project_identity_root(repo.path())
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let setup = crate::project_config::read(repo.path()).unwrap();
-        let event = crate::audit::event(
-            crate::audit::LOCAL_CLI_ACTOR,
+        let setup = baton::project_config::read(repo.path()).unwrap();
+        let event = baton::audit::event(
+            baton::audit::LOCAL_CLI_ACTOR,
             "test",
             Some(&root),
             None,
-            crate::audit::AuditAction::ProjectTrust,
+            baton::audit::AuditAction::ProjectTrust,
             &serde_json::json!({ "config_sha256": setup.sha256 }),
         )
         .unwrap();
         store
             .lock()
             .unwrap()
-            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .set_project_trust(&root, Some(&setup.sha256), &baton::store::now_iso(), &event)
             .unwrap();
 
         start_issue_task_with(&mut state, &store, 12, &gh);
@@ -78738,7 +78738,7 @@ exit 1
         assert!(
             audit.iter().any(|event| {
                 event.action == "project.setup"
-                    && event.actor == crate::audit::TUI_ACTOR
+                    && event.actor == baton::audit::TUI_ACTOR
                     && event.result == "completed"
                     && event.target.as_deref() == Some(root.as_str())
             }),
@@ -78751,7 +78751,7 @@ exit 1
     fn task_from_a_linked_worktree_uses_the_source_trust_root() {
         let (repo, gh) = task_repo();
         std::fs::write(
-            repo.path().join(crate::project_config::CONFIG_FILE),
+            repo.path().join(baton::project_config::CONFIG_FILE),
             r#"{"worktree":{"setup":["printf linked > from-linked-setup.txt"]}}"#,
         )
         .unwrap();
@@ -78777,7 +78777,7 @@ exit 1
 
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(&linked, &store, Vec::new());
-        let root = crate::worktree::project_identity_root(&linked)
+        let root = baton::worktree::project_identity_root(&linked)
             .unwrap()
             .to_string_lossy()
             .to_string();
@@ -78785,20 +78785,20 @@ exit 1
             std::fs::canonicalize(&root).unwrap(),
             std::fs::canonicalize(repo.path()).unwrap()
         );
-        let setup = crate::project_config::read(&linked).unwrap();
-        let event = crate::audit::event(
-            crate::audit::LOCAL_CLI_ACTOR,
+        let setup = baton::project_config::read(&linked).unwrap();
+        let event = baton::audit::event(
+            baton::audit::LOCAL_CLI_ACTOR,
             "test",
             Some(&root),
             None,
-            crate::audit::AuditAction::ProjectTrust,
+            baton::audit::AuditAction::ProjectTrust,
             &serde_json::json!({ "config_sha256": setup.sha256 }),
         )
         .unwrap();
         store
             .lock()
             .unwrap()
-            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .set_project_trust(&root, Some(&setup.sha256), &baton::store::now_iso(), &event)
             .unwrap();
 
         start_issue_task_with(&mut state, &store, 12, &gh);
@@ -78884,7 +78884,7 @@ exit 1
             &mut state,
             IssuePickerEvent::Loaded {
                 request: 4,
-                result: Ok(crate::tasks::IssueList {
+                result: Ok(baton::tasks::IssueList {
                     root: repo.path().to_path_buf(),
                     repo: "example/repo".to_string(),
                     issues: Vec::new(),
@@ -79223,7 +79223,7 @@ exit 1
 
     #[test]
     fn slash_command_reference_lists_exactly_the_registered_commands() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
             .join("docs-site/reference/slash-commands.mdx");
         let doc = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
@@ -79265,7 +79265,7 @@ exit 1
             }
         }
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
         let mut files = vec![
             root.join("README.md"),
             root.join("install.md"),
@@ -79318,7 +79318,7 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 7,
-                result: Ok(crate::adapters::CompactOutcome {
+                result: Ok(baton::adapters::CompactOutcome {
                     compacted: true,
                     before: Some(175_000),
                     after: Some(19_000),
@@ -79335,7 +79335,7 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 8,
-                result: Ok(crate::adapters::CompactOutcome {
+                result: Ok(baton::adapters::CompactOutcome {
                     compacted: true,
                     ..Default::default()
                 }),
@@ -79347,7 +79347,7 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 9,
-                result: Ok(crate::adapters::CompactOutcome::default()),
+                result: Ok(baton::adapters::CompactOutcome::default()),
             },
         );
         assert_eq!(
@@ -79389,7 +79389,7 @@ exit 1
                 1,
                 ProviderId::Claude,
                 None,
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 5,
                     ..Default::default()
                 },
@@ -79445,7 +79445,7 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 1,
-                result: Ok(crate::adapters::CompactOutcome {
+                result: Ok(baton::adapters::CompactOutcome {
                     compacted: true,
                     ..Default::default()
                 }),
@@ -79456,7 +79456,7 @@ exit 1
             &mut state,
             CompactEvent::Finished {
                 request: 2,
-                result: Ok(crate::adapters::CompactOutcome {
+                result: Ok(baton::adapters::CompactOutcome {
                     compacted: true,
                     ..Default::default()
                 }),
@@ -79521,14 +79521,14 @@ exit 1
     fn a_configured_droid_agent_gets_native_compaction() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"agents":{"droid":{"command":"droid","args":["exec","--output-format","acp"]}}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.current_provider = ProviderId::Cursor;
-        state.thread.provider_key = crate::types::ProviderKey::parse("droid").unwrap();
+        state.thread.provider_key = baton::types::ProviderKey::parse("droid").unwrap();
         assert!(compact_native_reason(&state)
             .unwrap_or_default()
             .contains("no droid session yet"));
@@ -79975,7 +79975,7 @@ exit 1
             ShellEvent {
                 request: 7,
                 thread_id: other.id.clone(),
-                result: Ok(crate::shell::ShellResult {
+                result: Ok(baton::shell::ShellResult {
                     command: "printf wrong-thread".into(),
                     output: "wrong-thread".into(),
                     exit_code: Some(0),
@@ -80008,7 +80008,7 @@ exit 1
         let event = || ShellEvent {
             request: 7,
             thread_id: thread_id.clone(),
-            result: Ok(crate::shell::ShellResult {
+            result: Ok(baton::shell::ShellResult {
                 command: "printf once".into(),
                 output: "once".into(),
                 exit_code: Some(0),
@@ -80267,7 +80267,7 @@ exit 1
         git(&["commit", "-qm", "init"]);
         std::fs::write(repo.path().join("a.txt"), "two\n").unwrap();
         let reference =
-            crate::checkpoints::capture_checkpoint(repo.path(), "tui-guard", 1).unwrap();
+            baton::checkpoints::capture_checkpoint(repo.path(), "tui-guard", 1).unwrap();
         std::fs::write(repo.path().join("a.txt"), "three\n").unwrap();
 
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -80286,7 +80286,7 @@ exit 1
         );
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(
-            crate::git_workflow::is_main_worktree(repo.path()).unwrap(),
+            baton::git_workflow::is_main_worktree(repo.path()).unwrap(),
             "the fixture must be the main checkout"
         );
         assert!(notice.contains("isolated worktree"), "{notice}");
@@ -80865,12 +80865,12 @@ exit 1
             coordinator_provider: ProviderId::Codex,
             coordinator_model: "gpt-test".to_string(),
             summary: Some("two independent workers".to_string()),
-            plan: crate::orchestrate::Plan {
+            plan: baton::orchestrate::Plan {
                 summary: Some("two independent workers".to_string()),
                 reply: None,
                 role_defaults_applied: false,
                 tasks: vec![
-                    crate::orchestrate::PlanTask {
+                    baton::orchestrate::PlanTask {
                         title: "worker one".to_string(),
                         provider: "codex".to_string(),
                         model: None,
@@ -80879,7 +80879,7 @@ exit 1
                         id: None,
                         depends_on: Vec::new(),
                     },
-                    crate::orchestrate::PlanTask {
+                    baton::orchestrate::PlanTask {
                         title: "worker two".to_string(),
                         provider: "claude".to_string(),
                         model: None,
@@ -80895,14 +80895,14 @@ exit 1
             status: "completed".to_string(),
             archived_at: None,
             tasks: vec![
-                crate::orchestrate::WorkerResult {
+                baton::orchestrate::WorkerResult {
                     id: "task-1".to_string(),
                     title: "worker one".to_string(),
                     provider: ProviderId::Codex.into(),
                     model: "gpt-test".to_string(),
                     effort: None,
                     prompt: "do one".to_string(),
-                    worktree: Some(crate::worktree::WorktreeInfo {
+                    worktree: Some(baton::worktree::WorktreeInfo {
                         repo_root: std::path::PathBuf::from("/tmp/repo"),
                         path: std::path::PathBuf::from("/tmp/worktrees/run/worker-one"),
                         branch: "baton/run/worker-one".to_string(),
@@ -80923,7 +80923,7 @@ exit 1
                     created_at: String::new(),
                     finished_at: String::new(),
                 },
-                crate::orchestrate::WorkerResult {
+                baton::orchestrate::WorkerResult {
                     id: "task-2".to_string(),
                     title: "worker two".to_string(),
                     provider: ProviderId::Claude.into(),
@@ -80953,7 +80953,7 @@ exit 1
         IntegrateReport {
             run_id: "abcdef1234567890".to_string(),
             repo_root: std::path::PathBuf::from("/tmp/repo"),
-            merged: vec![crate::orchestrate::IntegratedTask {
+            merged: vec![baton::orchestrate::IntegratedTask {
                 index: 1,
                 title: "worker one".to_string(),
                 branch: "baton/run/worker-one".to_string(),
@@ -80971,7 +80971,7 @@ exit 1
             repo_root: std::path::PathBuf::from("/tmp/repo"),
             remote: "origin".to_string(),
             base: "main".to_string(),
-            opened: vec![crate::orchestrate::ShippedTask {
+            opened: vec![baton::orchestrate::ShippedTask {
                 index: 1,
                 title: "worker one".to_string(),
                 branch: "baton/run/worker-one".to_string(),
@@ -81246,14 +81246,14 @@ exit 1
         let root = home.path().join("removable");
         std::fs::create_dir_all(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        let row = crate::projects::ProjectRow {
+        let row = baton::projects::ProjectRow {
             root: root.to_string_lossy().to_string(),
             name: "removable".into(),
             threads: 0,
             last_active: String::new(),
             latest_thread: None,
             latest_title: None,
-            config: crate::projects::ProjectConfigSummary::Missing,
+            config: baton::projects::ProjectConfigSummary::Missing,
             trusted: false,
         };
         state.overlay = Overlay::ProjectsPicker {
@@ -81579,20 +81579,20 @@ exit 1
                 current_model: None,
             })
             .unwrap();
-        let setup = crate::project_config::read(project.path()).unwrap();
-        let event = crate::audit::event(
-            crate::audit::LOCAL_CLI_ACTOR,
+        let setup = baton::project_config::read(project.path()).unwrap();
+        let event = baton::audit::event(
+            baton::audit::LOCAL_CLI_ACTOR,
             "test",
             Some(&root),
             None,
-            crate::audit::AuditAction::ProjectTrust,
+            baton::audit::AuditAction::ProjectTrust,
             &serde_json::json!({ "config_sha256": setup.sha256 }),
         )
         .unwrap();
         store
             .lock()
             .unwrap()
-            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .set_project_trust(&root, Some(&setup.sha256), &baton::store::now_iso(), &event)
             .unwrap();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
@@ -81623,7 +81623,7 @@ exit 1
         std::fs::write(&config, r#"{"worktree":{"setup":["exit 7"]}}"#).unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let setup = crate::project_config::read(source.path()).unwrap();
+        let setup = baton::project_config::read(source.path()).unwrap();
         spawn_prepared_setups(
             &mut state,
             store.clone(),
@@ -81643,7 +81643,7 @@ exit 1
             .unwrap_or("")
             .contains("setup failed"));
         assert!(
-            crate::project_setup::pending_setup(home.path(), worktree.path())
+            baton::project_setup::pending_setup(home.path(), worktree.path())
                 .unwrap()
                 .is_some(),
             "the failed setup leaves a marker for the next turn"
@@ -81654,7 +81654,7 @@ exit 1
             r#"{"worktree":{"setup":["printf recovered > recovered.txt"]}}"#,
         )
         .unwrap();
-        let setup = crate::project_config::read(source.path()).unwrap();
+        let setup = baton::project_config::read(source.path()).unwrap();
         spawn_prepared_setups(
             &mut state,
             store,
@@ -81673,7 +81673,7 @@ exit 1
             "recovered"
         );
         assert!(
-            crate::project_setup::pending_setup(home.path(), worktree.path())
+            baton::project_setup::pending_setup(home.path(), worktree.path())
                 .unwrap()
                 .is_none(),
             "the successful setup clears the marker"
@@ -81734,12 +81734,12 @@ exit 1
                 None,
                 "tui",
                 "2026-01-01T00:01:00.000Z",
-                &crate::audit::event(
-                    crate::audit::TUI_ACTOR,
+                &baton::audit::event(
+                    baton::audit::TUI_ACTOR,
                     "test",
                     Some("/repo"),
                     None,
-                    crate::audit::AuditAction::ProjectTrustDenied,
+                    baton::audit::AuditAction::ProjectTrustDenied,
                     &serde_json::json!({"config_sha256": "abc"}),
                 )
                 .unwrap(),
@@ -81779,8 +81779,8 @@ exit 1
     fn queue_tui_trust_request(
         store: &Arc<Mutex<BatonStore>>,
         project: &std::path::Path,
-    ) -> crate::store::TrustRequestRow {
-        let digest = crate::project_config::read_trust(project)
+    ) -> baton::store::TrustRequestRow {
+        let digest = baton::project_config::read_trust(project)
             .unwrap()
             .unwrap()
             .sha256;
@@ -82005,20 +82005,20 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let root = project.path().to_string_lossy().to_string();
-        let setup = crate::project_config::read(project.path()).unwrap();
-        let event = crate::audit::event(
-            crate::audit::LOCAL_CLI_ACTOR,
+        let setup = baton::project_config::read(project.path()).unwrap();
+        let event = baton::audit::event(
+            baton::audit::LOCAL_CLI_ACTOR,
             "test",
             Some(&root),
             None,
-            crate::audit::AuditAction::ProjectTrust,
+            baton::audit::AuditAction::ProjectTrust,
             &serde_json::json!({ "config_sha256": setup.sha256 }),
         )
         .unwrap();
         store
             .lock()
             .unwrap()
-            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .set_project_trust(&root, Some(&setup.sha256), &baton::store::now_iso(), &event)
             .unwrap();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
@@ -82047,7 +82047,7 @@ exit 1
                 )
                 .unwrap();
         }
-        let rows = crate::projects::list(&store, 10).unwrap();
+        let rows = baton::projects::list(&store, 10).unwrap();
         let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
         terminal
             .draw(|frame| draw_projects_picker(frame, frame.area(), &rows, 5))
@@ -82316,22 +82316,22 @@ exit 1
 
     #[test]
     fn account_usage_lines_show_the_summary_and_recent_days() {
-        let info = crate::types::AccountUsageInfo {
+        let info = baton::types::AccountUsageInfo {
             lifetime_tokens: Some(1_234_567),
             peak_daily_tokens: Some(45_678),
             longest_turn_secs: Some(754),
             current_streak_days: Some(3),
             longest_streak_days: Some(12),
             daily: vec![
-                crate::types::AccountUsageDay {
+                baton::types::AccountUsageDay {
                     date: "2026-12-18".into(),
                     tokens: 12_345,
                 },
-                crate::types::AccountUsageDay {
+                baton::types::AccountUsageDay {
                     date: "2026-12-19".into(),
                     tokens: 0,
                 },
-                crate::types::AccountUsageDay {
+                baton::types::AccountUsageDay {
                     date: "2026-12-20".into(),
                     tokens: 900,
                 },
@@ -82414,7 +82414,7 @@ exit 1
                 1,
                 ProviderId::Codex,
                 Some("gpt-6.1-sol"),
-                &crate::types::TurnUsage {
+                &baton::types::TurnUsage {
                     input_tokens: 12,
                     output_tokens: 3,
                     cache_read_tokens: 6,
@@ -82482,7 +82482,7 @@ exit 1
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_live_acp_plan_event_reaches_the_transcript_row() {
-        use crate::adapters::BatonAdapter;
+        use baton::adapters::BatonAdapter;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         async fn send(write: &mut tokio::io::DuplexStream, value: serde_json::Value) {
@@ -82568,18 +82568,18 @@ exit 1
         }
 
         let spawner = Arc::new(
-            |_auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
-                let (halves, read, write) = crate::adapters::duplex_halves(64 * 1024);
+            |_auth_env: &[(String, String)]| -> anyhow::Result<baton::adapters::TransportHalves> {
+                let (halves, read, write) = baton::adapters::duplex_halves(64 * 1024);
                 tokio::spawn(fake_plan_server(read, write));
                 Ok(halves)
             },
         );
-        let mut adapter = crate::adapters::acp::AcpAdapter::new(ProviderId::Antigravity, spawner);
+        let mut adapter = baton::adapters::acp::AcpAdapter::new(ProviderId::Antigravity, spawner);
         let (sender, receiver) = std::sync::mpsc::channel();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
             adapter.start_turn(
-                crate::adapters::TurnStartInput {
+                baton::adapters::TurnStartInput {
                     turn: 1,
                     thread_id: "acp-plan-thread".into(),
                     cwd: "/work".into(),
@@ -82596,10 +82596,10 @@ exit 1
         .await
         .expect("turn completes within 10s")
         .expect("turn should complete");
-        let events: Vec<crate::adapters::TurnEvent> = receiver.iter().collect();
+        let events: Vec<baton::adapters::TurnEvent> = receiver.iter().collect();
         let plan = events
             .into_iter()
-            .find(|event| matches!(event, crate::adapters::TurnEvent::PlanUpdated { .. }))
+            .find(|event| matches!(event, baton::adapters::TurnEvent::PlanUpdated { .. }))
             .expect("the live ACP turn emitted a plan");
 
         let home = tempfile::tempdir().unwrap();
@@ -82623,11 +82623,11 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let provider = state.thread.current_provider;
-        let entry = |content: &str, status: &str| crate::types::PlanEntry {
+        let entry = |content: &str, status: &str| baton::types::PlanEntry {
             content: content.into(),
             status: status.into(),
             priority: None,
-            kind: crate::types::PlanKind::Items,
+            kind: baton::types::PlanKind::Items,
             uri: None,
         };
         apply_turn_event(
@@ -82711,25 +82711,25 @@ exit 1
                 plan_id: None,
                 turn_id: None,
                 entries: vec![
-                    crate::types::PlanEntry {
+                    baton::types::PlanEntry {
                         content: "first".into(),
                         status: "completed".into(),
                         priority: None,
-                        kind: crate::types::PlanKind::Items,
+                        kind: baton::types::PlanKind::Items,
                         uri: None,
                     },
-                    crate::types::PlanEntry {
+                    baton::types::PlanEntry {
                         content: "second".into(),
                         status: "in_progress".into(),
                         priority: Some("high\u{202e}".into()),
-                        kind: crate::types::PlanKind::Items,
+                        kind: baton::types::PlanKind::Items,
                         uri: None,
                     },
-                    crate::types::PlanEntry {
+                    baton::types::PlanEntry {
                         content: "third".into(),
                         status: "pending".into(),
                         priority: None,
-                        kind: crate::types::PlanKind::Items,
+                        kind: baton::types::PlanKind::Items,
                         uri: None,
                     },
                 ],
@@ -82772,7 +82772,7 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("plan-markdown".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry::markdown(
+                entries: vec![baton::types::PlanEntry::markdown(
                     "# Ship it\n\n- run checks\u{1b}]0;title",
                 )],
                 explanation: None,
@@ -82791,7 +82791,7 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("plan-file".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry::file("file:///workspace/PLAN.md")],
+                entries: vec![baton::types::PlanEntry::file("file:///workspace/PLAN.md")],
                 explanation: None,
             },
         );
@@ -82835,11 +82835,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "private to thread a".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -82865,24 +82865,24 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.thread.current_provider = crate::types::ProviderId::Claude;
+        state.thread.current_provider = baton::types::ProviderId::Claude;
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider: crate::types::ProviderKey::from(crate::types::ProviderId::Claude),
+                provider: baton::types::ProviderKey::from(baton::types::ProviderId::Claude),
                 plan_id: None,
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "private to claude".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
             },
         );
-        state.thread.current_provider = crate::types::ProviderId::Codex;
+        state.thread.current_provider = baton::types::ProviderId::Codex;
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/plan");
         assert!(matches!(state.overlay, Overlay::None));
@@ -82903,7 +82903,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let worker_id = "thread-worker".to_string();
-        let provider = crate::types::ProviderId::Codex;
+        let provider = baton::types::ProviderId::Codex;
         state.background_runs.insert(
             worker_id.clone(),
             ThreadRunState {
@@ -82926,11 +82926,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("worker-plan".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "worker step".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -82964,11 +82964,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("worker-plan".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "worker step".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -82998,11 +82998,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "first plan".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -83046,11 +83046,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "old plan".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -83082,11 +83082,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "old plan".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -83117,11 +83117,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "current plan".into(),
                     status: "in_progress".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -83149,12 +83149,12 @@ exit 1
                 provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "inspect every parser entry before touching the serializer and keep the tail-marker"
                         .into(),
                     status: "in_progress".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: Some(
@@ -83190,11 +83190,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: None,
                 turn_id: Some("turn-plan".into()),
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "one step".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -83206,16 +83206,16 @@ exit 1
         assert!(text.contains("plan | 0/1 done | turn turn-plan"), "{text}");
     }
 
-    fn sample_plan_event(provider: crate::types::ProviderId) -> TurnEvent {
+    fn sample_plan_event(provider: baton::types::ProviderId) -> TurnEvent {
         TurnEvent::PlanUpdated {
             provider: provider.into(),
             plan_id: None,
             turn_id: None,
-            entries: vec![crate::types::PlanEntry {
+            entries: vec![baton::types::PlanEntry {
                 content: "one step".into(),
                 status: "pending".into(),
                 priority: None,
-                kind: crate::types::PlanKind::Items,
+                kind: baton::types::PlanKind::Items,
                 uri: None,
             }],
             explanation: None,
@@ -83287,11 +83287,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "one step".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -83327,11 +83327,11 @@ exit 1
                 provider: ProviderId::Codex,
                 plan_id: Some("plan-1".into()),
                 turn_id: Some("turn-1".into()),
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "worker step".into(),
                     status: "in_progress".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: Some("check".into()),
@@ -83340,7 +83340,7 @@ exit 1
         let plan = state
             .plans
             .get(&worker_id)
-            .and_then(|plans| plans.get(&crate::types::ProviderKey::from(ProviderId::Codex)))
+            .and_then(|plans| plans.get(&baton::types::ProviderKey::from(ProviderId::Codex)))
             .expect("the worker plan snapshot");
         assert_eq!(plan.entries[0].content, "worker step");
         assert_eq!(plan.plan_id.as_deref(), Some("plan-1"));
@@ -83375,15 +83375,15 @@ exit 1
             .unwrap()
             .save_plan(
                 &other.id,
-                &crate::store::StoredPlan {
+                &baton::store::StoredPlan {
                     provider: provider.into(),
                     plan_id: None,
                     turn_id: None,
-                    entries: vec![crate::types::PlanEntry {
+                    entries: vec![baton::types::PlanEntry {
                         content: "other step".into(),
                         status: "completed".into(),
                         priority: None,
-                        kind: crate::types::PlanKind::Items,
+                        kind: baton::types::PlanKind::Items,
                         uri: None,
                     }],
                     explanation: None,
@@ -83812,7 +83812,7 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
         state.secondary_terminal = Some(Box::new(
-            crate::terminal::TerminalPane::open("/bin/cat", &[], home, 80, 12).unwrap(),
+            baton::terminal::TerminalPane::open("/bin/cat", &[], home, 80, 12).unwrap(),
         ));
         (state, second)
     }
@@ -83824,7 +83824,7 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         let own = tempfile::tempdir().unwrap();
         state.secondary_terminal = Some(Box::new(
-            crate::terminal::TerminalPane::open("/bin/cat", &[], own.path(), 80, 12).unwrap(),
+            baton::terminal::TerminalPane::open("/bin/cat", &[], own.path(), 80, 12).unwrap(),
         ));
         let old = state.thread.cwd.clone();
         let new = tempfile::tempdir().unwrap();
@@ -85908,11 +85908,11 @@ exit 1
                 plan_id: None,
                 turn_id: None,
                 entries: (0..30)
-                    .map(|index| crate::types::PlanEntry {
+                    .map(|index| baton::types::PlanEntry {
                         content: format!("step {index}"),
                         status: "pending".into(),
                         priority: None,
-                        kind: crate::types::PlanKind::Items,
+                        kind: baton::types::PlanKind::Items,
                         uri: None,
                     })
                     .collect(),
@@ -85949,11 +85949,11 @@ exit 1
                 provider: provider.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: None,
-                entries: vec![crate::types::PlanEntry {
+                entries: vec![baton::types::PlanEntry {
                     content: "temporary".into(),
                     status: "pending".into(),
                     priority: None,
-                    kind: crate::types::PlanKind::Items,
+                    kind: baton::types::PlanKind::Items,
                     uri: None,
                 }],
                 explanation: None,
@@ -86055,7 +86055,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let project = crate::files::recent_project_key(&state.thread.cwd);
+        let project = baton::files::recent_project_key(&state.thread.cwd);
         store
             .lock()
             .unwrap()
@@ -86308,7 +86308,7 @@ exit 1
             source: state.thread.id.clone(),
             index: 1,
         });
-        state.history.push(crate::store::MessageRow {
+        state.history.push(baton::store::MessageRow {
             id: 1,
             thread_id: state.thread.id.clone(),
             role: "user".into(),
@@ -86383,7 +86383,7 @@ exit 1
     fn orchestrate_banner_labels_the_visible_model_as_thread_harness() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::roles::config_path(home.path()),
+            baton::roles::config_path(home.path()),
             r#"{"roles":{"planner":{"provider":"codex","model":"plan-model"}}}"#,
         )
         .unwrap();
@@ -86480,7 +86480,7 @@ exit 1
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
+        state.thread.provider_key = baton::types::ProviderKey::from_stored("my-agent");
         state.thread.current_model = Some("m-1".into());
         state.thread.session_mode = SessionMode::Single;
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
@@ -86753,7 +86753,7 @@ exit 1
     fn orchestration_coordinator_role_matches_the_goal_and_plan_source() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::roles::config_path(home.path()),
+            baton::roles::config_path(home.path()),
             r#"{"roles":{"orchestrator":{"provider":"claude","model":"orch-model"},"planner":{"provider":"codex","model":"plan-model"}}}"#,
         )
         .unwrap();
@@ -86987,7 +86987,7 @@ exit 1
         let plan = sample_report(None).plan;
         let path = write_preview_plan(home.path(), &plan).unwrap();
         let text = std::fs::read_to_string(path).unwrap();
-        let parsed = crate::orchestrate::parse_plan(&text, 4).unwrap();
+        let parsed = baton::orchestrate::parse_plan(&text, 4).unwrap();
         assert_eq!(parsed.summary, plan.summary);
         assert_eq!(parsed.tasks.len(), plan.tasks.len());
         assert_eq!(parsed.tasks[0].title, plan.tasks[0].title);
@@ -87321,7 +87321,7 @@ exit 1
             OrchestrationEvent::Progress(OrchestrationProgress::PlanReady {
                 summary: Some("two workers".to_string()),
                 tasks: vec![
-                    crate::orchestrate::PlanTask {
+                    baton::orchestrate::PlanTask {
                         title: "first task".to_string(),
                         provider: "codex".to_string(),
                         model: None,
@@ -87330,7 +87330,7 @@ exit 1
                         id: None,
                         depends_on: Vec::new(),
                     },
-                    crate::orchestrate::PlanTask {
+                    baton::orchestrate::PlanTask {
                         title: "second task".to_string(),
                         provider: "claude".to_string(),
                         model: None,
@@ -87956,15 +87956,15 @@ exit 1
 
     #[test]
     fn spend_warnings_cross_once_per_period() {
-        fn info(remaining: i64, reset: i64, limit: &str) -> crate::types::RateLimitInfo {
-            crate::types::RateLimitInfo {
+        fn info(remaining: i64, reset: i64, limit: &str) -> baton::types::RateLimitInfo {
+            baton::types::RateLimitInfo {
                 plan_type: None,
                 primary: None,
                 secondary: None,
                 credits_balance: None,
                 credits_unlimited: false,
                 windows: Vec::new(),
-                spend: Some(crate::types::RateLimitSpend {
+                spend: Some(baton::types::RateLimitSpend {
                     unit: "usd".into(),
                     limit: limit.into(),
                     used: "7.10".into(),
@@ -90010,7 +90010,7 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.history = vec![
-            crate::store::MessageRow {
+            baton::store::MessageRow {
                 id: 1,
                 thread_id: state.thread.id.clone(),
                 turn: 1,
@@ -90020,7 +90020,7 @@ exit 1
                 text: "✓ Task Explore the parser".to_string(),
                 created_at: String::new(),
             },
-            crate::store::MessageRow {
+            baton::store::MessageRow {
                 id: 2,
                 thread_id: state.thread.id.clone(),
                 turn: 2,
@@ -90030,7 +90030,7 @@ exit 1
                 text: "✗ Agent Review docs".to_string(),
                 created_at: String::new(),
             },
-            crate::store::MessageRow {
+            baton::store::MessageRow {
                 id: 3,
                 thread_id: state.thread.id.clone(),
                 turn: 2,
@@ -90611,7 +90611,7 @@ exit 1
     fn roles_picker_shows_user_overrides_and_role_details() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::roles::config_path(home.path()),
+            baton::roles::config_path(home.path()),
             r#"{"roles":{"orchestrator":{"provider":"codex","model":"rits/deepseek-v4.1-flash"},"planner":{"provider":"codex","model":"rits/deepseek-v4.1-flash"},"implementor":{"provider":"codex","model":"rits/deepseek-v4.1-flash"},"reviewer":{"provider":"codex","model":"rits/deepseek-v4.1-flash"}}}"#,
         )
         .unwrap();
@@ -90762,7 +90762,7 @@ exit 1
     #[test]
     fn roles_command_reports_a_malformed_role_config() {
         let home = tempfile::tempdir().unwrap();
-        std::fs::write(crate::roles::config_path(home.path()), "not json").unwrap();
+        std::fs::write(baton::roles::config_path(home.path()), "not json").unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -91109,7 +91109,7 @@ exit 1
     fn f6_copy_mode_copies_the_line_with_y() {
         // Another clipboard test can temporarily clear the pinned command
         // while this test copies, so hold the same lock and pin it here.
-        let _env = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        let _env = baton::clipboard::TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var("BATON_CLIPBOARD_COMMAND", "cat");
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -91651,7 +91651,7 @@ exit 1
     fn the_terminal_keybinding_opens_and_focuses_the_secondary_pane() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"terminal":{"shell":"/bin/cat"}}"#,
         )
         .unwrap();
@@ -91716,7 +91716,7 @@ exit 1
     fn moving_a_thread_restarts_the_terminal_in_the_new_directory() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"terminal":{"shell":"/bin/cat"}}"#,
         )
         .unwrap();
@@ -91759,7 +91759,7 @@ exit 1
     fn moving_a_thread_restarts_a_full_screen_terminal() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"terminal":{"shell":"/bin/cat"}}"#,
         )
         .unwrap();
@@ -91799,7 +91799,7 @@ exit 1
     fn opening_another_thread_restarts_the_terminal_in_its_directory() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"terminal":{"shell":"/bin/cat"}}"#,
         )
         .unwrap();
@@ -91847,7 +91847,7 @@ exit 1
     fn the_terminal_keybinding_opens_full_screen_when_the_split_does_not_fit() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
-            crate::config::config_path(home.path()),
+            baton::config::config_path(home.path()),
             r#"{"terminal":{"shell":"/bin/cat"}}"#,
         )
         .unwrap();
@@ -91873,7 +91873,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.secondary_terminal = Some(Box::new(
-            crate::terminal::TerminalPane::open(
+            baton::terminal::TerminalPane::open(
                 "/bin/cat",
                 &[],
                 std::path::Path::new("/tmp"),

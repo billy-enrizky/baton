@@ -16,7 +16,7 @@ log=$(mktemp)
 
 serial_start=$(date +%s)
 status=0
-if "$budget" 900 cargo nextest run --locked --lib --no-fail-fast --test-threads 1 >"$log" 2>&1; then
+if "$budget" 900 cargo nextest run --locked --workspace --lib --no-fail-fast --test-threads 1 >"$log" 2>&1; then
   :
 else
   status=$?
@@ -40,7 +40,7 @@ fi
 echo "serial timing map sums to ${map_seconds}s against ${serial_seconds}s of wall time"
 listing=$(mktemp)
 list_status=0
-if "$budget" 60 cargo test --locked --lib -- --list >"$listing" 2>/dev/null; then
+if "$budget" 60 cargo test --locked --workspace --lib -- --list >"$listing" 2>/dev/null; then
   :
 else
   list_status=$?

@@ -736,7 +736,7 @@ pub fn checks(cwd: &Path) -> Result<PullRequestChecks> {
     checks_with_forge(cwd, &gh_binary(), &glab_binary())
 }
 
-pub(crate) fn gh_binary() -> PathBuf {
+pub fn gh_binary() -> PathBuf {
     std::env::var_os("BATON_GH_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("gh"))

@@ -1,2 +1,2 @@
 docs/guide.md
-src/store.rs
+crates/baton-core/src/store.rs

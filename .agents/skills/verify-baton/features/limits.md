@@ -18,25 +18,25 @@ A harness that reports rate limits shows them, including before the first turn; 
 ## Proof
 
 ```sh
-cargo test --locked --lib rate_limit
-cargo test --locked --lib gateway_spend
-cargo test --locked --lib limits_render_gateway_spend
-cargo test --locked --lib antigravity_usage
-cargo test --locked --lib limits_render_named_provider_windows
-cargo test --locked --lib rate_limit_events_carry_named_windows
-cargo test --locked --lib rate_limit_events_carry_gateway_spend
+cargo test --locked --workspace --lib rate_limit
+cargo test --locked --workspace --lib gateway_spend
+cargo test --locked -p baton-tui --lib limits_render_gateway_spend
+cargo test --locked -p baton-core --lib antigravity_usage
+cargo test --locked -p baton-tui --lib limits_render_named_provider_windows
+cargo test --locked -p baton-core --lib rate_limit_events_carry_named_windows
+cargo test --locked -p baton-core --lib rate_limit_events_carry_gateway_spend
 cargo test --locked --test acp_adapter antigravity_reads_limits_from_the_usage_command
-cargo test --locked --lib limits_requests_a_live_read_and_renders_it
-cargo test --locked --lib an_older_rate_limit_read_does_not_replace_a_newer_one
-cargo test --locked --lib pressing_limits_again_does_not_start_a_second_read
-cargo test --locked --lib a_failed_rate_limit_read_is_named_in_the_report
-cargo test --locked --lib limits_reports_a_codex_snapshot
-cargo test --locked --lib limits_names_every_harness_without_data
-cargo test --locked --lib limits_names_the_in_harness_usage_command
-cargo test --locked --lib a_rate_limit_event_updates_the_limits_view
-cargo test --locked --lib a_rate_limit_event_persists_for_the_next_session
-cargo test --locked --lib rate_limits_round_trip_and_skip_invalid_rows
-cargo test --locked --lib rate_limit_events_carry_the_snapshot
+cargo test --locked -p baton-tui --lib limits_requests_a_live_read_and_renders_it
+cargo test --locked -p baton-tui --lib an_older_rate_limit_read_does_not_replace_a_newer_one
+cargo test --locked -p baton-tui --lib pressing_limits_again_does_not_start_a_second_read
+cargo test --locked -p baton-tui --lib a_failed_rate_limit_read_is_named_in_the_report
+cargo test --locked -p baton-tui --lib limits_reports_a_codex_snapshot
+cargo test --locked -p baton-tui --lib limits_names_every_harness_without_data
+cargo test --locked -p baton-tui --lib limits_names_the_in_harness_usage_command
+cargo test --locked -p baton-tui --lib a_rate_limit_event_updates_the_limits_view
+cargo test --locked -p baton-tui --lib a_rate_limit_event_persists_for_the_next_session
+cargo test --locked -p baton-core --lib rate_limits_round_trip_and_skip_invalid_rows
+cargo test --locked -p baton-core --lib rate_limit_events_carry_the_snapshot
 cargo test --locked --test codex_adapter codex_adapter_reads_rate_limits_without_a_turn
 uv run --no-project python scripts/limits_probe.py --binary target/debug/baton
 uv run --no-project python scripts/antigravity_limits_probe.py --binary target/debug/baton

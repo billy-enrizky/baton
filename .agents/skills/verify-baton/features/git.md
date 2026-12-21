@@ -26,7 +26,7 @@ Non-goals: pull, fetch, draft toggling, reviewer assignment, labels, force-push,
 
 ## Proposed architecture
 
-`src/git_workflow.rs` owns every git read and commit. `inspect` checks `git rev-parse --is-inside-work-tree` for locale-independent repository membership, resolves the root with `--show-toplevel` while stripping only the newline git appends, and reads the branch, upstream, ahead and behind counts, in-progress operation, merge/cherry-pick/revert/rebase/sequencer/bisect marker, and NUL-delimited porcelain status with `--untracked-files=all --no-renames`. The status separates staged, unstaged, and untracked entries, lists every untracked file rather than a directory, and marks any `U`, `AA`, or `DD` entry as an unresolved conflict. A configured upstream whose tracking ref cannot be counted is shown as no upstream instead of a fabricated zero.
+`crates/baton-core/src/git_workflow.rs` owns every git read and commit. `inspect` checks `git rev-parse --is-inside-work-tree` for locale-independent repository membership, resolves the root with `--show-toplevel` while stripping only the newline git appends, and reads the branch, upstream, ahead and behind counts, in-progress operation, merge/cherry-pick/revert/rebase/sequencer/bisect marker, and NUL-delimited porcelain status with `--untracked-files=all --no-renames`. The status separates staged, unstaged, and untracked entries, lists every untracked file rather than a directory, and marks any `U`, `AA`, or `DD` entry as an unresolved conflict. A configured upstream whose tracking ref cannot be counted is shown as no upstream instead of a fabricated zero.
 
 `plan_commit` refuses an operation, unresolved conflicts, or an empty selection; chooses the staged files or every changed file; validates a supplied message; and generates `baton: update <file>` for one file or `baton: update N files` for many. The plan stores the branch, the current HEAD, the exact path list, and a git tree fingerprint. The all-changes fingerprint comes from a temporary copy of the current index, filled with `git add -A -- .`, and written with `git write-tree`. The staged fingerprint is the real index tree. Starting from the current index keeps an already-staged force-added ignored file in all-changes mode. The plan does not rename-detect, so a rename is two exact paths.
 
@@ -69,7 +69,7 @@ The TUI gate is covered by `merge_confirmation_refuses_enter_until_the_full_warn
 
 This feature file covers the whole `/git` surface. The memory-to-commit slice landed in `1c5be70`; push landed in `b03db19`; checks landed in `322efd8`; pull request creation and its remote bounds landed in `e47fab8`, `4aa05a7`, and `0fdce18`; the exact preview landed in this slice.
 
-Implementation scope (the allowlist for a `/git` change): `src/git_workflow.rs`, `src/tui/mod.rs`, `Cargo.toml`, `Cargo.lock`, this file, `.agents/skills/verify-baton/features/README.md`, `.agents/skills/verify-baton/features/slash-commands.md`, `.agents/skills/verify-baton/scripts/slash_probe.py`, `.agents/skills/verify-baton/scripts/slash_sweep.py`, `.agents/skills/verify-baton/scripts/tui_probe.py`, `README.md`, `install.md`, `docs/ci.md`, `ci/test-inventory-floor.txt`, `.agents/parity.md` (the D14 row only), and the acceptance record under the gitignored `local_docs/verification/`. It does not change `src/lib.rs`, `src/worktree.rs`, or the upstream pins.
+Implementation scope (the allowlist for a `/git` change): `crates/baton-core/src/git_workflow.rs`, `crates/baton-tui/src/tui/mod.rs`, `Cargo.toml`, `Cargo.lock`, this file, `.agents/skills/verify-baton/features/README.md`, `.agents/skills/verify-baton/features/slash-commands.md`, `.agents/skills/verify-baton/scripts/slash_probe.py`, `.agents/skills/verify-baton/scripts/slash_sweep.py`, `.agents/skills/verify-baton/scripts/tui_probe.py`, `README.md`, `install.md`, `docs/ci.md`, `ci/test-inventory-floor.txt`, `.agents/parity.md` (the D14 row only), and the acceptance record under the gitignored `local_docs/verification/`. It does not change `crates/baton-core/src/lib.rs`, `crates/baton-core/src/worktree.rs`, or the upstream pins.
 
 1. Resolve the exact branch from `git symbolic-ref HEAD`, plan the push against the validated HEAD commit, and build a canonical `refs/heads/<branch>` destination after `--`.
 2. Add the Push current branch row, push target picker, push confirmation, open-work gate on every attempt, exact `/git push` completion, and TUI tests.
@@ -123,32 +123,32 @@ Type `/git`. The picker starts on Status and says it covers the whole repository
 
 ### Unit
 ```sh
-cargo test --locked --lib git_workflow::tests
-cargo test --locked --lib tui::tests::git_command_flow
-cargo test --locked --lib tui::tests::git_checks_picker_shows_the_current_pr_and_checks
-cargo test --locked --lib tui::tests::git_pr_confirm_creates_the_planned_pull_request
-cargo test --locked --lib tui::tests::git_status_uses_the_repository_root_and_closes_with_escape
-cargo test --locked --lib tui::tests::git_confirmation_scrolls_past_the_visible_window
-cargo test --locked --lib tui::tests::git_commit_is_blocked_by_open_work_in_the_worktree
-cargo test --locked --lib tui::tests::git_push_picker_and_push_to_a_local_remote
-cargo test --locked --lib tui::tests::git_push_escape_and_no_remote_are_explicit
-cargo test --locked --lib tui::tests::git_picker_commit_all_confirms_and_commits
-cargo test --locked --lib tui::tests::git_commands_block_while_orchestration_starts
-cargo test --locked --lib tui::tests::git_command_outside_a_repository_shows_a_notice
-cargo test --locked --lib tui::tests::git_completion_lists_status_and_commit_actions
-cargo test --locked --lib git_workflow::tests::checks_reports_the_current_pull_request_and_its_checks
-cargo test --locked --lib git_workflow::tests::checks_accepts_pending_exit_8_and_an_empty_check_list
-cargo test --locked --lib git_workflow::tests::checks_treats_no_checks_reported_as_an_empty_list
-cargo test --locked --lib git_workflow::tests::checks_reports_a_missing_gh_or_missing_pull_request
-cargo test --locked --lib git_workflow::tests::plan_pr_builds_the_base_title_and_body
-cargo test --locked --lib git_workflow::tests::plan_pr_refuses_existing_pr_and_unready_remote_states
-cargo test --locked --lib git_workflow::tests::create_pr_uses_the_planned_arguments_and_rejects_a_moved_head
-cargo test --locked --lib git_workflow::tests::pull_request_text_lists_newest_first_and_counts_earlier_commits
-cargo test --locked --lib git_workflow::tests::pull_request_text_drops_the_oldest_listed_subject_to_fit_the_body_cap
-cargo test --locked --lib git_workflow::tests::pull_request_text_prefers_the_supplied_title_then_the_head_subject
-cargo test --locked --lib git_workflow::tests::create_pr_refuses_remote_branches_that_moved_after_the_preview
-cargo test --locked --lib git_workflow::tests::create_pr_refuses_a_changed_branch_operation_and_conflicts
-cargo test --locked --lib git_workflow::tests::remote_commands_time_out_and_kill_the_child
+cargo test --locked -p baton-core --lib git_workflow::tests
+cargo test --locked -p baton-tui --lib tui::tests::git_command_flow
+cargo test --locked -p baton-tui --lib tui::tests::git_checks_picker_shows_the_current_pr_and_checks
+cargo test --locked -p baton-tui --lib tui::tests::git_pr_confirm_creates_the_planned_pull_request
+cargo test --locked -p baton-tui --lib tui::tests::git_status_uses_the_repository_root_and_closes_with_escape
+cargo test --locked -p baton-tui --lib tui::tests::git_confirmation_scrolls_past_the_visible_window
+cargo test --locked -p baton-tui --lib tui::tests::git_commit_is_blocked_by_open_work_in_the_worktree
+cargo test --locked -p baton-tui --lib tui::tests::git_push_picker_and_push_to_a_local_remote
+cargo test --locked -p baton-tui --lib tui::tests::git_push_escape_and_no_remote_are_explicit
+cargo test --locked -p baton-tui --lib tui::tests::git_picker_commit_all_confirms_and_commits
+cargo test --locked -p baton-tui --lib tui::tests::git_commands_block_while_orchestration_starts
+cargo test --locked -p baton-tui --lib tui::tests::git_command_outside_a_repository_shows_a_notice
+cargo test --locked -p baton-tui --lib tui::tests::git_completion_lists_status_and_commit_actions
+cargo test --locked -p baton-core --lib git_workflow::tests::checks_reports_the_current_pull_request_and_its_checks
+cargo test --locked -p baton-core --lib git_workflow::tests::checks_accepts_pending_exit_8_and_an_empty_check_list
+cargo test --locked -p baton-core --lib git_workflow::tests::checks_treats_no_checks_reported_as_an_empty_list
+cargo test --locked -p baton-core --lib git_workflow::tests::checks_reports_a_missing_gh_or_missing_pull_request
+cargo test --locked -p baton-core --lib git_workflow::tests::plan_pr_builds_the_base_title_and_body
+cargo test --locked -p baton-core --lib git_workflow::tests::plan_pr_refuses_existing_pr_and_unready_remote_states
+cargo test --locked -p baton-core --lib git_workflow::tests::create_pr_uses_the_planned_arguments_and_rejects_a_moved_head
+cargo test --locked -p baton-core --lib git_workflow::tests::pull_request_text_lists_newest_first_and_counts_earlier_commits
+cargo test --locked -p baton-core --lib git_workflow::tests::pull_request_text_drops_the_oldest_listed_subject_to_fit_the_body_cap
+cargo test --locked -p baton-core --lib git_workflow::tests::pull_request_text_prefers_the_supplied_title_then_the_head_subject
+cargo test --locked -p baton-core --lib git_workflow::tests::create_pr_refuses_remote_branches_that_moved_after_the_preview
+cargo test --locked -p baton-core --lib git_workflow::tests::create_pr_refuses_a_changed_branch_operation_and_conflicts
+cargo test --locked -p baton-core --lib git_workflow::tests::remote_commands_time_out_and_kill_the_child
 ```
 
 The module tests cover clean and dirty inspection, staged versus unstaged codes, upstream ahead and behind, a missing upstream, merge refusal, every other operation marker including the sequencer, an unmerged index without a marker, untracked ignored exclusion, force-added ignored inclusion, staged-only commits, generated and supplied messages, message validation and the 200-character cap, a changed branch, a changed path set, a content change that does not mutate the index, a moved HEAD, a failing hook that leaves the index staged, a successful hook whose tree change is reported, detached HEAD commit support, a trailing-space repository root, push target ordering, a remote name with a slash, a differently named upstream branch, a gone tracking ref, a real push to a local bare remote under `push.recurseSubmodules=only` and `push.followTags=true`, canonical head-refspec arguments, a branch named `refs/heads/topic`, a remote named `--force`, nothing-to-push and behind-upstream refusal, an actual non-fast-forward rejection, no-remote/detached/operation refusal, unborn and missing-remote refusal, a moved-head push refusal, no upstream auto-setup, PR check parsing, pending exit 8, an empty check list, no checks reported, pull request planning, repository binding, generated body and commit list, existing-PR refusal, missing origin, no commits ahead, a branch not on origin, a stale branch, a missing or invalid `gh` response, `gh pr create` argument construction, the live remote read refusal, URL and number parsing, HTTP(S) userinfo stripping for lower and upper case schemes with `ssh://` and scp-style URLs preserved, the planned base SHA, a moved HEAD refusal, a moved remote source branch refusal and a moved remote base branch refusal that each prove `gh pr create` did not run, newest-first subject order with an earlier-commit remainder, the body cap dropping the oldest listed subject and counting the remaining earlier commits, the title coming from the supplied value then the actual HEAD subject and never from an earlier commit, changed-branch, in-progress-operation, and unresolved-conflict creation refusals, a timed-out child kill, forge detection, GitLab merge request planning and creation through a fake `glab`, an existing merge request refusal, GitLab pipeline and job checks with bucket mapping, a missing-pipeline empty list, GitLab approve and comment and resolvable request-changes notes, GitLab squash and rebase and plain merge arguments, and GitLab conflict, draft, moved-head, and closed-state refusals. TUI coverage includes GitLab merge-request labels and merge-request and blocking-review confirmation text. TUI tests cover the picker and Esc, the status overlay from a subdirectory, the repository-root scope, an operation and conflict warning with every-file scrolling, confirmation scrolling, the actual commit from the picker, staged planning, free-form `--staged` text, a worktree-scoped open-work block that clears after the work finishes, an orchestration-start block, an exact `/git commit` through the composer, a push target picker with upstream ahead/behind, a real push confirmation and notice, push cancel/no-remote, a stale push confirmation cancelled after open work starts, the checks view from both the picker and exact `/git checks` with a fake `gh`, the pull request confirmation and created notice with a fake `gh`, display-width wrapping for wide glyphs, a non-repository notice, and completion. Every git fixture pins `main` and disables hooks, signing, `push.autoSetupRemote`, and ambient untracked-file settings in normal cases; hook tests opt back into a local hook.

@@ -26,7 +26,7 @@ The worktree is created at HEAD; the TUI thread stops before sending so the prom
 
 ## Driving it with the unit and CLI harness
 ```sh
-cargo test --locked --lib -- tasks:: task_ issue_picker
+cargo test --locked --workspace --lib -- tasks:: task_ issue_picker
 cargo test --locked --test core task_cli_
 ```
 

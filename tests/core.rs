@@ -6001,7 +6001,7 @@ fn scanner_file_discovery() {
 
 #[test]
 fn viewport_windowing() {
-    use baton::tui::viewport::{window_messages, wrapped_rows, ViewportItem};
+    use baton_tui::tui::viewport::{window_messages, wrapped_rows, ViewportItem};
     assert_eq!(wrapped_rows("hello", 80), 1);
     assert_eq!(wrapped_rows(&"x".repeat(79), 80), 2);
     assert_eq!(wrapped_rows("a\nb\nc", 80), 3);

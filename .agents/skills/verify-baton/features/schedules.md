@@ -41,11 +41,11 @@ Non-goals:
 
 ## Approach
 
-`src/schedule.rs` parses and evaluates the five fields. `next_after` starts at the next minute and jumps by month, day, hour, or minute when a field does not match, with a five-year bound for impossible dates such as February 31.
+`crates/baton-core/src/schedule.rs` parses and evaluates the five fields. `next_after` starts at the next minute and jumps by month, day, hour, or minute when a field does not match, with a five-year bound for impossible dates such as February 31.
 
-`src/store.rs` adds the `schedules` table and the optimistic `claim_schedule` update. The claim sets `last_run_at` to the expected due time and `next_run_at` to the new run only when the stored due time still matches.
+`crates/baton-core/src/store.rs` adds the `schedules` table and the optimistic `claim_schedule` update. The claim sets `last_run_at` to the expected due time and `next_run_at` to the new run only when the stored due time still matches.
 
-`src/serve.rs` runs `schedule_loop` on the host runtime. `fire_due_schedules_at` takes the clock so a test can pin a missed tick, and `due_tick_was_missed` compares the due time with the next occurrence after it. The policy comes from `config::missed_run_policy`, whose unknown values fall back to `coalesce`. The loop is aborted before the host engine stops. The `schedule-policy-state-machine` gate checks that a skip never runs, a coalesced tick fires once, an on-time tick fires, and the next run always moves forward.
+`crates/baton-core/src/serve.rs` runs `schedule_loop` on the host runtime. `fire_due_schedules_at` takes the clock so a test can pin a missed tick, and `due_tick_was_missed` compares the due time with the next occurrence after it. The policy comes from `config::missed_run_policy`, whose unknown values fall back to `coalesce`. The loop is aborted before the host engine stops. The `schedule-policy-state-machine` gate checks that a skip never runs, a coalesced tick fires once, an on-time tick fires, and the next run always moves forward.
 
 ## Alternatives considered
 

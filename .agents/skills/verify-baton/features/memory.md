@@ -23,7 +23,7 @@ Non-goals: editing Claude's import approval state, subagent memory, topic frontm
 
 ## Proposed architecture
 
-`src/memory_files.rs` discovers the files without copying them into Baton state. Project instructions, project rules, and project settings resolve from the active working directory, so `/memory` and `/init` point at the same `CLAUDE.md` in a worktree or subdirectory. Auto-memory resolves from the git repository identity, so normal worktrees and subdirectories share one memory directory; a submodule resolves to the submodule checkout, and a worktree of that submodule shares it through `core.worktree`. The helper is separate from the governed-memory identity so existing governed-memory keys do not move. User and project rule directories are scanned recursively for Markdown files, capped at 200 with a visible warning. Symlinked directories are not followed. A symlinked rule file is listed only when its resolved target stays inside the rule root; a target outside the root is skipped with a warning.
+`crates/baton-core/src/memory_files.rs` discovers the files without copying them into Baton state. Project instructions, project rules, and project settings resolve from the active working directory, so `/memory` and `/init` point at the same `CLAUDE.md` in a worktree or subdirectory. Auto-memory resolves from the git repository identity, so normal worktrees and subdirectories share one memory directory; a submodule resolves to the submodule checkout, and a worktree of that submodule shares it through `core.worktree`. The helper is separate from the governed-memory identity so existing governed-memory keys do not move. User and project rule directories are scanned recursively for Markdown files, capped at 200 with a visible warning. Symlinked directories are not followed. A symlinked rule file is listed only when its resolved target stays inside the rule root; a target outside the root is skipped with a warning.
 
 Claude user settings come from `CLAUDE_CONFIG_DIR/settings.json` or `~/.claude/settings.json`. Project settings come from the active working directory's `.claude/settings.json`. Local settings come from the repository identity root's `.claude/settings.local.json`; outside git, or when the repository root is the home directory, they come from the working directory. Baton does not model Claude's Windows or file-ownership fallbacks. The Auto-memory toggle writes only the user `autoMemoryEnabled` key with a same-directory temp file created with `create_new`, rewritten by an atomic rename. On Unix the temp file is `0600`; Windows inherits the default ACL and Baton makes no stricter Windows permission claim. A symlink or other non-regular settings file is refused. Any malformed, non-object, or non-regular user, project, or local settings file is ignored for state and makes the toggle read-only. `CLAUDE_CODE_DISABLE_AUTO_MEMORY` accepts `1`, `true`, `yes`, or `on` to disable and `0`, `false`, `no`, or `off` to force on; other values are ignored. Either form and a remote session without `CLAUDE_CODE_REMOTE_MEMORY_DIR` make the toggle read-only and explain why.
 
@@ -42,7 +42,7 @@ A separate Memory settings section lists only files that already exist, so Enter
 
 ## Implementation scope and sequence
 
-Create `src/memory_files.rs` and `.agents/skills/verify-baton/features/memory.md`. Modify `src/lib.rs` (module registration), `src/worktree.rs` (a separate auto-memory identity helper), `src/tui/mod.rs` (command, overlay, keys, rendering, tests), `.agents/skills/verify-baton/features/README.md`, `.agents/skills/verify-baton/features/slash-commands.md`, `.agents/skills/verify-baton/scripts/slash_probe.py`, `README.md`, `.agents/parity.md`, `docs/ci.md`, and `ci/test-inventory-floor.txt`. Delete `.agents/skills/verify-baton/features/memories.md`. The CI files change only to record the higher test count and floor.
+Create `crates/baton-core/src/memory_files.rs` and `.agents/skills/verify-baton/features/memory.md`. Modify `crates/baton-core/src/lib.rs` (module registration), `crates/baton-core/src/worktree.rs` (a separate auto-memory identity helper), `crates/baton-tui/src/tui/mod.rs` (command, overlay, keys, rendering, tests), `.agents/skills/verify-baton/features/README.md`, `.agents/skills/verify-baton/features/slash-commands.md`, `.agents/skills/verify-baton/scripts/slash_probe.py`, `README.md`, `.agents/parity.md`, `docs/ci.md`, and `ci/test-inventory-floor.txt`. Delete `.agents/skills/verify-baton/features/memories.md`. The CI files change only to record the higher test count and floor.
 
 1. Add the environment snapshot and file discovery, including Claude user, project, local, and `.claude/rules` rows, Codex user and root project rows plus existing overrides, and auto-memory rows. Keep the listing a value type with no filesystem handles.
 2. Add the three settings scopes, enabled-state precedence, directory resolution, malformed-file read-only state, and the user-only settings writer. Keep the governed-memory identity function unchanged; add a separate auto-memory identity helper.
@@ -74,22 +74,22 @@ Type `/memory`. The picker starts on User instructions. A Memory settings sectio
 
 ### Unit
 ```sh
-cargo test --locked --lib memory_files::tests
-cargo test --locked --lib memory_files::tests::claude_import
+cargo test --locked -p baton-core --lib memory_files::tests
+cargo test --locked -p baton-core --lib memory_files::tests::claude_import
 .agents/skills/verify-baton/scripts/memory_import_probe.py --binary target/debug/baton
-cargo test --locked --lib policy::tests::policy_loads_a_locked_auto_memory_setting
-cargo test --locked --lib runtime::tests::a_locked_auto_memory_policy_controls_the_claude_turn_environment
-cargo test --locked --lib tui::tests::memory_command_opens_harness_memory_files_and_auto_memory
-cargo test --locked --lib tui::tests::memory_picker_toggles_auto_memory_and_persists_the_user_setting
-cargo test --locked --lib tui::tests::memory_picker_toggle_shows_when_a_project_setting_masks_the_user_value
-cargo test --locked --lib tui::tests::memory_picker_creates_a_missing_file_and_prepares_the_editor
-cargo test --locked --lib tui::tests::memory_picker_missing_editor_does_not_create_the_file
-cargo test --locked --lib tui::tests::memory_picker_opens_the_auto_memory_folder
-cargo test --locked --lib tui::tests::memory_picker_scrolls_to_the_selected_row_past_ten_entries
-cargo test --locked --lib tui::tests::auto_memory_toggle_is_read_only_when_the_environment_disables_it
-cargo test --locked --lib memory_files::tests::memory_settings_rows_list_every_existing_scope
-cargo test --locked --lib memory_files::tests::discovery_lists_memory_settings_in_their_own_section
-cargo test --locked --lib memory_files::tests::a_symlinked_settings_file_is_not_listed
+cargo test --locked -p baton-core --lib policy::tests::policy_loads_a_locked_auto_memory_setting
+cargo test --locked -p baton-core --lib runtime::tests::a_locked_auto_memory_policy_controls_the_claude_turn_environment
+cargo test --locked -p baton-tui --lib tui::tests::memory_command_opens_harness_memory_files_and_auto_memory
+cargo test --locked -p baton-tui --lib tui::tests::memory_picker_toggles_auto_memory_and_persists_the_user_setting
+cargo test --locked -p baton-tui --lib tui::tests::memory_picker_toggle_shows_when_a_project_setting_masks_the_user_value
+cargo test --locked -p baton-tui --lib tui::tests::memory_picker_creates_a_missing_file_and_prepares_the_editor
+cargo test --locked -p baton-tui --lib tui::tests::memory_picker_missing_editor_does_not_create_the_file
+cargo test --locked -p baton-tui --lib tui::tests::memory_picker_opens_the_auto_memory_folder
+cargo test --locked -p baton-tui --lib tui::tests::memory_picker_scrolls_to_the_selected_row_past_ten_entries
+cargo test --locked -p baton-tui --lib tui::tests::auto_memory_toggle_is_read_only_when_the_environment_disables_it
+cargo test --locked -p baton-core --lib memory_files::tests::memory_settings_rows_list_every_existing_scope
+cargo test --locked -p baton-core --lib memory_files::tests::discovery_lists_memory_settings_in_their_own_section
+cargo test --locked -p baton-core --lib memory_files::tests::a_symlinked_settings_file_is_not_listed
 ```
 
 The module tests cover discovery including both Codex overrides and `.claude/AGENTS.md`, project and local precedence, the home-relative directory override, invalid types and an invalid remote base, Cowork precedence over user settings, both effective values of the disable environment variable, locked and unlocked policy precedence, malformed settings that do not receive an unlocked default, unknown-key preservation, Unix owner-only settings writes, malformed JSON, non-object, and non-regular settings in every scope, symlinked settings refusal, missing-file creation, symlink containment, home-root local settings, and active-worktree, submodule, submodule-worktree, and linked-superproject-worktree identity. The TUI tests cover the visible rows, a short terminal that keeps the selected row rendered, scrolling, the user-versus-effective toggle detail, the toggle side effect, the read-only state, the missing-file editor path, a missing editor that creates nothing, and the auto-memory folder launch. The cap, depth, and more-than-three-warning branches are not unit-tested.

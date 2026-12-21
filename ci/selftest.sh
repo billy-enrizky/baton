@@ -90,6 +90,7 @@ shard_floor_sum=0
 for shard in 1 2 3 4; do
   shard_floor_sum=$((shard_floor_sum + $(tr -dc '0-9' < "$root/test-inventory-floor-lib-$shard.txt")))
 done
+shard_floor_sum=$((shard_floor_sum + $(tr -dc '0-9' < "$root/test-inventory-floor-lib-tui.txt")))
 if [ "$shard_floor_sum" -ne "$lib_floor" ]; then
   echo "per-shard library floors sum to $shard_floor_sum, aggregate floor is $lib_floor" >&2
   exit 1
@@ -359,6 +360,10 @@ release_manifest=$(mktemp)
 printf '[package]\nname = "fixture"\nversion = "1.2.3"\n\n[dependencies]\nversion = "9.9.9"\n' > "$release_manifest"
 bash "$root/release-guard.sh" v1.2.3 "$release_manifest" >/dev/null
 
+inherit_manifest=$(mktemp)
+printf '[workspace.package]\nversion = "1.2.3"\n\n[package]\nname = "fixture"\nversion.workspace = true\n' > "$inherit_manifest"
+bash "$root/release-guard.sh" v1.2.3 "$inherit_manifest" >/dev/null
+
 check_release_guard() {
   local name=$1
   local tag=$2
@@ -377,6 +382,7 @@ check_release_guard() {
 }
 
 check_release_guard mismatch v1.2.4 "$release_manifest" 1
+check_release_guard inherited-mismatch v1.2.4 "$inherit_manifest" 1
 check_release_guard no-prefix 1.2.3 "$release_manifest" 1
 check_release_guard incomplete v1.2 "$release_manifest" 1
 check_release_guard leading-zero v01.2.3 "$release_manifest" 1

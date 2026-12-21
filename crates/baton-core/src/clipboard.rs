@@ -280,8 +280,8 @@ pub fn copy(text: &str) -> Result<()> {
     anyhow::bail!("no clipboard command worked ({})", errors.join(", "))
 }
 
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(any(test, feature = "test-support"))]
+pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(all(test, unix))]
 mod tests {

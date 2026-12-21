@@ -3,10 +3,11 @@ use baton::{
     exec_events, files, grants, grep, host, inbox, keychain, launch_log, linear, mcp, mcp_secret,
     orchestrate, paths, process, project_config, project_setup, provider_runtime, resume, roles,
     runtime, sanitize, scanner, schedule, serve, shell, skills_registry, status, store, sync,
-    tasks, tui, types, usage, worktree,
+    tasks, types, usage, worktree,
 };
 
 use anyhow::{Context, Result};
+use baton_tui::tui;
 use clap::{CommandFactory, Parser};
 use serde_json::Value;
 use std::collections::HashMap;

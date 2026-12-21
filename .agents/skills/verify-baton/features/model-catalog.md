@@ -13,7 +13,7 @@ Open `/model` or start `/switch` and choose a harness. The picker shows the merg
 
 ## Unit proof
 ```sh
-cargo test --locked --lib -- model_cache merge_catalogs short_live_catalog failed_live_probe cache_age cached_catalog_notice
+cargo test --locked --workspace --lib -- model_cache merge_catalogs short_live_catalog failed_live_probe cache_age cached_catalog_notice
 ```
 
 - `merge_catalogs_keeps_live_then_cached_then_known` proves the order and dedupe.

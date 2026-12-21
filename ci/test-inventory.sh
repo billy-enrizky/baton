@@ -16,7 +16,7 @@ if [[ -n "$log_file" ]]; then
   mode=run
   output=$(cat "$log_file")
 else
-  output=$(cargo test --locked -- --list 2>/dev/null || true)
+  output=$(cargo test --locked --workspace --lib -- --list 2>/dev/null || true)
 fi
 
 if [[ "$mode" == list ]]; then

@@ -22,7 +22,7 @@ A terminal user has to recall a path or shell-expand one to reference a project 
 
 ## Proposed architecture
 
-`src/files.rs` owns discovery, ranking, line-target parsing, editor parsing, and the editor argv mapping. `src/cli.rs` exposes `Open { path, print }`; `src/main.rs` parses `path[:line]`, resolves containment, records the recent file, and builds the launch command. `src/tui/mod.rs` reuses the shared parser for `/files` and inserts `path:line`; `/grep` produces `path:line` targets from content matches. Ctrl+O in either picker calls `launch_picker_editor`, which prepares the same `EditorCommand` before closing the picker, stores it as a pending launch, and the run loop suspends the terminal, runs the editor, restores raw mode and the alternate screen, forces a full redraw, and reports the result. `src/store.rs` stores recency. Tests in `src/files.rs` and `tests/files_cli.rs` cover the mappings and the real binary path.
+`crates/baton-core/src/files.rs` owns discovery, ranking, line-target parsing, editor parsing, and the editor argv mapping. `crates/baton-core/src/cli.rs` exposes `Open { path, print }`; `src/main.rs` parses `path[:line]`, resolves containment, records the recent file, and builds the launch command. `crates/baton-tui/src/tui/mod.rs` reuses the shared parser for `/files` and inserts `path:line`; `/grep` produces `path:line` targets from content matches. Ctrl+O in either picker calls `launch_picker_editor`, which prepares the same `EditorCommand` before closing the picker, stores it as a pending launch, and the run loop suspends the terminal, runs the editor, restores raw mode and the alternate screen, forces a full redraw, and reports the result. `crates/baton-core/src/store.rs` stores recency. Tests in `crates/baton-core/src/files.rs` and `tests/files_cli.rs` cover the mappings and the real binary path.
 
 ## Sub-features
 
@@ -121,10 +121,10 @@ Ctrl+O launches the selected match at its reported line.
 ### Shared parser and editor mapping
 
 ```sh
-cargo test --locked --lib files::tests::split_line_targets_are_shared_by_the_cli_and_picker -- --exact
-cargo test --locked --lib files::tests::open_commands_apply_editor_specific_line_syntax -- --exact
-cargo test --locked --lib files::tests::ignored_substring_can_take_a_cap_slot_from_a_primary_fuzzy_match -- --exact
-cargo test --locked --lib tui::tests::line_targets_split_from_the_query -- --exact
+cargo test --locked -p baton-core --lib files::tests::split_line_targets_are_shared_by_the_cli_and_picker -- --exact
+cargo test --locked -p baton-core --lib files::tests::open_commands_apply_editor_specific_line_syntax -- --exact
+cargo test --locked -p baton-core --lib files::tests::ignored_substring_can_take_a_cap_slot_from_a_primary_fuzzy_match -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::line_targets_split_from_the_query -- --exact
 ```
 
 ### Files CLI
@@ -143,42 +143,42 @@ cargo test --locked --test files_cli open_runs_a_known_editor_with_the_line_argu
 cargo test --locked --test files_cli open_prefers_visual_over_editor_in_a_real_process -- --exact
 cargo test --locked --test files_cli open_runs_the_editor_and_propagates_failure -- --exact
 cargo test --locked --test files_cli json_cwd_renders_a_non_utf8_directory_lossily -- --exact  # Linux only
-cargo test --locked --lib cli::tests::files_accepts_query_ignored_and_json -- --exact
-cargo test --locked --lib cli::tests::open_accepts_path_and_print -- --exact
+cargo test --locked -p baton-core --lib cli::tests::files_accepts_query_ignored_and_json -- --exact
+cargo test --locked -p baton-core --lib cli::tests::open_accepts_path_and_print -- --exact
 ```
 
 ### Files picker and launch
 
 ```sh
-cargo test --locked --lib tui::tests::files_picker -- --nocapture
-cargo test --locked --lib tui::tests::files_picker_ctrl_o_prepares_editor_launch -- --exact
-cargo test --locked --lib tui::tests::files_picker_ctrl_o_keeps_the_picker_when_setup_fails -- --exact
-cargo test --locked --lib tui::tests::files_picker_ctrl_o_uses_a_typed_line_target -- --exact
-cargo test --locked --lib tui::tests::files_picker_ctrl_o_waits_for_the_scan -- --exact
-cargo test --locked --lib tui::tests::files_picker_inserts_a_line_target -- --exact
-cargo test --locked --lib tui::tests::files_picker_loads_ignored_files_with_a_warning -- --exact
-cargo test --locked --lib tui::tests::files_picker_reports_empty_and_missing_directories -- --exact
-cargo test --locked --lib tui::tests::files_picker_sanitizes_paths_insertion_and_launch_notices -- --exact
-cargo test --locked --lib tui::tests::file_row_marks_matches_and_keeps_the_gutter -- --exact
-cargo test --locked --lib tui::tests::slash_arguments_expose_choices_and_filter_by_prefix -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_ctrl_o_prepares_editor_launch -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_ctrl_o_keeps_the_picker_when_setup_fails -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_ctrl_o_uses_a_typed_line_target -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_ctrl_o_waits_for_the_scan -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_inserts_a_line_target -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_loads_ignored_files_with_a_warning -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_reports_empty_and_missing_directories -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::files_picker_sanitizes_paths_insertion_and_launch_notices -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::file_row_marks_matches_and_keeps_the_gutter -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::slash_arguments_expose_choices_and_filter_by_prefix -- --exact
 ```
 
 ### Grep picker and launch
 
 ```sh
-cargo test --locked --lib grep:: -- --nocapture
+cargo test --locked -p baton-core --lib grep:: -- --nocapture
 cargo test --locked --test grep_cli -- --nocapture
-cargo test --locked --lib tui::tests::grep_picker -- --nocapture
-cargo test --locked --lib tui::tests::grep_picker_ctrl_o_prepares_editor_launch -- --exact
-cargo test --locked --lib tui::tests::grep_picker_ctrl_o_keeps_the_picker_when_setup_fails -- --exact
-cargo test --locked --lib tui::tests::grep_picker_ctrl_o_waits_for_the_search -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::grep_picker -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::grep_picker_ctrl_o_prepares_editor_launch -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::grep_picker_ctrl_o_keeps_the_picker_when_setup_fails -- --exact
+cargo test --locked -p baton-tui --lib tui::tests::grep_picker_ctrl_o_waits_for_the_search -- --exact
 ```
 
 ### Recent files
 
 ```sh
-cargo test --locked --lib store::tests::recent_files -- --nocapture
-cargo test --locked --lib store::tests::missing_recent_projects_are_pruned -- --exact
+cargo test --locked -p baton-core --lib store::tests::recent_files -- --nocapture
+cargo test --locked -p baton-core --lib store::tests::missing_recent_projects_are_pruned -- --exact
 ```
 
 ### PTY probe

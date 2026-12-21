@@ -1,1 +1,1 @@
-src/adapters/codex.rs
+crates/baton-core/src/adapters/codex.rs

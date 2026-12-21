@@ -15,17 +15,17 @@ A thread can be put down without losing it. Snooze hides a thread from `/inbox` 
 ## Proof
 
 ```sh
-cargo test --locked --lib snooze
-cargo test --locked --lib a_snoozed_thread_leaves_the_inbox_until_its_wake_time
-cargo test --locked --lib an_indefinite_snooze_stays_hidden_until_cleared
-cargo test --locked --lib attention_newer_than_the_snooze_wakes_a_thread_early
-cargo test --locked --lib a_failure_older_than_the_snooze_stays_hidden
-cargo test --locked --lib snooze_picker_lists_every_preset_and_off
-cargo test --locked --lib snooze_command_persists_and_clears
-cargo test --locked --lib a_draft_thread_cannot_be_snoozed
-cargo test --locked --lib thread_picker_marks_a_snoozed_thread
-cargo test --locked --lib thread_picker_marks_an_indefinite_snooze
-cargo test --locked --lib every_fixed_choice_completion_offers_the_whole_accepted_set
+cargo test --locked --workspace --lib snooze
+cargo test --locked -p baton-core --lib a_snoozed_thread_leaves_the_inbox_until_its_wake_time
+cargo test --locked -p baton-core --lib an_indefinite_snooze_stays_hidden_until_cleared
+cargo test --locked -p baton-core --lib attention_newer_than_the_snooze_wakes_a_thread_early
+cargo test --locked -p baton-core --lib a_failure_older_than_the_snooze_stays_hidden
+cargo test --locked -p baton-tui --lib snooze_picker_lists_every_preset_and_off
+cargo test --locked -p baton-tui --lib snooze_command_persists_and_clears
+cargo test --locked -p baton-tui --lib a_draft_thread_cannot_be_snoozed
+cargo test --locked -p baton-tui --lib thread_picker_marks_a_snoozed_thread
+cargo test --locked -p baton-tui --lib thread_picker_marks_an_indefinite_snooze
+cargo test --locked -p baton-tui --lib every_fixed_choice_completion_offers_the_whole_accepted_set
 ```
 
 `presets_move_the_wake_forward_by_their_span` fixes a clock and checks every preset, `the_indefinite_sentinel_is_recognized_and_stays_active` covers the sentinel, `an_active_snooze_ends_at_its_timestamp` covers the wake check, and `the_wake_rule_handles_each_timestamp_combination` covers the attention rule. The `snooze-state-machine` gate covers timed expiry, indefinite persistence, clear, archive, and early attention wakes with four mutants. The inbox tests run a real failed turn through the store. The TUI tests drive `/snooze` through `handle_command`, read the stored row back, and render the picker and `/threads` through `draw`. `every_fixed_choice_completion_offers_the_whole_accepted_set` keeps the completion and the handler's accepted set in step.

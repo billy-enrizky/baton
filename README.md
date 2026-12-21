@@ -1142,7 +1142,7 @@ Baton sends no telemetry and has no hosted service. Prompts go to the harness yo
 
 ```sh
 cargo build --locked
-cargo test --locked
+cargo test --locked --workspace
 ```
 
 ### 16.2 Verification

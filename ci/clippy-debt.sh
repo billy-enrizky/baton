@@ -17,7 +17,7 @@ set +e
 # scheduled and which were cached: one tree measured 19, 22, and 52
 # diagnostics that way. Without it, every target builds, and the count covers
 # the same set on every run.
-output=$(cd "$root" && CARGO_TERM_COLOR=never cargo clippy --locked --all-targets -j 2 2>&1)
+output=$(cd "$root" && CARGO_TERM_COLOR=never cargo clippy --locked --workspace --all-targets -j 2 2>&1)
 code=$?
 set -e
 

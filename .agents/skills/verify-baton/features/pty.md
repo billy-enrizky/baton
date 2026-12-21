@@ -2,7 +2,7 @@
 
 ## What it is
 
-`src/pty.rs` owns the one PTY subsystem the terminal surfaces will share: a
+`crates/baton-core/src/pty.rs` owns the one PTY subsystem the terminal surfaces will share: a
 child on a pseudo terminal, a reader thread, and a bounded scrollback. It is a
 foundation module. No TUI surface and no provider adapter uses it yet.
 
@@ -31,7 +31,7 @@ foundation module. No TUI surface and no provider adapter uses it yet.
 ## Proof
 
 ```sh
-cargo test --locked --lib pty:: -- --nocapture
+cargo test --locked -p baton-core --lib pty:: -- --nocapture
 ```
 
 Six tests run a real `/bin/sh`: output and exit code, echo of written bytes, a

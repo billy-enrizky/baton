@@ -83,7 +83,7 @@ pub fn plan_task(cwd: &Path, number: u64) -> Result<TaskPlan> {
     plan_task_with(cwd, number, &gh_binary())
 }
 
-pub(crate) fn plan_task_with(cwd: &Path, number: u64, gh: &Path) -> Result<TaskPlan> {
+pub fn plan_task_with(cwd: &Path, number: u64, gh: &Path) -> Result<TaskPlan> {
     let (root, repo) = repo_identity(cwd, gh)?;
     let issue = read_issue_with(&root, &repo, number, gh)?;
     if !issue.state.eq_ignore_ascii_case("OPEN") {

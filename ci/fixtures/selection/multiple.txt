@@ -1,2 +1,2 @@
-src/tui/mod.rs
-src/store.rs
+crates/baton-tui/src/tui/mod.rs
+crates/baton-core/src/store.rs

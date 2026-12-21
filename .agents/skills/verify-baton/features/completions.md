@@ -16,7 +16,7 @@ baton completions elvish
 
 ## Driving it with the unit harness
 ```sh
-cargo test --locked --lib completions_accept_every_supported_shell
+cargo test --locked -p baton-core --lib completions_accept_every_supported_shell
 ```
 
 The test parses every supported shell and generates a non-empty Bash script.

@@ -201,14 +201,14 @@ where
     expand_mcp_secrets(&expanded, secrets)
 }
 
-pub(crate) fn valid_header_name(name: &str) -> bool {
+pub fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-pub(crate) fn validate_remote_url(url: &str) -> std::result::Result<(), String> {
+pub fn validate_remote_url(url: &str) -> std::result::Result<(), String> {
     let Some((scheme, rest)) = url.split_once("://") else {
         return Err("url must start with http:// or https://".to_string());
     };

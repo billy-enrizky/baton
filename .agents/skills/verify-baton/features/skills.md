@@ -26,9 +26,9 @@ A terminal user can see installed Claude Code and Codex skills, but Baton only l
 
 `src/sync.rs::scan_skill_roots` reads the global Claude and Codex skill roots, prefers Claude on duplicate names, and requires a `SKILL.md` or `skill.md` file. `skill_description` reads only the first 4 KB and the first 60 frontmatter lines, and accepts a single-line scalar. A container directory such as Codex's `.system` is scanned one level deep, so its built-in skills are listed instead of the container itself. `scan_skills_in(cwd)` adds the project roots `.claude/skills` and `.codex/skills`, and a project skill shadows a global skill with the same name.
 
-`src/tui/mod.rs` maps those rows into `Overlay::SkillsPicker`, including the source path and whether the copy is project or global. `insert_skill` validates the name, inserts `$name ` at a token boundary, closes the picker, and reports the source. It adds a warning when the source differs from the current harness or when the thread is in orchestrate mode. `i` and `u` call `src/skills.rs::install_skill`, `p` calls `src/skills.rs::publish_skill`, and `d` opens a confirmation before `src/skills.rs::remove_skill`. `x` toggles a `project_disabled_skills` row keyed by the repository identity root; a disabled row says `off`, Enter refuses it, and the toggle writes a `skill.toggle` audit row in the same transaction.
+`crates/baton-tui/src/tui/mod.rs` maps those rows into `Overlay::SkillsPicker`, including the source path and whether the copy is project or global. `insert_skill` validates the name, inserts `$name ` at a token boundary, closes the picker, and reports the source. It adds a warning when the source differs from the current harness or when the thread is in orchestrate mode. `i` and `u` call `src/skills.rs::install_skill`, `p` calls `src/skills.rs::publish_skill`, and `d` opens a confirmation before `src/skills.rs::remove_skill`. `x` toggles a `project_disabled_skills` row keyed by the repository identity root; a disabled row says `off`, Enter refuses it, and the toggle writes a `skill.toggle` audit row in the same transaction.
 
-`src/skills.rs` owns the install, update, and removal boundary. It validates the skill directory and name, refuses a project source and symlinked destination roots, copies the tree into a hidden staging directory with a file and byte cap, then renames it into place. Update first renames the existing directory to a hidden backup, swaps in the staging directory, and restores the backup if the swap fails. Removal renames the project copy to a hidden trash name, deletes it, and restores it if deletion fails. Internal `.baton-staging-*`, `.baton-backup-*`, and `.baton-trash-*` directories are hidden from discovery. Each transient name also carries the skill name after a 32-character id, so `reconcile_project_skills` can tell which project skill an interrupted run belonged to and repair it.
+`crates/baton-core/src/skills.rs` owns the install, update, and removal boundary. It validates the skill directory and name, refuses a project source and symlinked destination roots, copies the tree into a hidden staging directory with a file and byte cap, then renames it into place. Update first renames the existing directory to a hidden backup, swaps in the staging directory, and restores the backup if the swap fails. Removal renames the project copy to a hidden trash name, deletes it, and restores it if deletion fails. Internal `.baton-staging-*`, `.baton-backup-*`, and `.baton-trash-*` directories are hidden from discovery. Each transient name also carries the skill name after a 32-character id, so `reconcile_project_skills` can tell which project skill an interrupted run belonged to and repair it.
 
 `src/skill_dispatch.rs::prompt_for_provider_from_in` runs after the handoff or goal wrapper is built. For Claude, it finds the last known `$name` mention using the project and global scan for the turn's working directory, moves it to the start as `/name`, and keeps the rest of the payload as arguments. Other providers keep the prompt unchanged. The stored message remains the original `$name` text.
 
@@ -84,21 +84,21 @@ The slash probe creates isolated `CLAUDE_CONFIG_DIR` and `CODEX_HOME` trees with
 ### Unit proof
 
 ```sh
-cargo test --locked --lib tui::tests::skills_picker -- --nocapture
-cargo test --locked --lib skill_dispatch::tests -- --nocapture
-cargo test --locked --lib sync::tests::skill_roots -- --nocapture
-cargo test --locked --lib sync::tests::project_skills -- --nocapture
-cargo test --locked --lib sync::tests::skill_description -- --nocapture
-cargo test --locked --lib tui::tests::skills_command_lists_project_skills -- --nocapture
-cargo test --locked --lib tui::tests::skills_picker_shows_sanitized_descriptions -- --nocapture
-cargo test --locked --lib tui::tests::skills_picker_groups_sources_with_counts -- --nocapture
-cargo test --locked --lib skills::tests -- --nocapture
-cargo test --locked --lib tui::tests::skills_command_repairs_a_crashed_swap_before_listing -- --nocapture
-cargo test --locked --lib skills_picker_installs_and_updates_a_project_copy -- --nocapture
-cargo test --locked --lib skills_picker_explains_a_refused_install_or_update -- --nocapture
-cargo test --locked --lib skills_picker_removes_a_project_copy_after_confirmation -- --nocapture
-cargo test --locked --lib skills_picker_refuses_to_remove_a_global_row -- --nocapture
-cargo test --locked --lib sync::tests::internal_install_directories_are_hidden -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::skills_picker -- --nocapture
+cargo test --locked -p baton-core --lib skill_dispatch::tests -- --nocapture
+cargo test --locked -p baton-core --lib sync::tests::skill_roots -- --nocapture
+cargo test --locked -p baton-core --lib sync::tests::project_skills -- --nocapture
+cargo test --locked -p baton-core --lib sync::tests::skill_description -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::skills_command_lists_project_skills -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::skills_picker_shows_sanitized_descriptions -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::skills_picker_groups_sources_with_counts -- --nocapture
+cargo test --locked -p baton-core --lib skills::tests -- --nocapture
+cargo test --locked -p baton-tui --lib tui::tests::skills_command_repairs_a_crashed_swap_before_listing -- --nocapture
+cargo test --locked -p baton-tui --lib skills_picker_installs_and_updates_a_project_copy -- --nocapture
+cargo test --locked -p baton-tui --lib skills_picker_explains_a_refused_install_or_update -- --nocapture
+cargo test --locked -p baton-tui --lib skills_picker_removes_a_project_copy_after_confirmation -- --nocapture
+cargo test --locked -p baton-tui --lib skills_picker_refuses_to_remove_a_global_row -- --nocapture
+cargo test --locked -p baton-core --lib sync::tests::internal_install_directories_are_hidden -- --nocapture
 JAVA_HOME=/opt/homebrew/opt/openjdk@21 bash local_docs/verification/skill-install-state-machine/run.sh
 JAVA_HOME=/opt/homebrew/opt/openjdk@21 bash local_docs/verification/skill-remove-state-machine/run.sh
 ```

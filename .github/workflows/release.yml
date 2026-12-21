@@ -102,6 +102,13 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: target/${{ matrix.target }}/release/baton.exe --version
+      - name: Windows lib test compile
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        # The product build never sees cfg(test) code. Compile the library test
+        # target too, so a Unix-only test helper cannot rot the Windows suite
+        # silently again.
+        run: cargo test --locked --release --target ${{ matrix.target }} --lib --no-run
       - name: Windows runtime tests
         if: matrix.archive == 'zip'
         shell: pwsh

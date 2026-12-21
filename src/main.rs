@@ -1458,6 +1458,7 @@ fn main_result(started: Instant) -> Result<()> {
             thread,
             threads,
             trust,
+            request_trust,
             retry,
             messages,
             after,
@@ -1480,6 +1481,7 @@ fn main_result(started: Instant) -> Result<()> {
             thread,
             threads,
             trust,
+            request_trust,
             retry,
             messages,
             after,
@@ -5178,6 +5180,7 @@ fn run_attach(
     thread: Option<String>,
     threads: bool,
     trust: Option<String>,
+    request_trust: Option<String>,
     retry: Option<i64>,
     messages: bool,
     after: i64,
@@ -5232,6 +5235,32 @@ fn run_attach(
                     .and_then(|digest| digest.as_str())
                     .map(|digest| &digest[..8.min(digest.len())])
                     .unwrap_or("unknown")
+            );
+        }
+        return Ok(());
+    }
+    if let Some(project) = request_trust {
+        let queued = attach::request_trust(home, &credential, &project, attach::ATTACH_TIMEOUT)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&queued)?);
+        } else {
+            let id = queued
+                .get("id")
+                .and_then(|id| id.as_i64())
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            let verb = if queued
+                .get("requested")
+                .and_then(|requested| requested.as_bool())
+                == Some(false)
+            {
+                "already pending"
+            } else {
+                "queued"
+            };
+            println!(
+                "{verb} trust request {id} for {} | approve or deny it in the host TUI with /trust",
+                sanitize::sanitize_single_line(&project)
             );
         }
         return Ok(());

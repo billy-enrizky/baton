@@ -4,7 +4,9 @@
 A real host runs with a socket. The probe pairs a trust grant and a default
 grant, asks the host to trust a project through `baton attach --trust`, and
 reads back the trust row and the project.trust audit row from the store. The
-default grant must be refused with not_permitted.
+default grant must be refused with not_permitted by --trust, then queue a
+pending request for a second project through --request-trust without writing
+a trust row; a repeat returns the same pending row.
 """
 
 from __future__ import annotations
@@ -172,6 +174,82 @@ def main() -> int:
             denied.stderr + denied.stdout
         ):
             failures.append("a default grant was not refused with not_permitted")
+
+        default_grant_id = default_url.split("grant=")[1].split("&")[0]
+        queue_project = Path(
+            tempfile.mkdtemp(prefix="baton-socket-trust-queue-project-")
+        ).resolve()
+        queue_config = queue_project / "baton.json"
+        queue_config.write_text('{"worktree":{"setup":["echo queued"]}}\n')
+        queue_digest = hashlib.sha256(queue_config.read_bytes()).hexdigest()
+        request_argv = [
+            str(binary),
+            "attach",
+            "--url",
+            default_url,
+            "--request-trust",
+            str(queue_project),
+            "--json",
+        ]
+        queued = subprocess.run(
+            request_argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
+        )
+        checks["queue_exit"] = queued.returncode
+        checks["queue_stdout"] = queued.stdout.strip()
+        checks["queue_stderr"] = queued.stderr.strip()
+        try:
+            queue_result = json.loads(queued.stdout).get("result") or {}
+        except json.JSONDecodeError:
+            queue_result = {}
+        request_id = queue_result.get("id")
+        checks["queue_result"] = queue_result
+        if (
+            queued.returncode != 0
+            or queue_result.get("requested") is not True
+            or queue_result.get("status") != "pending"
+            or queue_result.get("config_sha256") != queue_digest
+        ):
+            failures.append("the default grant did not queue a pending trust request")
+
+        repeat = subprocess.run(
+            request_argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
+        )
+        try:
+            repeat_result = json.loads(repeat.stdout).get("result") or {}
+        except json.JSONDecodeError:
+            repeat_result = {}
+        checks["repeat_result"] = repeat_result
+        if repeat_result.get("requested") is not False or repeat_result.get("id") != request_id:
+            failures.append("a repeated request did not return the pending row")
+
+        queue_rows = read_store(
+            home,
+            "SELECT status, actor, config_sha256 FROM trust_requests WHERE id = ?",
+            (request_id,),
+        )
+        checks["queue_rows"] = queue_rows
+        if queue_rows != [
+            ("pending", f"read-probe ({default_grant_id})", queue_digest)
+        ]:
+            failures.append("the queued row did not record the grant, label, and digest")
+        queued_trust = read_store(
+            home,
+            "SELECT config_sha256 FROM project_trust WHERE root = ?",
+            (str(queue_project),),
+        )
+        checks["queue_trust_rows"] = queued_trust
+        if queued_trust:
+            failures.append("a queued request wrote a trust row")
 
         # A socket host keeps serving when stdin closes, so stop it the way a
         # person does at the terminal with a signal.

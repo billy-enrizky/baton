@@ -93,6 +93,7 @@ COMMANDS = [
     ("/memory", ["Memory |", "Auto-memory"]),
     ("/inbox", ["inbox empty"]),
     ("/questions", ["no open worker questions"]),
+    ("/trust", ["no pending trust requests"]),
     ("/term /bin/echo sweep-term", ["terminal | exited 0", "sweep-term"]),
     ("/runs", ["no active orchestration runs"]),
     ("/checkpoints", ["no checkpoints yet"]),

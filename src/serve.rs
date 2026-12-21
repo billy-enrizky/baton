@@ -1738,7 +1738,7 @@ fn handle_socket_line(
             return error_response(id, "unauthenticated", "grant_id and secret are required");
         };
         let required = match command {
-            "submit" | "retry" | "queue-delete" => "operate",
+            "submit" | "retry" | "queue-delete" | "trust-request" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
             _ => "read",
@@ -1769,6 +1769,10 @@ fn handle_socket_line(
     if command == "trust" {
         let grant = grant.expect("trust requires a verified grant");
         return trust_request(store, home, &grant, id, &value);
+    }
+    if command == "trust-request" {
+        let grant = grant.expect("trust-request requires a verified grant");
+        return trust_approval_request(store, &grant, id, &value);
     }
     if command == "retry" {
         let grant = grant.expect("retry requires a verified grant");
@@ -1994,6 +1998,78 @@ fn trust_request(
                 "config_sha256": trust.sha256,
                 "setup": trust.setup,
                 "teardown": trust.teardown,
+            }),
+        ),
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
+}
+
+/// Queues a trust request for a paired client that does not hold the trust
+/// scope. The person decides it in the host TUI; this command never writes a
+/// trust row. A repeat from the same grant returns the pending row.
+fn trust_approval_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(project) = value
+        .get("args")
+        .and_then(|args| args.get("project"))
+        .and_then(Value::as_str)
+        .filter(|project| !project.trim().is_empty())
+    else {
+        return error_response(id, "malformed_line", "args.project is required");
+    };
+    let root = std::fs::canonicalize(project).unwrap_or_else(|_| std::path::PathBuf::from(project));
+    if !root.is_dir() {
+        return error_response(
+            id,
+            "wrong_project",
+            format!("{} is not a directory", root.display()),
+        );
+    }
+    if !crate::grants::allows_project(&grant.project_allowlist, &root) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", root.display()),
+        );
+    }
+    let trust = match crate::project_config::read_trust(&root) {
+        Ok(Some(trust)) => trust,
+        Ok(None) => {
+            return error_response(
+                id,
+                "not_found",
+                format!(
+                    "no {} at {}",
+                    crate::project_config::CONFIG_FILE,
+                    crate::project_config::config_path(&root).display()
+                ),
+            )
+        }
+        Err(error) => return error_response(id, "wrong_project", error.to_string()),
+    };
+    let root_text = root.to_string_lossy().to_string();
+    let actor = match grant
+        .label
+        .as_deref()
+        .filter(|label| !label.trim().is_empty())
+    {
+        Some(label) => format!("{} ({})", label.trim(), grant.grant_id),
+        None => grant.grant_id.clone(),
+    };
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    match store.queue_trust_request(&root_text, &trust.sha256, &grant.grant_id, &actor, &now) {
+        Ok((row, created)) => response(
+            id,
+            json!({
+                "requested": created,
+                "id": row.id,
+                "status": row.status,
+                "project": row.project,
+                "config_sha256": row.config_sha256,
             }),
         ),
         Err(error) => error_response(id, "internal", error.to_string()),
@@ -6281,6 +6357,73 @@ mod tests {
             serde_json::to_string(&outside.path().to_string_lossy().to_string()).unwrap()
         );
         let refused = handle_socket_line(&store, home.path(), &elsewhere, None);
+        assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_without_the_trust_scope_queues_a_request_instead() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"worktree":{"setup":["echo setup"]}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let root = project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let mut request = GrantRequest::new(vec![Scope::Read, Scope::Operate]);
+        request.label = Some("laptop".into());
+        request.project_allowlist = vec![root.clone()];
+        let client = mint(&store, home.path(), &request).unwrap();
+        let body = |grant: &crate::grants::MintedGrant, id: u64, project: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"trust-request","grant_id":"{}","secret":"{}","args":{{"project":{}}}}}"#,
+                grant.summary.grant_id,
+                grant.secret,
+                serde_json::to_string(project).unwrap()
+            )
+        };
+
+        let refused = handle_socket_line(&store, home.path(), &body(&read, 1, &root), None);
+        assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
+
+        let queued = handle_socket_line(&store, home.path(), &body(&client, 2, &root), None);
+        assert_eq!(queued["result"]["requested"], true, "{queued}");
+        assert_eq!(queued["result"]["status"], "pending");
+        let first_id = queued["result"]["id"]
+            .as_i64()
+            .expect("the queue names its row");
+        assert!(
+            store.project_trust_digest(&root).unwrap().is_none(),
+            "a request never writes trust"
+        );
+
+        let again = handle_socket_line(&store, home.path(), &body(&client, 3, &root), None);
+        assert_eq!(again["result"]["requested"], false, "{again}");
+        assert_eq!(again["result"]["id"].as_i64(), Some(first_id));
+        let pending = store.pending_trust_requests().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].actor,
+            format!("laptop ({})", client.summary.grant_id)
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        let refused = handle_socket_line(
+            &store,
+            home.path(),
+            &body(&client, 4, &outside.path().to_string_lossy()),
+            None,
+        );
         assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
     }
 

@@ -440,6 +440,19 @@ pub struct NotificationRow {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustRequestRow {
+    pub id: i64,
+    pub project: String,
+    pub config_sha256: String,
+    pub grant_id: String,
+    pub actor: String,
+    pub requested_at: String,
+    pub status: String,
+    pub decided_at: Option<String>,
+    pub decided_by: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderSessionRow {
     pub thread_id: String,
@@ -861,7 +874,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1083,6 +1096,18 @@ CREATE TABLE IF NOT EXISTS project_terminal_trust (
   root TEXT PRIMARY KEY,
   config_sha256 TEXT NOT NULL,
   trusted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trust_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project TEXT NOT NULL,
+  config_sha256 TEXT NOT NULL,
+  grant_id TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  requested_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  decided_at TEXT,
+  decided_by TEXT
 );
 
 CREATE TABLE IF NOT EXISTS project_disabled_skills (
@@ -1395,6 +1420,8 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("projects", "root"),
     ("project_trust", "root"),
     ("project_terminal_trust", "root"),
+    ("trust_requests", "id"),
+    ("trust_requests", "status"),
     ("orchestration_tasks", "commit_sha"),
     ("orchestration_tasks", "merged_at"),
     ("orchestration_tasks", "position"),
@@ -1858,6 +1885,31 @@ const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, 
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
+
+fn trust_request_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustRequestRow> {
+    Ok(TrustRequestRow {
+        id: row.get(0)?,
+        project: row.get(1)?,
+        config_sha256: row.get(2)?,
+        grant_id: row.get(3)?,
+        actor: row.get(4)?,
+        requested_at: row.get(5)?,
+        status: row.get(6)?,
+        decided_at: row.get(7)?,
+        decided_by: row.get(8)?,
+    })
+}
+
+fn trust_request_row(connection: &Connection, id: i64) -> Result<TrustRequestRow> {
+    connection
+        .query_row(
+            "SELECT id, project, config_sha256, grant_id, actor, requested_at, status, decided_at, decided_by FROM trust_requests WHERE id = ?",
+            params![id],
+            trust_request_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("trust request {id} not found"))
+}
 
 impl BatonStore {
     pub fn open(path: &Path) -> Result<BatonStore> {
@@ -3073,6 +3125,116 @@ impl BatonStore {
         let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok((changed, Self::audit_event_row(event_id, created_at, event)))
+    }
+
+    /// Queues a trust request for a project digest. A second request from the
+    /// same grant for the same pending digest returns the original row, so a
+    /// retry cannot flood the queue.
+    pub fn queue_trust_request(
+        &self,
+        project: &str,
+        digest: &str,
+        grant_id: &str,
+        actor: &str,
+        now: &str,
+    ) -> Result<(TrustRequestRow, bool)> {
+        let tx = self.write()?;
+        let existing: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM trust_requests WHERE project = ? AND config_sha256 = ? AND grant_id = ? AND status = 'pending' ORDER BY id LIMIT 1",
+                params![project, digest, grant_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO trust_requests (project, config_sha256, grant_id, actor, requested_at, status) VALUES (?, ?, ?, ?, ?, 'pending')",
+                    params![project, digest, grant_id, actor, now],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        let row = trust_request_row(&tx, id)?;
+        tx.commit()?;
+        Ok((row, existing.is_none()))
+    }
+
+    pub fn trust_request(&self, id: i64) -> Result<TrustRequestRow> {
+        trust_request_row(&self.db, id)
+    }
+
+    pub fn pending_trust_requests(&self) -> Result<Vec<TrustRequestRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, project, config_sha256, grant_id, actor, requested_at, status, decided_at, decided_by FROM trust_requests WHERE status = 'pending' ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map([], trust_request_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Decides one pending request. An approval must present the digest the
+    /// caller just read from disk, so a config edited after the request cannot
+    /// be trusted by a stale approval. The trust row and the audit row commit
+    /// together; a denial writes only its audit row.
+    pub fn decide_trust_request(
+        &self,
+        id: i64,
+        approve: bool,
+        current_digest: Option<&str>,
+        decided_by: &str,
+        now: &str,
+        event: &NewAuditEvent,
+    ) -> Result<(TrustRequestRow, AuditEventRow)> {
+        let expected = if approve {
+            crate::audit::AuditAction::ProjectTrust
+        } else {
+            crate::audit::AuditAction::ProjectTrustDenied
+        };
+        if event.action != expected.as_str() {
+            anyhow::bail!(
+                "audit action {} does not match the trust decision",
+                event.action
+            );
+        }
+        let tx = self.write()?;
+        let request = trust_request_row(&tx, id)?;
+        if request.status != "pending" {
+            anyhow::bail!("trust request {id} is already {}", request.status);
+        }
+        if approve {
+            let Some(current) = current_digest else {
+                anyhow::bail!("approving trust request {id} needs the current config digest");
+            };
+            if current != request.config_sha256 {
+                anyhow::bail!(
+                    "the {} config changed since trust request {id} was queued; deny it and queue a new request",
+                    crate::project_config::CONFIG_FILE
+                );
+            }
+        }
+        let status = if approve { "approved" } else { "denied" };
+        let changed = tx.execute(
+            "UPDATE trust_requests SET status = ?, decided_at = ?, decided_by = ? WHERE id = ? AND status = 'pending'",
+            params![status, now, decided_by, id],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("trust request {id} is no longer pending");
+        }
+        if approve {
+            tx.execute(
+                "INSERT INTO project_trust (root, config_sha256, trusted_at) VALUES (?, ?, ?)
+                 ON CONFLICT(root) DO UPDATE SET config_sha256 = excluded.config_sha256, trusted_at = excluded.trusted_at",
+                params![request.project, request.config_sha256, now],
+            )?;
+        }
+        let created_at = now_iso();
+        let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
+        let decided = trust_request_row(&tx, id)?;
+        tx.commit()?;
+        Ok((decided, Self::audit_event_row(event_id, created_at, event)))
     }
 
     /// Adds one unread notification for a thread. The caller decides when it
@@ -9524,6 +9686,208 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    fn trust_event(action: crate::audit::AuditAction) -> NewAuditEvent {
+        crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some("/repo"),
+            None,
+            action,
+            &serde_json::json!({"config_sha256": "abc"}),
+        )
+        .unwrap()
+    }
+
+    const QUEUED_AT: &str = "2026-01-01T00:00:00.000Z";
+
+    fn queue_request(store: &BatonStore, grant: &str) -> (TrustRequestRow, bool) {
+        store
+            .queue_trust_request("/repo", "abc", grant, "client", QUEUED_AT)
+            .unwrap()
+    }
+
+    #[test]
+    fn queueing_a_trust_request_is_idempotent() {
+        let store = BatonStore::memory().unwrap();
+        let (first, created) = queue_request(&store, "grant-1");
+        assert!(created);
+        assert_eq!(first.status, "pending");
+        let retry_at = "2026-01-01T00:00:05.000Z";
+        let (again, created) = store
+            .queue_trust_request("/repo", "abc", "grant-1", "client", retry_at)
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again.id, first.id);
+        let (other, created) = queue_request(&store, "grant-2");
+        assert!(created);
+        assert_ne!(other.id, first.id);
+        assert_eq!(store.pending_trust_requests().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn approving_a_trust_request_writes_trust_and_audit() {
+        let store = BatonStore::memory().unwrap();
+        let (request, _) = queue_request(&store, "grant-1");
+        let (decided, audit) = store
+            .decide_trust_request(
+                request.id,
+                true,
+                Some("abc"),
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrust),
+            )
+            .unwrap();
+        assert_eq!(decided.status, "approved");
+        assert_eq!(decided.decided_by.as_deref(), Some("tui"));
+        assert_eq!(audit.action, "project.trust");
+        assert_eq!(
+            store.project_trust_digest("/repo").unwrap().as_deref(),
+            Some("abc")
+        );
+        assert!(store.pending_trust_requests().unwrap().is_empty());
+    }
+
+    #[test]
+    fn denying_a_trust_request_never_trusts() {
+        let store = BatonStore::memory().unwrap();
+        let (request, _) = queue_request(&store, "grant-1");
+        let (decided, audit) = store
+            .decide_trust_request(
+                request.id,
+                false,
+                None,
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrustDenied),
+            )
+            .unwrap();
+        assert_eq!(decided.status, "denied");
+        assert_eq!(audit.action, "project.trust_denied");
+        assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
+    }
+
+    #[test]
+    fn a_stale_approval_is_refused() {
+        let store = BatonStore::memory().unwrap();
+        let (request, _) = queue_request(&store, "grant-1");
+        let error = store
+            .decide_trust_request(
+                request.id,
+                true,
+                Some("def"),
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrust),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("changed since trust request"), "{error}");
+        assert_eq!(store.trust_request(request.id).unwrap().status, "pending");
+        assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
+    }
+
+    #[test]
+    fn a_request_with_a_changed_config_can_still_be_denied() {
+        let store = BatonStore::memory().unwrap();
+        let (request, _) = queue_request(&store, "grant-1");
+        assert!(store
+            .decide_trust_request(
+                request.id,
+                true,
+                Some("def"),
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrust),
+            )
+            .is_err());
+        let (decided, _) = store
+            .decide_trust_request(
+                request.id,
+                false,
+                None,
+                "tui",
+                "2026-01-01T00:02:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrustDenied),
+            )
+            .unwrap();
+        assert_eq!(decided.status, "denied");
+        assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
+    }
+
+    #[test]
+    fn a_decided_trust_request_cannot_be_decided_again() {
+        let store = BatonStore::memory().unwrap();
+        let (request, _) = queue_request(&store, "grant-1");
+        store
+            .decide_trust_request(
+                request.id,
+                true,
+                Some("abc"),
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrust),
+            )
+            .unwrap();
+        let error = store
+            .decide_trust_request(
+                request.id,
+                false,
+                None,
+                "tui",
+                "2026-01-01T00:02:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrustDenied),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already approved"), "{error}");
+    }
+
+    #[test]
+    fn a_decision_with_the_wrong_audit_action_is_refused() {
+        let store = BatonStore::memory().unwrap();
+        let (request, _) = queue_request(&store, "grant-1");
+        let error = store
+            .decide_trust_request(
+                request.id,
+                true,
+                Some("abc"),
+                "tui",
+                "2026-01-01T00:01:00.000Z",
+                &trust_event(crate::audit::AuditAction::ProjectTrustDenied),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not match the trust decision"),
+            "{error}"
+        );
+        assert_eq!(store.trust_request(request.id).unwrap().status, "pending");
+    }
+
+    #[test]
+    fn a_schema_31_store_gains_the_trust_requests_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(store.pending_trust_requests().unwrap().is_empty());
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE trust_requests; PRAGMA user_version = 31;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.pending_trust_requests().unwrap().is_empty());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

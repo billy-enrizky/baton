@@ -34,6 +34,7 @@ import json, os, sys
 
 LOG = os.environ.get("FAKE_AGENT_LOG", "")
 ADVERTISE = os.environ.get("FAKE_AGENT_ADVERTISE", "1") == "1"
+KEEP_MODEL = os.environ.get("FAKE_AGENT_KEEP_MODEL", "0") == "1"
 
 def log(frame):
     if not LOG:
@@ -46,6 +47,8 @@ def send(value):
     sys.stdout.flush()
 
 session_id = "effort-session"
+turn = 0
+current_model = "fake-model"
 for line in sys.stdin:
     try:
         frame = json.loads(line)
@@ -59,7 +62,11 @@ for line in sys.stdin:
     elif method == "session/new":
         options = [{
             "id": "model", "name": "Model", "category": "model", "type": "select",
-            "currentValue": "fake-model", "options": [{"value": "fake-model", "name": "Fake"}],
+            "currentValue": "fake-model",
+            "options": [
+                {"value": "fake-model", "name": "Fake"},
+                {"value": "other-model", "name": "Other"},
+            ],
         }]
         if ADVERTISE:
             options.append({
@@ -73,13 +80,55 @@ for line in sys.stdin:
             })
         send({"jsonrpc": "2.0", "id": message_id,
               "result": {"sessionId": session_id, "configOptions": options}})
-    elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
+    elif method in ("session/resume", "session/load"):
+        options = [{
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": current_model,
+            "options": [
+                {"value": "fake-model", "name": "Fake"},
+                {"value": "other-model", "name": "Other"},
+            ],
+        }]
+        if ADVERTISE:
+            options.append({
+                "id": "thinking_level", "name": "Thinking Level",
+                "category": "thought_level", "type": "select", "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                ],
+            })
+        send({"jsonrpc": "2.0", "id": message_id,
+              "result": {"sessionId": session_id, "configOptions": options}})
+    elif method == "session/set_config_option":
+        params = frame.get("params") or {}
+        if params.get("configId") == "model":
+            if KEEP_MODEL:
+                pass
+            else:
+                current_model = params.get("value", current_model)
+        if KEEP_MODEL and params.get("configId") == "model":
+            send({"jsonrpc": "2.0", "id": message_id, "result": {"configOptions": [{
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "fake-model",
+                "options": [
+                    {"value": "fake-model", "name": "Fake"},
+                    {"value": "other-model", "name": "Other"},
+                ],
+            }]}})
+        else:
+            send({"jsonrpc": "2.0", "id": message_id, "result": {}})
+    elif method in ("session/set_model", "session/set_mode"):
         send({"jsonrpc": "2.0", "id": message_id, "result": {}})
     elif method == "session/prompt":
+        if method == "session/prompt":
+            turn += 1
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": session_id,
             "update": {"sessionUpdate": "agent_message_chunk",
-                       "content": {"type": "text", "text": "AGENT_REPLY_EFFORT_OK"}},
+                       "content": {"type": "text",
+                                   "text": f"AGENT_REPLY_EFFORT_OK:{current_model}:{turn}"}},
         }})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": session_id,
@@ -91,7 +140,9 @@ for line in sys.stdin:
 
 
 class Run:
-    def __init__(self, binary: Path, agent: str, advertise: bool, width: int, height: int):
+    def __init__(
+        self, binary: Path, agent: str, advertise: bool, width: int, height: int, keep: bool = False
+    ):
         self.root = Path(tempfile.mkdtemp(prefix=f"baton-effort-{agent}-"))
         self.home, self.repo = self.root / "home", self.root / "repo"
         self.home.mkdir()
@@ -125,6 +176,7 @@ class Run:
             env["NO_COLOR"] = "1"
             env["FAKE_AGENT_LOG"] = str(self.log)
             env["FAKE_AGENT_ADVERTISE"] = "1" if advertise else "0"
+            env["FAKE_AGENT_KEEP_MODEL"] = "1" if keep else "0"
             os.execvpe(
                 str(binary),
                 [str(binary), "--yolo", "--mode", "single", "-p", agent],
@@ -253,6 +305,55 @@ def main() -> int:
         (evidence / "plain-screen.txt").write_text(plain.text())
     finally:
         plain.quit()
+
+    keep = Run(binary, "keep", True, args.width, args.height, keep=True)
+    try:
+        assert keep.wait("Ask anything", args.timeout), "keep composer missing"
+        time.sleep(args.settle_ms / 1000)
+        keep.send("/model other-model")
+        keep.send("Reply with KEPT_MODEL_OK")
+        checks.append(
+            ("kept reply arrives", keep.wait("AGENT_REPLY_EFFORT_OK:fake-model:1", args.timeout))
+        )
+        checks.append(
+            (
+                "the agent kept its model and the notice names it",
+                "kept the model fake-model" in keep.text()
+                and "other-model was declined" in keep.text(),
+            )
+        )
+        checks.append(
+            (
+                "the thread records the kept model",
+                "keep/fake-model" in keep.text() and "keep/other-model" not in keep.text(),
+            )
+        )
+        # The kept model is on the thread now, so a second Enter dispatches a
+        # new turn with it instead of replaying the declined pick.
+        time.sleep(1.5)
+        keep.send("Reply with KEPT_MODEL_OK")
+        checks.append(
+            (
+                "second reply arrives with the kept model",
+                keep.wait("AGENT_REPLY_EFFORT_OK:fake-model:2", args.timeout),
+            )
+        )
+        model_frames = [
+            frame.get("params") or {}
+            for frame in keep.frames()
+            if (frame.get("params") or {}).get("configId") == "model"
+        ]
+        checks.append(
+            (
+                "the declined pick is not replayed",
+                len(model_frames) >= 2
+                and model_frames[-2].get("value") == "other-model"
+                and model_frames[-1].get("value") == "fake-model",
+            )
+        )
+        (evidence / "keep-screen.txt").write_text(keep.text())
+    finally:
+        keep.quit()
 
     summary = {
         "passed": all(ok for _, ok in checks),

@@ -913,6 +913,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
         TurnEvent::ThreadGoal {
             goal: Some(goal), ..
         } => scrub(goal, secrets),
+        TurnEvent::ModelKept { .. } => {}
         TurnEvent::ToolStarted { tool, detail, .. }
         | TurnEvent::ToolCompleted { tool, detail, .. } => {
             scrub(tool, secrets);

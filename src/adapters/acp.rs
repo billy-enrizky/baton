@@ -120,6 +120,10 @@ pub struct AcpAdapter {
     /// differs by agent version (thinking_level today), so it is read from the
     /// session/new response instead of being assumed.
     session_effort_options: Mutex<HashMap<String, EffortOption>>,
+    /// The model config option each session advertises. A set_config_option
+    /// response reports the value the agent kept, which is the only way to see
+    /// a pick the agent declined.
+    session_model_options: Mutex<HashMap<String, SessionModelOption>>,
     /// Antigravity reads account quota through a separate CLI subcommand.
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
     /// Antigravity writes each turn to a native SQLite trajectory under this profile.
@@ -1832,6 +1836,86 @@ fn forget_effort_option(
     session_effort_options.lock().unwrap().remove(session_id);
 }
 
+/// The model config option a session advertises. Only a select that names
+/// model values counts; a session without one keeps the set_model path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionModelOption {
+    id: String,
+    values: Vec<String>,
+}
+
+fn session_model_option(setup: &Value) -> Option<SessionModelOption> {
+    let options = setup.get("configOptions").and_then(Value::as_array)?;
+    options.iter().find_map(|option| {
+        let category = option.get("category").and_then(Value::as_str).unwrap_or("");
+        let id = option.get("id").and_then(Value::as_str)?;
+        let name = option.get("name").and_then(Value::as_str).unwrap_or("");
+        let is_model = category == "model"
+            || id.eq_ignore_ascii_case("model")
+            || name.to_ascii_lowercase().contains("model");
+        if !is_model || option.get("type").and_then(Value::as_str) != Some("select") {
+            return None;
+        }
+        let mut values = Vec::new();
+        if let Some(entries) = option.get("options").and_then(Value::as_array) {
+            for entry in entries {
+                collect_model_values(entry, &mut values);
+            }
+        }
+        Some(SessionModelOption {
+            id: id.to_string(),
+            values,
+        })
+    })
+}
+
+fn remember_model_option(
+    session_model_options: &Mutex<HashMap<String, SessionModelOption>>,
+    session_id: &str,
+    setup: &Value,
+) {
+    let Some(captured) = session_model_option(setup) else {
+        return;
+    };
+    session_model_options
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), captured);
+}
+
+fn remembered_model_option(
+    session_model_options: &Mutex<HashMap<String, SessionModelOption>>,
+    session_id: &str,
+) -> Option<SessionModelOption> {
+    session_model_options
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+}
+
+fn forget_model_option(
+    session_model_options: &Mutex<HashMap<String, SessionModelOption>>,
+    session_id: &str,
+) {
+    session_model_options.lock().unwrap().remove(session_id);
+}
+
+/// The model the agent kept after a config option change. A response lists
+/// the live options; a current value that differs from the pick means the
+/// agent declined the change.
+fn kept_model(response: &Value, option_id: &str, picked: &str) -> Option<String> {
+    let options = response.get("configOptions").and_then(Value::as_array)?;
+    let option = options
+        .iter()
+        .find(|option| option.get("id").and_then(Value::as_str) == Some(option_id))?;
+    let current = option.get("currentValue").and_then(Value::as_str)?;
+    if current.is_empty() || current == picked {
+        return None;
+    }
+    Some(current.to_string())
+}
+
 fn model_options(setup: &Value) -> Vec<String> {
     let mut models = Vec::new();
     let Some(options) = setup.get("configOptions").and_then(Value::as_array) else {
@@ -2890,6 +2974,7 @@ impl AcpAdapter {
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
             session_effort_options: Mutex::new(HashMap::new()),
+            session_model_options: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             antigravity_profile: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
@@ -2952,6 +3037,7 @@ impl AcpAdapter {
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
             session_effort_options: Mutex::new(HashMap::new()),
+            session_model_options: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             antigravity_profile: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
@@ -3284,20 +3370,57 @@ impl AcpAdapter {
                 .await;
             return Ok(());
         }
-        let set_model = json!({ "sessionId": session_id, "modelId": model });
-        let refused = if self
-            .request(runtime, "session/set_model", set_model)
-            .await
-            .is_ok()
-        {
-            false
-        } else {
-            let set_config =
-                json!({ "sessionId": session_id, "configId": "model", "value": model });
-            self.request(runtime, "session/set_config_option", set_config)
-                .await
-                .is_err()
+        // A session that lists model choices reports the value it kept in the
+        // set_config_option response. Prefer that shape for an advertised
+        // model, so a pick the agent declines is visible instead of replayed.
+        let config_model = remembered_model_option(&self.session_model_options, session_id)
+            .filter(|option| option.values.iter().any(|value| value == model));
+        let mut kept = None;
+        let refused = match config_model {
+            Some(option) => {
+                let set_config = json!({
+                    "sessionId": session_id,
+                    "configId": option.id,
+                    "value": model,
+                });
+                match self
+                    .request(runtime, "session/set_config_option", set_config)
+                    .await
+                {
+                    Ok(response) => {
+                        kept = kept_model(&response, &option.id, model);
+                        false
+                    }
+                    Err(error) if request_refused(&error) => true,
+                    Err(error) => return Err(error),
+                }
+            }
+            None => {
+                let set_model = json!({ "sessionId": session_id, "modelId": model });
+                if self
+                    .request(runtime, "session/set_model", set_model)
+                    .await
+                    .is_ok()
+                {
+                    false
+                } else {
+                    let set_config =
+                        json!({ "sessionId": session_id, "configId": "model", "value": model });
+                    self.request(runtime, "session/set_config_option", set_config)
+                        .await
+                        .is_err()
+                }
+            }
         };
+        if let Some(kept) = kept {
+            let _ = emit.send(TurnEvent::Notice {
+                text: format!(
+                    "{} kept the model {kept}; the pick {model} was declined",
+                    self.key
+                ),
+            });
+            let _ = emit.send(TurnEvent::ModelKept { model: kept });
+        }
         if refused {
             let _ = emit.send(TurnEvent::Notice {
                 text: format!(
@@ -3501,6 +3624,7 @@ impl BatonAdapter for AcpAdapter {
         if let Some(session_id) = created.get("sessionId").and_then(Value::as_str) {
             remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
             remember_effort_option(&self.session_effort_options, session_id, &created);
+            remember_model_option(&self.session_model_options, session_id, &created);
             let previous = runtime.warm_session.lock().await.replace(WarmSession {
                 cwd: input.cwd.clone(),
                 session_id: session_id.to_string(),
@@ -3509,6 +3633,7 @@ impl BatonAdapter for AcpAdapter {
             // dead once the session is no longer reachable.
             if let Some(previous) = previous.filter(|previous| previous.session_id != session_id) {
                 forget_effort_option(&self.session_effort_options, &previous.session_id);
+                forget_model_option(&self.session_model_options, &previous.session_id);
             }
         }
         Ok(model_options(&created))
@@ -3530,12 +3655,14 @@ impl BatonAdapter for AcpAdapter {
         };
         remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
         remember_effort_option(&self.session_effort_options, session_id, &created);
+        remember_model_option(&self.session_model_options, session_id, &created);
         let previous = runtime.warm_session.lock().await.replace(WarmSession {
             cwd: input.cwd,
             session_id: session_id.to_string(),
         });
         if let Some(previous) = previous.filter(|previous| previous.session_id != session_id) {
             forget_effort_option(&self.session_effort_options, &previous.session_id);
+            forget_model_option(&self.session_model_options, &previous.session_id);
         }
         Ok(())
     }
@@ -3580,6 +3707,11 @@ impl BatonAdapter for AcpAdapter {
                             &session.native_session_id,
                             &resumed,
                         );
+                        remember_model_option(
+                            &self.session_model_options,
+                            &session.native_session_id,
+                            &resumed,
+                        );
                         session.native_session_id
                     }
                     None => {
@@ -3597,6 +3729,11 @@ impl BatonAdapter for AcpAdapter {
                                 );
                                 remember_effort_option(
                                     &self.session_effort_options,
+                                    session_id,
+                                    &created,
+                                );
+                                remember_model_option(
+                                    &self.session_model_options,
                                     session_id,
                                     &created,
                                 );
@@ -3623,6 +3760,11 @@ impl BatonAdapter for AcpAdapter {
                                 );
                                 remember_effort_option(
                                     &self.session_effort_options,
+                                    session_id,
+                                    &created,
+                                );
+                                remember_model_option(
+                                    &self.session_model_options,
                                     session_id,
                                     &created,
                                 );
@@ -6509,6 +6651,235 @@ mod tests {
             "{notices:?}"
         );
         assert_eq!(replies.concat(), "LEVEL_DONE");
+    }
+
+    async fn fake_kept_model_agent(
+        read: tokio::io::DuplexStream,
+        mut write: tokio::io::DuplexStream,
+        frames: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        keep: bool,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let model_option = |current: &str| {
+            json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": current,
+                "options": [
+                    { "value": "agent", "name": "Current" },
+                    { "value": "beta", "name": "Beta" }
+                ]
+            })
+        };
+        let mut lines = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let frame: Value = match serde_json::from_str(line.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+            let id = frame.get("id").cloned();
+            match method {
+                "initialize" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 2 }
+                        }),
+                    )
+                    .await;
+                }
+                "authenticate" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "sessionId": "kept-session",
+                                "configOptions": [model_option("agent")]
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_config_option" => {
+                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                    frames.lock().unwrap().push(params);
+                    let applied = !keep;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "configOptions": [model_option(if applied { "beta" } else { "agent" })]
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_model" => {
+                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                    frames.lock().unwrap().push(params);
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/set_mode" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "kept-session",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "KEPT_DONE" }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "kept-session",
+                                "update": { "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn" }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn run_kept_model_turn(keep: bool) -> (Vec<Value>, Vec<TurnEvent>) {
+        use std::sync::Arc;
+
+        let frames: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let frames_for = frames.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_kept_model_agent(
+                server_read,
+                server_write,
+                frames_for.clone(),
+                keep,
+            ));
+            Ok(halves)
+        });
+        let key = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let mut adapter = AcpAdapter::configured(key, spawner);
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "beta".into(),
+                    effort: None,
+                    prompt: "hi".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await
+        .expect("kept-model turn timed out")
+        .expect("kept-model turn failed");
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        let frames = frames.lock().unwrap().clone();
+        adapter.dispose().await.unwrap();
+        (frames, events)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_the_agent_keeps_is_reported_instead_of_replayed() {
+        let (frames, events) = run_kept_model_turn(true).await;
+        let selected: Vec<&Value> = frames
+            .iter()
+            .filter(|frame| frame.get("configId") == Some(&json!("model")))
+            .collect();
+        assert_eq!(selected.len(), 1, "{frames:?}");
+        assert_eq!(selected[0].get("value"), Some(&json!("beta")));
+        assert!(
+            !frames.iter().any(|frame| frame.get("modelId").is_some()),
+            "an advertised model uses the config option, not set_model: {frames:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ModelKept { model } if model == "agent")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::Notice { text }
+                    if text.contains("kept the model agent") && text.contains("beta")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_the_agent_applies_is_not_reported_as_kept() {
+        let (frames, events) = run_kept_model_turn(false).await;
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.get("configId") == Some(&json!("model")))
+                .count(),
+            1,
+            "{frames:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ModelKept { .. })),
+            "{events:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

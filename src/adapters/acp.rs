@@ -4185,12 +4185,12 @@ mod tests {
         antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
         antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
         client_capabilities, effort_option, elicitation_form_response, handle_session_update,
-        merged_tool_call, merged_tool_update, permission_choices, pick_permission_option,
-        prompt_content, question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
-        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
-        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, EffortOption,
-        HalvesSpawner, OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
-        ACP_TOOL_COMMAND_MAX_CHARS,
+        merged_tool_call, merged_tool_update, model_options, permission_choices,
+        pick_permission_option, prompt_content, question_answers_or_cancel,
+        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
+        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
+        AcpAdapter, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -6120,6 +6120,24 @@ mod tests {
         ] {
             assert!(antigravity_failure_notice(reply).is_none(), "{reply:?}");
         }
+    }
+
+    #[test]
+    fn model_options_keeps_every_advertised_model() {
+        let models: Vec<Value> = (0..300)
+            .map(|index| serde_json::json!({"value": format!("model-{index}")}))
+            .collect();
+        let setup = serde_json::json!({
+            "configOptions": [{
+                "id": "model",
+                "type": "select",
+                "options": models,
+            }]
+        });
+        let listed = model_options(&setup);
+        assert_eq!(listed.len(), 300);
+        assert_eq!(listed.first().map(String::as_str), Some("model-0"));
+        assert_eq!(listed.last().map(String::as_str), Some("model-299"));
     }
 
     #[test]

@@ -2496,6 +2496,8 @@ fn antigravity_session_loss_notice(notice: &str) -> bool {
         || body.contains("unknown model key MODEL_PLACEHOLDER_")
         || body.contains("Failed to rebuild agent: ")
         || body.contains("Corrupted thought signature")
+        || body.contains("INVALID_MEDIA")
+        || body.contains("the file or media data is empty, corrupted, or malformed")
 }
 
 fn antigravity_session_database(profile: &Path, session_id: &str) -> Option<PathBuf> {
@@ -5136,12 +5138,17 @@ mod tests {
             "\u{26a0} failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
             "Agent connection was lost and could not be re-established: Failed to rebuild agent: missing",
             "\u{26a0} INVALID_ARGUMENT (code 400): Corrupted thought signature",
+            "{\"error\":{\"details\":[{\"reason\":\"INVALID_MEDIA\"}],\"status\":\"INVALID_ARGUMENT\"}}",
+            "Error 400, Message: Media input rejected., Details: [map[reason:INVALID_MEDIA]]",
+            "\u{26a0} INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.",
         ] {
             assert!(antigravity_session_loss_notice(notice), "{notice:?}");
         }
         for notice in [
             "\u{26a0} There was a network issue connecting to the server, please try again.",
             "\u{26a0} UNAVAILABLE (code 14)",
+            "\u{26a0} INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+            "\u{26a0} INVALID_ARGUMENT (code 400): request inline media budget exceeded: request media exceeds limit",
         ] {
             assert!(!antigravity_session_loss_notice(notice), "{notice:?}");
         }

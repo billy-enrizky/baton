@@ -20131,8 +20131,29 @@ fn compact_provider_name(provider: ProviderId) -> String {
     }
 }
 
+fn compact_harness_name(state: &TuiState) -> String {
+    if state.thread.provider_key.builtin().is_none() {
+        state.thread.provider_key.to_string()
+    } else {
+        compact_provider_name(state.thread.current_provider)
+    }
+}
+
 fn compact_native_reason(state: &TuiState) -> Option<String> {
     let provider = state.thread.current_provider;
+    if crate::provider_runtime::is_configured_droid_agent(&state.home, &state.thread.provider_key) {
+        let name = compact_harness_name(state);
+        return match state
+            .store
+            .lock()
+            .unwrap()
+            .get_provider_session(&state.thread.id, state.thread.provider_key.clone())
+        {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!("no {name} session yet; send a turn first")),
+            Err(error) => Some(format!("cannot read the {name} session: {error}")),
+        };
+    }
     if !matches!(provider, ProviderId::Codex | ProviderId::Claude) {
         return Some(format!(
             "{provider} has no native compaction; use the stored summary"
@@ -20192,8 +20213,8 @@ fn start_native_compact(state: &mut TuiState) {
     state.compact_running = true;
     state.compact_request = state.compact_request.wrapping_add(1);
     let request = state.compact_request;
-    let provider = state.thread.current_provider;
-    state.notice = Some(format!("compacting {provider} natively..."));
+    let name = compact_harness_name(state);
+    state.notice = Some(format!("compacting {name} natively..."));
     let home = state.home.clone();
     let source = state.thread.clone();
     let sender = state.compact_sender.clone();
@@ -42845,7 +42866,7 @@ fn draw_compact_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState,
         ),
         Style::default().fg(COLORS.muted),
     )];
-    let provider_name = compact_provider_name(state.thread.current_provider);
+    let provider_name = compact_harness_name(state);
     let native_label = format!("Native {provider_name} compaction");
     let native_detail = if native.is_none() {
         format!("asks {provider_name} to compact its own context")
@@ -78989,6 +79010,39 @@ exit 1
             .upsert_provider_session(&state.thread.id, ProviderId::Codex, "native-1", None, None)
             .unwrap();
         assert_eq!(compact_native_reason(&state), None);
+    }
+
+    #[test]
+    fn a_configured_droid_agent_gets_native_compaction() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"agents":{"droid":{"command":"droid","args":["exec","--output-format","acp"]}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Cursor;
+        state.thread.provider_key = crate::types::ProviderKey::parse("droid").unwrap();
+        assert!(compact_native_reason(&state)
+            .unwrap_or_default()
+            .contains("no droid session yet"));
+        assert_eq!(compact_harness_name(&state), "droid");
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(
+                &state.thread.id,
+                state.thread.provider_key.clone(),
+                "droid-session-1",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(compact_native_reason(&state), None);
+        state.overlay = Overlay::CompactPicker { selected: 0 };
+        let screen = buffer_lines(&render_state(&state, 120, 36)).join("\n");
+        assert!(screen.contains("Native droid compaction"), "{screen}");
     }
 
     #[test]

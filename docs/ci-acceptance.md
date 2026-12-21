@@ -4,7 +4,7 @@ The Check job's Clippy step was the critical path after the single focused test 
 
 Three owner dispatches on probe branch `probe-clippy-two-jobs` ran the full suite with the two-job script: 50783120351 (Check 38 seconds, Clippy step 22), 50783834273 (45, 29), and 50783844658 (35, 23). The step median is 23 seconds against 36 to 46 before, the Check job median is 38 against 52 to 63, every run passed, and clippy debt stayed 0. No out-of-memory failure appeared. The dispatches spend about three minutes in the lib-1 per-test timing seed, which is the owner-only timing map write and not the Check path.
 
-Two jobs are kept: the median Clippy step is under 41 seconds and all three runs passed. A cold all-targets run at four jobs was killed previously, so four is not taken. The next main push confirms the normal path.
+Two jobs are kept: the median Clippy step is under 41 seconds and all three runs passed. A cold all-targets run at four jobs was killed previously, so four is not taken. The first main push, 50785725368, confirmed the normal path: Check 45 seconds with a 21 second Clippy step, and the full suite passed at 91 seconds created to verify.
 
 # Baton CI acceptance record
 

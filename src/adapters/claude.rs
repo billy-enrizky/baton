@@ -659,6 +659,33 @@ fn tool_result_failure_line(block: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The exit status a completed tool row records: a failed command's parsed
+/// code, `1` when the error text has none, and `0` for a normal result.
+fn tool_result_exit_code(is_error: bool, block: &Value) -> Option<i64> {
+    if is_error {
+        tool_result_text(block)
+            .as_deref()
+            .and_then(claude_exit_code)
+            .or(Some(1))
+    } else {
+        Some(0)
+    }
+}
+
+/// Claude Code reports a failed command's exit code only as the first line of
+/// its error text: `Exit code 2` or `Error: Exit code 2`.
+fn claude_exit_code(text: &str) -> Option<i64> {
+    let text = text.trim_start();
+    let text = text.strip_prefix("Error: ").unwrap_or(text);
+    let rest = text.strip_prefix("Exit code ")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
 /// A Claude subagent question carries its parent Task tool-use id. Prefer the
 /// recorded subagent name, and fall back to the raw id when the Task block was
 /// not seen.
@@ -1337,13 +1364,14 @@ impl BatonAdapter for ClaudeAdapter {
                                     {
                                         tools.remove(id);
                                     }
+                                    let result_text = tool_result_text(block);
                                     if let Some(name) = subagent {
                                         let _ = emit.send(TurnEvent::SubagentFinished {
                                             id: (!id.is_empty()).then_some(id.to_string()),
                                             name,
                                             status: if is_error { "failed" } else { "done" }
                                                 .to_string(),
-                                            detail: tool_result_text(block).or(detail.clone()),
+                                            detail: result_text.clone().or(detail.clone()),
                                             effort: None,
                                         });
                                     }
@@ -1362,15 +1390,16 @@ impl BatonAdapter for ClaudeAdapter {
                                     } else if tool == "WebFetch" {
                                         // The input names the URL; the result is
                                         // the fetched summary the row should show.
-                                        tool_result_text(block).or(detail)
+                                        result_text.clone().or(detail)
                                     } else {
                                         detail
                                     };
+                                    let exit_code = tool_result_exit_code(is_error, block);
                                     let _ = emit.send(TurnEvent::ToolCompleted {
                                         id: (!id.is_empty()).then_some(id.to_string()),
                                         tool,
                                         detail,
-                                        exit_code: Some(if is_error { 1 } else { 0 }),
+                                        exit_code,
                                     });
                                 }
                             }
@@ -1616,6 +1645,32 @@ mod tests {
         assert!(
             !adapter.apply_background_frame("thread", &notified),
             "a late notification is ignored"
+        );
+    }
+
+    #[test]
+    fn a_failed_claude_command_reports_its_exit_code() {
+        assert_eq!(
+            claude_exit_code("Exit code 2\nls: cannot access 'src/does-not-exist'"),
+            Some(2)
+        );
+        assert_eq!(
+            claude_exit_code("Error: Exit code 127\nsh: nope: command not found"),
+            Some(127)
+        );
+        assert_eq!(claude_exit_code("Exit code"), None);
+        assert_eq!(claude_exit_code("exit code 2"), None);
+        assert_eq!(
+            tool_result_exit_code(true, &json!({"content": "Exit code 2\nls: cannot access"})),
+            Some(2)
+        );
+        assert_eq!(
+            tool_result_exit_code(true, &json!({"content": "the command failed"})),
+            Some(1)
+        );
+        assert_eq!(
+            tool_result_exit_code(false, &json!({"content": ""})),
+            Some(0)
         );
     }
 

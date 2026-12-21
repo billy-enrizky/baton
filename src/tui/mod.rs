@@ -13889,6 +13889,13 @@ fn handle_key(
                                         "restored {} checkout(s) in {title}",
                                         outcome.restored.len()
                                     ));
+                                    if let Some(record) = entry.task_folder.as_ref() {
+                                        let restored = crate::worktree::record_with_restored(
+                                            record,
+                                            &outcome.restored,
+                                        );
+                                        spawn_task_folder_setup(state, store, &restored, &title);
+                                    }
                                 }
                                 Err(error) => {
                                     state.notice = Some(format!("cannot restore {title}: {error}"))

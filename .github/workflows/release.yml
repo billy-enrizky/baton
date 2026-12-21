@@ -109,6 +109,13 @@ jobs:
         # target too, so a Unix-only test helper cannot rot the Windows suite
         # silently again.
         run: cargo test --locked --release --target ${{ matrix.target }} --lib --no-run
+      - name: Windows selected lib tests
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        # These modules are platform-independent logic plus the two
+        # Windows-gated checks for console input and the config lock. The test
+        # binary was compiled by the step above, so this runs in seconds.
+        run: cargo test --locked --release --target ${{ matrix.target }} --lib -- tui::capability::tests windows_console::tests claim::tests::a_held_config_lock_is_reported_busy_on_windows
       - name: Windows runtime tests
         if: matrix.archive == 'zip'
         shell: pwsh

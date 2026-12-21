@@ -106,6 +106,10 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "goal": goal,
             "paused": paused,
         }),
+        TurnEvent::ModelKept { model } => json!({
+            "type": "model_kept",
+            "model": model,
+        }),
         TurnEvent::SubagentStarted {
             id,
             name,

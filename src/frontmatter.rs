@@ -65,7 +65,101 @@ fn parse_value(first: &str, following: &[&str]) -> Option<String> {
     if first.is_empty() {
         return next_line_value(following);
     }
+    if first.starts_with('"') || first.starts_with('\'') {
+        return quoted_value(first, following);
+    }
     Some(append_continuations(scalar_value(first)?, following))
+}
+
+/// YAML folds one line break into a space and each blank line into a newline.
+fn fold_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\n' {
+            out.push(ch);
+            continue;
+        }
+        let mut extra = 0;
+        while chars.peek() == Some(&'\n') {
+            chars.next();
+            extra += 1;
+        }
+        if extra == 0 {
+            out.push(' ');
+        } else {
+            for _ in 0..extra {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// The index of the quote that closes a scalar still open on this line.
+fn closing_index(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if quote == '"' {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                return Some(index);
+            }
+        } else if ch == '\'' {
+            if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                chars.next();
+                continue;
+            }
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn decode_quoted(inner: &str, quote: char) -> Option<String> {
+    let mut text = fold_lines(inner);
+    text.push(quote);
+    if quote == '"' {
+        double_quoted(&text)
+    } else {
+        single_quoted(&text)
+    }
+}
+
+/// A quoted value that may run past its line. While the quote is open, a
+/// `#`-leading or blank line is content, not a comment or the end of the value.
+fn quoted_value(first: &str, following: &[&str]) -> Option<String> {
+    let quote = first.chars().next()?;
+    let mut text = first.chars().skip(1).collect::<String>();
+    if let Some(index) = closing_index(&text, quote) {
+        return Some(append_continuations(
+            decode_quoted(&text[..index], quote)?,
+            following,
+        ));
+    }
+    for line in following {
+        if line.trim().is_empty() {
+            text.push('\n');
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            return None;
+        }
+        text.push('\n');
+        text.push_str(line.trim());
+        if let Some(index) = closing_index(&text, quote) {
+            return decode_quoted(&text[..index], quote);
+        }
+    }
+    None
 }
 
 /// A value that starts on the line after the key. A sequence or a mapping is
@@ -88,6 +182,9 @@ fn next_line_value(following: &[&str]) -> Option<String> {
     }
     if is_mapping_line(value) {
         return None;
+    }
+    if value.starts_with('"') || value.starts_with('\'') {
+        return quoted_value(value, &following[start + 1..]);
     }
     Some(append_continuations(
         scalar_value(value)?,
@@ -269,6 +366,42 @@ mod tests {
             value_from_lines(&plain, "description").as_deref(),
             Some("First line second line")
         );
+    }
+
+    #[test]
+    fn an_open_quoted_scalar_keeps_hash_lines_and_blank_breaks() {
+        let lines = [
+            "description: \"Triages issues like",
+            "  #12 and #34.\"",
+            "name: next",
+        ];
+        assert_eq!(
+            value_from_lines(&lines, "description").as_deref(),
+            Some("Triages issues like #12 and #34.")
+        );
+        let blank = [
+            "description: 'First line",
+            "",
+            "  second line",
+            "  third'",
+            "name: next",
+        ];
+        assert_eq!(
+            value_from_lines(&blank, "description").as_deref(),
+            Some("First line\nsecond line third")
+        );
+        let doubled = ["description: 'It''s open", "  and done'"];
+        assert_eq!(
+            value_from_lines(&doubled, "description").as_deref(),
+            Some("It's open and done")
+        );
+        let next_line = ["description:", "  \"First", "  #second\""];
+        assert_eq!(
+            value_from_lines(&next_line, "description").as_deref(),
+            Some("First #second")
+        );
+        let unterminated = ["description: \"never closed", "  more"];
+        assert_eq!(value_from_lines(&unterminated, "description"), None);
     }
 
     #[test]

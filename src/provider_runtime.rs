@@ -1,8 +1,11 @@
 //! Provider process wiring shared by the CLI, MCP, and the TUI engine.
 
 use anyhow::Result;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::opencode::{OpenCodeAdapter, OpenCodeChild, OpenCodeSpawner};
@@ -615,6 +618,9 @@ pub async fn compact_native_session(
     source: &ThreadRow,
     recorder: ProcessRecorder,
 ) -> Result<crate::adapters::CompactOutcome> {
+    if let Some(agent) = droid_agent(home, &source.provider_key) {
+        return compact_droid_session(store, source, &agent).await;
+    }
     match source.current_provider {
         ProviderId::Codex => compact_codex_session(store, home, source, recorder).await,
         ProviderId::Claude => compact_claude_session(store, home, source, recorder).await,
@@ -683,9 +689,564 @@ pub async fn fork_codex_session(
     Ok(native.map(|id| (id, model)))
 }
 
+/// Droid's ACP server has no compaction. Its stream-jsonrpc mode compacts a
+/// saved session, and the live ACP process reads the compacted history on its
+/// next turn. The exchange below mirrors that two-request protocol.
+const DROID_COMPACT_MAX_LINE_BYTES: usize = 256 * 1024;
+const DROID_COMPACT_TIMEOUT_SECS: u64 = 600;
+const DROID_COMPACT_EXIT_GRACE_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DroidPhase {
+    Loading,
+    Compacting,
+    Done,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DroidStep {
+    Write(String),
+    Done { removed_count: Option<u64> },
+    Failed(String),
+}
+
+/// A configured agent is Droid when its program is `droid` and its ACP entry
+/// runs the `exec` subcommand. Leading arguments before `exec` are kept so a
+/// wrapper program still runs.
+fn is_droid_agent(agent: &crate::config::ConfiguredAgent) -> bool {
+    Path::new(&agent.command)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        == Some("droid")
+        && agent.args.iter().any(|arg| arg == "exec")
+}
+
+fn droid_agent(
+    home: &Path,
+    key: &crate::types::ProviderKey,
+) -> Option<crate::config::ConfiguredAgent> {
+    crate::config::configured_agents(home)
+        .ok()?
+        .get(key)
+        .filter(|agent| is_droid_agent(agent))
+        .cloned()
+}
+
+/// Whether this thread's configured agent can compact through Droid's
+/// stream-jsonrpc side channel.
+pub fn is_configured_droid_agent(home: &Path, key: &crate::types::ProviderKey) -> bool {
+    droid_agent(home, key).is_some()
+}
+
+/// The side-channel arguments keep any wrapper prefix, replace the ACP entry
+/// with the stream-jsonrpc entry, and run in the thread's directory.
+fn droid_compact_args(agent: &crate::config::ConfiguredAgent, cwd: &str) -> Option<Vec<String>> {
+    let exec = agent.args.iter().position(|arg| arg == "exec")?;
+    let mut args = agent.args[..exec].to_vec();
+    args.extend([
+        "exec".to_string(),
+        "--input-format".to_string(),
+        "stream-jsonrpc".to_string(),
+        "--output-format".to_string(),
+        "stream-jsonrpc".to_string(),
+        "--cwd".to_string(),
+        cwd.to_string(),
+    ]);
+    Some(args)
+}
+
+fn droid_request(id: &str, method: &str, params: Value) -> String {
+    let mut line = json!({
+        "type": "request",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+fn droid_error_text(error: &Value) -> String {
+    match error {
+        Value::String(text) if !text.is_empty() => text.clone(),
+        Value::Object(map) => map
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "unknown error".to_string()),
+        _ => "unknown error".to_string(),
+    }
+}
+
+/// Loads the session, then compacts it only once the load has answered, because
+/// Droid drops a compaction that arrives before its session is loaded.
+struct DroidCompactionExchange {
+    session_id: String,
+    phase: DroidPhase,
+}
+
+impl DroidCompactionExchange {
+    fn new(session_id: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            phase: DroidPhase::Loading,
+        }
+    }
+
+    fn open(&self) -> String {
+        droid_request(
+            "load",
+            "droid.load_session",
+            json!({ "sessionId": self.session_id }),
+        )
+    }
+
+    /// Undefined when the message does not answer the current request.
+    fn read_message(&mut self, message: &Value) -> Option<DroidStep> {
+        if message.get("type").and_then(Value::as_str) != Some("response") {
+            return None;
+        }
+        let id = message.get("id").and_then(Value::as_str)?;
+        let failure = message.get("error").map(droid_error_text);
+        if self.phase == DroidPhase::Loading && id == "load" {
+            if let Some(failure) = failure {
+                self.phase = DroidPhase::Done;
+                return Some(DroidStep::Failed(format!(
+                    "Droid could not open this chat to compact it: {failure}"
+                )));
+            }
+            self.phase = DroidPhase::Compacting;
+            return Some(DroidStep::Write(droid_request(
+                "compact",
+                "droid.compact_session",
+                json!({}),
+            )));
+        }
+        if self.phase != DroidPhase::Compacting || id != "compact" {
+            return None;
+        }
+        self.phase = DroidPhase::Done;
+        if let Some(failure) = failure {
+            return Some(DroidStep::Failed(format!(
+                "Droid could not compact this chat: {failure}"
+            )));
+        }
+        let result = message.get("result");
+        if let Some(new_session_id) = result
+            .and_then(|result| result.get("newSessionId"))
+            .and_then(Value::as_str)
+        {
+            if new_session_id != self.session_id {
+                return Some(DroidStep::Failed(
+                    "Droid moved the compacted chat to another session".to_string(),
+                ));
+            }
+        }
+        let removed_count = result
+            .and_then(|result| result.get("removedCount"))
+            .and_then(Value::as_u64);
+        Some(DroidStep::Done { removed_count })
+    }
+
+    /// A load response can carry the whole session. Inspect the captured prefix
+    /// instead of buffering the line; a notification is ignorable, anything else
+    /// that answers is too large to trust.
+    fn read_oversized_line(&mut self, prefix: &str) -> Option<DroidStep> {
+        if prefix.contains("\"type\":\"notification\"")
+            || prefix.contains("\"type\": \"notification\"")
+        {
+            return None;
+        }
+        self.phase = DroidPhase::Done;
+        Some(DroidStep::Failed(
+            "Droid returned a response too large to read while compacting".to_string(),
+        ))
+    }
+}
+
+async fn write_droid_line(
+    stdin: &mut tokio::process::ChildStdin,
+    line: &str,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    tokio::time::timeout_at(deadline, stdin.write_all(line.as_bytes()))
+        .await
+        .map_err(|_| anyhow::anyhow!("Droid compaction timed out"))??;
+    tokio::time::timeout_at(deadline, stdin.flush())
+        .await
+        .map_err(|_| anyhow::anyhow!("Droid compaction timed out"))??;
+    Ok(())
+}
+
+async fn read_bounded_stderr(mut stderr: tokio::process::ChildStderr, limit: usize) -> String {
+    let mut tail = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                tail.extend_from_slice(&buffer[..read]);
+                if tail.len() > limit {
+                    let excess = tail.len() - limit;
+                    tail.drain(..excess);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&tail).to_string()
+}
+
+fn droid_compact_timeout() -> Duration {
+    std::env::var("BATON_DROID_COMPACT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DROID_COMPACT_TIMEOUT_SECS))
+}
+
+async fn run_droid_compaction(
+    agent: &crate::config::ConfiguredAgent,
+    args: &[String],
+    cwd: &str,
+    session_id: &str,
+) -> Result<Option<u64>> {
+    let mut command = tokio::process::Command::new(&agent.command);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for (key, value) in &agent.env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("Droid compaction could not start: {error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Droid compaction has no stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Droid compaction has no stdout"))?;
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(read_bounded_stderr(stderr, 4096)));
+    let secrets: Vec<String> = agent.env.values().cloned().collect();
+    let deadline = tokio::time::Instant::now() + droid_compact_timeout();
+    let mut exchange = DroidCompactionExchange::new(session_id);
+    let open = exchange.open();
+    let outcome = async {
+        write_droid_line(&mut stdin, &open, deadline).await?;
+        let mut reader = tokio::io::BufReader::new(stdout);
+        let mut chunk = [0u8; 8192];
+        let mut line = Vec::new();
+        let mut prefix = Vec::new();
+        let mut oversized = false;
+        'lines: loop {
+            let read = tokio::time::timeout_at(deadline, reader.read(&mut chunk))
+                .await
+                .map_err(|_| anyhow::anyhow!("Droid compaction timed out"))??;
+            if read == 0 {
+                anyhow::bail!("Droid compaction ended before it answered");
+            }
+            for &byte in &chunk[..read] {
+                if byte == b'\n' {
+                    let step = if oversized {
+                        exchange.read_oversized_line(&String::from_utf8_lossy(&prefix))
+                    } else {
+                        match serde_json::from_str::<Value>(String::from_utf8_lossy(&line).trim()) {
+                            Ok(message) => exchange.read_message(&message),
+                            Err(_) => None,
+                        }
+                    };
+                    line.clear();
+                    prefix.clear();
+                    oversized = false;
+                    match step {
+                        Some(DroidStep::Write(payload)) => {
+                            write_droid_line(&mut stdin, &payload, deadline).await?
+                        }
+                        Some(DroidStep::Done { removed_count }) => break 'lines Ok(removed_count),
+                        Some(DroidStep::Failed(message)) => anyhow::bail!(message),
+                        None => {}
+                    }
+                } else {
+                    if prefix.len() < 4096 {
+                        prefix.push(byte);
+                    }
+                    if !oversized {
+                        line.push(byte);
+                        if line.len() > DROID_COMPACT_MAX_LINE_BYTES {
+                            line.clear();
+                            oversized = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .await;
+    drop(stdin);
+    if outcome.is_err() {
+        let _ = child.kill().await;
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(DROID_COMPACT_EXIT_GRACE_SECS),
+        child.wait(),
+    )
+    .await
+    .is_err()
+    {
+        let _ = child.kill().await;
+    }
+    let stderr_tail = match stderr_task {
+        Some(task) => task.await.unwrap_or_default(),
+        None => String::new(),
+    };
+    let stderr_tail = crate::redact::redact(&stderr_tail, &secrets)
+        .trim()
+        .to_string();
+    match outcome {
+        Ok(removed) => Ok(removed),
+        Err(error) if stderr_tail.is_empty() => Err(error),
+        Err(error) => Err(anyhow::anyhow!("{error}: {stderr_tail}")),
+    }
+}
+
+async fn compact_droid_session(
+    store: &BatonStore,
+    source: &ThreadRow,
+    agent: &crate::config::ConfiguredAgent,
+) -> Result<crate::adapters::CompactOutcome> {
+    let args = droid_compact_args(agent, &source.cwd)
+        .ok_or_else(|| anyhow::anyhow!("{} is not a droid ACP agent", source.provider_key))?;
+    let session = store
+        .get_provider_session(&source.id, source.provider_key.clone())?
+        .ok_or_else(|| anyhow::anyhow!("thread has no {} session", source.provider_key))?;
+    let _removed =
+        run_droid_compaction(agent, &args, &source.cwd, &session.native_session_id).await?;
+    Ok(crate::adapters::CompactOutcome {
+        compacted: true,
+        before: None,
+        after: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConfiguredAgent;
+    use crate::types::ProviderKey;
+    use std::collections::BTreeMap;
+
+    fn droid_agent_fixture(command: &str) -> ConfiguredAgent {
+        ConfiguredAgent {
+            key: ProviderKey::parse("droid").unwrap(),
+            command: command.to_string(),
+            args: vec![
+                "exec".to_string(),
+                "--output-format".to_string(),
+                "acp".to_string(),
+            ],
+            env: BTreeMap::new(),
+            model: None,
+        }
+    }
+
+    #[test]
+    fn droid_compact_args_replace_the_acp_entry_and_keep_the_wrapper() {
+        let agent = droid_agent_fixture("droid");
+        assert_eq!(
+            droid_compact_args(&agent, "/work"),
+            Some(vec![
+                "exec".to_string(),
+                "--input-format".to_string(),
+                "stream-jsonrpc".to_string(),
+                "--output-format".to_string(),
+                "stream-jsonrpc".to_string(),
+                "--cwd".to_string(),
+                "/work".to_string(),
+            ])
+        );
+        let wrapped = ConfiguredAgent {
+            command: "my-wrapper".to_string(),
+            args: vec![
+                "--verbose".to_string(),
+                "exec".to_string(),
+                "--output-format".to_string(),
+                "acp".to_string(),
+            ],
+            ..droid_agent_fixture("my-wrapper")
+        };
+        assert!(!is_droid_agent(&wrapped));
+        let wrapped = ConfiguredAgent {
+            command: "droid".to_string(),
+            ..wrapped
+        };
+        assert!(is_droid_agent(&wrapped));
+        assert_eq!(
+            droid_compact_args(&wrapped, "/work").map(|args| args[0].clone()),
+            Some("--verbose".to_string())
+        );
+        let plain = ConfiguredAgent {
+            args: vec!["--acp".to_string()],
+            ..droid_agent_fixture("droid")
+        };
+        assert!(!is_droid_agent(&plain));
+        assert_eq!(droid_compact_args(&plain, "/work"), None);
+    }
+
+    #[test]
+    fn a_droid_exchange_loads_then_compacts() {
+        let mut exchange = DroidCompactionExchange::new("session-1");
+        let open = exchange.open();
+        assert!(open.contains("droid.load_session"), "{open}");
+        assert!(open.contains("session-1"), "{open}");
+        let step = exchange.read_message(&json!({
+            "type": "response",
+            "id": "load",
+            "result": {},
+        }));
+        let Some(DroidStep::Write(compact)) = step else {
+            panic!("the load response must write the compact request: {step:?}");
+        };
+        assert!(compact.contains("droid.compact_session"), "{compact}");
+        assert_eq!(
+            exchange.read_message(&json!({
+                "type": "response",
+                "id": "compact",
+                "result": { "removedCount": 3 },
+            })),
+            Some(DroidStep::Done {
+                removed_count: Some(3)
+            })
+        );
+    }
+
+    #[test]
+    fn a_droid_load_error_names_the_chat() {
+        let mut exchange = DroidCompactionExchange::new("session-1");
+        let step = exchange.read_message(&json!({
+            "type": "response",
+            "id": "load",
+            "error": { "message": "no such session" },
+        }));
+        let Some(DroidStep::Failed(message)) = step else {
+            panic!("a load error must fail: {step:?}");
+        };
+        assert_eq!(
+            message,
+            "Droid could not open this chat to compact it: no such session"
+        );
+    }
+
+    #[test]
+    fn a_droid_compaction_moved_to_another_session_fails() {
+        let mut exchange = DroidCompactionExchange::new("session-1");
+        let step = exchange.read_message(&json!({
+            "type": "response",
+            "id": "load",
+            "result": {},
+        }));
+        assert!(matches!(step, Some(DroidStep::Write(_))));
+        let step = exchange.read_message(&json!({
+            "type": "response",
+            "id": "compact",
+            "result": { "newSessionId": "session-2" },
+        }));
+        let Some(DroidStep::Failed(message)) = step else {
+            panic!("a moved session must fail: {step:?}");
+        };
+        assert!(message.contains("another session"), "{message}");
+    }
+
+    #[test]
+    fn a_droid_notification_is_ignored() {
+        let mut exchange = DroidCompactionExchange::new("session-1");
+        assert_eq!(
+            exchange.read_message(&json!({
+                "type": "notification",
+                "method": "droid.progress",
+            })),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_droid_side_channel_runs_load_then_compact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let capture = dir.path().join("capture.txt");
+        let script = dir.path().join("droid");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+set -eu
+read -r first
+printf '%s\n' "$first" >> '{capture}'
+printf '%s\n' '{{"type":"response","id":"load","result":{{}}}}'
+read -r second
+printf '%s\n' "$second" >> '{capture}'
+printf '%s\n' '{{"type":"response","id":"compact","result":{{"removedCount":2}}}}'
+"#,
+                capture = capture.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = droid_agent_fixture(&script.to_string_lossy());
+        let cwd = dir.path().to_string_lossy().to_string();
+        let args = droid_compact_args(&agent, &cwd).unwrap();
+        assert_eq!(
+            run_droid_compaction(&agent, &args, &cwd, "session-1")
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        let captured = std::fs::read_to_string(&capture).unwrap();
+        assert!(captured.contains("droid.load_session"), "{captured}");
+        assert!(captured.contains("droid.compact_session"), "{captured}");
+        assert!(captured.contains("session-1"), "{captured}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_droid_load_failure_reports_the_stderr_tail() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("droid");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+read -r first
+printf 'load failed: no session\n' >&2
+printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = droid_agent_fixture(&script.to_string_lossy());
+        let cwd = dir.path().to_string_lossy().to_string();
+        let args = droid_compact_args(&agent, &cwd).unwrap();
+        let error = run_droid_compaction(&agent, &args, &cwd, "session-1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not open this chat"), "{error}");
+        assert!(error.contains("load failed: no session"), "{error}");
+    }
+
     use crate::store::NewThread;
     use std::sync::Mutex;
 

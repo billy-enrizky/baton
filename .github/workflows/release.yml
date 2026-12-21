@@ -55,7 +55,11 @@ jobs:
     name: ${{ matrix.target }}
     needs: guard
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # The Windows job compiles the product, compiles the lib test target, runs
+    # the selected tests, and runs the runtime test. v0.4.390 took 19m49s and
+    # v0.4.391 hit the old 30m cap after 8m build, 8m35s test compile, and 8m
+    # selected tests, so the cap leaves measured headroom.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

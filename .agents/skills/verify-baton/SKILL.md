@@ -5,7 +5,7 @@ description: "Drive baton's Rust CLI, TUI, and MCP stdio and HTTP server through
 
 # Verify baton
 
-Baton is a terminal app, so the proof is a terminal transcript, not a unit test alone. This skill builds the debug binary once, starts each drive in its own PTY with a temporary `BATON_HOME` and working directory, captures a full screen after forcing a redraw, and preserves the evidence. It also runs the slash sweep, the hermetic MCP probe, and the installed-binary check after a release.
+Baton is a terminal app, so the proof is a terminal transcript, not a unit test alone. This skill builds the debug binary once, starts each drive in its own PTY with a temporary `BATON_HOME` and working directory, captures a full screen after forcing a redraw, and preserves the evidence. It also runs the slash sweep, the hermetic MCP probe, and the installed-binary check after a release. `scripts/selftest.py` checks every referenced script compiles and proves the PTY oracle can fail.
 
 ## Launch
 
@@ -77,7 +77,13 @@ The helper writes a timestamped folder under `--evidence-dir` with:
 The helper waits for `/quit` and reaps its child. If it times out, it sends SIGTERM then SIGKILL to that exact PID. Remove only the temporary directories the drive created:
 
 ```sh
-rm -rf "$BATON_HOME" "$WORKDIR"
+python3 - "$BATON_HOME" "$WORKDIR" <<'PY'
+import shutil
+import sys
+
+for path in sys.argv[1:]:
+    shutil.rmtree(path)
+PY
 ```
 
 Do not remove `local_docs/verification/evidence/`.

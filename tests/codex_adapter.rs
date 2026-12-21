@@ -2157,7 +2157,7 @@ async fn codex_adapter_routes_user_input_questions() {
     assert_eq!(response["id"], 91);
     assert_eq!(
         response["result"]["answers"]["schema_preference"]["answers"][0],
-        "Strict schemas"
+        "Strict schemas \u{2014} Tight validation"
     );
     tokio::time::timeout(Duration::from_secs(10), turn)
         .await

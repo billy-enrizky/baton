@@ -1081,6 +1081,184 @@ async fn fake_claude_steer_backgrounds_tool(
     .await;
 }
 
+async fn fake_claude_steer_keeps_batch_foreground(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    observed: std::sync::mpsc::Sender<Value>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    // One assistant message with two top-level calls: a slow writer and a read
+    // that waits on it. Claude starts the read as soon as the writer moves to
+    // the background, so the writer must stay in the foreground.
+    send(
+        &mut write,
+        json!({
+            "type": "assistant",
+            "session_id": "claude-steer-batch",
+            "message": {
+                "id": "msg-batch",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "tool-1",
+                        "name": "Bash",
+                        "input": { "command": "sh slow-writer.sh result.txt" }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "tool-2",
+                        "name": "Read",
+                        "input": { "file_path": "result.txt" }
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    line.clear();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let steer: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+    let _ = observed.send(steer);
+    line.clear();
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(1200),
+        lines.read_line(&mut line),
+    )
+    .await
+    {
+        Ok(Ok(read)) if read > 0 => {
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            let request_id = request
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let _ = observed.send(request);
+            if !request_id.is_empty() {
+                send(
+                    &mut write,
+                    json!({
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": request_id,
+                            "response": { "backgrounded": true }
+                        }
+                    }),
+                )
+                .await;
+            }
+        }
+        _ => {
+            let _ = observed.send(json!({ "type": "no_background_request" }));
+        }
+    }
+    send(
+        &mut write,
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "result": "batch stayed foreground",
+            "session_id": "claude-steer-batch",
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_steer_keeps_a_command_later_batch_calls_wait_on() {
+    let (observed_sender, observed_receiver) = std::sync::mpsc::channel::<Value>();
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_steer_keeps_batch_foreground(
+                server_read,
+                server_write,
+                observed_sender.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let steer = adapter.steer_handle().expect("claude exposes steering");
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let turn = tokio::spawn(async move {
+        adapter
+            .start_turn(
+                baton::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "baton-thread".into(),
+                    cwd: "/work".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    effort: None,
+                    prompt: "write then read".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                event_receiver.try_recv(),
+                Ok(baton::adapters::TurnEvent::ToolStarted { .. })
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the batch is running");
+
+    let request = baton::adapters::SteerRequest {
+        thread_id: "baton-thread".into(),
+        turn: 1,
+        text: "change direction".into(),
+    };
+    assert_eq!(
+        steer(request).await,
+        baton::adapters::SteerOutcome::Delivered
+    );
+
+    let result = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("turn completes")
+        .expect("turn task joins");
+    assert!(result.is_ok());
+    let observed: Vec<Value> = observed_receiver.iter().collect();
+    assert!(
+        observed.iter().any(|value| {
+            value["message"]["content"][0]["text"].as_str() == Some("change direction")
+        }),
+        "{observed:?}"
+    );
+    assert!(
+        observed
+            .iter()
+            .any(|value| value["type"].as_str() == Some("no_background_request")),
+        "no background request was expected: {observed:?}"
+    );
+    assert!(
+        !observed
+            .iter()
+            .any(|value| { value["request"]["subtype"].as_str() == Some("background_tasks") }),
+        "the writer moved to the background while a later call waited on it: {observed:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_steer_backgrounds_a_foreground_tool_after_delivery() {
     let (observed_sender, observed_receiver) = std::sync::mpsc::channel::<Value>();

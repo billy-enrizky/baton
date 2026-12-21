@@ -60,4 +60,5 @@ A second action picker per item would add a level for four actions that fit in t
 - `claude_adapter::tests::claude_steer_backgrounds_a_foreground_tool_after_delivery`
 - `claude_steer_background_probe.py` against the installed binary
 - `steering-state-machine` before and after the change
+- `steer-batch-state-machine`: registering batch, steer snapshot, retry recheck, and the result that clears an entry; five mutants fail for the named reason
 - On Claude, a steer asks a foreground Bash, PowerShell, or Task call to move to the background. A call that a later call in the same assistant batch waits on stays in the foreground, because Claude starts the later call as soon as the first one moves.

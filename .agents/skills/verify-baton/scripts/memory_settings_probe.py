@@ -82,8 +82,12 @@ def main() -> int:
     try:
         checks["ready"] = wait_for(master, "Ask anything", 20, transcript)
         pump(master, 2.0, transcript)
-        os.write(master, b"/memory\r")
+        os.write(master, b"/memory --settings\r")
         pump(master, 2.0, transcript)
+        checks["settings row preselected"] = any(
+            "User settings" in line and "❯" in line
+            for line in screen_lines(transcript, args.width, args.height)
+        )
         checks["row selected"] = select_row(
             master, transcript, args.width, args.height, "User settings"
         )

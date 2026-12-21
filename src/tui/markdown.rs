@@ -11,6 +11,204 @@ use std::path::Path;
 use std::rc::Rc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// The SGR state active at one point in a line. A reset clears every field,
+/// matching how a shell paints its own output.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct SgrStyle {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    reverse: bool,
+}
+
+impl SgrStyle {
+    fn apply(self, base: Style) -> Style {
+        let mut style = base;
+        if let Some(fg) = self.fg {
+            style = style.fg(fg);
+        }
+        if let Some(bg) = self.bg {
+            style = style.bg(bg);
+        }
+        if self.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.dim {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        if self.italic {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        if self.underline {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        if self.reverse {
+            style = style.add_modifier(Modifier::REVERSED);
+        }
+        style
+    }
+
+    fn update(&mut self, params: &str) {
+        let values = params
+            .split(';')
+            .map(|value| value.parse::<u16>().ok())
+            .collect::<Vec<_>>();
+        if values.is_empty() || values[0].is_none() {
+            *self = Self::default();
+            return;
+        }
+        let mut index = 0;
+        while index < values.len() {
+            let Some(value) = values[index] else {
+                index += 1;
+                continue;
+            };
+            match value {
+                0 => *self = Self::default(),
+                1 => self.bold = true,
+                2 => self.dim = true,
+                3 => self.italic = true,
+                4 => self.underline = true,
+                7 => self.reverse = true,
+                22 => {
+                    self.bold = false;
+                    self.dim = false;
+                }
+                23 => self.italic = false,
+                24 => self.underline = false,
+                27 => self.reverse = false,
+                30..=37 => self.fg = Some(basic_color(value - 30)),
+                39 => self.fg = None,
+                40..=47 => self.bg = Some(basic_color(value - 40)),
+                49 => self.bg = None,
+                90..=97 => self.fg = Some(bright_color(value - 90)),
+                100..=107 => self.bg = Some(bright_color(value - 100)),
+                38 | 48 => {
+                    let color = match values.get(index + 1).copied().flatten() {
+                        Some(5) => values
+                            .get(index + 2)
+                            .copied()
+                            .flatten()
+                            .map(|value| Color::Indexed(value.min(255) as u8)),
+                        Some(2) => {
+                            let channels = values
+                                .get(index + 2..index + 5)
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|value| value.unwrap_or(0).min(255) as u8)
+                                .collect::<Vec<_>>();
+                            (channels.len() == 3)
+                                .then(|| Color::Rgb(channels[0], channels[1], channels[2]))
+                        }
+                        _ => None,
+                    };
+                    let advance = match values.get(index + 1).copied().flatten() {
+                        Some(5) => 2,
+                        Some(2) => 4,
+                        _ => 0,
+                    };
+                    if let Some(color) = color {
+                        if value == 38 {
+                            self.fg = Some(color);
+                        } else {
+                            self.bg = Some(color);
+                        }
+                    }
+                    index += advance;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+}
+
+fn basic_color(index: u16) -> Color {
+    match index {
+        0 => Color::Black,
+        1 => Color::Red,
+        2 => Color::Green,
+        3 => Color::Yellow,
+        4 => Color::Blue,
+        5 => Color::Magenta,
+        6 => Color::Cyan,
+        _ => Color::Gray,
+    }
+}
+
+fn bright_color(index: u16) -> Color {
+    match index {
+        0 => Color::DarkGray,
+        1 => Color::LightRed,
+        2 => Color::LightGreen,
+        3 => Color::LightYellow,
+        4 => Color::LightBlue,
+        5 => Color::LightMagenta,
+        6 => Color::LightCyan,
+        _ => Color::White,
+    }
+}
+
+/// The next SGR sequence that ends at `end`. The sanitizer only lets complete
+/// styling sequences through, so scanning to the first `m` is safe here.
+fn sgr_at(text: &str) -> Option<(usize, &str, usize)> {
+    let start = text.find('\u{1b}')?;
+    let params = text.get(start + 1..)?.strip_prefix('[')?;
+    let end = params.find('m')?;
+    let params = &params[..end];
+    if !params
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || ch == ';' || ch == ':')
+    {
+        return None;
+    }
+    Some((start, params, start + 3 + end))
+}
+
+/// Splits a line into the runs each SGR style covers. Returns None when the
+/// line has no SGR, so the ordinary path stays untouched.
+fn sgr_segments(line: &str) -> Option<Vec<(SgrStyle, String)>> {
+    if !line.contains('\u{1b}') {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut style = SgrStyle::default();
+    let mut rest = line;
+    let mut saw_sgr = false;
+    loop {
+        match sgr_at(rest) {
+            Some((start, params, end)) => {
+                if start > 0 {
+                    segments.push((style, rest[..start].to_string()));
+                }
+                style.update(params);
+                rest = &rest[end..];
+                saw_sgr = true;
+            }
+            None => {
+                if !rest.is_empty() {
+                    segments.push((style, rest.to_string()));
+                }
+                break;
+            }
+        }
+    }
+    saw_sgr.then_some(segments)
+}
+
+/// The line with its SGR sequences removed, for block-shape tests.
+fn strip_sgr(line: &str) -> Option<String> {
+    sgr_segments(line).map(|segments| {
+        segments
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<String>()
+    })
+}
+
 fn code_style() -> Style {
     Style::default().fg(COLORS.text).bg(COLORS.code_bg)
 }
@@ -1010,10 +1208,28 @@ fn code_header_line(language: Option<&str>, width: usize) -> Line<'static> {
 
 fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line<'static>> {
     let expanded = line.replace('\t', "    ");
-    let wrapped = wrap_code_spans(
-        highlight_code_line(&expanded, language),
-        width.saturating_sub(2).max(1),
-    );
+    code_lines_from_spans(highlight_code_line(&expanded, language), width)
+}
+
+/// SGR wins over the language highlighter because it is the color the harness
+/// or command chose; the tinted code background and wrapping stay the same.
+fn colored_code_body_lines(line: &str, width: usize) -> Vec<Line<'static>> {
+    let expanded = line.replace('\t', "    ");
+    let base = code_style();
+    match sgr_segments(&expanded) {
+        Some(segments) => code_lines_from_spans(
+            segments
+                .into_iter()
+                .map(|(style, text)| Span::styled(text, style.apply(base)))
+                .collect(),
+            width,
+        ),
+        None => code_body_lines(&expanded, CodeLanguage::Other, width),
+    }
+}
+
+fn code_lines_from_spans(source: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
+    let wrapped = wrap_code_spans(source, width.saturating_sub(2).max(1));
     wrapped
         .into_iter()
         .map(|line| {
@@ -1029,6 +1245,21 @@ fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line
             Line::from(spans)
         })
         .collect()
+}
+
+/// A prose line whose SGR runs each keep their color, with inline Markdown
+/// parsed inside every run.
+fn colored_paragraph_lines(line: &str, base: Style, width: usize) -> Vec<Line<'static>> {
+    match sgr_segments(line) {
+        Some(segments) => {
+            let mut spans = Vec::new();
+            for (style, text) in segments {
+                spans.extend(inline_spans(&text, style.apply(base)));
+            }
+            wrap_spans(spans, width)
+        }
+        None => wrap_spans(inline_spans(line, base), width),
+    }
 }
 
 fn starts_markdown_block(line: &str, next: Option<&str>) -> bool {
@@ -1310,7 +1541,9 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let mut fence_kind = CodeLanguage::Other;
     let mut index = 0usize;
     while index < raw_lines.len() {
-        let line = raw_lines[index];
+        let source = raw_lines[index];
+        let plain = strip_sgr(source);
+        let line = plain.as_deref().unwrap_or(source);
         let trimmed = line.trim_start();
         if let Some(language) = fenced_code_language(line) {
             if in_code {
@@ -1325,7 +1558,11 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         if in_code {
-            lines.extend(code_body_lines(line, fence_kind, width));
+            if source.contains('\u{1b}') {
+                lines.extend(colored_code_body_lines(source, width));
+            } else {
+                lines.extend(code_body_lines(line, fence_kind, width));
+            }
             index += 1;
             continue;
         }
@@ -1422,10 +1659,20 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             index += 1;
             continue;
         }
+        if source.contains('\u{1b}') {
+            lines.extend(colored_paragraph_lines(
+                source,
+                Style::default().fg(COLORS.text),
+                width,
+            ));
+            index += 1;
+            continue;
+        }
         let mut paragraph = line.to_string();
         index += 1;
         while index < raw_lines.len()
             && !paragraph.ends_with("  ")
+            && !raw_lines[index].contains('\u{1b}')
             && starts_plain_paragraph(raw_lines[index], raw_lines.get(index + 1).copied())
         {
             paragraph.push(' ');
@@ -1566,6 +1813,64 @@ mod tests {
                 .sum::<usize>()
                 <= 8
         }));
+    }
+
+    #[test]
+    fn ansi_sgr_colors_reach_the_rendered_spans() {
+        let lines = render(
+            "start \x1b[31mred\x1b[0m \x1b[1;32mbold green\x1b[0m \x1b[38;5;208morange\x1b[0m \x1b[38;2;1;2;3mrgb\x1b[0m end",
+            80,
+        );
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let find = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content.contains(needle))
+                .map(|span| span.style)
+                .unwrap_or_else(|| panic!("missing span {needle} in {:?}", text(&lines)))
+        };
+        assert_eq!(find("red").fg, Some(Color::Red));
+        let green = find("green");
+        assert_eq!(green.fg, Some(Color::Green));
+        assert!(green.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(find("orange").fg, Some(Color::Indexed(208)));
+        assert_eq!(find("rgb").fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(find("start").fg, Some(COLORS.text));
+        assert_eq!(find("end").fg, Some(COLORS.text));
+    }
+
+    #[test]
+    fn ansi_sgr_colors_survive_after_a_table() {
+        let lines = render(
+            "Status table\n\n| Name | Value |\n| --- | ---: |\n| alpha | 1 |\n\n\x1b[38;2;255;0;0mRED\x1b[0m and plain\n",
+            100,
+        );
+        let red = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("RED"))
+            .expect("RED span");
+        assert_eq!(red.style.fg, Some(Color::Rgb(255, 0, 0)));
+        assert!(text(&lines).contains("alpha"));
+    }
+
+    #[test]
+    fn ansi_sgr_colors_survive_a_code_block() {
+        let lines = render("```\n\x1b[31mred\x1b[0m plain\n```", 40);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let red = spans
+            .iter()
+            .find(|span| span.content.contains("red"))
+            .expect("red span");
+        assert_eq!(red.style.fg, Some(Color::Red));
+        assert_eq!(red.style.bg, Some(COLORS.code_bg));
+        assert!(text(&lines).contains("plain"));
     }
 
     #[test]

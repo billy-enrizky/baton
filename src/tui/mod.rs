@@ -7320,7 +7320,7 @@ fn pre_tool_block_lines(state: &TuiState, text: &str, width: usize) -> Vec<Line<
     ) {
         lines.extend(assistant_identity_lines(&label, width));
     }
-    let text = crate::sanitize::sanitize_for_terminal(text);
+    let text = crate::sanitize::sanitize_for_markdown(text);
     lines.extend(
         markdown::render(&text, width.saturating_sub(4).max(1))
             .into_iter()
@@ -7337,7 +7337,7 @@ fn push_text_delta(streaming_text: &mut String, text: &str) {
 
 fn set_terminal_text(streaming_text: &mut String, final_text: String) {
     if !final_text.is_empty() {
-        *streaming_text = crate::sanitize::sanitize_for_terminal(&final_text).into_owned();
+        *streaming_text = crate::sanitize::sanitize_for_markdown(&final_text).into_owned();
     }
 }
 
@@ -41777,7 +41777,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         ) {
             live.extend(assistant_identity_lines(&label, width));
         }
-        let streaming = crate::sanitize::sanitize_for_terminal(&state.streaming_text);
+        let streaming = crate::sanitize::sanitize_for_markdown(&state.streaming_text);
         live.extend(
             markdown::render(&streaming, width.saturating_sub(4).max(1))
                 .into_iter()
@@ -44523,7 +44523,7 @@ fn draw_secondary_body(
                     ),
                     Style::default().fg(COLORS.muted),
                 ));
-                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
+                let sanitized = crate::sanitize::sanitize_for_markdown(&message.text);
                 let rendered = state
                     .markdown_cache
                     .borrow_mut()
@@ -44585,7 +44585,7 @@ fn draw_secondary_body(
             ));
         }
         if !run.streaming_text.is_empty() {
-            let streaming = crate::sanitize::sanitize_for_terminal(&run.streaming_text);
+            let streaming = crate::sanitize::sanitize_for_markdown(&run.streaming_text);
             lines.extend(markdown::render(&streaming, width.saturating_sub(2)));
         }
     }
@@ -45378,7 +45378,7 @@ impl TuiState {
                     }
                     last_assistant_label = Some(label);
                 }
-                let sanitized = crate::sanitize::sanitize_for_terminal(&message.text);
+                let sanitized = crate::sanitize::sanitize_for_markdown(&message.text);
                 let rendered = self
                     .markdown_cache
                     .borrow_mut()

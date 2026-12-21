@@ -5,6 +5,7 @@
 - `baton project add <path>` canonicalizes a directory and registers its repository identity root. Re-adding a project keeps its `added_at` and moves `last_opened_at`. A missing path, a file, or an unresolvable path fails.
 - `baton.json` at the project root can carry `worktree.setup`, an ordered array of at most 20 commands, each at most 4096 characters. Unknown top-level sections are ignored so `sharedDirectories` and future sections share the file. The file and the `worktree` section must be regular JSON; a symlinked file, a file over 64 KiB, an empty list, or a blank command is refused.
 - `baton project trust <path>` reads the config from the identity root, records the SHA-256 of the exact bytes, prints the commands, and writes a `project.trust` audit row in the same transaction. Editing the config makes the old digest stale.
+- A paired client whose grant lacks the `trust` scope runs `baton attach --url <url> --request-trust <path>`. The host `trust-request` command needs the `operate` scope and the grant's project allowlist, reads the config digest, and queues a pending `trust_requests` row bound to it; a repeat from the same grant returns the pending row, and a request never writes a trust row. `/trust` lists the queue with the project, digest, requesting label or grant, and time; Enter opens the exact setup, teardown, and turn commands with Enter to approve and `d` to deny, and `d` in the list denies directly. An approval re-reads the same digest, marks the queue row, and writes `project.trust` with actor `tui`; a changed or missing config refuses approval until the person denies and the client queues a fresh request. A waiting request is named at TUI startup with a `/trust` hint.
 - `baton project setup <path> [--yes] [--json]` requires the stored digest to match the current file, prints the commands, and asks for `y` on an interactive terminal. A non-terminal run, and `--json`, require `--yes`. Commands run sequentially from the project root with the user's shell and environment, a 300-second limit per command, and the normal 64 KiB output cap. The first nonzero exit stops the run. A `project.setup` audit row records the config digest, status, and each exit code, never the command text or output. Setup is not sandboxed.
 - `baton project remove <path>` removes a registration by its canonical root. It accepts a path that no longer exists as an exact absolute root and reports `removed: false` when nothing matched. Threads keep their stored project root, so a project with threads remains listed after its registration is removed.
 - Registered projects appear in the list with zero threads and no latest thread. The picker reports that the project has no thread yet and how to start one, and Enter does not switch the current thread.
@@ -39,6 +40,9 @@ cargo test --locked --lib projects_picker_shows_and_changes_trust
 cargo test --locked --lib project_trust_confirm_refuses_a_config_that_changed
 cargo test --locked --lib project_setup_from_picker_reports_a_failure
 cargo test --locked --lib untrusting_a_trust_only_project_closes_the_picker
+cargo test --locked --lib trust_requests_picker_opens_the_confirm_and_approves
+cargo test --locked --lib a_changed_config_blocks_approval_and_deny_settles_the_request
+cargo test --locked --lib a_client_without_the_trust_scope_queues_a_request_instead
 cargo test --locked --lib projects_picker_keeps_a_late_row_visible_on_a_short_area
 cargo test --locked --lib a_dangling_config_symlink_is_invalid_not_missing
 cargo test --locked --lib thread_project_root_is_stored_and_backfilled
@@ -75,6 +79,13 @@ uv run --no-project python .agents/skills/verify-baton/scripts/slash_sweep.py \
 ```
 
 The sweep includes `/projects` and requires the picker header and the `enter opens:` line.
+
+```sh
+python3 .agents/skills/verify-baton/scripts/socket_trust_probe.py --binary target/debug/baton
+python3 .agents/skills/verify-baton/scripts/trust_queue_probe.py --binary target/debug/baton
+```
+
+The socket probe proves a default grant is refused by `--trust`, then queues, dedupes, and writes no trust row through `--request-trust`. The queue probe drives `/trust` in a real TUI: the picker row, the exact hook, the requesting grant, the approval notice, and the queue, trust, and audit rows.
 
 ## Gotchas
 - Registering a project does not create a thread. Enter on a zero-thread project reports the `baton -C <path>` command instead of switching.

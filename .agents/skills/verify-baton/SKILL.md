@@ -187,7 +187,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Codex and Claude image attachments | `scripts/image_attachment_probe.py`, `scripts/claude_image_attachment_probe.py` | zero, fake Codex app-server and fake Claude stream; checks the picker, compact attachment row, inline half-block preview, stripped marker, Codex `localImage`, and Claude base64 `image/png` block |
 | Codex plan and `/plan` overlay | `scripts/plan_probe.py` | zero, fake Codex app-server |
 | MCP stdio handshake and read-only tools | `scripts/mcp_probe.py` | zero, seeds an empty thread with `baton new` |
-| Live host, remote TUI, and MCP guest | `scripts/remote_tui_probe.py`, `scripts/remote_submit_probe.py`, `scripts/remote_approval_probe.py`, `scripts/remote_question_probe.py`, `scripts/host_client_probe.py` | zero, fake hosts and temporary sockets |
+| Live host, remote TUI, and MCP guest | `scripts/remote_tui_probe.py`, `scripts/remote_submit_probe.py`, `scripts/remote_approval_probe.py`, `scripts/remote_question_probe.py`, `scripts/host_client_probe.py`, `scripts/socket_trust_probe.py`, `scripts/trust_queue_probe.py` | zero, fake hosts and temporary sockets |
 | Remote queue list and single-item delete | `scripts/remote_queue_delete_probe.py` | zero, real `baton serve`, real `baton attach`, isolated home and SQLite seed |
 | Sleep inhibitor during a turn | `scripts/keep_awake_probe.py` | zero, fake Claude and a fake inhibitor; the guard starts with the turn, stops after it, and an empty override disables it |
 | MCP login delegation | `scripts/mcp_login_probe.py` | zero, fake `codex` binary; `/mcp login remote` runs `codex mcp login remote` with the TUI suspended and shows the finished notice, while a stdio server is refused |

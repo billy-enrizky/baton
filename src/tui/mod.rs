@@ -3385,6 +3385,20 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     if let Some(refusal) = &client_refusal {
         startup_notes.push(refusal.clone());
     }
+    if client_refusal.is_none() {
+        let waiting = store
+            .lock()
+            .unwrap()
+            .pending_trust_requests()
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        if waiting > 0 {
+            startup_notes.push(format!(
+                "{waiting} trust request{} waiting | run /trust",
+                if waiting == 1 { "" } else { "s" }
+            ));
+        }
+    }
     let recent_threads = {
         let guard = store.lock().unwrap();
         let is_new = guard.get_thread(&state.thread.id).ok().flatten().is_none();

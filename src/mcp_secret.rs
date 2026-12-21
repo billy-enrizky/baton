@@ -102,9 +102,10 @@ fn collect_from_value(value: &str, names: &mut BTreeSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keychain::Kind;
 
+    #[cfg(unix)]
     fn fake_keychain(root: &std::path::Path) -> Keychain {
+        use crate::keychain::Kind;
         Keychain::with_command(Kind::Security, crate::keychain::fake_security(root))
     }
 
@@ -118,6 +119,7 @@ mod tests {
         assert!(account("bad name").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_secret_round_trips_through_the_keychain() {
         let root = tempfile::tempdir().unwrap();

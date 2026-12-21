@@ -46740,6 +46740,35 @@ mod tests {
     }
 
     #[test]
+    fn resume_reaches_the_sessions_handler_instead_of_the_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.set_input("/resume nope".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.starts_with("use /resume"), "{notice}");
+        assert!(notice.contains("not nope"), "{notice}");
+        assert!(
+            !matches!(state.overlay, Overlay::HarnessCommandConfirm { .. }),
+            "resume must not fall through to the harness"
+        );
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "resume must not submit a prompt"
+        );
+    }
+
+    #[test]
     fn every_provider_has_slash_command_choices() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

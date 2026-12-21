@@ -819,6 +819,7 @@ mod tests {
         assert!(!process_identity_alive(pid, start.as_deref()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_exiting_process_is_not_live() {
         assert!(state_is_live("S+"));
@@ -1033,6 +1034,7 @@ mod tests {
         assert_eq!(current_process_start(), start);
     }
 
+    #[cfg(unix)]
     #[test]
     fn combined_ps_line_keeps_a_full_command_and_start() {
         let identity = parse_identity_line(

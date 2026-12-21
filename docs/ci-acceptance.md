@@ -1,3 +1,7 @@
+## 2026-12-21 the core/TUI crate split lost on the CI runner
+
+PR 2061 split the library into `baton-core` (library name `baton`) and `baton-tui`, kept the same 2,883 tests, and passed every local gate and the PR run. The 18-core host measured `cargo test --lib --no-run` at 46.91s fused against 31.67s for core, but the 4-vCPU runner inverted the result. Run 50811381559 (full suite) finished at 132s created to verify (`createdAt` 13:29:22Z, Verify 13:31:34Z) against 89 to 91s before. `lib-tui` took 118s: an 84.9s cold-cache build over 264 dependency units and 17.8s for 1,168 tests. Core `lib-1` built in 33.6s and ran 429 tests in 6.3s, about 4.6s better than the 38.2s focused fused build in PR 2053. The TUI job must compile `baton-core` before `baton-tui`, so its build floor is above the fused 34 to 43s build. The PR was closed without merging; the code and test-count proof remain in the closed PR, and the rejected-experiments list carries the decision. The runner spend decision and the setup/Check trim remain the honest levers for the 60s p50.
+
 ## 2026-12-21 clippy-debt runs two jobs
 
 The Check job's Clippy step was the critical path after the single focused test path landed: 36 seconds on docs push 50782105539 and 46 seconds on focused PR 50780943983, against a 52 to 63 second Check job. `ci/clippy-debt.sh` ran `cargo clippy --locked --all-targets -j 1` for memory safety. A warm A/B on the 18-core host measured 28.33 seconds at one job, 14.84 at two, and 12.88 at four when the crate rebuilt with warm dependencies.

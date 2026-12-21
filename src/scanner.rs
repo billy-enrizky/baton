@@ -76,6 +76,23 @@ fn codex_turn_id(metadata: &Value) -> Option<String> {
     }
 }
 
+/// Context blocks Codex and Claude write ahead of the real request. A tag
+/// with attributes, such as `<image name=...>`, matches by its open prefix.
+const PREAMBLE_BLOCKS: [(&str, &str); 9] = [
+    ("<recommended_plugins>", "</recommended_plugins>"),
+    ("<environment_context>", "</environment_context>"),
+    ("<user_instructions>", "</user_instructions>"),
+    ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
+    ("<in-app-browser-context>", "</in-app-browser-context>"),
+    ("<external_codex_apps_open_page>", "</external_codex_apps_open_page>"),
+    ("<image", "</image>"),
+    ("<user_action>", "</user_action>"),
+    ("<system-reminder>", "</system-reminder>"),
+];
+
+/// Codex writes an unreadable-image note as its own line ahead of the request.
+const UNREADABLE_IMAGE: &str = "Codex could not read the local image at `";
+
 /// The first line of a user message that can name a thread. Leading context
 /// blocks are skipped and a message that is only injected context yields
 /// nothing, so an import never titles a thread with a tag.
@@ -88,8 +105,14 @@ fn title_line(text: &str) -> Option<String> {
         match strip_injected_block(rest) {
             Some(after) => rest = after.trim_start(),
             None => {
-                if rest.starts_with("<environment_context>")
-                    || rest.starts_with("<system-reminder>")
+                if rest.starts_with(UNREADABLE_IMAGE) {
+                    let end = rest.find('\n')?;
+                    rest = rest[end + 1..].trim_start();
+                    continue;
+                }
+                if PREAMBLE_BLOCKS
+                    .iter()
+                    .any(|(open, _)| rest.starts_with(open))
                 {
                     // A cut-off block has no readable request after it.
                     return None;
@@ -112,10 +135,7 @@ fn title_line(text: &str) -> Option<String> {
 }
 
 fn strip_injected_block(text: &str) -> Option<&str> {
-    for (open, close) in [
-        ("<environment_context>", "</environment_context>"),
-        ("<system-reminder>", "</system-reminder>"),
-    ] {
+    for (open, close) in PREAMBLE_BLOCKS {
         if let Some(rest) = text.strip_prefix(open) {
             let end = rest.find(close)?;
             return Some(&rest[end + close.len()..]);
@@ -1566,6 +1586,18 @@ mod tests {
         ]);
         let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
         assert_eq!(session.title, "Add the parser");
+    }
+
+    #[test]
+    fn a_codex_import_title_skips_image_preamble_and_unreadable_image_notes() {
+        let image = "<image name=photo.png>\n/work/photo.png\n</image>\nFix the layout";
+        assert_eq!(title_line(image).as_deref(), Some("Fix the layout"));
+        let note = "Codex could not read the local image at `/work/photo.png`: unsupported format\nShip the release";
+        assert_eq!(title_line(note).as_deref(), Some("Ship the release"));
+        let instructions = "<user_instructions>\nFollow the repo rules.\n</user_instructions>\nAdd the parser";
+        assert_eq!(title_line(instructions).as_deref(), Some("Add the parser"));
+        assert_eq!(title_line("<image name=photo.png>\ncut off"), None);
+        assert_eq!(title_line("Codex could not read the local image at `/x.png`: bad"), None);
     }
 
     fn seed_grok_session(

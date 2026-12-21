@@ -2043,6 +2043,64 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
         .unwrap_or_default()
 }
 
+/// agy reports its checklist as a `Run update_steps` tool call, never as an
+/// ACP plan update. A child tool call is forwarded onto the root session with
+/// a `<child uuid>:<call id>` toolCallId, and a child checklist must not
+/// replace the root plan.
+fn antigravity_update_steps(update: &Value, session_id: &str) -> bool {
+    if update.get("title").and_then(Value::as_str) != Some("Run update_steps") {
+        return false;
+    }
+    if !matches!(
+        update.get("kind").and_then(Value::as_str),
+        None | Some("other")
+    ) {
+        return false;
+    }
+    let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
+        return false;
+    };
+    !tool_call_id
+        .split_once(':')
+        .is_some_and(|(prefix, suffix)| {
+            !suffix.trim().is_empty() && prefix != session_id && is_uuid_shape(prefix)
+        })
+}
+
+fn antigravity_update_steps_entries(update: &Value) -> Vec<crate::types::PlanEntry> {
+    update
+        .get("rawInput")
+        .and_then(|input| input.get("steps"))
+        .and_then(Value::as_array)
+        .map(|steps| {
+            steps
+                .iter()
+                .filter_map(|step| {
+                    let title = step.get("title")?.as_str()?;
+                    let status = match step.get("status").and_then(Value::as_str) {
+                        Some("done") => "completed".to_string(),
+                        Some(status) => crate::types::normalize_plan_status(status),
+                        None => "pending".to_string(),
+                    };
+                    Some(crate::types::PlanEntry::item(
+                        title,
+                        status,
+                        Some("medium".to_string()),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_uuid_shape(value: &str) -> bool {
+    value.len() == 36
+        && value.char_indices().all(|(index, character)| match index {
+            8 | 13 | 18 | 23 => character == '-',
+            _ => character.is_ascii_hexdigit(),
+        })
+}
+
 /// A billing or entitlement refusal never resets on a timer, so it must not
 /// schedule a resume even when its words also mention a quota.
 const ACP_BILLING_REFUSAL_WORDS: [&str; 11] = [
@@ -2789,6 +2847,7 @@ fn handle_session_update(
     final_text: &mut String,
     message_id: &mut Option<String>,
     cwd: Option<&Path>,
+    session_id: &str,
 ) {
     let variant = update
         .get("sessionUpdate")
@@ -2928,6 +2987,19 @@ fn handle_session_update(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if antigravity_update_steps(update, session_id) {
+                let entries = antigravity_update_steps_entries(update);
+                if !entries.is_empty() {
+                    let _ = emit.send(TurnEvent::PlanUpdated {
+                        provider: provider.clone(),
+                        plan_id: None,
+                        turn_id: None,
+                        entries,
+                        explanation: None,
+                    });
+                }
+                return;
+            }
             let path = tool_call_path(update);
             let tool = tool_call_label(&title, path.as_deref(), cwd);
             let detail = path.unwrap_or_else(|| tool_call_id.clone());
@@ -3938,7 +4010,7 @@ impl BatonAdapter for AcpAdapter {
                                 &emit,
                                 &mut final_text,
                                 &mut message_id,
-                                tool_cwd.as_deref(),
+                                tool_cwd.as_deref(), &session_id,
                             )
                         }
                     }
@@ -4046,7 +4118,7 @@ impl BatonAdapter for AcpAdapter {
                                         &emit,
                                         &mut final_text,
                                         &mut message_id,
-                                        tool_cwd.as_deref(),
+                                        tool_cwd.as_deref(), &session_id,
                                     );
                                 }
                             }
@@ -5192,6 +5264,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5214,6 +5287,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5221,6 +5295,129 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, TurnEvent::ContextWindow { .. })),
             "a zero size is unknown: {events:?}"
+        );
+    }
+
+    #[test]
+    fn an_antigravity_update_steps_call_becomes_the_task_list() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
+
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "steps-1",
+                "title": "Run update_steps",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": { "steps": [
+                    { "title": "Create a.txt", "status": "in_progress" },
+                    { "title": "Create b.txt", "status": "pending" }
+                ] }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+            "root-session",
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        let plans: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::PlanUpdated { entries, .. } => Some(entries.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 1, "{events:?}");
+        assert_eq!(plans[0].len(), 2);
+        assert_eq!(plans[0][0].content, "Create a.txt");
+        assert_eq!(plans[0][0].status, "in_progress");
+        assert_eq!(plans[0][1].status, "pending");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ToolStarted { .. })),
+            "the checklist is not a tool row: {events:?}"
+        );
+
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "steps-1",
+                "title": "Run update_steps",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": { "steps": [
+                    { "title": "Create a.txt", "status": "done" },
+                    { "title": "Create b.txt", "status": "in_progress" }
+                ] }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+            "root-session",
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        let entries = events
+            .iter()
+            .find_map(|event| match event {
+                TurnEvent::PlanUpdated { entries, .. } => Some(entries.clone()),
+                _ => None,
+            })
+            .expect("a completed checklist still updates the plan");
+        assert_eq!(entries[0].status, "completed");
+        assert_eq!(entries[1].status, "in_progress");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ToolCompleted { .. })),
+            "the completion is not a tool row: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_child_update_steps_call_stays_a_tool_row() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
+
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "11111111-2222-3333-4444-555555555555:child-1",
+                "title": "Run update_steps",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": { "steps": [
+                    { "title": "Child step", "status": "in_progress" }
+                ] }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+            "root-session",
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::PlanUpdated { .. })),
+            "a child checklist must not replace the root plan: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ToolStarted { .. })),
+            "the child call keeps its tool row: {events:?}"
         );
     }
 
@@ -5582,6 +5779,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5613,6 +5811,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5649,6 +5848,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         handle_session_update(
             &json!({
@@ -5664,6 +5864,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -5747,6 +5948,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         handle_session_update(
             &json!({
@@ -5759,6 +5961,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         assert_eq!(text, "pre-tool reply");
         handle_session_update(
@@ -5772,6 +5975,7 @@ mod tests {
             &mut text,
             &mut message_id,
             None,
+            "",
         );
         assert_eq!(
             text, "final answer",

@@ -80,6 +80,27 @@ for line in sys.stdin:
             })
         send({"jsonrpc": "2.0", "id": message_id,
               "result": {"sessionId": session_id, "configOptions": options}})
+    elif method in ("session/resume", "session/load"):
+        options = [{
+            "id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": current_model,
+            "options": [
+                {"value": "fake-model", "name": "Fake"},
+                {"value": "other-model", "name": "Other"},
+            ],
+        }]
+        if ADVERTISE:
+            options.append({
+                "id": "thinking_level", "name": "Thinking Level",
+                "category": "thought_level", "type": "select", "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                ],
+            })
+        send({"jsonrpc": "2.0", "id": message_id,
+              "result": {"sessionId": session_id, "configOptions": options}})
     elif method == "session/set_config_option":
         params = frame.get("params") or {}
         if params.get("configId") == "model":
@@ -305,6 +326,29 @@ def main() -> int:
             (
                 "the thread records the kept model",
                 "keep/fake-model" in keep.text() and "keep/other-model" not in keep.text(),
+            )
+        )
+        # The kept model is on the thread now, so a second Enter dispatches a
+        # new turn with it instead of replaying the declined pick.
+        time.sleep(1.5)
+        keep.send("Reply with KEPT_MODEL_OK")
+        checks.append(
+            (
+                "second reply arrives with the kept model",
+                keep.wait("AGENT_REPLY_EFFORT_OK:fake-model:2", args.timeout),
+            )
+        )
+        model_frames = [
+            frame.get("params") or {}
+            for frame in keep.frames()
+            if (frame.get("params") or {}).get("configId") == "model"
+        ]
+        checks.append(
+            (
+                "the declined pick is not replayed",
+                len(model_frames) >= 2
+                and model_frames[-2].get("value") == "other-model"
+                and model_frames[-1].get("value") == "fake-model",
             )
         )
         (evidence / "keep-screen.txt").write_text(keep.text())

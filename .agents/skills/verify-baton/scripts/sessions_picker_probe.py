@@ -345,8 +345,23 @@ def main() -> int:
             os.write(master, ch.encode())
             pump(master, 0.02, transcript)
 
+    def import_enter(expect: str) -> None:
+        # The view-change guard can drop the first Enter right after a picker
+        # appears. Wait briefly for the import, then press again.
+        os.write(master, b"\r")
+        if wait_for_screen(master, expect, 2.0, transcript, args.width, args.height):
+            return
+        os.write(master, b"\r")
+
     try:
         assert wait_for_screen(master, "Ask anything", args.timeout, transcript, args.width, args.height), "composer"
+        type_text("/resume")
+        time.sleep(0.3)
+        os.write(master, b"\r")
+        checks.append(("resume alias lists the session", wait_for_screen(master, "resume me from the picker", args.timeout, transcript, args.width, args.height)))
+        checks.append(("resume alias names its actions", wait_for_screen(master, "enter import and open | esc close", args.timeout, transcript, args.width, args.height)))
+        os.write(master, b"\x1b")
+        time.sleep(0.2)
         type_text("/sessions")
         time.sleep(0.3)
         os.write(master, b"\r")
@@ -359,7 +374,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("claude scan has one session", wait_for_screen(master, "sessions (1)", args.timeout, transcript, args.width, args.height)))
-        os.write(master, b"\r")
+        import_enter("imported claude")
         checks.append(("import notice", wait_for_screen(master, "imported claude", args.timeout, transcript, args.width, args.height)))
         checks.append(("thread opened with its transcript", wait_for_screen(master, "first probe prompt", args.timeout, transcript, args.width, args.height)))
 
@@ -367,7 +382,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("opencode picker lists the session", wait_for_screen(master, "opencode probe session", args.timeout, transcript, args.width, args.height)))
-        os.write(master, b"\r")
+        import_enter("imported opencode")
         checks.append(("opencode import notice", wait_for_screen(master, "imported opencode", args.timeout, transcript, args.width, args.height)))
         checks.append(("opencode transcript", wait_for_screen(master, "opencode prompt", args.timeout, transcript, args.width, args.height)))
 
@@ -375,7 +390,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("cursor picker lists the session", wait_for_screen(master, "cursor probe prompt", args.timeout, transcript, args.width, args.height)))
-        os.write(master, b"\r")
+        import_enter("imported cursor")
         checks.append(("cursor import notice", wait_for_screen(master, "imported cursor", args.timeout, transcript, args.width, args.height)))
         checks.append(("cursor transcript", wait_for_screen(master, "cursor probe reply", args.timeout, transcript, args.width, args.height)))
 
@@ -383,7 +398,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("grok picker lists the session", wait_for_screen(master, "grok probe prompt", args.timeout, transcript, args.width, args.height)))
-        os.write(master, b"\r")
+        import_enter("imported grok")
         checks.append(("grok import notice", wait_for_screen(master, "imported grok", args.timeout, transcript, args.width, args.height)))
         checks.append(("grok transcript", wait_for_screen(master, "grok probe reply", args.timeout, transcript, args.width, args.height)))
 
@@ -393,7 +408,7 @@ def main() -> int:
         checks.append(("antigravity picker lists both roots", wait_for_screen(master, "sessions (2)", args.timeout, transcript, args.width, args.height)))
         checks.append(("antigravity picker lists the session", wait_for_screen(master, "antigravity probe prompt", args.timeout, transcript, args.width, args.height)))
         checks.append(("antigravity ide row", wait_for_screen(master, "antigravity ide prompt", args.timeout, transcript, args.width, args.height)))
-        os.write(master, b"\r")
+        import_enter("imported antigravity")
         checks.append(("antigravity import notice", wait_for_screen(master, "imported antigravity", args.timeout, transcript, args.width, args.height)))
         checks.append(("antigravity transcript", wait_for_screen(master, "antigravity probe reply", args.timeout, transcript, args.width, args.height)))
     finally:

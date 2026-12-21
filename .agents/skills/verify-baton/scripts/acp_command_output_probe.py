@@ -186,6 +186,32 @@ for line in sys.stdin:
         partial("sanitize-shell", "completed", {"stdout": "clean\n"})
         start("long-shell", "x" * 400, "execute", {"command": "x" * 400})
         partial("long-shell", "completed", {"stdout": "done\n"})
+        start(
+            "update-steps-1",
+            "Run update_steps",
+            "other",
+            {
+                "steps": [
+                    {"title": "Create a.txt", "status": "in_progress"},
+                    {"title": "Create b.txt", "status": "pending"},
+                ]
+            },
+        )
+        partial("update-steps-1", "completed", {})
+        time.sleep(0.8)
+        start(
+            "update-steps-2",
+            "Run update_steps",
+            "other",
+            {
+                "steps": [
+                    {"title": "Create a.txt", "status": "done"},
+                    {"title": "Create b.txt", "status": "in_progress"},
+                ]
+            },
+        )
+        partial("update-steps-2", "completed", {})
+        time.sleep(0.8)
         update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "OUTPUT_DONE"}})
         update({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
         send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
@@ -326,6 +352,30 @@ def main() -> int:
         )
         checks.append(("long command capped", "x" * 200 in compact and "x" * 201 not in compact))
         checks.append(("no command escape", b"\x1b[31mprintf" not in bytes(transcript)))
+        checks.append(("update_steps is not a tool row", "Runupdate_steps" not in compact))
+        os.write(master, b"/plan\r")
+        checks.append(
+            (
+                "plan overlay opens",
+                wait_for_screen(
+                    master,
+                    "\u2713 Create a.txt",
+                    10,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        plan_compact = "".join(screen_text(transcript, args.width, args.height).split())
+        checks.append(
+            (
+                "plan overlay steps",
+                "plan|1/2done" in plan_compact
+                and "\u2713Createa.txt" in plan_compact
+                and "\u25b8Createb.txt" in plan_compact,
+            )
+        )
     finally:
         try:
             os.write(master, b"\x03")

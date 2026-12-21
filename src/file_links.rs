@@ -50,6 +50,31 @@ fn paren_regex() -> &'static Regex {
     })
 }
 
+fn verbatim_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r"(?P<path>\\\\\?\\(?:[A-Za-z]:|UNC\\[^\\\s:]+\\[^\\\s:]+)[^:\r\n]*\.[A-Za-z0-9_+-]+):(?P<line>[0-9]+)(?::(?P<column>[0-9]+))?",
+        )
+        .expect("windows verbatim file link regex")
+    })
+}
+
+/// Rust tools print Win32 verbatim paths (`\\?\C:\...`, `\\?\UNC\server\share\...`).
+/// The ordinary suffix regexes exclude the backslash and drive colon, so keep
+/// the whole root here and let the platform resolve it.
+fn verbatim_candidate(line: &str) -> Option<(String, Option<u64>, Option<u64>)> {
+    let caps = verbatim_regex().captures(line)?;
+    let path = caps.name("path")?.as_str().to_string();
+    let line_number = caps
+        .name("line")
+        .and_then(|m| m.as_str().parse::<u64>().ok());
+    let column = caps
+        .name("column")
+        .and_then(|m| m.as_str().parse::<u64>().ok());
+    Some((path, line_number, column))
+}
+
 fn quoted_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
@@ -132,6 +157,11 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             .name("column")
             .and_then(|m| m.as_str().parse::<u64>().ok());
         if let Some(link) = resolved(path, line_number, column, cwd, line) {
+            links.push(link);
+        }
+    }
+    if let Some((path, line_number, column)) = verbatim_candidate(line) {
+        if let Some(link) = resolved(&path, line_number, column, cwd, line) {
             links.push(link);
         }
     }
@@ -260,6 +290,23 @@ mod tests {
                 && link.column == Some(3)),
             "{links:?}"
         );
+    }
+
+    #[test]
+    fn windows_verbatim_paths_keep_their_line_suffix() {
+        assert_eq!(
+            verbatim_candidate(r"  --> \\?\C:\repo\src\main.rs:4:5"),
+            Some((r"\\?\C:\repo\src\main.rs".to_string(), Some(4), Some(5)))
+        );
+        assert_eq!(
+            verbatim_candidate(r"\\?\UNC\srv\share\repo\a.rs:2"),
+            Some((r"\\?\UNC\srv\share\repo\a.rs".to_string(), Some(2), None))
+        );
+        assert_eq!(
+            verbatim_candidate(r"\\?\C:\Program Files\a.rs:12"),
+            Some((r"\\?\C:\Program Files\a.rs".to_string(), Some(12), None))
+        );
+        assert_eq!(verbatim_candidate(r"C:\repo\a.rs:2"), None);
     }
 
     #[test]

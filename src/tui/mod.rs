@@ -259,6 +259,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/questions",
         "open worker questions; enter opens the worker thread",
     ),
+    (
+        "/trust",
+        "approve or deny a paired client's trust request; /trust (no arguments)",
+    ),
     ("/open", "open a thread by id prefix"),
     (
         "/files",
@@ -1942,6 +1946,23 @@ enum Overlay {
     InboxPicker {
         selected: usize,
         items: Vec<InboxItem>,
+    },
+    TrustRequestPicker {
+        selected: usize,
+        rows: Vec<crate::store::TrustRequestRow>,
+    },
+    TrustRequestConfirm {
+        id: i64,
+        root: String,
+        name: String,
+        grant: String,
+        actor: String,
+        commands: Vec<String>,
+        teardown: Vec<String>,
+        turn_before: Vec<String>,
+        turn_after: Vec<String>,
+        sha256: String,
+        error: Option<String>,
     },
     ProjectsPicker {
         selected: usize,
@@ -9364,6 +9385,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/threads", _) => Some("threads (no arguments)"),
         ("/projects", _) => Some("projects [add <path> | clone <url> [path]]"),
         ("/inbox", _) => Some("inbox (no arguments)"),
+        ("/trust", _) => Some("trust (no arguments)"),
         ("/questions", _) => Some("questions (no arguments)"),
         ("/usage", _) => Some(
             "usage [this|all] [day|model|provider] | account (no argument opens the picker)",
@@ -19225,6 +19247,57 @@ fn handle_key(
                 state.overlay = Overlay::InboxPicker { selected, items };
             }
         },
+        Overlay::TrustRequestPicker { selected, rows } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                if !rows.is_empty() {
+                    let selected = (selected + rows.len() - 1) % rows.len();
+                    state.overlay = Overlay::TrustRequestPicker { selected, rows };
+                }
+            }
+            KeyCode::Down => {
+                if !rows.is_empty() {
+                    let selected = (selected + 1) % rows.len();
+                    state.overlay = Overlay::TrustRequestPicker { selected, rows };
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(row) = rows.get(selected) {
+                    match trust_request_confirm_overlay(row) {
+                        Ok(confirm) => state.overlay = confirm,
+                        Err(message) => {
+                            state.notice = Some(message);
+                            state.overlay = Overlay::TrustRequestPicker { selected, rows };
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(row) = rows.get(selected) {
+                    match decide_trust_request(
+                        state,
+                        store,
+                        row.id,
+                        &row.project,
+                        &row.config_sha256,
+                        &row.actor,
+                        false,
+                    ) {
+                        Ok(notice) => {
+                            state.notice = Some(notice);
+                            open_trust_request_picker(state, store, selected, "");
+                        }
+                        Err(message) => {
+                            state.notice = Some(message);
+                            state.overlay = Overlay::TrustRequestPicker { selected, rows };
+                        }
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::TrustRequestPicker { selected, rows };
+            }
+        },
         Overlay::ProjectsPicker { selected, projects } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -19383,6 +19456,118 @@ fn handle_key(
                 state.overlay = Overlay::ProjectTrustConfirm {
                     root,
                     name,
+                    commands,
+                    teardown,
+                    turn_before,
+                    turn_after,
+                    sha256,
+                    error,
+                };
+            }
+        },
+        Overlay::TrustRequestConfirm {
+            id,
+            root,
+            name,
+            grant,
+            actor,
+            commands,
+            teardown,
+            turn_before,
+            turn_after,
+            sha256,
+            error,
+        } => match key.code {
+            KeyCode::Esc => open_trust_request_picker(state, store, 0, ""),
+            KeyCode::Enter | KeyCode::Char('t') => {
+                match crate::project_config::read_trust(std::path::Path::new(&root)) {
+                    Ok(Some(trust)) if trust.sha256 == sha256 => {
+                        match decide_trust_request(state, store, id, &root, &sha256, &actor, true) {
+                            Ok(notice) => {
+                                state.notice = Some(notice);
+                                open_trust_request_picker(state, store, 0, "");
+                            }
+                            Err(message) => {
+                                state.overlay = Overlay::TrustRequestConfirm {
+                                    id,
+                                    root,
+                                    name,
+                                    grant,
+                                    actor,
+                                    commands,
+                                    teardown,
+                                    turn_before,
+                                    turn_after,
+                                    sha256,
+                                    error: Some(message),
+                                };
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        state.notice = Some("project config changed; press d to deny it".into());
+                        state.overlay = Overlay::TrustRequestConfirm {
+                            id,
+                            root,
+                            name,
+                            grant,
+                            actor,
+                            commands,
+                            teardown,
+                            turn_before,
+                            turn_after,
+                            sha256,
+                            error: None,
+                        };
+                    }
+                    Err(read_error) => {
+                        state.notice = Some(format!("cannot read project config: {read_error}"));
+                        state.overlay = Overlay::TrustRequestConfirm {
+                            id,
+                            root,
+                            name,
+                            grant,
+                            actor,
+                            commands,
+                            teardown,
+                            turn_before,
+                            turn_after,
+                            sha256,
+                            error: None,
+                        };
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                match decide_trust_request(state, store, id, &root, &sha256, &actor, false) {
+                    Ok(notice) => {
+                        state.notice = Some(notice);
+                        open_trust_request_picker(state, store, 0, "");
+                    }
+                    Err(message) => {
+                        state.overlay = Overlay::TrustRequestConfirm {
+                            id,
+                            root,
+                            name,
+                            grant,
+                            actor,
+                            commands,
+                            teardown,
+                            turn_before,
+                            turn_after,
+                            sha256,
+                            error: Some(message),
+                        };
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::TrustRequestConfirm {
+                    id,
+                    root,
+                    name,
+                    grant,
+                    actor,
                     commands,
                     teardown,
                     turn_before,
@@ -27872,6 +28057,13 @@ fn handle_command(
                 state.overlay = Overlay::InboxPicker { selected: 0, items };
             }
         }
+        "/trust" => {
+            if args.is_empty() {
+                open_trust_request_picker(state, store, 0, "no pending trust requests");
+            } else {
+                state.notice = Some("usage: /trust".into());
+            }
+        }
         "/questions" => match store.lock().unwrap().list_worker_questions() {
             Ok(items) if items.is_empty() => state.notice = Some("no open worker questions".into()),
             Ok(items) => {
@@ -29648,6 +29840,17 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProjectTrustConfirm {
                 commands, teardown, ..
             } => (commands.len() + teardown.len()).min(12) + 8,
+            Overlay::TrustRequestPicker { rows, .. } => rows.len().min(8) + 6,
+            Overlay::TrustRequestConfirm {
+                commands,
+                teardown,
+                turn_before,
+                turn_after,
+                ..
+            } => {
+                (commands.len() + teardown.len() + turn_before.len() + turn_after.len()).min(12)
+                    + 10
+            }
             Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::ProjectTerminalTrust {
                 program,
@@ -30177,6 +30380,36 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
             }
+            Overlay::TrustRequestPicker { selected, rows } => {
+                draw_trust_request_picker(frame, chunks[2], rows, *selected)
+            }
+            Overlay::TrustRequestConfirm {
+                root,
+                name,
+                grant,
+                actor,
+                commands,
+                teardown,
+                turn_before,
+                turn_after,
+                sha256,
+                error,
+                ..
+            } => draw_project_trust_confirm(
+                frame,
+                chunks[2],
+                TrustPrompt {
+                    root,
+                    name,
+                    commands,
+                    teardown,
+                    turn_before,
+                    turn_after,
+                    sha256,
+                    requested_by: Some((grant, actor)),
+                },
+                error.as_deref(),
+            ),
             Overlay::ProjectsPicker { selected, projects } => {
                 draw_projects_picker(frame, chunks[2], projects, *selected)
             }
@@ -30203,6 +30436,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     turn_before,
                     turn_after,
                     sha256,
+                    requested_by: None,
                 },
                 error.as_deref(),
             ),
@@ -39323,6 +39557,54 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_trust_request_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rows: &[crate::store::TrustRequestRow],
+    selected: usize,
+) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "trust requests | enter review | d deny | esc close",
+        Style::default().fg(COLORS.muted),
+    )];
+    if rows.is_empty() {
+        lines.push(Line::styled(
+            "no pending requests",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let (start, visible) = picker_window(rows.len(), selected, 8);
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let digest: String = row.config_sha256.chars().take(12).collect();
+        lines.push(fit_picker_row(
+            Line::styled(
+                format!(
+                    "{cursor} {}  [{}]  {}  {}",
+                    crate::sanitize::sanitize_single_line(&project_name_for_trust(&row.project)),
+                    digest,
+                    crate::sanitize::sanitize_single_line(&row.actor),
+                    crate::sanitize::sanitize_single_line(&row.requested_at),
+                ),
+                style,
+            ),
+            inner_width,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn open_terminal_pane(
     state: &mut TuiState,
     program: String,
@@ -39366,6 +39648,106 @@ fn open_terminal_pane(
             state.notice = Some(format!("cannot open a terminal: {error}"));
         }
     }
+}
+
+fn project_name_for_trust(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn open_trust_request_picker(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    selected: usize,
+    empty_notice: &str,
+) {
+    match store.lock().unwrap().pending_trust_requests() {
+        Ok(rows) if rows.is_empty() => {
+            state.overlay = Overlay::None;
+            if !empty_notice.is_empty() {
+                state.notice = Some(empty_notice.to_string());
+            }
+        }
+        Ok(rows) => {
+            let selected = selected.min(rows.len() - 1);
+            state.overlay = Overlay::TrustRequestPicker { selected, rows };
+        }
+        Err(error) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!("cannot read trust requests: {error}"));
+        }
+    }
+}
+
+fn trust_request_confirm_overlay(row: &crate::store::TrustRequestRow) -> Result<Overlay, String> {
+    let root = std::path::Path::new(&row.project);
+    match crate::project_config::read_trust(root) {
+        Ok(Some(trust)) if trust.sha256 == row.config_sha256 => Ok(Overlay::TrustRequestConfirm {
+            id: row.id,
+            root: row.project.clone(),
+            name: project_name_for_trust(&row.project),
+            grant: row.grant_id.clone(),
+            actor: row.actor.clone(),
+            commands: trust.setup,
+            teardown: trust.teardown,
+            turn_before: trust.turn_before,
+            turn_after: trust.turn_after,
+            sha256: trust.sha256,
+            error: None,
+        }),
+        Ok(Some(_)) => Err(format!(
+            "{} changed since request {} was queued; press d to deny it",
+            crate::project_config::CONFIG_FILE,
+            row.id
+        )),
+        Ok(None) => Err(format!(
+            "no {} at {}; press d to deny request {}",
+            crate::project_config::CONFIG_FILE,
+            row.project,
+            row.id
+        )),
+        Err(error) => Err(format!("cannot read project config: {error}")),
+    }
+}
+
+fn decide_trust_request(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    id: i64,
+    project: &str,
+    digest: &str,
+    actor: &str,
+    approve: bool,
+) -> Result<String, String> {
+    let action = if approve {
+        crate::audit::AuditAction::ProjectTrust
+    } else {
+        crate::audit::AuditAction::ProjectTrustDenied
+    };
+    let event = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(project),
+        None,
+        action,
+        &serde_json::json!({ "config_sha256": digest }),
+    )
+    .map_err(|error| error.to_string())?;
+    let now = crate::store::now_iso();
+    let current = if approve { Some(digest) } else { None };
+    let (decided, _) = store
+        .lock()
+        .unwrap()
+        .decide_trust_request(id, approve, current, crate::audit::TUI_ACTOR, &now, &event)
+        .map_err(|error| error.to_string())?;
+    let name = project_name_for_trust(project);
+    Ok(if decided.status == "approved" {
+        format!("approved trust for {name} requested by {actor}")
+    } else {
+        format!("denied trust for {name} requested by {actor}")
+    })
 }
 
 fn confirm_project_trust(
@@ -40252,6 +40634,7 @@ struct TrustPrompt<'a> {
     turn_before: &'a [String],
     turn_after: &'a [String],
     sha256: &'a str,
+    requested_by: Option<(&'a str, &'a str)>,
 }
 
 fn draw_project_trust_confirm(
@@ -40268,6 +40651,7 @@ fn draw_project_trust_confirm(
         turn_before,
         turn_after,
         sha256,
+        requested_by,
     } = prompt;
     let mut lines: Vec<Line> = vec![
         Line::styled(
@@ -40343,10 +40727,25 @@ fn draw_project_trust_confirm(
             Style::default().fg(COLORS.muted),
         ));
     }
-    lines.push(Line::styled(
-        "enter trust | esc cancel",
-        Style::default().fg(COLORS.muted),
-    ));
+    if let Some((grant, actor)) = requested_by {
+        lines.push(Line::styled(
+            format!(
+                "requested by {} / {}",
+                crate::sanitize::sanitize_single_line(grant),
+                crate::sanitize::sanitize_single_line(actor)
+            ),
+            Style::default().fg(COLORS.muted),
+        ));
+        lines.push(Line::styled(
+            "enter approve | d deny | esc back",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "enter trust | esc cancel",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     if let Some(error) = error {
         lines.push(Line::styled(
             crate::sanitize::sanitize_single_line(error),
@@ -81226,6 +81625,135 @@ exit 1
                 .is_none(),
             "the successful setup clears the marker"
         );
+    }
+
+    fn queue_tui_trust_request(
+        store: &Arc<Mutex<BatonStore>>,
+        project: &std::path::Path,
+    ) -> crate::store::TrustRequestRow {
+        let digest = crate::project_config::read_trust(project)
+            .unwrap()
+            .unwrap()
+            .sha256;
+        store
+            .lock()
+            .unwrap()
+            .queue_trust_request(
+                &project.to_string_lossy(),
+                &digest,
+                "grant-1",
+                "client",
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn trust_requests_picker_opens_the_confirm_and_approves() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"worktree":{"setup":["echo setup"]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let row = queue_tui_trust_request(&store, project.path());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/trust");
+        assert!(matches!(state.overlay, Overlay::TrustRequestPicker { .. }));
+        let picker = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(picker.contains("trust requests | enter review"), "{picker}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::TrustRequestConfirm { .. }));
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("$ echo setup"), "{text}");
+        assert!(text.contains("grant-1"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .project_trust_digest(&row.project)
+                .unwrap()
+                .as_deref(),
+            Some(row.config_sha256.as_str())
+        );
+        assert_eq!(
+            store.lock().unwrap().trust_request(row.id).unwrap().status,
+            "approved"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("approved trust"));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn a_changed_config_blocks_approval_and_deny_settles_the_request() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join("baton.json");
+        std::fs::write(&config, r#"{"worktree":{"setup":["echo setup"]}}"#).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let row = queue_tui_trust_request(&store, project.path());
+        std::fs::write(&config, r#"{"worktree":{"setup":["echo changed"]}}"#).unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/trust");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("changed since request"));
+        assert!(matches!(state.overlay, Overlay::TrustRequestPicker { .. }));
+        assert_eq!(
+            store.lock().unwrap().trust_request(row.id).unwrap().status,
+            "pending"
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('d')));
+        assert_eq!(
+            store.lock().unwrap().trust_request(row.id).unwrap().status,
+            "denied"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .project_trust_digest(&row.project)
+                .unwrap(),
+            None
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("denied trust"));
+    }
+
+    #[test]
+    fn trust_with_no_pending_requests_stays_quiet() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/trust");
+        assert_eq!(state.notice.as_deref(), Some("no pending trust requests"));
+        assert!(matches!(state.overlay, Overlay::None));
+
+        handle_command(&mut state, &store, &sender, "/trust extra");
+        assert_eq!(state.notice.as_deref(), Some("usage: /trust"));
     }
 
     #[test]

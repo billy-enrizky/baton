@@ -73,6 +73,7 @@ COMMANDS = [
     ("/role", ["use /role orchestrator|planner|implementor|reviewer|off"]),
     ("/schedule", ["no schedules | add one with baton schedule add"]),
     ("/sessions", ["sessions |", "esc close"]),
+    ("/resume", ["sessions |", "esc close"]),
     ("/snippets", ["snippets |", "no snippets yet", "esc close"]),
     ("/tab", ["usage: /tab close|move left|right"]),
     ("/workers", ["no orchestration workers; start /orchestrate first"]),

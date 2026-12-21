@@ -6,6 +6,7 @@
 - A failed, timed-out, or busy probe opens the picker with the recorded and known models and a notice that names the error and, when the file records one, the cache age.
 - The recorded list is a private file under `~/.baton/model-cache/`, written atomically with an `updatedAt` timestamp and read only when it is a regular file at or below 64 KiB. A named profile gets its own file.
 - The static Codex catalog opens on `gpt-6.3-astra` and keeps the role models (`gpt-6.2-sol`, `gpt-6.2-astra`) plus the older entries, so a degraded live probe cannot hide a model the picker already knew.
+- An ACP session that advertises a model select receives an advertised pick through `session/set_config_option`. The response's `currentValue` is the model the agent kept; when it differs from the pick, the adapter emits a `ModelKept` event and a notice, and the TUI records the kept model on the thread so the next turn does not replay the declined pick. An agent-controlled default or a pick outside the advertised values stays on the `set_model` path.
 
 ## How to get to it (user POV)
 Open `/model` or start `/switch` and choose a harness. The picker shows the merged list and the notice says whether the listing was live, cached, or both. A cached notice adds an age such as `(2h old)` when the cache file has a timestamp.
@@ -18,6 +19,8 @@ cargo test --locked --lib -- model_cache merge_catalogs short_live_catalog faile
 - `merge_catalogs_keeps_live_then_cached_then_known` proves the order and dedupe.
 - `model_cache_round_trips_and_rejects_unsafe_files` proves trimming, control-character rejection, dedupe, the 64 KiB cap, and that a symlink is ignored.
 - `model_cache_files_are_private` proves the directory is 0700 and the file is 0600.
+- `a_model_the_agent_keeps_is_reported_instead_of_replayed` proves the config option path and the kept-model event; `a_model_the_agent_applies_is_not_reported_as_kept` proves an applied pick emits no event; `a_kept_model_updates_the_thread_and_store` proves the TUI records it.
+- `acp_effort_probe.py` runs a keep mode: the fake ACP agent advertises two models and answers the model option with its own value, and the real TUI must show the declined-pick notice, the kept model in the composer, and a second turn whose model frame uses the kept model instead of replaying the pick (12/12 at `acp-effort-1797813995-95400`).
 - `a_short_live_catalog_does_not_shrink_the_cache` proves a one-model probe keeps a newer recorded model that is not in the static catalog.
 - `a_failed_live_probe_still_offers_the_cached_and_known_models` proves the error path still opens a usable picker.
 - `cache_age_is_recorded_and_old_files_are_unknown` proves the timestamp is written and a legacy or malformed timestamp is not guessed.

@@ -493,6 +493,41 @@ mod tests {
     }
 
     #[test]
+    fn subagent_events_keep_their_fields() {
+        let started = turn_event_json(
+            "thread-1",
+            &TurnEvent::SubagentStarted {
+                id: Some("call-1".into()),
+                name: "gpt-5".into(),
+                detail: Some("inspect the parser".into()),
+                effort: Some("high".into()),
+            },
+        );
+        assert_eq!(started["type"], "subagent_started");
+        assert_eq!(started["thread_id"], "thread-1");
+        assert_eq!(started["id"], "call-1");
+        assert_eq!(started["name"], "gpt-5");
+        assert_eq!(started["detail"], "inspect the parser");
+        assert_eq!(started["effort"], "high");
+
+        let finished = turn_event_json(
+            "thread-1",
+            &TurnEvent::SubagentFinished {
+                id: Some("call-1".into()),
+                name: "gpt-5".into(),
+                status: "done".into(),
+                detail: None,
+                effort: None,
+            },
+        );
+        assert_eq!(finished["type"], "subagent_finished");
+        assert_eq!(finished["thread_id"], "thread-1");
+        assert_eq!(finished["status"], "done");
+        assert!(finished["detail"].is_null());
+        assert!(finished["effort"].is_null());
+    }
+
+    #[test]
     fn background_tasks_keep_their_roster() {
         let value = turn_event_json(
             "thread-1",

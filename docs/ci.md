@@ -451,6 +451,8 @@ Merge-candidate proof without a merge queue: when branch protection requires bra
 
 - **Six lib shards lost.** PR 1136 moved the lib matrix from four shards to six. The two new shards had no cargo cache, so `lib-5` took 1m42s and `lib-6` took 1m56s, and the existing four ranged from 56s to 1m13s. Four shards remain the better layout. The added runner minutes did not buy a lower critical path, and the PR was closed without merging.
 
+- **A core/TUI crate split lost.** PR 2061 moved `src/tui` into `baton-tui` and the rest into `baton-core` (library name `baton`), kept all 2,883 tests, and passed every gate. Run 50811381559 measured the cost on the standard runner: the full-suite run finished at 132s created to verify against 89 to 91s before; `lib-tui` took 118s (84.9s cold-cache build over 264 dependency units and 17.8s for 1,168 tests); core `lib-1` built in 33.6s against 38.2s for the focused fused build in PR 2053. The TUI job compiles `baton-core` before `baton-tui`, so its build floor is above the fused 34 to 43s build. The 18-core local pair (46.91s fused, 31.67s core) did not transfer to four vCPUs because the split serializes two crates that one rustc invocation compiled together. Closed without merging; the runner decision and a setup/Check trim remain.
+
 ## Open decisions
 
 - **The Debt ratchet merge into Check landed.** The separate job was the critical path at 48 seconds on run 45599904468; after the merge, Check carried the ratchets at 38 seconds and the whole run was 60 seconds. The latest main pushes on 2026-11-25 completed in 56 and 64 seconds, so the one-minute target is met on some runs but is not yet proven at p50.

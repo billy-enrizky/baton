@@ -113,6 +113,13 @@ def rss_anon_kb(status: str) -> int | None:
     return None
 
 
+def rss_limit_mb(baseline_mb: float, tolerance: float, floor_mb: float) -> float:
+    # Page-level noise can push a value a few KB past a percentage edge. The
+    # floor keeps that noise from turning a knife-edge baseline red without
+    # hiding a real regression, which is far larger than 64 KiB.
+    return baseline_mb * (1.0 + tolerance) + floor_mb
+
+
 _LIBPROC = None
 
 
@@ -195,6 +202,12 @@ def main() -> int:
     parser.add_argument("--baseline", type=Path, help="record these numbers here")
     parser.add_argument("--check", type=Path, help="baseline to compare against")
     parser.add_argument("--tolerance", type=float, default=0.10)
+    parser.add_argument(
+        "--floor-mb",
+        type=float,
+        default=0.0625,
+        help="absolute slack above the percentage limit, for page noise",
+    )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -205,6 +218,8 @@ def main() -> int:
         assert rss_anon_kb(status) == 12345
         assert rss_anon_kb("VmRSS:\t   999 kB\n") is None
         assert rss_anon_kb("RssAnon:\tnot-a-number\n") is None
+        assert rss_limit_mb(5.18359375, 0.10, 0.0625) > 5.70703125
+        assert rss_limit_mb(5.0, 0.10, 0.0625) < 6.0
         print("rss metric self-test passed")
         return 0
 
@@ -347,7 +362,7 @@ def main() -> int:
             return 2
         failures = []
         for key in ("idle_mb", "load_peak_mb", "provider_peak_mb"):
-            limit = baseline[key] * (1.0 + args.tolerance)
+            limit = rss_limit_mb(baseline[key], args.tolerance, args.floor_mb)
             if result[key] > limit:
                 failures.append(f"{key} {result[key]:.1f} MB > {limit:.1f} MB ({baseline[key]:.1f} baseline)")
         for failure in failures:

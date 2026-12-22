@@ -1659,24 +1659,17 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         if let Some((level, content)) = heading(line) {
-            let (prefix, prefix_color, text_color) = match level {
-                1 => ("▌ ", COLORS.accent, COLORS.accent),
-                2 => ("▎ ", COLORS.secondary, COLORS.secondary),
-                3 => ("▸ ", COLORS.accent, COLORS.text),
-                _ => ("› ", COLORS.muted, COLORS.text),
+            let text_color = match level {
+                1 => COLORS.accent,
+                2 => COLORS.secondary,
+                3 => COLORS.text,
+                _ => COLORS.muted,
             };
-            let prefix_width = prefix.width();
-            let mut spans = vec![Span::styled(
-                prefix,
-                Style::default()
-                    .fg(prefix_color)
-                    .add_modifier(Modifier::BOLD),
-            )];
-            spans.extend(inline_spans(
+            let spans = inline_spans(
                 content,
                 Style::default().fg(text_color).add_modifier(Modifier::BOLD),
-            ));
-            lines.extend(wrap_spans_with_indent(spans, width, prefix_width));
+            );
+            lines.extend(wrap_spans_with_indent(spans, width, 0));
             index += 1;
             continue;
         }
@@ -2278,20 +2271,16 @@ mod tests {
     }
 
     #[test]
-    fn headings_use_a_level_prefix_instead_of_hashes() {
+    fn headings_render_as_plain_text_without_hashes() {
         let rendered = text(&render("# One\n## Two\n### Three\n#### Four", 80));
-        assert!(rendered.contains("▌ One"), "{rendered}");
-        assert!(rendered.contains("▎ Two"), "{rendered}");
-        assert!(rendered.contains("▸ Three"), "{rendered}");
-        assert!(rendered.contains("› Four"), "{rendered}");
-        assert!(!rendered.contains('#'), "{rendered}");
+        assert_eq!(rendered, "One\nTwo\nThree\nFour");
     }
 
     #[test]
     fn headings_parse_inline_markup() {
         let lines = render("## Use `baton` and **codex** now", 80);
         let rendered = text(&lines);
-        assert!(rendered.contains("▎ Use baton and codex now"), "{rendered}");
+        assert_eq!(rendered, "Use baton and codex now");
         assert!(!rendered.contains('`'), "{rendered}");
         assert!(!rendered.contains("**"), "{rendered}");
         let spans = lines

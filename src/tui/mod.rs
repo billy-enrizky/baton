@@ -22708,7 +22708,7 @@ fn background_task_rows(tasks: &[BackgroundTask], width: usize) -> Vec<Line<'sta
 
 fn assistant_label(provider: Option<&str>, model: Option<&str>) -> Option<String> {
     match (provider, model) {
-        (Some(provider), Some(model)) => Some(format!("{provider} | {model}")),
+        (Some(provider), Some(model)) => Some(format!("{provider} {model}")),
         (Some(provider), None) => Some(provider.to_string()),
         (None, Some(model)) => Some(model.to_string()),
         (None, None) => None,
@@ -22717,17 +22717,12 @@ fn assistant_label(provider: Option<&str>, model: Option<&str>) -> Option<String
 
 fn assistant_identity_lines(label: &str, width: usize) -> Vec<Line<'static>> {
     markdown::wrap_spans_with_indent(
-        vec![
-            Span::styled(
-                "• ",
-                Style::default()
-                    .fg(COLORS.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(label.to_string(), Style::default().fg(COLORS.muted)),
-        ],
+        vec![Span::styled(
+            label.to_string(),
+            Style::default().fg(COLORS.muted),
+        )],
         width.max(1),
-        2,
+        0,
     )
 }
 
@@ -55292,7 +55287,7 @@ mod tests {
         }];
         let lines = buffer_lines(&render_state(&state, 100, 30));
         assert!(
-            lines.iter().any(|line| line.starts_with("• codex | m")),
+            lines.iter().any(|line| line.starts_with("codex m")),
             "the identity row owns the left edge: {lines:?}"
         );
         assert!(
@@ -55439,7 +55434,7 @@ mod tests {
             },
         ];
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert_eq!(text.matches("• codex | m").count(), 1, "{text}");
+        assert_eq!(text.matches("codex m").count(), 1, "{text}");
         assert!(text.contains("first part"), "{text}");
         assert!(text.contains("second part"), "{text}");
     }
@@ -55514,7 +55509,7 @@ mod tests {
         state.running = true;
         state.streaming_text = "partial answer".into();
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert_eq!(text.matches("• codex | test-model").count(), 1, "{text}");
+        assert_eq!(text.matches("codex test-model").count(), 1, "{text}");
         assert!(text.contains("partial answer"), "{text}");
     }
 

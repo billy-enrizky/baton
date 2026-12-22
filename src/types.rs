@@ -161,6 +161,26 @@ pub enum EffortKind {
 
 /// Reasoning effort values are passed to provider CLIs as single tokens. Keep
 /// the accepted alphabet narrow so a plan file cannot smuggle argument syntax.
+pub const EFFORT_VALUES: [&str; 6] = ["default", "low", "medium", "high", "xhigh", "max"];
+pub const CODEX_EFFORT_VALUES: [&str; 7] = [
+    "default",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
+
+/// The effort picker values a provider accepts. Codex adds `persistent`.
+pub fn effort_values(provider: &ProviderKey) -> &'static [&'static str] {
+    if provider.builtin() == Some(ProviderId::Codex) {
+        &CODEX_EFFORT_VALUES
+    } else {
+        &EFFORT_VALUES
+    }
+}
+
 pub fn is_effort_clear(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),

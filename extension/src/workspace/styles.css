@@ -57,3 +57,10 @@ body {
   max-width: 65ch;
   opacity: 0.8;
 }
+
+.workspace__detail {
+  margin-top: 8px;
+  font-size: 12px;
+  opacity: 0.65;
+  overflow-wrap: anywhere;
+}

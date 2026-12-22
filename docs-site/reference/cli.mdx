@@ -62,6 +62,7 @@ baton doctor [--json]
 # doctor also reports `agent_usage`: the heaviest tracked provider processes by resident memory
 baton ps [--json]
 baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or socket
+baton native-host [--socket <path>]  # Chrome native messaging bridge to the host socket
 baton host start [--json]                # detached host that survives the terminal
 baton host status [--json]               # verified claim, pid, socket, and log
 baton host stop [--json]                 # signal the verified host and wait
@@ -100,6 +101,8 @@ baton serve [--stdio | --socket <path>]
 ```
 
 `baton serve` claims the local store for one host process. It runs provider and turn recovery and listens on `BATON_HOME/serve.sock` with mode 0600 until SIGINT or SIGTERM. `--stdio` serves the spawner pipe instead. `--socket <path>` overrides the socket path.
+
+`baton native-host [--socket <path>]` is the Chrome native messaging bridge. It reads Chrome's 32-bit length-prefixed JSON frames on stdin, forwards them to the same host socket as newline-delimited JSON, and writes responses back in Chrome framing. It owns no state and uses the same grants and audit log as other clients. The extension's `native/install.sh` or `native/install.ps1` installs the manifest that launches it. Chrome allows at most 1 MB per host response, so PTY output and page snapshots must be chunked.
 
 On shutdown, the host does the following:
 

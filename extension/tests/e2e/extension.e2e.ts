@@ -1,5 +1,12 @@
 import { chromium } from "playwright";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,6 +14,7 @@ const extensionRoot = join(import.meta.dirname, "..", "..");
 const archive = join(extensionRoot, "baton-extension.zip");
 const profile = mkdtempSync(join(tmpdir(), "baton-extension-profile-"));
 const unpacked = mkdtempSync(join(tmpdir(), "baton-extension-unpacked-"));
+const batonHome = join(mkdtempSync(join(tmpdir(), "baton-extension-home-")), "home");
 const errors: string[] = [];
 
 const unpack = process.platform === "win32"
@@ -14,6 +22,26 @@ const unpack = process.platform === "win32"
   : Bun.spawnSync(["unzip", "-q", archive, "-d", unpacked]);
 if (unpack.exitCode !== 0) {
   throw new Error(`failed to unpack ${archive}: ${unpack.stderr.toString()}`);
+}
+
+const batonBin =
+  process.env.BATON_BIN ??
+  (existsSync(join(extensionRoot, "..", "target", "debug", "baton"))
+    ? join(extensionRoot, "..", "target", "debug", "baton")
+    : "baton");
+mkdirSync(batonHome, { recursive: true });
+const host = Bun.spawn([batonBin, "serve"], {
+  env: { ...process.env, BATON_HOME: batonHome },
+  stdin: "pipe",
+  stdout: "ignore",
+  stderr: "inherit",
+});
+const socketPath = join(batonHome, "serve.sock");
+const hostDeadline = Date.now() + 15000;
+while (!existsSync(socketPath)) {
+  if (host.exitCode !== null) throw new Error(`baton serve exited with ${host.exitCode}`);
+  if (Date.now() > hostDeadline) throw new Error("baton serve did not create its socket");
+  await Bun.sleep(25);
 }
 
 const context = await chromium.launchPersistentContext(profile, {
@@ -47,6 +75,39 @@ try {
   });
   if (!actionReady) throw new Error("extension action listener is not ready");
 
+  const nativeDir = join(profile, "NativeMessagingHosts");
+  mkdirSync(nativeDir, { recursive: true });
+  const wrapper = join(
+    mkdtempSync(join(tmpdir(), "baton-native-host-")),
+    process.platform === "win32" ? "native-host.cmd" : "native-host.sh",
+  );
+  if (process.platform === "win32") {
+    writeFileSync(
+      wrapper,
+      `@echo off\r\nset BATON_HOME=${batonHome}\r\n"${batonBin}" native-host\r\n`,
+    );
+  } else {
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nBATON_HOME='${batonHome}' exec '${batonBin}' native-host\n`,
+    );
+    chmodSync(wrapper, 0o755);
+  }
+  writeFileSync(
+    join(nativeDir, "com.baton.host.json"),
+    JSON.stringify(
+      {
+        name: "com.baton.host",
+        description: "Baton native messaging host",
+        path: wrapper,
+        type: "stdio",
+        allowed_origins: [`chrome-extension://${extensionId}/`],
+      },
+      null,
+      2,
+    ),
+  );
+
   const existingPages = context.pages();
   const page = existingPages[0] ?? (await context.newPage());
   await Promise.all(existingPages.slice(1).map((extra) => extra.close()));
@@ -74,13 +135,14 @@ try {
   await workspace.waitForLoadState("domcontentloaded");
   const heading = await workspace.locator("h1").textContent();
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
-  const status = await workspace.locator(".workspace__status").textContent();
-  if (!status?.includes("not connected")) {
-    throw new Error(`unexpected status: ${status}`);
-  }
-  if (!worker.url().startsWith(`chrome-extension://${extensionId}/`)) {
-    throw new Error(`unexpected worker: ${worker.url()}`);
-  }
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const firstStatus = await workspace.locator(".workspace__status").textContent();
+
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const reloadedStatus = await workspace.locator(".workspace__status").textContent();
+
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   console.log(
     JSON.stringify({
@@ -88,12 +150,16 @@ try {
       extensionId,
       workspaceUrl: workspace.url(),
       heading,
-      status: status?.trim(),
+      firstStatus: firstStatus?.trim(),
+      reloadedStatus: reloadedStatus?.trim(),
       consoleErrors: errors.length,
     }),
   );
 } finally {
   await context.close();
+  host.kill();
+  await host.exited;
   rmSync(profile, { recursive: true, force: true });
   rmSync(unpacked, { recursive: true, force: true });
+  rmSync(batonHome, { recursive: true, force: true });
 }

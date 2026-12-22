@@ -179,20 +179,20 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/file",
-        "attach a local file to the next prompt on a Codex, Claude, or OpenCode 2 single-harness thread: /file <path> | /file clear",
+        "attach a local file to the next prompt on a Codex, Claude, or OpenCode 2 single-harness thread: /file <path>, or /file clear",
     ),
     (
         "/effort",
-        "set reasoning effort on a harness that advertises one: /effort opens a picker or takes default|low|medium|high|xhigh|max, plus persistent on codex",
+        "set reasoning effort on a harness that advertises one; the picker lists every accepted value",
     ),
     (
         "/mode",
-        "permission mode: default|acceptEdits|bypassPermissions|plan",
+        "change the permission mode; the picker lists every accepted mode",
     ),
-    ("/auth", "billing mode: /auth [provider [subscription|api]]"),
+    ("/auth", "choose how a provider authenticates"),
     (
         "/profile",
-        "named provider profiles: /profile [provider [name|default]]",
+        "open a named provider profile",
     ),
     ("/login", "sign in to a harness: /login [provider]"),
     ("/logout", "sign out of a harness: /logout [provider]"),
@@ -243,7 +243,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/pin", "pin, unpin, or move a pinned thread"),
     (
         "/snooze",
-        "hide this thread from the inbox: /snooze [1h|4h|tomorrow|week|forever|off]",
+        "hide this thread from the inbox; the picker lists every duration",
     ),
     (
         "/changes",
@@ -300,7 +300,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/orchestrate",
-        "orchestrate mode or one-off: /orchestrate [on|off] [goal]",
+        "run a goal in orchestrate mode, or turn the mode on or off",
     ),
     ("/runs", "list or reopen orchestration runs"),
     (
@@ -360,13 +360,13 @@ fn help_all_text() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     help.push_str(
-        "\n\ntab/shift+tab: cycle thread tabs | alt+1..alt+9: jump to a tab | shift+enter or alt+enter: newline | left/right/home/end: edit | up/down: history or scroll | esc: clear | drag transcript to copy",
+        "\n\ntab or shift+tab cycles thread tabs\nalt+1 to alt+9 jumps to a tab\nshift+enter or alt+enter inserts a newline\nleft, right, home, and end edit\nup and down move through history or scroll\nesc clears\ndrag the transcript to copy",
     );
     help.push_str(
-        "\nctrl+tab / ctrl+shift+tab: cycle tabs while a completion list is open | tab also cycles from a draft",
+        "\nctrl+tab or ctrl+shift+tab cycles tabs while a completion list is open\ntab also cycles from a draft",
     );
     help.push_str(
-        "\npaste a multi-line prompt: it stays in the composer | typing during a turn steers it | enter on an empty composer sends the next queued message",
+        "\na pasted multi-line prompt stays in the composer\ntyping during a turn steers it\nenter on an empty composer sends the next queued message",
     );
     help.push_str(
         "\nf7 selects transcript lines: up/down move, y copies the cursor line, v anchors a range, Y copies it, o opens the first http or https URL on the line, esc closes",
@@ -3394,7 +3394,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     }
     if client_refusal.is_none() && !pending_trust_requests.is_empty() {
         startup_notes.push(format!(
-            "{} trust request{} waiting | run /trust",
+            "{} trust request{} waiting. Run /trust to review.",
             pending_trust_requests.len(),
             if pending_trust_requests.len() == 1 {
                 ""
@@ -3452,7 +3452,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                 true,
                 record.scrollback,
             );
-            startup_notes.push(format!("pane {program} reopened in {cwd} | ctrl+g closes"));
+            startup_notes.push(format!("pane {program} reopened in {cwd}. Ctrl+g closes."));
         } else {
             let chord = state
                 .keymap
@@ -3460,7 +3460,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                 .map(|binding| binding.spec())
                 .unwrap_or_else(|| "ctrl+b".to_string());
             startup_notes.push(format!(
-                "pane {program} was open in {cwd} | {chord} reopens"
+                "pane {program} was open in {cwd}. {chord} reopens."
             ));
             state.terminal_reopen = Some(record);
         }
@@ -4566,13 +4566,13 @@ fn stage_pasted_images(state: &mut TuiState, paths: &[std::path::PathBuf]) -> bo
         return true;
     }
     let mut notice = format!(
-        "{added} image(s) staged ({} total) | /image clear",
+        "{added} image(s) staged ({} total). /image clear removes them.",
         state.pending_images.len()
     );
     if overflow {
-        notice.push_str(" | some paths did not fit");
+        notice.push_str(" Some paths did not fit.");
     } else if duplicates > 0 {
-        notice.push_str(" | duplicates skipped");
+        notice.push_str(" Duplicates were skipped.");
     }
     state.notice = Some(notice);
     true
@@ -4682,7 +4682,7 @@ fn enter_transcript_select(state: &mut TuiState) {
     sync_transcript_select_selection(state);
     ensure_transcript_select_visible(state, line);
     state.notice = Some(
-        "transcript select | up/down move | v anchor | y line | Y range | o open | esc close"
+        "transcript select: up and down move, v anchors, y copies the line, Y copies the range, o opens a link, esc closes"
             .into(),
     );
 }
@@ -5518,9 +5518,11 @@ fn apply_engine_event(
             } else if !state.queued_messages.is_empty() {
                 let waiting = state.queued_messages.len();
                 let prefix = state.notice.take().unwrap_or_default();
-                state.notice = Some(format!(
-                    "{prefix} | {waiting} queued message(s) kept; press enter to send"
-                ));
+                state.notice = Some(if prefix.is_empty() {
+                    format!("{waiting} queued message(s) kept; press enter to send")
+                } else {
+                    format!("{prefix}. {waiting} queued message(s) kept; press enter to send")
+                });
             }
             if ok && state.queued_messages.is_empty() {
                 let latest = state
@@ -5540,7 +5542,7 @@ fn apply_engine_event(
                     .any(|message| message.turn == latest && message.role == "diff");
                 if latest > 0 && (tools > 0 || has_diff) {
                     state.notice = Some(format!(
-                        "turn {latest} done | {tools} tool calls | {} | /activity to inspect",
+                        "turn {latest} done: {tools} tool calls, {}. Open /activity to inspect.",
                         if has_diff { "1 diff" } else { "no diff" }
                     ));
                 }
@@ -5629,13 +5631,13 @@ fn apply_engine_event(
                 }
                 (None, Some(error)) => {
                     pending.payload = format!(
-                        "cannot prepare the handoff payload: {error}\n\nenter sends and the engine retries the payload | n sends without a handoff | esc cancels"
+                        "cannot prepare the handoff payload: {error}\n\nenter sends and the engine retries the payload\nn sends without a handoff\nesc cancels"
                     );
                     state.notice = Some("handoff payload failed to build".into());
                 }
                 (None, None) => {
                     pending.payload =
-                        "nothing left to hand off\n\nenter sends | n sends without a handoff | esc cancels"
+                        "nothing left to hand off\n\nenter sends\nn sends without a handoff\nesc cancels"
                             .to_string();
                 }
             }
@@ -5840,7 +5842,7 @@ fn apply_orchestration_event(
             state.orchestration_selected = 0;
             state.orchestration_settle = None;
             state.notice = Some(format!(
-                "plan ready | {} worker(s) | enter to run | esc to edit",
+                "plan ready with {} worker(s). Enter runs it, Esc edits it.",
                 preview.plan.tasks.len()
             ));
             state.overlay = Overlay::OrchestrationPreview { preview };
@@ -5942,7 +5944,7 @@ fn apply_orchestration_event(
                 record_orchestration_message(state, "run cancelled".to_string());
                 state.notice = Some("orchestration cancelled".into());
             } else {
-                record_orchestration_message(state, format!("run failed | {error}"));
+                record_orchestration_message(state, format!("run failed: {error}"));
                 state.notice = Some(format!("orchestration failed: {error}"));
             }
         }
@@ -6280,13 +6282,13 @@ fn apply_orchestration_event(
                     report.skipped.len()
                 ),
             };
-            record_orchestration_message(state, format!("integration | {notice}"));
+            record_orchestration_message(state, format!("integration: {notice}"));
             state.notice = Some(notice);
             state.orchestration_integrate_report = Some(*report);
         }
         OrchestrationEvent::IntegrateFailed(error) => {
             state.orchestration_integrating = false;
-            record_orchestration_message(state, format!("integration failed | {error}"));
+            record_orchestration_message(state, format!("integration failed: {error}"));
             state.notice = Some(format!("integration failed: {error}"));
         }
         OrchestrationEvent::Shipped(report) => {
@@ -6305,7 +6307,7 @@ fn apply_orchestration_event(
                 report.skipped.len(),
                 report.failed.len()
             );
-            let mut message = format!("ship | {notice}");
+            let mut message = format!("ship: {notice}");
             for task in &report.opened {
                 message.push_str(&format!("\n  [{}] {}", task.index, task.pr_url));
             }
@@ -6321,7 +6323,7 @@ fn apply_orchestration_event(
         }
         OrchestrationEvent::ShipFailed(error) => {
             state.orchestration_shipping = false;
-            record_orchestration_message(state, format!("ship failed | {error}"));
+            record_orchestration_message(state, format!("ship failed: {error}"));
             state.notice = Some(format!("ship failed: {error}"));
         }
         OrchestrationEvent::Reviewed(report) => {
@@ -6349,9 +6351,9 @@ fn apply_orchestration_event(
                 .count();
             let next_running = state.review_in_flight.is_some();
             let notice = format!("review done: {approved} approved, {blocked} blocked");
-            record_orchestration_message_for(state, &target_thread, format!("review | {notice}"));
+            record_orchestration_message_for(state, &target_thread, format!("review: {notice}"));
             let notice = if next_running {
-                format!("{notice} | next review running")
+                format!("{notice}. The next review is running.")
             } else {
                 notice
             };
@@ -6378,11 +6380,11 @@ fn apply_orchestration_event(
             record_orchestration_message_for(
                 state,
                 &target_thread,
-                format!("review failed | {error}"),
+                format!("review failed: {error}"),
             );
             let next_running = state.review_in_flight.is_some();
             let notice = if next_running {
-                format!("review failed: {error} | next review running")
+                format!("review failed: {error}. The next review is running.")
             } else {
                 format!("review failed: {error}")
             };
@@ -6685,7 +6687,7 @@ fn recent_thread_notice(
         .iter()
         .filter(|thread| thread.id != current_thread_id)
         .count();
-    (count > 0).then(|| format!("{count} recent thread(s) in this folder | /threads to open one"))
+    (count > 0).then(|| format!("{count} recent thread(s) in this folder. Open one with /threads."))
 }
 
 /// Writes a new transcript export and never replaces an earlier one, so an
@@ -7643,7 +7645,7 @@ fn plan_transcript_label(entries: &[crate::types::PlanEntry]) -> String {
     if active > 0 {
         label.push_str(&format!(", {active} in progress"));
     }
-    label.push_str(" | /plan to view");
+    label.push_str(". Open /plan to view.");
     label
 }
 
@@ -8448,7 +8450,7 @@ fn close_active_tab(
     forget_tab_layout(state, &thread_id);
     if state.open_tabs.is_empty() {
         handle_command(state, store, engine_command_sender, "/new");
-        state.notice = Some(format!("closed {title} | started a new thread"));
+        state.notice = Some(format!("closed {title}. Started a new thread."));
         return;
     }
     let target = worker_source
@@ -8460,7 +8462,7 @@ fn close_active_tab(
         })
         .unwrap_or_else(|| index.min(state.open_tabs.len() - 1));
     switch_open_tab(state, store, target);
-    state.notice = Some(format!("closed {title} | the thread is still in /threads"));
+    state.notice = Some(format!("closed {title}. The thread is still in /threads."));
 }
 
 fn move_active_tab(state: &mut TuiState, offset: i32) {
@@ -8813,7 +8815,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     refresh_cwd_state(state, store, &thread.cwd);
     state.notice = Some(match read_error {
         Some(error) if state.client_refusal.is_none() => format!(
-            "opened {} | notifications not marked read: {error}",
+            "opened {}. Notifications were not marked read: {error}",
             thread.title
         ),
         _ => format!("opened {}", thread.title),
@@ -8945,7 +8947,7 @@ fn open_files_picker(
                 state.overlay = Overlay::None;
                 let flag = crate::sanitize::sanitize_terminal_text(flag);
                 state.notice = Some(format!(
-                    "files: unknown flag {flag} | /files [--ignored] [query] [:<line>]"
+                    "files: unknown flag {flag}. Usage: /files [--ignored] [query] [:<line>]"
                 ));
                 return;
             }
@@ -9269,7 +9271,7 @@ fn compute_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
             description: if *command == "/model" {
                 let model = state.thread.current_model.as_deref().unwrap_or("default");
                 format!(
-                    "{description} | current: {}/{}",
+                    "{description}, current {}/{}",
                     state.thread.provider_key, model
                 )
             } else {
@@ -9614,7 +9616,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     &agent.id,
-                    format!("agent | {description}"),
+                    format!("agent: {description}"),
                 );
             }
         }
@@ -12548,7 +12550,7 @@ fn activate_thread(
     });
     if let (Some(error), None) = (read_error, state.client_refusal.as_ref()) {
         if let Some(notice) = &mut state.notice {
-            notice.push_str(&format!(" | notifications not marked read: {error}"));
+            notice.push_str(&format!(". Notifications were not marked read: {error}"));
         }
     }
     drop(guard);
@@ -22120,7 +22122,7 @@ fn shell_status(result: &crate::shell::ShellResult) -> String {
         None => "signal".to_string(),
     };
     if result.truncated {
-        format!("{exit} | truncated")
+        format!("{exit}, output truncated")
     } else {
         exit
     }
@@ -26800,7 +26802,7 @@ fn handle_command(
                         };
                     }
                 }
-                _ => state.notice = Some("usage: /queue | /queue send <n> | /queue edit <n> <text> | /queue move <from> <to> | /queue clear".into()),
+                _ => state.notice = Some("usage: /queue send <n>, /queue edit <n> <text>, /queue move <from> <to>, or /queue clear".into()),
             }
         }
         "/git" => match args.first().map(String::as_str) {
@@ -27533,7 +27535,7 @@ fn handle_command(
                     ));
                 }
                 None => {
-                    state.notice = Some("usage: /effort default|low|medium|high|xhigh|max|persistent".into());
+                    state.notice = Some("usage: /effort default, low, medium, high, xhigh, max, or persistent".into());
                 }
             },
         },
@@ -28314,7 +28316,7 @@ fn handle_command(
         }
         "/snooze" => {
             if args.len() > 1 {
-                state.notice = Some("use /snooze [1h|4h|tomorrow|week|forever|off]".into());
+                state.notice = Some("use /snooze 1h, 4h, tomorrow, week, forever, or off".into());
             } else {
                 apply_snooze_command(state, store, args.first().map(String::as_str));
             }
@@ -28539,7 +28541,7 @@ fn handle_command(
                         state.overlay = Overlay::None;
                         let flag = crate::sanitize::sanitize_terminal_text(flag);
                         state.notice = Some(format!(
-                            "grep: unknown flag {flag} | /grep [--case|--case-sensitive] [--word] [--regex] <query>"
+                            "grep: unknown flag {flag}. Usage: /grep [--case or --case-sensitive] [--word] [--regex] <query>"
                         ));
                         return;
                     }
@@ -37467,10 +37469,10 @@ fn draw_queue_picker(
     let count = state.queued_messages.len();
     let width = area.width.saturating_sub(2) as usize;
     let hint = if clear_armed {
-        format!("queue | {count} waiting | press c again to clear | esc cancels")
+        format!("queue: {count} waiting. Press c again to clear, esc cancels.")
     } else {
         format!(
-            "queue | {count} waiting | enter send | e edit | d delete | c clear | ctrl+↑/↓ move | esc close"
+            "queue: {count} waiting. enter sends, e edits, d deletes, c clears, ctrl+↑/↓ moves, esc closes"
         )
     };
     let mut lines = vec![Line::styled(
@@ -39980,14 +39982,10 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     frame.render_widget(Paragraph::new(lines), list_area);
     if let (true, Some(preview)) = (show_preview, preview) {
         let header = format!(
-            "{} | {} lines{}",
+            "{} ({} lines{})",
             preview.path,
             preview.total_lines,
-            if preview.truncated {
-                " | truncated"
-            } else {
-                ""
-            }
+            if preview.truncated { ", truncated" } else { "" }
         );
         let body_height = preview_area.height.saturating_sub(2) as usize;
         let start = match preview.target_line {
@@ -40078,7 +40076,7 @@ fn draw_trust_request_picker(
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
-        "trust requests | enter review | d deny | esc close",
+        "trust requests: enter reviews, d denies, esc closes",
         Style::default().fg(COLORS.muted),
     )];
     if rows.is_empty() {
@@ -40333,7 +40331,7 @@ fn refresh_trust_request_notice(state: &mut TuiState, store: &Arc<Mutex<BatonSto
         return false;
     }
     state.notice = Some(format!(
-        "{} trust request{} waiting | run /trust",
+        "{} trust request{} waiting. Run /trust to review.",
         waiting.len(),
         if waiting.len() == 1 { "" } else { "s" }
     ));
@@ -42084,7 +42082,7 @@ fn draw_file_preview(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         .saturating_add(content_height)
         .min(preview.lines.len());
     let truncated = if preview.preview.truncated {
-        " | truncated; o opens the full file"
+        ", truncated; o opens the full file"
     } else {
         ""
     };
@@ -44324,10 +44322,10 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         let total = state.transcript_total.get().max(1);
         let anchor = select
             .anchor
-            .map(|anchor| format!(" | anchor {}", anchor + 1))
+            .map(|anchor| format!(", anchor {}", anchor + 1))
             .unwrap_or_default();
         return Some(format!(
-            "transcript select | line {}/{total}{anchor} | up/down move | v anchor | y line | Y range | o open | esc close",
+            "transcript select: line {}/{total}{anchor}. up/down move, v anchors, y copies the line, Y copies the range, o opens a link, esc closes",
             select.line + 1
         ));
     }
@@ -45845,7 +45843,7 @@ impl TuiState {
                     all_lines.extend(preview.iter().cloned());
                     all_lines.push(Line::styled(
                         format!(
-                            "… {} more lines | {expand_label} expand",
+                            "… {} more lines. {expand_label} expands.",
                             rendered.len().saturating_sub(preview.len())
                         ),
                         Style::default().fg(COLORS.muted),
@@ -49771,12 +49769,18 @@ mod tests {
 
         load_thread_state(&mut state, &read_only, thread.clone());
         let notice = state.notice.clone().expect("opened notice");
-        assert!(notice.contains("notifications not marked read"), "{notice}");
+        assert!(
+            notice.contains("Notifications were not marked read"),
+            "{notice}"
+        );
 
         state.notice = None;
         open_thread_by_id(&mut state, &read_only, &thread.id);
         let notice = state.notice.clone().expect("opened notice");
-        assert!(notice.contains("notifications not marked read"), "{notice}");
+        assert!(
+            notice.contains("Notifications were not marked read"),
+            "{notice}"
+        );
         assert_eq!(
             writable
                 .lock()
@@ -60206,7 +60210,7 @@ JSON
                 .notice
                 .as_deref()
                 .unwrap_or("")
-                .contains("some paths did not fit"),
+                .contains("Some paths did not fit"),
             "{:?}",
             state.notice
         );
@@ -63941,7 +63945,7 @@ JSON
             }
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("queue | 2 waiting"), "{text}");
+        assert!(text.contains("queue: 2 waiting"), "{text}");
         assert!(text.contains("1. first"), "{text}");
         assert!(text.contains("2. second line"), "{text}");
         assert!(!text.contains("rest"), "previews stay on one line");
@@ -66277,7 +66281,7 @@ exit 1
         }
         assert_eq!(
             recent_thread_notice(&store, "/work", "draft", true, false).as_deref(),
-            Some("2 recent thread(s) in this folder | /threads to open one")
+            Some("2 recent thread(s) in this folder. Open one with /threads.")
         );
         assert!(recent_thread_notice(&store, "/work", "draft", true, true).is_none());
         assert!(recent_thread_notice(&store, "/work", "draft", false, false).is_none());
@@ -67935,7 +67939,7 @@ exit 1
         );
         assert_eq!(
             state.notice.as_deref(),
-            Some("use /snooze [1h|4h|tomorrow|week|forever|off]")
+            Some("use /snooze 1h, 4h, tomorrow, week, forever, or off")
         );
     }
 
@@ -75365,7 +75369,7 @@ exit 1
             .find(|suggestion| suggestion.insert == "/model")
             .expect("the model row");
         assert!(
-            model.description.contains("current: claude/opus-5.5"),
+            model.description.contains("current claude/opus-5.5"),
             "{}",
             model.description
         );
@@ -75377,7 +75381,7 @@ exit 1
             .find(|suggestion| suggestion.insert == "/model")
             .expect("the model row");
         assert!(
-            model.description.contains("current: claude/default"),
+            model.description.contains("current claude/default"),
             "{}",
             model.description
         );
@@ -79624,7 +79628,10 @@ exit 1
             assert!(text.contains(name), "missing {name} from /help all");
         }
         assert!(text.contains("ctrl+tab"), "{text}");
-        assert!(text.contains("paste a multi-line prompt"), "{text}");
+        assert!(
+            text.contains("a pasted multi-line prompt stays in the composer"),
+            "{text}"
+        );
         assert!(text.contains("typing during a turn steers it"), "{text}");
         assert!(
             text.contains("enter on an empty composer sends the next queued message"),
@@ -79702,7 +79709,10 @@ exit 1
             key(KeyCode::End),
         );
         let last = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(last.contains("/exit"), "{last}");
+        assert!(
+            last.contains("enter on an empty composer sends the next queued message"),
+            "{last}"
+        );
         assert!(last.contains("shift+enter or alt+enter"), "{last}");
 
         handle_key(
@@ -83244,7 +83254,7 @@ exit 1
         handle_command(&mut state, &store, &sender, "/trust");
         assert!(matches!(state.overlay, Overlay::TrustRequestPicker { .. }));
         let picker = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(picker.contains("trust requests | enter review"), "{picker}");
+        assert!(picker.contains("trust requests: enter reviews"), "{picker}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::TrustRequestConfirm { .. }));
@@ -85980,7 +85990,7 @@ exit 1
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("started a new thread"));
+            .contains("Started a new thread"));
     }
 
     #[test]
@@ -86458,7 +86468,7 @@ exit 1
                 .notice
                 .as_deref()
                 .unwrap_or("")
-                .contains("next review running"),
+                .contains("next review is running"),
             "notice: {:?}",
             state.notice
         );
@@ -91800,7 +91810,7 @@ exit 1
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "queue | 2 waiting",
+            "queue: 2 waiting",
             "1. first",
             "enter send",
             "e edit",

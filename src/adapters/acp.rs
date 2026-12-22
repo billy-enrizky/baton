@@ -2072,10 +2072,22 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
         .unwrap_or_default()
 }
 
+/// agy forwards a background child's tool calls onto the root session with a
+/// `<child uuid>:<call id>` toolCallId. A child row on the root splits a
+/// streaming reply and clutters the transcript, so it is dropped there.
+fn antigravity_forwarded_child_tool(update: &Value, session_id: &str) -> bool {
+    let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
+        return false;
+    };
+    tool_call_id
+        .split_once(':')
+        .is_some_and(|(prefix, suffix)| {
+            !suffix.trim().is_empty() && prefix != session_id && is_uuid_shape(prefix)
+        })
+}
+
 /// agy reports its checklist as a `Run update_steps` tool call, never as an
-/// ACP plan update. A child tool call is forwarded onto the root session with
-/// a `<child uuid>:<call id>` toolCallId, and a child checklist must not
-/// replace the root plan.
+/// ACP plan update. A child checklist must not replace the root plan.
 fn antigravity_update_steps(update: &Value, session_id: &str) -> bool {
     if update.get("title").and_then(Value::as_str) != Some("Run update_steps") {
         return false;
@@ -2086,14 +2098,7 @@ fn antigravity_update_steps(update: &Value, session_id: &str) -> bool {
     ) {
         return false;
     }
-    let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) else {
-        return false;
-    };
-    !tool_call_id
-        .split_once(':')
-        .is_some_and(|(prefix, suffix)| {
-            !suffix.trim().is_empty() && prefix != session_id && is_uuid_shape(prefix)
-        })
+    !antigravity_forwarded_child_tool(update, session_id)
 }
 
 fn antigravity_update_steps_entries(update: &Value) -> Vec<crate::types::PlanEntry> {
@@ -3008,6 +3013,11 @@ fn handle_session_update(
             }
         }
         "tool_call" | "tool_call_update" => {
+            if provider.builtin() == Some(crate::types::ProviderId::Antigravity)
+                && antigravity_forwarded_child_tool(update, session_id)
+            {
+                return;
+            }
             let title = update
                 .get("title")
                 .and_then(Value::as_str)
@@ -5345,6 +5355,85 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_child_tool_call_does_not_split_the_reply() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
+        let session = "11111111-2222-4333-8444-555555555555";
+        let child = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+        for update in [
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "every " },
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("{child}:call_edit"),
+                "title": "Edit src/child.ts",
+                "kind": "edit",
+                "status": "in_progress",
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": format!("{child}:call_edit"),
+                "title": "Edit src/child.ts",
+                "kind": "edit",
+                "status": "completed",
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "worker" },
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_root_read",
+                "title": "Read README.md",
+                "kind": "read",
+                "status": "in_progress",
+            }),
+        ] {
+            handle_session_update(
+                &update,
+                &provider,
+                &sender,
+                &mut text,
+                &mut message_id,
+                None,
+                session,
+            );
+        }
+
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert_eq!(text, "every worker");
+        let child_rows = events.iter().filter(|event| {
+            matches!(
+                event,
+                TurnEvent::ToolStarted { .. }
+                    | TurnEvent::ToolCompleted { .. }
+                    | TurnEvent::ToolOutput { .. }
+            )
+        });
+        assert_eq!(child_rows.count(), 1, "only the root tool renders: {events:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolStarted { id: Some(id), .. } if id == "call_root_read"
+            )),
+            "{events:?}"
+        );
+        let deltas: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["every ", "worker"]);
+    }
+
+    #[test]
     fn an_antigravity_update_steps_call_becomes_the_task_list() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut text = String::new();
@@ -5428,7 +5517,7 @@ mod tests {
     }
 
     #[test]
-    fn a_child_update_steps_call_stays_a_tool_row() {
+    fn a_child_update_steps_call_is_neither_a_plan_nor_a_tool_row() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut text = String::new();
         let mut message_id = None;
@@ -5460,10 +5549,11 @@ mod tests {
             "a child checklist must not replace the root plan: {events:?}"
         );
         assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, TurnEvent::ToolStarted { .. })),
-            "the child call keeps its tool row: {events:?}"
+            !events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolStarted { .. } | TurnEvent::ToolCompleted { .. }
+            )),
+            "a child call must not render on the root: {events:?}"
         );
     }
 

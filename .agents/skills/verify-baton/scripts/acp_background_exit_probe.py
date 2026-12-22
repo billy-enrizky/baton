@@ -26,6 +26,7 @@ from tui_probe import (  # noqa: E402
 
 FAKE_AGY = r'''#!/usr/bin/env python3
 import json
+import os
 import sys
 import time
 
@@ -34,6 +35,13 @@ if "acp" not in sys.argv:
     sys.exit(0)
 
 SESSION = "acp-bg-exit-1"
+LOG = os.environ.get("BATON_ACP_BACKGROUND_LOG")
+
+
+def note(message):
+    if LOG:
+        with open(LOG, "a", encoding="utf-8") as handle:
+            handle.write(message + "\n")
 
 
 def send(value):
@@ -50,6 +58,7 @@ def update(update):
 
 
 prompt_id = None
+prompts = 0
 for line in sys.stdin:
     try:
         frame = json.loads(line)
@@ -70,6 +79,16 @@ for line in sys.stdin:
     }:
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "session/prompt":
+        prompts += 1
+        note(f"prompt {prompts}")
+        if prompts > 1:
+            update({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "SECOND_DONE"},
+            })
+            update({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+            send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}})
+            continue
         prompt_id = request_id
         update({
             "sessionUpdate": "state_update",
@@ -102,6 +121,10 @@ for line in sys.stdin:
             "sessionUpdate": "terminal_update",
             "terminalId": "term-2",
             "exitStatus": {"exitCode": 3},
+        })
+        update({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "BACKGROUND_DONE"},
         })
         time.sleep(1.0)
         update({
@@ -146,6 +169,15 @@ def screen_text(transcript: bytearray, width: int, height: int) -> str:
     return "\n".join(screen.lines())
 
 
+def wait_file(path: Path, needle: str, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if path.exists() and needle in path.read_text(encoding="utf-8", errors="replace"):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/debug/baton")
@@ -180,6 +212,7 @@ def main() -> int:
         PATH=f"{bin_dir}:{env.get('PATH', '')}",
         TERM="xterm-256color",
         NO_COLOR="1",
+        BATON_ACP_BACKGROUND_LOG=str(root / "harness.log"),
     )
     pid, master = pty.fork()
     if pid == 0:
@@ -206,23 +239,28 @@ def main() -> int:
         )
         pump(master, 0.2, transcript)
         after_exit = screen_text(transcript, args.width, args.height)
-        checks["drop happens before turn end"] = "worked for" not in after_exit
+        checks["drop happens before turn end"] = "BACKGROUND_DONE" not in after_exit
         checks["failed row shown"] = wait_screen(
             master, "npm run build", 4.0, transcript, args.width, args.height
         )
         checks["failed row names the exit"] = wait_screen(
             master, "exit 3", 4.0, transcript, args.width, args.height
         )
-        checks["turn finished"] = wait_screen(
-            master, "worked for", args.timeout, transcript, args.width, args.height
+        checks["turn settled"] = wait_screen(
+            master, "background task(s) failed", args.timeout, transcript, args.width, args.height
         )
         final_text = screen_text(transcript, args.width, args.height)
+        checks["reply visible"] = "BACKGROUND_DONE" in final_text
         checks["failed row survives completion"] = (
             "npm run build" in final_text and "exit 3" in final_text
         )
         checks["failed row is not running"] = (
             "background task(s) running" not in final_text
             and "background task(s) failed" in final_text
+        )
+        os.write(master, b"again\r")
+        checks["next prompt reaches the harness"] = wait_file(
+            root / "harness.log", "prompt 2", args.timeout
         )
     finally:
         try:
@@ -245,6 +283,9 @@ def main() -> int:
         "evidence": str(evidence),
     }
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    harness_log = root / "harness.log"
+    if harness_log.exists():
+        (evidence / "harness.log").write_bytes(harness_log.read_bytes())
     print(json.dumps(summary["checks"]))
     shutil.rmtree(root, ignore_errors=True)
     return 0 if summary["passed"] else 1

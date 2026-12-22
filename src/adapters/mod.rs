@@ -668,6 +668,13 @@ pub enum TurnEvent {
         detail: Option<String>,
         exit_code: Option<i64>,
     },
+    /// A tool call's structured arguments as compact JSON. The TUI parses
+    /// this back so an expanded row can show an argument table; the row label
+    /// keeps the one-line summary for the collapsed form.
+    ToolInput {
+        id: Option<String>,
+        input: String,
+    },
     /// The command's own output, kept apart from the row label so the TUI can
     /// show it only when the row is expanded.
     ToolOutput {
@@ -771,6 +778,42 @@ pub enum TurnEvent {
 }
 
 pub type TurnEventSender = std::sync::mpsc::Sender<TurnEvent>;
+
+/// A tool call's structured input as compact JSON, bounded before it reaches
+/// the event channel. Values keep their JSON escapes, so a string's SGR color
+/// survives the round trip and the TUI can render it in the argument table.
+pub(crate) fn tool_input_json(value: &serde_json::Value) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let text = serde_json::to_string(value).ok()?;
+    if text.chars().count() > 16384 {
+        let mut bounded: String = text.chars().take(16383).collect();
+        bounded.push('…');
+        return Some(bounded);
+    }
+    Some(text)
+}
+
+/// Sends a tool's start row and, when the adapter has it, its structured
+/// input. Keeping the pair together stops a new adapter from emitting input
+/// before the row that owns it.
+pub(crate) fn emit_tool_started(
+    emit: &TurnEventSender,
+    id: Option<String>,
+    tool: String,
+    detail: Option<String>,
+    input: Option<String>,
+) {
+    let input_id = id.clone();
+    let _ = emit.send(TurnEvent::ToolStarted { id, tool, detail });
+    if let Some(input) = input {
+        let _ = emit.send(TurnEvent::ToolInput {
+            id: input_id,
+            input,
+        });
+    }
+}
 
 /// The three decisions every provider protocol can express. Providers with a
 /// wider choice set, such as ACP permission options, replace these with their
@@ -1147,6 +1190,26 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn tool_input_json_keeps_escaped_sgr_and_bounds_large_values() {
+        let value = serde_json::json!({
+            "note": "\u{1b}[38;2;255;0;0mRED\u{1b}[0m",
+            "limit": 5,
+        });
+        let input = tool_input_json(&value).expect("object input");
+        assert!(input.contains("\\u001b[38;2;255;0;0mRED"), "{input}");
+        let parsed: serde_json::Value = serde_json::from_str(&input).expect("valid JSON");
+        assert_eq!(
+            parsed.get("note").and_then(serde_json::Value::as_str),
+            Some("\u{1b}[38;2;255;0;0mRED\u{1b}[0m")
+        );
+        assert_eq!(tool_input_json(&serde_json::Value::Null), None);
+        let large = serde_json::json!({"text": "x".repeat(20000)});
+        let bounded = tool_input_json(&large).expect("bounded input");
+        assert_eq!(bounded.chars().count(), 16384);
+        assert!(bounded.ends_with('…'), "{bounded}");
+    }
 
     #[test]
     fn output_tail_strips_osc_and_dcs_sequences() {

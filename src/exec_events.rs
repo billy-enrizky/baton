@@ -154,6 +154,11 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "detail": detail,
             "exit_code": exit_code,
         }),
+        TurnEvent::ToolInput { id, input } => json!({
+            "type": "tool_input",
+            "id": id,
+            "input": input,
+        }),
         TurnEvent::ToolOutput { id, output } => json!({
             "type": "tool_output",
             "id": id,

@@ -10,9 +10,10 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 use crate::adapters::{
-    standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BatonAdapter,
-    ForkSessionInput, ModelListInput, RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome,
-    SteerRequest, TurnEvent, TurnEventSender, TurnStartInput,
+    emit_tool_started, standard_approval_choices, tool_input_json, ActiveTurn, AdapterLifecycle,
+    AdapterTurnGuard, BatonAdapter, ForkSessionInput, ModelListInput, RevertSessionInput,
+    SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TurnEvent, TurnEventSender,
+    TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::process::ProcessRecorder;
@@ -725,13 +726,20 @@ async fn resolve_turn_model(
     fallback
 }
 
+struct SyncTool {
+    id: Option<String>,
+    tool: String,
+    detail: Option<String>,
+    input: Option<String>,
+}
+
 /// One settled assistant message from the synchronous v1 message route. The
 /// event-driven route admits a prompt on a v1 server without starting the
 /// agent loop, while this route runs the turn and returns the answer.
 struct SyncTurn {
     text: String,
     usage: Option<TurnUsage>,
-    tools: Vec<(Option<String>, String, Option<String>)>,
+    tools: Vec<SyncTool>,
 }
 
 enum SyncTurnOutcome {
@@ -774,7 +782,16 @@ fn sync_turn_outcome(frame: &Value) -> SyncTurnOutcome {
                     .unwrap_or("tool")
                     .to_string();
                 let detail = part.get("state").and_then(summarize_tool_input);
-                tools.push((id, tool, detail));
+                let input = part
+                    .pointer("/state/input")
+                    .or_else(|| part.get("input"))
+                    .and_then(tool_input_json);
+                tools.push(SyncTool {
+                    id,
+                    tool,
+                    detail,
+                    input,
+                });
             }
             _ => {}
         }
@@ -827,16 +844,18 @@ async fn run_sync_turn(
 }
 
 fn emit_sync_turn(emit: &TurnEventSender, turn: &SyncTurn) {
-    for (id, tool, detail) in &turn.tools {
-        let _ = emit.send(TurnEvent::ToolStarted {
-            id: id.clone(),
-            tool: tool.clone(),
-            detail: detail.clone(),
-        });
+    for tool in &turn.tools {
+        emit_tool_started(
+            emit,
+            tool.id.clone(),
+            tool.tool.clone(),
+            tool.detail.clone(),
+            tool.input.clone(),
+        );
         let _ = emit.send(TurnEvent::ToolCompleted {
-            id: id.clone(),
-            tool: tool.clone(),
-            detail: detail.clone(),
+            id: tool.id.clone(),
+            tool: tool.tool.clone(),
+            detail: tool.detail.clone(),
             exit_code: None,
         });
     }
@@ -1258,11 +1277,11 @@ fn handle_event(
                         .tool_details
                         .insert(call_id.to_string(), detail.clone());
                 }
-                let _ = emit.send(TurnEvent::ToolStarted {
-                    id: Some(call_id.to_string()),
-                    tool,
-                    detail,
-                });
+                let input = data
+                    .get("input")
+                    .or_else(|| data.pointer("/state/input"))
+                    .and_then(tool_input_json);
+                emit_tool_started(emit, Some(call_id.to_string()), tool, detail, input);
             }
             false
         }
@@ -2264,9 +2283,14 @@ mod tests {
                 assert_eq!(usage.cache_read_tokens, 7);
                 assert_eq!(usage.cache_creation_tokens, 1);
                 assert_eq!(turn.tools.len(), 1);
-                assert_eq!(turn.tools[0].1, "bash");
+                assert_eq!(turn.tools[0].tool, "bash");
                 assert!(turn.tools[0]
-                    .2
+                    .detail
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("echo hello"));
+                assert!(turn.tools[0]
+                    .input
                     .as_deref()
                     .unwrap_or("")
                     .contains("echo hello"));
@@ -2714,6 +2738,40 @@ mod tests {
             })
             .collect();
         assert_eq!(details, vec![Some("echo hi | 2 lines | SHELL_TAIL".into())]);
+    }
+
+    #[test]
+    fn a_called_tool_emits_its_structured_input() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sessions = TurnSessions::default();
+        let mut final_text = String::new();
+        let mut usage = None;
+        handle_event(
+            "session.next.tool.called",
+            &json!({
+                "sessionID": "ses",
+                "callID": "call_1",
+                "tool": "bash",
+                "input": {"command": "echo hi", "timeout": 5, "exact": true}
+            }),
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        let inputs: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::ToolInput { input, .. } => Some(input),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inputs.len(), 1, "{inputs:?}");
+        let parsed: Value = serde_json::from_str(&inputs[0]).expect("input JSON");
+        assert_eq!(parsed["command"], "echo hi");
+        assert_eq!(parsed["timeout"], 5);
+        assert_eq!(parsed["exact"], true);
     }
 
     #[test]

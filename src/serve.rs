@@ -1784,6 +1784,43 @@ fn handle_socket_line(
             }
         }
     }
+    if command == "harnesses" {
+        let cwd = value
+            .get("args")
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        return response(id, crate::host_catalog::harnesses(home, &cwd));
+    }
+    if command == "models" {
+        let Some(provider) = value
+            .get("args")
+            .and_then(|args| args.get("provider"))
+            .and_then(Value::as_str)
+            .and_then(crate::types::ProviderId::parse)
+        else {
+            return error_response(id, "malformed_line", "models args.provider is required");
+        };
+        let cwd = value
+            .get("args")
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        return response(id, crate::host_catalog::models(home, &cwd, provider));
+    }
+    if command == "efforts" {
+        let Some(provider) = value
+            .get("args")
+            .and_then(|args| args.get("provider"))
+            .and_then(Value::as_str)
+            .and_then(crate::types::ProviderId::parse)
+        else {
+            return error_response(id, "malformed_line", "efforts args.provider is required");
+        };
+        return response(id, crate::host_catalog::efforts(provider));
+    }
     if command == "submit" {
         let grant = grant.expect("submit requires a verified grant");
         return submit_request(store, engine, &grant, id, &value);

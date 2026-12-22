@@ -380,25 +380,6 @@ fn help_lines() -> &'static [String] {
     LINES.get_or_init(|| help_all_text().lines().map(str::to_string).collect())
 }
 
-const EFFORT_VALUES: [&str; 6] = ["default", "low", "medium", "high", "xhigh", "max"];
-const CODEX_EFFORT_VALUES: [&str; 7] = [
-    "default",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "persistent",
-];
-
-fn effort_values(provider: &crate::types::ProviderKey) -> &'static [&'static str] {
-    if provider.builtin() == Some(ProviderId::Codex) {
-        &CODEX_EFFORT_VALUES
-    } else {
-        &EFFORT_VALUES
-    }
-}
-
 const PERMISSION_MODE_VALUES: [&str; 4] = ["default", "acceptEdits", "bypassPermissions", "plan"];
 const USAGE_CHOICES: [(&str, &str); 9] = [
     ("This thread", "token, cache, and cost totals"),
@@ -9771,7 +9752,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         }
         "/effort" => {
             if state.thread.provider_key.supports_effort() {
-                for effort in effort_values(&state.thread.provider_key) {
+                for effort in crate::types::effort_values(&state.thread.provider_key) {
                     push_suggestion(
                         &mut suggestions,
                         command,
@@ -27486,7 +27467,7 @@ fn handle_command(
                     ));
                     return;
                 }
-                let levels = effort_values(&state.thread.provider_key);
+                let levels = crate::types::effort_values(&state.thread.provider_key);
                 let selected = state
                     .thread
                     .reasoning_effort
@@ -27511,7 +27492,7 @@ fn handle_command(
                 }
             }
             Some(value)
-                if !effort_values(&state.thread.provider_key)
+                if !crate::types::effort_values(&state.thread.provider_key)
                     .contains(&value.to_ascii_lowercase().as_str()) =>
             {
                 if !state.thread.provider_key.supports_effort() {
@@ -27521,7 +27502,7 @@ fn handle_command(
                     ));
                     return;
                 }
-                let levels = effort_values(&state.thread.provider_key);
+                let levels = crate::types::effort_values(&state.thread.provider_key);
                 let selected = state
                     .thread
                     .reasoning_effort
@@ -35194,7 +35175,7 @@ fn transcript_view_message(state: &TuiState) -> Option<i64> {
 }
 
 fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let levels = effort_values(&state.thread.provider_key);
+    let levels = crate::types::effort_values(&state.thread.provider_key);
     let current = state
         .thread
         .reasoning_effort
@@ -47674,7 +47655,7 @@ mod tests {
                 "/switch" | "/login" | "/logout" | "/multi" => {
                     PROVIDERS.iter().map(|p| p.as_str().to_string()).collect()
                 }
-                "/effort" => effort_values(&state.thread.provider_key)
+                "/effort" => crate::types::effort_values(&state.thread.provider_key)
                     .iter()
                     .map(|v| v.to_string())
                     .collect(),
@@ -81155,7 +81136,7 @@ exit 1
         state.input = "/effort ".to_string();
         assert_eq!(
             suggestions_for(&state).len(),
-            effort_values(&state.thread.provider_key).len()
+            crate::types::effort_values(&state.thread.provider_key).len()
         );
         assert!(composer_hint(&state).unwrap().contains("tab completes"));
     }

@@ -64,3 +64,80 @@ body {
   opacity: 0.65;
   overflow-wrap: anywhere;
 }
+
+.catalog {
+  padding-top: 24px;
+}
+
+.catalog h2 {
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+
+.harness-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.harness-list button {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  padding: 10px 12px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.harness-list button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, CanvasText 55%, transparent);
+  background: color-mix(in srgb, CanvasText 6%, transparent);
+}
+
+.harness-list button:focus-visible,
+.picker-row select:focus-visible {
+  outline: 2px solid color-mix(in srgb, CanvasText 70%, transparent);
+  outline-offset: 2px;
+}
+
+.harness-list span {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.picker-row label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.picker-row select {
+  min-width: 220px;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.catalog__error {
+  color: #dc2626;
+  font-size: 13px;
+}

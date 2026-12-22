@@ -871,6 +871,14 @@ async fn fetch_tool_output(
     find_tool_output(&body, call_id)
 }
 
+/// OpenCode stores the fetched tool output under `metadata.output`; the row
+/// detail only carries a one-line summary of it.
+fn opencode_tool_output(data: &Value) -> Option<&str> {
+    data.pointer("/metadata/output")
+        .and_then(Value::as_str)
+        .filter(|output| !output.trim().is_empty())
+}
+
 fn summarize_tool_input(input: &Value) -> Option<String> {
     let input = input.get("input").unwrap_or(input);
     for key in [
@@ -1291,6 +1299,12 @@ fn handle_event(
                 .or(started_detail);
             if let Some(text) = patch_text(&name, data) {
                 let _ = emit.send(TurnEvent::DiffPatch { text });
+            }
+            if let Some(output) = opencode_tool_output(data) {
+                let _ = emit.send(TurnEvent::ToolOutput {
+                    id: id.clone(),
+                    output: output.to_string(),
+                });
             }
             let _ = emit.send(TurnEvent::ToolCompleted {
                 id,
@@ -2618,6 +2632,17 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("\"two\""));
     }
+    #[test]
+    fn tool_output_comes_from_fetched_metadata() {
+        let data = json!({"metadata": {"output": "line one\nline two"}});
+        assert_eq!(opencode_tool_output(&data), Some("line one\nline two"));
+        assert_eq!(
+            opencode_tool_output(&json!({"metadata": {"output": "  \n"}})),
+            None
+        );
+        assert_eq!(opencode_tool_output(&json!({})), None);
+    }
+
     #[test]
     fn shell_output_summary_reads_the_last_line_and_counts_lines() {
         let data = json!({"metadata": {"output": "building\nwarning: x\nDONE\n"}});

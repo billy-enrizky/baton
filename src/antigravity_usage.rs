@@ -80,6 +80,7 @@ impl AntigravityUsageProbe {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::windows_path::bound_windows_child_path_tokio(&mut command);
         let output = tokio::time::timeout(USAGE_TIMEOUT, command.output())
             .await
             .map_err(|_| anyhow::anyhow!("Antigravity usage read timed out"))?

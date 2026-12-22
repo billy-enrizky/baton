@@ -90,4 +90,5 @@ pub mod updater;
 pub mod usage;
 pub mod version;
 pub mod windows_console;
+pub mod windows_path;
 pub mod worktree;

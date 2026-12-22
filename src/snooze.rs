@@ -117,6 +117,34 @@ pub fn wake_label(until: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// Human countdown for a limit reset. Days and hours are the useful units under
+/// pressure; minutes matter inside the hour.
+pub fn reset_countdown(seconds: i64) -> String {
+    if seconds < 60 {
+        return "in under a minute".to_string();
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("in {minutes}m");
+    }
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if hours < 24 {
+        return if rest == 0 {
+            format!("in {hours}h")
+        } else {
+            format!("in {hours}h {rest}m")
+        };
+    }
+    let days = hours / 24;
+    let rest_hours = hours % 24;
+    if rest_hours == 0 {
+        format!("in {days}d")
+    } else {
+        format!("in {days}d {rest_hours}h")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

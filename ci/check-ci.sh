@@ -363,6 +363,36 @@ def without_debt_baseline_paths(steps)
   end
 end
 
+# The two debt gates may run beside each other or one after the other inside
+# their step. The layout is not a proof: both commands still run under their
+# own budget with their own baseline, and the global checks above already
+# refuse a masked failure. rustfmt on the largest source file peaks near
+# 9.5 GB, so a cold Clippy compile beside it can push a four-vCPU runner into
+# a memory-pressure kill. The serial layout is the same two gates with a
+# lower peak, so both layouts normalize to one token. A step that adds a
+# third budgeted command, drops a baseline, or changes a budget stays visible
+# to CI013.
+CHECK_DEBT_STEP = "Check, format debt, and Clippy debt".freeze
+
+def normalize_check_debt_layout(steps)
+  Array(steps).map do |step|
+    next step unless step["name"].to_s == CHECK_DEBT_STEP
+    lines = step["run"].to_s.lines.map(&:strip)
+      .reject { |line| line.empty? || line.start_with?("#") }
+    invocations = lines.select { |line| line.include?("budget.sh") }
+    clippy = invocations.select { |line| line.include?("clippy-debt.sh") }
+    fmt = invocations.select { |line| line.include?("fmt-debt.sh") }
+    next step unless invocations.length == 2 && clippy.length == 1 && fmt.length == 1
+    unless clippy.first.match?(/budget\.sh"?\s+300\s+\S*clippy-debt\.sh/) &&
+        fmt.first.match?(/budget\.sh"?\s+60\s+\S*fmt-debt\.sh/) &&
+        clippy.first.include?("clippy-baseline") &&
+        fmt.first.include?("fmt-baseline")
+      next step
+    end
+    step.merge("run" => "<check-debt>")
+  end
+end
+
 # The baseline guard may move from an inline shell block into the trusted
 # ci/baseline-guard.sh. That one call, under budget.sh, is the only body that
 # normalizes the base and head step; any other replacement stays visible to
@@ -597,6 +627,8 @@ elsif File.file?(base_path)
     if %w[check debt].include?(name)
       head_job = head_job.merge("steps" => without_debt_baseline_paths(head_job["steps"]))
       base_job = base_job.merge("steps" => without_debt_baseline_paths(base_job["steps"]))
+      head_job = head_job.merge("steps" => normalize_check_debt_layout(head_job["steps"]))
+      base_job = base_job.merge("steps" => normalize_check_debt_layout(base_job["steps"]))
     end
     if name == "selection"
       head_guard = baseline_guard_step(head_job["steps"])

@@ -140,6 +140,8 @@ Every check below is a real command in `ci/`. `ci/selftest.sh` proves the workfl
 | Test inventory | `ci/test-inventory.sh` | Rules TI001 to TI005. Run mode compares announced and executed totals; list mode counts discovered tests |
 | Format debt | `ci/fmt-debt.sh` | Count of `Diff in ` lines must not exceed the baseline |
 | Clippy debt | `ci/clippy-debt.sh` | Count of lint diagnostics, excluding compiler summary lines, must not exceed the baseline |
+
+The format and Clippy gates may run beside each other or one after the other inside the same step. The checker normalizes either layout because both commands and both budgets stay the same; a third budgeted command, a dropped baseline, or a changed budget still fails. `rustfmt` on the largest source file measured a 9.5 GB peak RSS, so a cold Clippy compile beside it can push a four-vCPU runner into a memory-pressure kill. The serial layout keeps the same two gates with a lower peak.
 | Self-test | `ci/selftest.sh` | Runs every workflow fixture, stale-base and Git typechange fixtures, the budget negative test, and the inventory floor, short-execution, and missing-total cases |
 | Debt self-test | `ci/debt-selftest.sh` | Runs in the check job and proves a format diff and a Clippy lint over a zero baseline both fail |
 | Windows compile check | `.github/workflows/ci.yml` (windows job) | Selects the changed Rust diff and installs the Windows cross compiler, then runs `cargo check --locked --target x86_64-pc-windows-gnu` under a 300-second budget. The job runs in parallel with Check, so it adds no pull-request wall-clock time; a docs-only pull request skips it. |

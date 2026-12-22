@@ -35,6 +35,33 @@ export type EffortCatalog = {
   };
 };
 
+export type Thread = {
+  id: string;
+  title: string;
+  cwd: string;
+  provider: string;
+  model: string | null;
+  effort: string | null;
+};
+
+export type Message = {
+  id: number;
+  turn: number;
+  role: string;
+  provider: string;
+  model: string | null;
+  text: string;
+  created_at: string;
+};
+
+export type MessagesPage = {
+  thread_id: string;
+  cursor: number;
+  running_turns: number;
+  messages: Message[];
+  live: { text: string; streaming: boolean } | null;
+};
+
 let nextId = 1;
 
 export async function request<T>(

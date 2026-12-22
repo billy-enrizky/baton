@@ -18,6 +18,8 @@ pub const MAX_HOST_TO_CHROME_BYTES: usize = 1024 * 1024;
 struct Credentials {
     grant_id: String,
     secret: String,
+    #[serde(default)]
+    scopes: Vec<String>,
 }
 
 fn credentials_path(home: &Path) -> PathBuf {
@@ -26,7 +28,14 @@ fn credentials_path(home: &Path) -> PathBuf {
 
 fn read_credentials(home: &Path) -> Option<Credentials> {
     let bytes = std::fs::read(credentials_path(home)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let credentials: Credentials = serde_json::from_slice(&bytes).ok()?;
+    // Older native hosts minted a grant without the settings scope. Treat it
+    // as absent so the next request bootstraps an upgraded credential.
+    credentials
+        .scopes
+        .iter()
+        .any(|scope| scope == "settings")
+        .then_some(credentials)
 }
 
 fn write_credentials(home: &Path, credentials: &Credentials) -> Result<()> {
@@ -92,6 +101,12 @@ fn bootstrap(stream: &mut std::os::unix::net::UnixStream, home: &Path) -> Result
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("bootstrap response has no secret"))?
             .to_string(),
+        scopes: vec![
+            "read".to_string(),
+            "operate".to_string(),
+            "approve".to_string(),
+            "settings".to_string(),
+        ],
     };
     write_credentials(home, &credentials)?;
     Ok(credentials)
@@ -125,7 +140,8 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = serde_json::from_str(line.trim()).context("host sent invalid JSON")?;
+            let value: Value =
+                serde_json::from_str(line.trim()).context("host sent invalid JSON")?;
             if matches!(
                 value.pointer("/error/code").and_then(Value::as_str),
                 Some("revoked" | "expired" | "bad_secret")
@@ -177,7 +193,9 @@ fn read_frame(reader: &mut impl Read) -> Result<Option<Value>> {
     }
     let length = u32::from_ne_bytes(length) as usize;
     if length > MAX_CHROME_TO_HOST_BYTES {
-        anyhow::bail!("native message is {length} bytes, over the {MAX_CHROME_TO_HOST_BYTES} limit");
+        anyhow::bail!(
+            "native message is {length} bytes, over the {MAX_CHROME_TO_HOST_BYTES} limit"
+        );
     }
     let mut bytes = vec![0_u8; length];
     reader
@@ -243,6 +261,7 @@ mod tests {
         let credentials = Credentials {
             grant_id: "grant-1".to_string(),
             secret: "secret-1".to_string(),
+            scopes: vec!["read".to_string(), "settings".to_string()],
         };
         write_credentials(home.path(), &credentials).unwrap();
         assert_eq!(read_credentials(home.path()), Some(credentials.clone()));

@@ -1,5 +1,13 @@
-import { useEffect, useState } from "react";
-import { request, type EffortCatalog, type Harness, type ModelCatalog } from "./catalog";
+import { useEffect, useRef, useState } from "react";
+import {
+  request,
+  type EffortCatalog,
+  type Harness,
+  type Message,
+  type MessagesPage,
+  type ModelCatalog,
+  type Thread,
+} from "./catalog";
 
 type BridgeState =
   | { kind: "connecting" }
@@ -15,7 +23,16 @@ export function App() {
   const [model, setModel] = useState("");
   const [efforts, setEfforts] = useState<string[]>([]);
   const [effort, setEffort] = useState("default");
+  const [apiKey, setApiKey] = useState("");
+  const [cwd, setCwd] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [thread, setThread] = useState<Thread | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [live, setLive] = useState("");
+  const [polling, setPolling] = useState(false);
+  const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const cursor = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -52,6 +69,57 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!polling || !thread) return;
+    let active = true;
+    let timer = 0;
+    let sawActivity = false;
+    const startedAt = Date.now();
+    const tick = async () => {
+      try {
+        const page = await request<MessagesPage>("messages", {
+          thread: thread.id,
+          after: cursor.current,
+          limit: 200,
+        });
+        if (!active) return;
+        if (page.messages.length > 0) {
+          sawActivity = true;
+          setMessages((current) => [...current, ...page.messages]);
+          cursor.current = page.cursor;
+        }
+        if (page.running_turns > 0 || page.live) sawActivity = true;
+        setLive(page.live?.text ?? "");
+        if (sawActivity && page.running_turns === 0 && !page.live) {
+          setPolling(false);
+          return;
+        }
+        if (!sawActivity && Date.now() - startedAt > 15000) {
+          setError("the turn did not start");
+          setPolling(false);
+          return;
+        }
+      } catch (caught) {
+        if (!active) return;
+        setError(String(caught));
+        setPolling(false);
+        return;
+      }
+      timer = window.setTimeout(() => void tick(), 250);
+    };
+    void tick();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [polling, thread]);
+
+  async function refreshHarnesses() {
+    const catalog = await request<{ harnesses: Harness[] }>("harnesses");
+    setHarnesses(catalog.harnesses);
+    return catalog.harnesses;
+  }
+
   async function loadHarness(harness: Harness) {
     setError(null);
     if (harness.kind === "configured") {
@@ -75,6 +143,48 @@ export function App() {
     }
   }
 
+  async function saveApiKey() {
+    if (!selected || !apiKey) return;
+    setError(null);
+    try {
+      await request("auth-api-key", { provider: selected, key: apiKey });
+      setApiKey("");
+      await refreshHarnesses();
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
+  async function send() {
+    if (!selected || !prompt.trim() || sending) return;
+    setSending(true);
+    setError(null);
+    try {
+      const created = await request<{ thread: Thread }>("thread-create", {
+        cwd: cwd || undefined,
+        provider: selected,
+        model: model || undefined,
+        effort: effort || undefined,
+        title: "Browser thread",
+      });
+      await request("submit", {
+        thread: created.thread.id,
+        text: prompt,
+        idempotency_key: crypto.randomUUID(),
+      });
+      cursor.current = 0;
+      setMessages([]);
+      setLive("");
+      setThread(created.thread);
+      setPrompt("");
+      setPolling(true);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSending(false);
+    }
+  }
+
   const status =
     bridge.kind === "connecting"
       ? "Contacting the local Baton host..."
@@ -95,13 +205,13 @@ export function App() {
           <p className="workspace__detail">{bridge.detail}</p>
         ) : null}
       </section>
+      {error ? (
+        <p className="catalog__error" role="alert">
+          {error}
+        </p>
+      ) : null}
       <section className="catalog" aria-label="Harness catalog">
         <h2>Harness</h2>
-        {error ? (
-          <p className="catalog__error" role="alert">
-            {error}
-          </p>
-        ) : null}
         <ul className="harness-list">
           {harnesses.map((harness) => (
             <li key={harness.id}>
@@ -146,6 +256,71 @@ export function App() {
             </select>
           </label>
         </div>
+        <div className="picker-row">
+          <label>
+            API key
+            <input
+              name="apiKey"
+              type="password"
+              value={apiKey}
+              onChange={(event) => setApiKey(event.target.value)}
+              autoComplete="off"
+            />
+          </label>
+          <button
+            type="button"
+            data-action="save-api-key"
+            onClick={() => void saveApiKey()}
+            disabled={!apiKey}
+          >
+            Save key
+          </button>
+        </div>
+      </section>
+      <section className="composer" aria-label="Prompt">
+        <h2>New turn</h2>
+        <label>
+          Working directory
+          <input
+            name="cwd"
+            type="text"
+            value={cwd}
+            onChange={(event) => setCwd(event.target.value)}
+            placeholder="Host current directory"
+          />
+        </label>
+        <label>
+          Prompt
+          <textarea
+            name="prompt"
+            rows={4}
+            value={prompt}
+            onChange={(event) => setPrompt(event.target.value)}
+          />
+        </label>
+        <button
+          type="button"
+          data-action="send"
+          onClick={() => void send()}
+          disabled={!prompt.trim() || sending || polling}
+        >
+          {sending ? "Starting..." : polling ? "Turn running..." : "Send"}
+        </button>
+      </section>
+      <section className="transcript" aria-label="Transcript" aria-live="polite">
+        <h2>Transcript</h2>
+        {messages.map((message) => (
+          <article key={message.id} data-role={message.role}>
+            <h3>{message.role}</h3>
+            <pre>{message.text}</pre>
+          </article>
+        ))}
+        {live ? (
+          <article data-role="assistant" data-live="true">
+            <h3>assistant</h3>
+            <pre>{live}</pre>
+          </article>
+        ) : null}
       </section>
     </main>
   );

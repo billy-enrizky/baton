@@ -229,3 +229,49 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.terminal-section {
+  padding-top: 24px;
+}
+
+.terminal-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.terminal-header h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.terminal-header span {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+.terminal-header button {
+  margin-left: auto;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.terminal-pane {
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.terminal-host {
+  min-height: 240px;
+}
+
+.terminal-host .xterm {
+  height: 100%;
+}

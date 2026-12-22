@@ -1,4 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+
+const TerminalPane = lazy(() =>
+  import("./TerminalPane").then((module) => ({ default: module.TerminalPane })),
+);
 import {
   request,
   type EffortCatalog,
@@ -44,6 +48,7 @@ export function App() {
   const [live, setLive] = useState("");
   const [polling, setPolling] = useState(false);
   const [sending, setSending] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
 
@@ -51,10 +56,26 @@ export function App() {
     let active = true;
     const load = async () => {
       try {
-        const reply = await chrome.runtime.sendMessage({
-          type: "baton-request",
-          request: { v: 1, kind: "request", id: 1, command: "status" },
-        });
+        const stored = await chrome.storage.session.get("terminalOpen");
+        if (active && stored.terminalOpen === true) setTerminalOpen(true);
+        type BridgeReply = {
+          ok?: boolean;
+          response?: { ok?: boolean; error?: { message?: string } };
+          error?: string;
+        };
+        let reply: BridgeReply | null = null;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          try {
+            reply = (await chrome.runtime.sendMessage({
+              type: "baton-request",
+              request: { v: 1, kind: "request", id: 1, command: "status" },
+            })) as BridgeReply;
+          } catch {
+            reply = null;
+          }
+          if (reply?.ok && reply.response?.ok) break;
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
         if (!active) return;
         if (reply?.ok && reply.response?.ok) {
           setBridge({ kind: "connected" });
@@ -318,6 +339,34 @@ export function App() {
         >
           {sending ? "Starting..." : polling ? "Turn running..." : "Send prompt"}
         </button>
+      </section>
+      <section className="terminal-section" aria-label="Terminal">
+        <div className="terminal-header">
+          <h2>Terminal</h2>
+          {terminalOpen ? null : (
+            <button
+              type="button"
+              data-action="open-terminal"
+              onClick={() => {
+                void chrome.storage.session.set({ terminalOpen: true });
+                setTerminalOpen(true);
+              }}
+            >
+              Open terminal
+            </button>
+          )}
+        </div>
+        {terminalOpen ? (
+          <Suspense fallback={<p className="workspace__detail">Loading terminal...</p>}>
+            <TerminalPane
+              cwd={cwd}
+              onClose={() => {
+                void chrome.storage.session.set({ terminalOpen: false });
+                setTerminalOpen(false);
+              }}
+            />
+          </Suspense>
+        ) : null}
       </section>
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading">Transcript</h2>

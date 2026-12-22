@@ -244,10 +244,7 @@ fn codex_harness_config_reads_custom_providers() {
     assert_eq!(config.model.as_deref(), Some("gpt-5.6-luna"));
     assert_eq!(config.model_provider.as_deref(), Some("provider_a"));
     assert_eq!(config.auth_mode, Some(AuthMode::Api));
-    assert_eq!(
-        config.api_key_env_name.as_deref(),
-        Some("CODEX_API_KEY")
-    );
+    assert_eq!(config.api_key_env_name.as_deref(), Some("CODEX_API_KEY"));
     assert_eq!(
         config.permission_mode,
         Some(baton::types::PermissionMode::BypassPermissions)
@@ -469,10 +466,7 @@ fn opencode_harness_config_reads_model_slug() {
     .unwrap();
 
     let config = baton::harness_config::read_opencode_harness_config(&global, None);
-    assert_eq!(
-        config.model.as_deref(),
-        Some("myprovider/zai-org/glm-5-3")
-    );
+    assert_eq!(config.model.as_deref(), Some("myprovider/zai-org/glm-5-3"));
     assert_eq!(config.auth_mode, None, "opencode manages its own auth");
 
     let resolved = baton::config::resolve_config_in(

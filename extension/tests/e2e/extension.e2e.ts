@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { chromium } from "playwright";
 import {
   chmodSync,
@@ -182,10 +183,60 @@ try {
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
 
+  await workspace.locator('[data-action="open-terminal"]').click();
+  await workspace.locator(".xterm").waitFor({ timeout: 15000 });
+  await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
+  await workspace.locator(".xterm").click();
+  await workspace.keyboard.type("echo baton-pty-$((6*7))");
+  await workspace.keyboard.press("Enter");
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("baton-pty-42"),
+    undefined,
+    { timeout: 15000 },
+  );
+  const ptyId = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.session.get("ptyId");
+    return stored.ptyId as string;
+  });
+
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
   const reloadedStatus = await workspace.locator(".workspace__status").textContent();
+  await workspace.locator(".xterm").waitFor({ timeout: 15000 });
+  // xterm pauses its DOM renderer while the terminal is off-screen.
+  await workspace.locator(".xterm").scrollIntoViewIfNeeded();
+  await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("baton-pty-42"),
+    undefined,
+    { timeout: 15000 },
+  );
+  const reloadedPtyId = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.session.get("ptyId");
+    return stored.ptyId as string;
+  });
+  if (reloadedPtyId !== ptyId) throw new Error("pty session did not survive reload");
+  await workspace.locator(".xterm").click();
+  await workspace.keyboard.type("echo after-reload-$((2+3))");
+  await workspace.keyboard.press("Enter");
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("after-reload-5"),
+    undefined,
+    { timeout: 15000 },
+  );
+
+  const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  const ptyActions = db
+    .query("select action from audit_events where action like 'pty.%'")
+    .all() as { action: string }[];
+  db.close();
+  if (!ptyActions.some((row) => row.action === "pty.open")) {
+    throw new Error("missing pty.open audit row");
+  }
+  if (!ptyActions.some((row) => row.action === "pty.write")) {
+    throw new Error("missing pty.write audit row");
+  }
 
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   console.log(
@@ -200,6 +251,8 @@ try {
       modelCount,
       demoLines,
       turnCompleted: true,
+      ptySession: ptyId,
+      ptyAuditRows: ptyActions.length,
       consoleErrors: errors.length,
     }),
   );

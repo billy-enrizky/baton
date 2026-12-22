@@ -137,6 +137,9 @@ try {
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
   const firstStatus = await workspace.locator(".workspace__status").textContent();
+  if (!existsSync(join(batonHome, "native-host", "credentials.json"))) {
+    throw new Error("native host did not bootstrap its grant");
+  }
 
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");

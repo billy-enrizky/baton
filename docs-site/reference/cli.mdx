@@ -102,7 +102,7 @@ baton serve [--stdio | --socket <path>]
 
 `baton serve` claims the local store for one host process. It runs provider and turn recovery and listens on `BATON_HOME/serve.sock` with mode 0600 until SIGINT or SIGTERM. `--stdio` serves the spawner pipe instead. `--socket <path>` overrides the socket path.
 
-`baton native-host [--socket <path>]` is the Chrome native messaging bridge. It reads Chrome's 32-bit length-prefixed JSON frames on stdin, forwards them to the same host socket as newline-delimited JSON, and writes responses back in Chrome framing. It owns no state and uses the same grants and audit log as other clients. The extension's `native/install.sh` or `native/install.ps1` installs the manifest that launches it. Chrome allows at most 1 MB per host response, so PTY output and page snapshots must be chunked.
+`baton native-host [--socket <path>]` is the Chrome native messaging bridge. It reads Chrome's 32-bit length-prefixed JSON frames on stdin, forwards them to the same host socket as newline-delimited JSON, and writes responses back in Chrome framing. On first use it mints a revocable grant labeled `Chrome native host` and stores the credential in `BATON_HOME/native-host/credentials.json` at mode 0600, then adds it to extension requests. Revoke that grant with `baton grant revoke <id>`; the next request starts a fresh bootstrap. It owns no turn, terminal, or transcript state. The extension's `native/install.sh` or `native/install.ps1` installs the manifest that launches it. Chrome allows at most 1 MB per host response, so PTY output and page snapshots must be chunked.
 
 On shutdown, the host does the following:
 

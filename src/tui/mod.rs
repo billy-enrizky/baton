@@ -29112,16 +29112,112 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
 /// the thought opens with one, otherwise its first sentence, otherwise the
 /// whole text while no terminator has arrived yet. Streaming thoughts grow
 /// without bound, so this bounds the text each frame renders and wraps.
-fn reasoning_preview(text: &str) -> String {
-    let trimmed = text.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("**") {
-        if let Some(end) = rest.find("**") {
-            let heading = rest[..end].trim();
-            let after = rest[end + 2..].trim_start_matches([' ', '\t', '\r']);
-            if !heading.is_empty() && (after.is_empty() || after.starts_with('\n')) {
-                return heading.to_string();
+/// The heading a line shows for the live thought preview. Up to three
+/// leading spaces are allowed; a list marker or trailing text is not a heading.
+fn reasoning_heading_line(line: &str) -> Option<String> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("**")?;
+    let end = rest.find("**")?;
+    let heading = &rest[..end];
+    if heading.is_empty() || heading.contains('*') || heading.contains('\r') {
+        return None;
+    }
+    rest[end + 2..]
+        .trim()
+        .is_empty()
+        .then(|| heading.trim().to_string())
+}
+
+/// A fence line's marker, run length, and info text, after any list prefix.
+/// A backtick fence whose info text contains a backtick is an inline span.
+fn reasoning_fence_line(line: &str) -> Option<(char, usize, &str)> {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches(' ');
+        let after_marker = if let Some(after) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("+ "))
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            after
+        } else {
+            let digits = trimmed
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count()
+                .min(9);
+            if digits == 0 {
+                break;
+            }
+            let after_digits = &trimmed[digits..];
+            let after_dot = after_digits
+                .strip_prefix('.')
+                .or_else(|| after_digits.strip_prefix(')'));
+            let Some(after_dot) = after_dot else {
+                break;
+            };
+            let Some(after) = after_dot
+                .strip_prefix(' ')
+                .or_else(|| after_dot.strip_prefix('\t'))
+            else {
+                break;
+            };
+            after
+        };
+        rest = after_marker;
+    }
+    let marker = rest.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let run = rest.chars().take_while(|c| *c == marker).count();
+    if run < 3 {
+        return None;
+    }
+    Some((marker, run, &rest[run..]))
+}
+
+/// The newest completed `**Heading**` line outside a fenced code block. The
+/// final unterminated line is skipped because it may still be streaming.
+fn latest_reasoning_heading(text: &str) -> Option<String> {
+    let mut heading = reasoning_heading_line(text.split('\n').next().unwrap_or(""));
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        if let Some((marker, run, info)) = reasoning_fence_line(line) {
+            match fence {
+                None => {
+                    if marker == '~' || !info.contains('`') {
+                        fence = Some((marker, run));
+                    }
+                }
+                Some((open_marker, open_run)) => {
+                    if marker == open_marker && run >= open_run && info.trim().is_empty() {
+                        fence = None;
+                    }
+                }
+            }
+            continue;
+        }
+        if fence.is_none() {
+            if let Some(found) = reasoning_heading_line(line) {
+                heading = Some(found);
             }
         }
+    }
+    heading
+}
+
+fn reasoning_preview(text: &str) -> String {
+    if let Some(heading) = latest_reasoning_heading(text) {
+        return heading;
     }
     let characters: Vec<(usize, char)> = text.char_indices().collect();
     let closes = ['"', '\'', '”', '’', ')', ']', '」', '』', '）'];
@@ -55611,6 +55707,40 @@ mod tests {
         assert_eq!(
             reasoning_preview("**Not a heading** inline"),
             "**Not a heading** inline"
+        );
+    }
+
+    #[test]
+    fn reasoning_preview_follows_the_latest_completed_heading() {
+        assert_eq!(
+            reasoning_preview("**First**\n\nBody.\n\n**Second**\n\nMore.\n\n**Third**\n"),
+            "Third"
+        );
+        assert_eq!(
+            reasoning_preview("**First**\r\n\r\nBody.\r\n\r\n**Second**\r\n"),
+            "Second"
+        );
+        assert_eq!(
+            reasoning_preview("**First**\n\n**Note:**"),
+            "First",
+            "the final unterminated line may still be streaming"
+        );
+        assert_eq!(
+            reasoning_preview("**First**\n\n```md\n**Not a heading**\n```\n"),
+            "First"
+        );
+        assert_eq!(
+            reasoning_preview("**First**\n\n````\n```\n**Still code**\n````\n\n**Second**\n"),
+            "Second"
+        );
+        assert_eq!(
+            reasoning_preview("**First**\n\n```inline```\n\n**Second**\n"),
+            "Second"
+        );
+        assert_eq!(
+            reasoning_preview("**First**\n- **List item**\n**Second**\n"),
+            "Second",
+            "a list marker is not a heading"
         );
     }
 

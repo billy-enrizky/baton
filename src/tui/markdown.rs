@@ -1363,17 +1363,31 @@ fn column_align(cell: &str) -> ColumnAlign {
 }
 
 fn cell_width(text: &str) -> usize {
+    let plain = strip_sgr(text);
+    let text = plain.as_deref().unwrap_or(text);
     inline_spans(text, Style::default())
         .iter()
         .map(|span| span.content.width())
         .sum()
 }
 
+/// A cell keeps SGR color just like prose. The input table colors argument
+/// values by JSON type, and a harness string may carry its own color.
+fn cell_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    match sgr_segments(text, SgrStyle::default()) {
+        Some((segments, _)) => segments
+            .into_iter()
+            .flat_map(|(style, text)| inline_spans(&text, style.apply(base)))
+            .collect(),
+        None => inline_spans(text, base),
+    }
+}
+
 /// Wraps one table cell into styled rows. Inline markers are removed before
 /// the cell is measured, so a code span or a link cannot collapse a column or
 /// spill the table past its width.
 fn cell_lines(text: &str, width: usize, base: Style) -> Vec<Vec<Span<'static>>> {
-    wrap_spans_with_indent(inline_spans(text, base), width.max(1), 0)
+    wrap_spans_with_indent(cell_spans(text, base), width.max(1), 0)
         .into_iter()
         .map(|line| line.spans)
         .collect()
@@ -1932,6 +1946,37 @@ mod tests {
         assert_eq!(red.style.fg, Some(Color::Red));
         assert_eq!(red.style.bg, Some(COLORS.code_bg));
         assert!(text(&lines).contains("plain"));
+    }
+
+    #[test]
+    fn ansi_sgr_colors_survive_inside_a_table_cell() {
+        let rendered = render(
+            "| Name | Value |\n| --- | --- |\n| alpha | \u{1b}[38;2;255;0;0mRED\u{1b}[0m |\n",
+            40,
+        );
+        let text = rendered
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("alpha"), "{text}");
+        assert!(text.contains("RED"), "{text}");
+        assert!(!text.contains("\u{1b}"), "{text}");
+        let red = rendered
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("RED"))
+            .expect("red cell span");
+        assert_eq!(red.style.fg, Some(Color::Rgb(255, 0, 0)));
+        for line in &rendered {
+            let width: usize = line.spans.iter().map(|span| span.content.width()).sum();
+            assert!(width <= 40, "{width}: {line:?}");
+        }
     }
 
     #[test]

@@ -919,6 +919,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
             scrub(tool, secrets);
             scrub_option(detail, secrets)
         }
+        TurnEvent::ToolInput { input, .. } => scrub(input, secrets),
         TurnEvent::DiffPatch { text } => scrub(text, secrets),
         TurnEvent::ApprovalRequest {
             summary, choices, ..

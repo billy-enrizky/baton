@@ -10,10 +10,10 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
-    running_background_tasks, standard_approval_choices, AdapterLifecycle, AdapterState,
-    AdapterTurnGuard, BackgroundOutcome, BackgroundTask, BackgroundTaskKind, BatonAdapter,
-    LineReader, LineWriter, ModelListInput, TransportHalves, TurnEvent, TurnEventSender,
-    TurnStartInput,
+    emit_tool_started, running_background_tasks, standard_approval_choices, tool_input_json,
+    AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundOutcome, BackgroundTask,
+    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, TransportHalves,
+    TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::types::{
@@ -3059,11 +3059,14 @@ fn handle_session_update(
                     });
                 }
                 _ => {
-                    let _ = emit.send(TurnEvent::ToolStarted {
-                        id: (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
+                    let input = update.get("rawInput").and_then(tool_input_json);
+                    emit_tool_started(
+                        emit,
+                        (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
                         tool,
-                        detail: Some(detail),
-                    });
+                        Some(detail),
+                        input,
+                    );
                 }
             }
         }
@@ -5833,6 +5836,13 @@ mod tests {
                     tool,
                     detail: Some(detail),
                 } if id == "content-shell" && tool == "Run false" && detail == "working..."
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolInput { id: Some(id), input } if id == "content-shell" && input.contains("false")
             )),
             "{events:?}"
         );

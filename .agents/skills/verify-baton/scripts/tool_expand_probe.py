@@ -155,7 +155,10 @@ def main() -> int:
             os.write(master, character.encode())
             pump(master, 0.005, transcript)
         os.write(master, b"\r")
-        collapsed = wait(lambda: find_text(screen, "shell") is not None, args.timeout)
+        collapsed = wait(
+            lambda: any("shell" in line and "✓" in line for line in screen.lines()),
+            args.timeout,
+        )
         collapsed_text = read_screen()
         (evidence / "screen-collapsed.txt").write_text(collapsed_text)
         shell_line = next((line for line in screen.lines() if "shell" in line), "")
@@ -165,13 +168,16 @@ def main() -> int:
         checks["collapsed hides output"] = "RED" not in collapsed_text
 
         os.write(master, b"\x14")
-        expanded = wait(lambda: "\u253c" in read_screen(), args.timeout)
+        expanded = wait(
+            lambda: "\u253c" in read_screen() and "RED" in read_screen(), args.timeout
+        )
         read_screen()
         text = read_screen()
         (evidence / "screen-expanded.txt").write_text(text)
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         checks["expanded table grid"] = expanded
         checks["expanded table cell"] = "alpha" in text and "| ---" not in text
+        checks["expanded input table"] = "Argument" in text and "command" in text
         location = find_text(screen, "RED")
         checks["colored text visible"] = location is not None
         fg = screen.cell_fg(location[0], location[1]) if location else None
@@ -186,6 +192,7 @@ def main() -> int:
                 "collapsed hides output",
                 "expanded table grid",
                 "expanded table cell",
+                "expanded input table",
                 "colored text visible",
                 "red is rgb red",
             )

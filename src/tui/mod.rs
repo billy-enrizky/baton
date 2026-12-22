@@ -669,6 +669,9 @@ struct ToolLine {
     exit_code: Option<i64>,
     /// The command's own output, shown only when long output is expanded.
     output: Option<String>,
+    /// Structured arguments as compact JSON, shown as a table only when the
+    /// row is expanded. The label stays the one-line summary.
+    input: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -7428,6 +7431,7 @@ fn track_tool_started(
         duration: None,
         exit_code: None,
         output: None,
+        input: None,
     });
 }
 
@@ -7463,6 +7467,33 @@ fn track_tool_output(lines: &mut [ToolLine], id: Option<String>, output: String)
     };
     if let Some(index) = position {
         lines[index].output = Some(bounded_tool_output(&output));
+    }
+}
+
+/// Keeps a tool's structured input bounded like its output. A large edit
+/// payload cannot grow the live view without bound.
+fn bounded_tool_input(text: &str) -> String {
+    let text = crate::sanitize::sanitize_for_markdown(text);
+    if text.chars().count() <= 8192 {
+        return text.into_owned();
+    }
+    let mut input: String = text.chars().take(8192).collect();
+    input.push_str("\n… input truncated");
+    input
+}
+
+fn track_tool_input(lines: &mut [ToolLine], id: Option<String>, input: String) {
+    let position = match id.as_deref() {
+        Some(id) => lines
+            .iter()
+            .rposition(|line| line.id.as_deref() == Some(id)),
+        None => lines
+            .iter()
+            .rposition(|line| line.status == ToolStatus::Running)
+            .or_else(|| lines.len().checked_sub(1)),
+    };
+    if let Some(index) = position {
+        lines[index].input = Some(bounded_tool_input(&input));
     }
 }
 
@@ -7527,6 +7558,7 @@ fn track_tool_completed(
             duration: None,
             exit_code,
             output: None,
+            input: None,
         });
     }
 }
@@ -7660,6 +7692,7 @@ fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntr
         duration: None,
         exit_code: None,
         output: None,
+        input: None,
     });
 }
 
@@ -7764,6 +7797,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             detail,
             exit_code,
         } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::ToolInput { id, input } => track_tool_input(&mut state.tool_lines, id, input),
         TurnEvent::ToolOutput { id, output } => {
             track_tool_output(&mut state.tool_lines, id, output)
         }
@@ -8016,6 +8050,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             detail,
             exit_code,
         } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::ToolInput { id, input } => track_tool_input(&mut run.tool_lines, id, input),
         TurnEvent::ToolOutput { id, output } => track_tool_output(&mut run.tool_lines, id, output),
         TurnEvent::ToolProgress { id, label } => {
             track_tool_progress(&mut run.tool_lines, id, label)
@@ -22219,6 +22254,14 @@ fn terminal_block_lines(
     lines
 }
 
+/// The expandable body under a tool row. The structured input is shown first
+/// as an argument table and the command output follows it.
+#[derive(Clone, Copy, Default)]
+struct ToolBody<'a> {
+    output: Option<&'a str>,
+    input: Option<&'a str>,
+}
+
 /// A tool row keeps the marker at the left edge, names the action, and dims
 /// the detail so a long command never competes with the assistant prose.
 fn tool_row_lines(
@@ -22228,7 +22271,7 @@ fn tool_row_lines(
     meta: Option<&str>,
     width: usize,
     expanded: bool,
-    output: Option<&str>,
+    body: ToolBody<'_>,
 ) -> Vec<Line<'static>> {
     let (marker_color, name_color) = match status {
         ToolStatus::Running => (COLORS.accent, COLORS.accent),
@@ -22295,12 +22338,16 @@ fn tool_row_lines(
         }
         return vec![Line::from(spans)];
     }
+    let input = body.input.filter(|input| !input.trim().is_empty());
     if detail.contains('\n') || detail.contains('\u{1b}') {
         spans.extend(tail);
         let mut lines = markdown::wrap_spans_with_indent(spans, width.max(1), 2);
+        if let Some(input) = input {
+            lines.extend(tool_input_lines(input, width));
+        }
         let detail = crate::sanitize::sanitize_for_markdown(detail.trim());
         lines.extend(indented_markdown(&detail, width, 4).into_iter().take(80));
-        if let Some(output) = output.filter(|output| !output.trim().is_empty()) {
+        if let Some(output) = body.output.filter(|output| !output.trim().is_empty()) {
             lines.extend(tool_output_lines(output, width));
         }
         return lines;
@@ -22314,7 +22361,10 @@ fn tool_row_lines(
     }
     spans.extend(tail);
     let mut lines = markdown::wrap_spans_with_indent(spans, width.max(1), 2);
-    if let Some(output) = output.filter(|output| !output.trim().is_empty()) {
+    if let Some(input) = input {
+        lines.extend(tool_input_lines(input, width));
+    }
+    if let Some(output) = body.output.filter(|output| !output.trim().is_empty()) {
         lines.extend(tool_output_lines(output, width));
     }
     lines
@@ -22354,6 +22404,130 @@ fn tool_output_lines(output: &str, width: usize) -> Vec<Line<'static>> {
         lines.truncate(80);
         lines.push(Line::styled(
             "    … more output".to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    lines
+}
+
+/// An SGR foreground for a palette role. The table renderer parses SGR in a
+/// cell, so a key or a typed scalar can carry its own color without changing
+/// the table's shared body style.
+fn tool_input_sgr(color: Color) -> String {
+    match color {
+        Color::Rgb(red, green, blue) => format!("\u{1b}[38;2;{red};{green};{blue}m"),
+        Color::Indexed(index) => format!("\u{1b}[38;5;{index}m"),
+        _ => "\u{1b}[39m".to_string(),
+    }
+}
+
+fn paint_tool_input(text: &str, color: Color, bold: bool) -> String {
+    let mut painted = String::new();
+    if bold {
+        painted.push_str("\u{1b}[1m");
+    }
+    painted.push_str(&tool_input_sgr(color));
+    painted.push_str(text);
+    painted.push_str("\u{1b}[0m");
+    painted
+}
+
+/// One table cell from arbitrary text. Pipes would split the row and newlines
+/// would end it, so both become visible single-line stand-ins; SGR survives.
+fn tool_input_cell(text: &str) -> String {
+    let text = crate::sanitize::sanitize_for_markdown(text);
+    let mut cell = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => cell.push_str("\\n"),
+            '\r' => cell.push_str("\\r"),
+            '\t' => cell.push_str("    "),
+            '|' => cell.push('¦'),
+            _ => cell.push(character),
+        }
+    }
+    cell
+}
+
+fn tool_input_value_cell(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => tool_input_cell(text),
+        serde_json::Value::Number(number) => {
+            paint_tool_input(&number.to_string(), COLORS.warning, false)
+        }
+        serde_json::Value::Bool(flag) => paint_tool_input(
+            if *flag { "true" } else { "false" },
+            COLORS.secondary,
+            false,
+        ),
+        serde_json::Value::Null => paint_tool_input("null", COLORS.muted, false),
+        other => paint_tool_input(
+            &tool_input_cell(&other.to_string()),
+            COLORS.secondary,
+            false,
+        ),
+    }
+}
+
+/// Expanded tool input as a two-column argument table. Keys carry the accent
+/// color and scalar values are colored by JSON type. A non-JSON input falls
+/// back to Markdown, so a harness string that already has a table or SGR still
+/// renders as the harness intended.
+fn tool_input_lines(input: &str, width: usize) -> Vec<Line<'static>> {
+    let input = crate::sanitize::sanitize_for_markdown(input);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&input) else {
+        let raw = input.replace('\n', "  \n");
+        let mut lines = indented_markdown(&raw, width, 4);
+        if lines.len() > 40 {
+            lines.truncate(40);
+            lines.push(Line::styled(
+                "    … more input".to_string(),
+                Style::default().fg(COLORS.muted),
+            ));
+        }
+        return lines;
+    };
+    let (label, rows) = match &value {
+        serde_json::Value::Object(map) => (
+            "Argument",
+            map.iter()
+                .map(|(key, value)| (key.clone(), value))
+                .collect::<Vec<_>>(),
+        ),
+        serde_json::Value::Array(items) => (
+            "Index",
+            items
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (index.to_string(), value))
+                .collect::<Vec<_>>(),
+        ),
+        other => ("Input", vec![("value".to_string(), other)]),
+    };
+    if rows.is_empty() {
+        return vec![Line::styled(
+            "    (no arguments)",
+            Style::default().fg(COLORS.muted),
+        )];
+    }
+    let mut table = format!("| {label} | Value |\n| --- | --- |\n");
+    let shown = rows.len().min(64);
+    for (key, value) in rows.iter().take(shown) {
+        let key = paint_tool_input(&tool_input_cell(key), COLORS.accent, true);
+        table.push_str("| ");
+        table.push_str(&key);
+        table.push_str(" | ");
+        table.push_str(&tool_input_value_cell(value));
+        table.push_str(" |\n");
+    }
+    if rows.len() > shown {
+        table.push_str(&format!("| … | {} more |\n", rows.len() - shown));
+    }
+    let mut lines = indented_markdown(&table, width, 4);
+    if lines.len() > 80 {
+        lines.truncate(80);
+        lines.push(Line::styled(
+            "    … more input".to_string(),
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -41941,7 +42115,10 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             meta.as_deref(),
             width,
             state.expand_tools,
-            tool_line.output.as_deref(),
+            ToolBody {
+                output: tool_line.output.as_deref(),
+                input: tool_line.input.as_deref(),
+            },
         ));
     }
     for (_, text) in state
@@ -44697,7 +44874,7 @@ fn draw_secondary_body(
                     None,
                     width,
                     state.expand_tools,
-                    None,
+                    ToolBody::default(),
                 ));
             }
             "orchestration" => {
@@ -44792,7 +44969,10 @@ fn draw_secondary_body(
                 meta.as_deref(),
                 width,
                 state.expand_tools,
-                tool_line.output.as_deref(),
+                ToolBody {
+                    output: tool_line.output.as_deref(),
+                    input: tool_line.input.as_deref(),
+                },
             ));
         }
         if !run.streaming_text.is_empty() {
@@ -45398,7 +45578,7 @@ impl TuiState {
                     None,
                     width,
                     self.expand_tools,
-                    None,
+                    ToolBody::default(),
                 ));
                 continue;
             }
@@ -54473,6 +54653,7 @@ mod tests {
             duration: None,
             exit_code: None,
             output: None,
+            input: None,
         });
         state.streaming_text = "partial answer".into();
         let lines = buffer_lines(&render_state(&state, 100, 30));
@@ -55515,7 +55696,10 @@ mod tests {
             None,
             80,
             false,
-            None,
+            ToolBody {
+                output: None,
+                input: None,
+            },
         );
         let rendered = lines
             .iter()
@@ -55563,6 +55747,7 @@ mod tests {
             duration: None,
             exit_code: None,
             output: None,
+            input: None,
         }];
         track_tool_completed(
             &mut lines,
@@ -55586,7 +55771,10 @@ mod tests {
             Some(&meta),
             80,
             false,
-            None,
+            ToolBody {
+                output: None,
+                input: None,
+            },
         )
         .iter()
         .map(line_plain_text)
@@ -55606,6 +55794,7 @@ mod tests {
                 duration: None,
                 exit_code: None,
                 output: None,
+                input: None,
             },
             ToolLine {
                 id: Some("other".into()),
@@ -55615,6 +55804,7 @@ mod tests {
                 duration: Some(Duration::from_millis(4)),
                 exit_code: None,
                 output: None,
+                input: None,
             },
         ];
         track_tool_progress(
@@ -55641,6 +55831,7 @@ mod tests {
             duration: Some(Duration::from_millis(1200)),
             exit_code: Some(0),
             output: None,
+            input: None,
         };
         assert_eq!(tool_line_meta(&line).as_deref(), Some("1.2s"));
         let interrupted = ToolLine {
@@ -55659,7 +55850,10 @@ mod tests {
             None,
             30,
             true,
-            None,
+            ToolBody {
+                output: None,
+                input: None,
+            },
         );
         assert!(lines.len() > 1, "{lines:?}");
         for line in &lines {
@@ -55683,7 +55877,10 @@ mod tests {
             Some("1.2s"),
             40,
             false,
-            None,
+            ToolBody {
+                output: None,
+                input: None,
+            },
         );
         assert_eq!(lines.len(), 1, "{lines:?}");
         let text = line_plain_text(&lines[0]);
@@ -55702,7 +55899,10 @@ mod tests {
             None,
             24,
             true,
-            Some("alpha beta gamma delta epsilon\nsecond line"),
+            ToolBody {
+                output: Some("alpha beta gamma delta epsilon\nsecond line"),
+                input: None,
+            },
         );
         let text = lines
             .iter()
@@ -55731,7 +55931,10 @@ mod tests {
             None,
             40,
             true,
-            Some(output),
+            ToolBody {
+                output: Some(output),
+                input: None,
+            },
         );
         let rendered = lines
             .iter()
@@ -55763,7 +55966,10 @@ mod tests {
             None,
             40,
             true,
-            None,
+            ToolBody {
+                output: None,
+                input: None,
+            },
         );
         let rendered = lines
             .iter()
@@ -55774,6 +55980,131 @@ mod tests {
         assert!(flat.contains("A│B"), "{rendered}");
         assert!(flat.contains("x│y"), "{rendered}");
         assert!(!rendered.contains("| ---"), "{rendered}");
+    }
+
+    #[test]
+    fn an_expanded_structured_tool_input_renders_a_colored_table() {
+        let input = r#"{"command":"cargo test","limit":5,"exact":true,"note":"\u001b[38;2;255;0;0mRED\u001b[0m"}"#;
+        let collapsed = tool_row_lines(
+            "✓",
+            "mcp probe/scan query alpha",
+            ToolStatus::Done,
+            None,
+            60,
+            false,
+            ToolBody {
+                output: None,
+                input: Some(input),
+            },
+        );
+        let collapsed_text = collapsed
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!collapsed_text.contains("Argument"), "{collapsed_text}");
+        assert!(!collapsed_text.contains('┼'), "{collapsed_text}");
+        assert_eq!(collapsed.len(), 1, "{collapsed:?}");
+
+        let lines = tool_row_lines(
+            "✓",
+            "mcp probe/scan query alpha",
+            ToolStatus::Done,
+            None,
+            60,
+            true,
+            ToolBody {
+                output: None,
+                input: Some(input),
+            },
+        );
+        let rendered = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Argument"), "{rendered}");
+        assert!(rendered.contains('┼'), "{rendered}");
+        for value in [
+            "command",
+            "cargo test",
+            "limit",
+            "5",
+            "exact",
+            "true",
+            "RED",
+        ] {
+            assert!(rendered.contains(value), "missing {value}: {rendered}");
+        }
+        assert!(!rendered.contains("| ---"), "{rendered}");
+        let span = |needle: &str| {
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content == needle)
+                .unwrap_or_else(|| panic!("missing {needle}: {rendered}"))
+        };
+        assert_eq!(span("5").style.fg, Some(COLORS.warning));
+        assert_eq!(span("true").style.fg, Some(COLORS.secondary));
+        assert_eq!(span("RED").style.fg, Some(Color::Rgb(255, 0, 0)));
+        for line in &lines {
+            let width: usize = line.spans.iter().map(|span| span.content.width()).sum();
+            assert!(width <= 60, "{width}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn tool_input_attaches_to_its_row_and_is_bounded() {
+        let mut lines = vec![ToolLine {
+            id: Some("call-1".into()),
+            label: "mcp probe/scan".into(),
+            status: ToolStatus::Running,
+            started: Some(Instant::now()),
+            duration: None,
+            exit_code: None,
+            output: None,
+            input: None,
+        }];
+        track_tool_input(
+            &mut lines,
+            Some("call-1".into()),
+            r#"{"command":"cargo test"}"#.into(),
+        );
+        assert_eq!(
+            lines[0].input.as_deref(),
+            Some(r#"{"command":"cargo test"}"#)
+        );
+        let huge = format!(r#"{{"text":"{}"}}"#, "x".repeat(9000));
+        track_tool_input(&mut lines, Some("call-1".into()), huge);
+        let input = lines[0].input.as_deref().expect("bounded input");
+        assert!(input.ends_with("… input truncated"), "{input}");
+        assert!(input.chars().count() <= 8192 + "\n… input truncated".chars().count());
+    }
+
+    #[test]
+    fn a_tool_input_event_lands_on_the_started_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("call-1".into()),
+                tool: "mcp probe/scan".into(),
+                detail: Some("query alpha".into()),
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolInput {
+                id: Some("call-1".into()),
+                input: r#"{"query":"alpha","limit":5}"#.into(),
+            },
+        );
+        assert_eq!(
+            state.tool_lines[0].input.as_deref(),
+            Some(r#"{"query":"alpha","limit":5}"#)
+        );
     }
 
     #[test]
@@ -90758,6 +91089,7 @@ exit 1
             duration: None,
             exit_code: None,
             output: None,
+            input: None,
         });
 
         handle_command(&mut state, &store, &sender, "/agents");

@@ -168,6 +168,21 @@ impl TerminalPane {
         cols: u16,
         rows: u16,
     ) -> Result<Self> {
+        Self::open_with_env_and_history(program, args, cwd, env, "", cols, rows)
+    }
+
+    /// Opens a pane with a plaintext snapshot already in its scrollback. The
+    /// snapshot is sanitized before it reaches the parser, so a record edited
+    /// on disk cannot drive the host terminal.
+    pub fn open_with_env_and_history(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+        scrollback: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let mut environment = vec![("TERM".to_string(), "xterm-256color".to_string())];
@@ -182,9 +197,18 @@ impl TerminalPane {
             rows,
             pane_pixels(cols, rows, cell_pixels),
         )?;
+        let mut parser =
+            vt100::Parser::new(nonzero(rows), nonzero(cols), TERMINAL_SCROLLBACK_LINES);
+        let history = crate::sanitize::sanitize_for_terminal(scrollback);
+        if !history.is_empty() {
+            parser.process(history.as_bytes());
+            if !history.ends_with('\n') {
+                parser.process(b"\r\n");
+            }
+        }
         Ok(Self {
             session,
-            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), TERMINAL_SCROLLBACK_LINES),
+            parser,
             rows,
             cols,
             exit: None,
@@ -203,6 +227,14 @@ impl TerminalPane {
     /// The directory this pane was started in.
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn args(&self) -> &[String] {
+        &self.args
     }
 
     /// Starts the same command again in another directory. The caller keeps
@@ -668,6 +700,70 @@ impl TerminalPane {
     /// The visible grid as plain text with trailing blank rows removed, so a
     /// user can carry terminal output into the next prompt.
     pub fn capture_visible(&self) -> String {
+        let mut lines = self.visible_plain_lines();
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// The newest history and visible screen as plain text, bounded by lines
+    /// and bytes. The viewport returns to where it was before the capture.
+    pub fn capture_scrollback(&mut self, max_lines: usize, max_bytes: usize) -> String {
+        let max_lines = max_lines.max(1);
+        let max_bytes = max_bytes.max(1);
+        let saved = self.scroll;
+        let history_len = self.parser.screen().scrollback_len();
+        let rows = self.rows as usize;
+
+        self.parser.screen_mut().set_scrollback(0);
+        let screen = self.visible_plain_lines();
+
+        let full_chunks = history_len / rows;
+        let mut history_chunks: Vec<Vec<String>> = Vec::with_capacity(full_chunks + 1);
+        for step in 1..=full_chunks {
+            self.parser
+                .screen_mut()
+                .set_scrollback((step * rows).min(history_len));
+            history_chunks.push(self.visible_plain_lines());
+        }
+
+        let remainder = history_len % rows;
+        let top = if remainder > 0 {
+            self.parser.screen_mut().set_scrollback(history_len);
+            let mut lines = self.visible_plain_lines();
+            lines.truncate(remainder);
+            lines
+        } else {
+            Vec::new()
+        };
+        self.parser.screen_mut().set_scrollback(saved);
+
+        let mut lines = top;
+        for chunk in history_chunks.into_iter().rev() {
+            lines.extend(chunk);
+        }
+        lines.extend(screen);
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        if lines.len() > max_lines {
+            lines.drain(..lines.len() - max_lines);
+        }
+        let mut text = lines.join("\n");
+        if text.len() > max_bytes {
+            let mut start = text.len() - max_bytes;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            let tail = &text[start..];
+            let tail = tail.split_once('\n').map_or(tail, |(_, rest)| rest);
+            text = tail.trim_start_matches('\n').to_string();
+        }
+        text
+    }
+
+    fn visible_plain_lines(&self) -> Vec<String> {
         let screen = self.parser.screen();
         let mut lines = Vec::with_capacity(self.rows as usize);
         for row in 0..self.rows {
@@ -681,10 +777,7 @@ impl TerminalPane {
             }
             lines.push(text.trim_end().to_string());
         }
-        while lines.last().is_some_and(|line| line.is_empty()) {
-            lines.pop();
-        }
-        lines.join("\n")
+        lines
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -1097,6 +1190,86 @@ mod tests {
             0,
             "typing must return the view to the live screen"
         );
+        pane.kill();
+    }
+
+    #[test]
+    fn a_scrollback_snapshot_keeps_the_newest_bounded_lines() {
+        let (program, args) =
+            sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+        let exit = pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("line-200"));
+        assert!(exit.success(), "{exit:?}");
+
+        let snapshot = pane.capture_scrollback(50, 16 * 1024);
+        let lines = snapshot.lines().collect::<Vec<_>>();
+        assert!(lines.len() <= 50, "snapshot kept {} lines", lines.len());
+        assert!(snapshot.contains("line-200"), "{snapshot}");
+        assert!(snapshot.contains("line-151"), "{snapshot}");
+        assert!(!snapshot.contains("line-1\n"), "{snapshot}");
+        assert_eq!(pane.scroll_offset(), 0, "capture moved the live view");
+    }
+
+    #[test]
+    fn a_scrollback_snapshot_is_bounded_by_bytes() {
+        let (program, args) =
+            sh("i=1; while [ $i -le 40 ]; do echo line-$i; i=$((i+1)); done");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+        let exit = pump_until_exit(&mut pane);
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("line-40"));
+        assert!(exit.success(), "{exit:?}");
+
+        let snapshot = pane.capture_scrollback(200, 64);
+        assert!(snapshot.len() <= 64, "snapshot was {} bytes", snapshot.len());
+        assert!(snapshot.contains("line-40"), "{snapshot}");
+    }
+
+    #[test]
+    fn restored_history_sits_above_the_live_screen() {
+        let history = (1..=40)
+            .map(|index| format!("restored-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut pane = TerminalPane::open_with_env_and_history(
+            "/bin/cat",
+            &[],
+            Path::new("/tmp"),
+            &[],
+            &history,
+            40,
+            8,
+        )
+        .unwrap();
+
+        let live = rendered_text(&pane);
+        assert!(live.contains("restored-40"), "{live}");
+        assert!(!live.contains("restored-1 "), "{live}");
+        pane.scroll_up(100);
+        let top = rendered_text(&pane);
+        assert!(top.contains("restored-1"), "{top}");
+        pane.scroll_to_live();
+        assert!(rendered_text(&pane).contains("restored-40"));
+        pane.kill();
+    }
+
+    #[test]
+    fn restored_history_is_sanitized_before_parsing() {
+        let mut pane = TerminalPane::open_with_env_and_history(
+            "/bin/cat",
+            &[],
+            Path::new("/tmp"),
+            &[],
+            "\u{1b}[31mred\r\u{202e}left",
+            40,
+            8,
+        )
+        .unwrap();
+        let captured = pane.capture_visible();
+        assert!(!captured.contains('\u{1b}'), "{captured:?}");
+        assert!(!captured.contains('\u{202e}'), "{captured:?}");
+        assert!(captured.contains("red"), "{captured:?}");
+        assert!(captured.contains("left"), "{captured:?}");
         pane.kill();
     }
 

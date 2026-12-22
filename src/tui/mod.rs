@@ -9428,6 +9428,18 @@ fn assistant_reply_count(state: &TuiState) -> usize {
         .count()
 }
 
+/// The stored usage line separates choices with `|` because `usage_verbs`
+/// parses it. The composer shows the same line with commas so it reads as
+/// prose instead of a syntax notation.
+fn usage_display(usage: &str) -> String {
+    usage
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn command_usage(input: &str) -> Option<&'static str> {
     let space = input.find(' ')?;
     let command = &input[..space];
@@ -44296,7 +44308,7 @@ const CONTEXT_WARN_PERCENT: f64 = 80.0;
 /// A one-key shortcut is only worth advertising when there is a second tab.
 fn tab_switch_hint(state: &TuiState) -> &'static str {
     if state.open_tabs.len() > 1 {
-        " | tab switches threads"
+        "; tab switches threads"
     } else {
         ""
     }
@@ -44341,12 +44353,12 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         Some("a background task needs you | /status for details".to_string())
     } else if state.running {
         Some(format!(
-            "enter steers the live turn | esc interrupts{} | shift+enter adds a newline",
+            "enter steers the live turn; esc interrupts{}; shift+enter adds a newline",
             tab_switch_hint(state)
         ))
     } else if background_running(&state.background_tasks) > 0 {
         Some(format!(
-            "{} background task(s) running | /status for details",
+            "{} background task(s) running; /status has details",
             background_running(&state.background_tasks)
         ))
     } else if !state.background_tasks.is_empty() {
@@ -44356,12 +44368,12 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         ))
     } else if state.orchestration_pending {
         Some(format!(
-            "orchestration running | enter queues your message for after the run{}",
+            "orchestration running; enter queues your message for after the run{}",
             tab_switch_hint(state)
         ))
     } else if !state.queued_messages.is_empty() {
         Some(format!(
-            "enter sends the next queued message ({} waiting) | shift+enter adds a newline",
+            "enter sends the next queued message ({} waiting); shift+enter adds a newline",
             state.queued_messages.len()
         ))
     } else if state.shell_running {
@@ -44383,7 +44395,9 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             state.thread.provider_key
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
-        Some("enter runs it | /rewind [turn] | native rewind is Codex/OpenCode only".to_string())
+        Some(
+            "enter runs it; /rewind [turn]; native rewind is Codex and OpenCode only".to_string(),
+        )
     } else if let Some(usage) = command_usage(&state.input) {
         let available = suggestions_for(state);
         let suffix = if available.is_empty() {
@@ -44391,11 +44405,11 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         } else if state.suggestion_index != 0 || !is_complete_command(state.input.trim()) {
             "tab or enter completes the selected choice"
         } else {
-            "tab completes | enter runs it"
+            "tab completes, enter runs it"
         };
         // Put the action first, so a narrow composer never wraps the keys
         // behind the syntax.
-        Some(format!("{suffix} | /{usage}"))
+        Some(format!("{suffix}; /{}", usage_display(usage)))
     } else {
         context_warning(state)
     }
@@ -47538,6 +47552,19 @@ mod tests {
     }
 
     #[test]
+    fn usage_display_lists_choices_with_commas() {
+        assert_eq!(
+            usage_display("effort default|low|medium|high"),
+            "effort default, low, medium, high"
+        );
+        assert_eq!(
+            usage_display("auth [<provider> [subscription|api]]"),
+            "auth [<provider> [subscription, api]]"
+        );
+        assert!(!usage_display("git status|commit|push").contains('|'));
+    }
+
+    #[test]
     fn a_documented_argument_action_is_offered_once_it_applies() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -47615,8 +47642,12 @@ mod tests {
             // The composer names the syntax before anything is typed, so the
             // hint is the surface a user reads when a command takes an
             // argument they do not remember.
-            if composer_hint(&state).is_none() {
-                unshown.push(*command);
+            match composer_hint(&state) {
+                None => unshown.push(*command),
+                Some(hint) => assert!(
+                    !hint.contains('|'),
+                    "{command} hint keeps a pipe separator: {hint}"
+                ),
             }
         }
         assert!(
@@ -50815,14 +50846,14 @@ mod tests {
         state.input = "/find ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
-            Some("enter runs it | /find <text>"),
+            Some("enter runs it; /find <text>"),
             "a free-form command has no choice to complete"
         );
         state.input = "/mcp add ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
             Some(
-                "enter runs it | /mcp add <name> <command> [args...] | --url <url> [--header Name=value]..."
+                "enter runs it; /mcp add <name> <command> [args...], --url <url> [--header Name=value]..."
             )
         );
 
@@ -81128,7 +81159,7 @@ exit 1
         state.input = "/rewind ".to_string();
         assert!(suggestions_for(&state).is_empty());
         let hint = composer_hint(&state).unwrap();
-        assert!(hint.contains("Codex/OpenCode"), "{hint}");
+        assert!(hint.contains("Codex and OpenCode"), "{hint}");
 
         state.thread.current_provider = ProviderId::OpenCode;
         state.thread.provider_key = ProviderId::OpenCode.into();

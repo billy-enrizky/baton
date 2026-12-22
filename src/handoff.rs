@@ -243,35 +243,70 @@ fn truncate_at_boundary(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+/// A bare `/compact` is a harness command, not conversation. Replaying it to
+/// another harness can compact that harness, so it is never part of a handoff
+/// and never takes the budget from the last real instruction.
+fn is_compaction_command(message: &HandoffMessage) -> bool {
+    message.role == "user" && message.text.trim() == "/compact"
+}
+
+fn render_block(message: &HandoffMessage) -> String {
+    let mut text = message.text.clone();
+    if text.len() > PER_MESSAGE_CHAR_LIMIT {
+        text = format!(
+            "{}\n[...truncated]",
+            truncate_at_boundary(&text, PER_MESSAGE_CHAR_LIMIT)
+        );
+    }
+    let speaker = if message.role == "user" {
+        "user".to_string()
+    } else {
+        format!("assistant ({}/{})", message.provider.as_deref().unwrap_or("?"), message.model.as_deref().unwrap_or("?"))
+    };
+    format!("[{speaker}]\n{text}")
+}
+
+/// Renders the newest messages that fit, reserving the latest instruction so a
+/// long run of replies cannot push the user's last direction out of the
+/// handoff.
 fn render_messages(messages: &[HandoffMessage], budget: usize) -> String {
     if budget == 0 {
         return String::new();
     }
-    let mut lines: Vec<String> = Vec::new();
+    let instruction = messages
+        .iter()
+        .rposition(|message| message.role == "user" && !is_compaction_command(message));
+    let mut blocks: Vec<Option<String>> = vec![None; messages.len()];
     let mut used = 0usize;
-    for message in messages.iter().rev() {
-        let mut text = message.text.clone();
-        if text.len() > PER_MESSAGE_CHAR_LIMIT {
-            text = format!(
-                "{}\n[...truncated]",
-                truncate_at_boundary(&text, PER_MESSAGE_CHAR_LIMIT)
-            );
+    let mut included = 0usize;
+    if let Some(index) = instruction {
+        let block = render_block(&messages[index]);
+        used += block.len() + 1;
+        blocks[index] = Some(block);
+        included += 1;
+    }
+    for (index, message) in messages.iter().enumerate().rev() {
+        if Some(index) == instruction || is_compaction_command(message) {
+            continue;
         }
-        let speaker = if message.role == "user" {
-            "user".to_string()
-        } else {
-            format!("assistant ({}/{})", message.provider.as_deref().unwrap_or("?"), message.model.as_deref().unwrap_or("?"))
-        };
-        let block = format!("[{speaker}]\n{text}");
-        if used + block.len() > budget && !lines.is_empty() {
+        let block = render_block(message);
+        if used + block.len() > budget && included > 0 {
             break;
         }
         used += block.len() + 1;
-        lines.insert(0, block);
+        blocks[index] = Some(block);
+        included += 1;
     }
-    if lines.len() < messages.len() {
-        let omitted = messages.len() - lines.len();
-        lines.insert(0, format!("[...{omitted} earlier messages omitted]"));
+    let considered = messages
+        .iter()
+        .filter(|message| !is_compaction_command(message))
+        .count();
+    let mut lines: Vec<String> = blocks.into_iter().flatten().collect();
+    if included < considered {
+        lines.insert(
+            0,
+            format!("[...{} earlier messages omitted]", considered - included),
+        );
     }
     lines.join("\n\n")
 }
@@ -402,6 +437,85 @@ mod tests {
             )
             .unwrap();
         (home, store, thread)
+    }
+
+    fn message(role: &str, text: &str) -> HandoffMessage {
+        HandoffMessage {
+            role: role.into(),
+            provider: None,
+            model: None,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn only_a_bare_user_compact_is_a_command() {
+        assert!(is_compaction_command(&message("user", " /compact ")));
+        assert!(!is_compaction_command(&message("assistant", "/compact")));
+        assert!(!is_compaction_command(&message("user", "/compact now")));
+        assert!(!is_compaction_command(&message(
+            "user",
+            "run /compact later"
+        )));
+    }
+
+    #[test]
+    fn a_bare_compact_never_takes_the_latest_instruction_slot() {
+        let mut messages = vec![
+            message("user", "Review the export"),
+            message(
+                "user",
+                &format!("Keep the public API unchanged.\n{}", "x".repeat(1000)),
+            ),
+        ];
+        for index in 0..200 {
+            messages.push(message(
+                "assistant",
+                &format!("reply {index} {}", "x".repeat(400)),
+            ));
+        }
+        messages.push(message("user", "/compact"));
+
+        let rendered = render_messages(&messages, 5_000);
+        assert!(
+            rendered.contains("Keep the public API unchanged."),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("/compact"), "{rendered}");
+        assert!(rendered.contains("earlier messages omitted"), "{rendered}");
+        assert!(rendered.len() <= 5_000, "{}", rendered.len());
+    }
+
+    #[test]
+    fn a_long_reply_tail_does_not_hide_the_latest_instruction() {
+        let mut messages = vec![
+            message("user", "an older direction"),
+            message("user", "the last direction: keep the CLI stable"),
+        ];
+        for index in 0..50 {
+            messages.push(message(
+                "assistant",
+                &format!("reply {index} {}", "y".repeat(500)),
+            ));
+        }
+
+        let rendered = render_messages(&messages, 2_000);
+        assert!(
+            rendered.contains("the last direction: keep the CLI stable"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("an older direction"), "{rendered}");
+        assert!(rendered.contains("earlier messages omitted"), "{rendered}");
+    }
+
+    #[test]
+    fn a_handoff_without_an_instruction_keeps_the_newest_replies() {
+        let messages: Vec<HandoffMessage> = (0..5)
+            .map(|index| message("assistant", &format!("reply {index}")))
+            .collect();
+        let rendered = render_messages(&messages, 30);
+        assert!(rendered.contains("reply 4"), "{rendered}");
+        assert!(!rendered.contains("reply 0"), "{rendered}");
     }
 
     #[test]

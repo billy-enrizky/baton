@@ -742,8 +742,9 @@ A `plan_updated` row carries `entries` with `content`, `status`, `priority`, an 
 
 ```sh
 baton serve [--stdio | --socket <path>]
+baton native-host [--socket <path>] # Chrome native messaging bridge
 baton host start [--json]            # detached host that survives the terminal
-baton host status [--json]           # verified claim, pid, socket, and log
+baton host status [--json]          # verified claim, pid, socket, and log
 baton host stop [--json]             # signal the verified host and wait for shutdown
 ```
 
@@ -771,6 +772,8 @@ Baton refuses a second host with exit code 3 and names the owning process. While
 `ping` returns `{"pong":true}`. `claim-info` returns the live claim row or `null`. `status` returns host-wide counts or counts for one `thread` id.
 
 A malformed line or unsupported version answers `malformed_line` or `bad_version` with `id: null` and keeps the host alive. An unknown command answers `not_implemented`. Closing stdin stops the host and releases the claim. The [CLI reference](https://baton.openbrowser.me/docs/reference/cli) lists every stdio command.
+
+`baton native-host [--socket <path>]` speaks Chrome's native messaging framing on stdin/stdout and forwards to the same host socket. Chrome starts it from the manifest installed by the extension's `native/install.sh` or `native/install.ps1`. It is a framing bridge only: it owns no state, uses the same grants and audit log as other clients, and refuses a response over Chrome's 1 MB limit.
 
 ### 11.6 Pair a client
 

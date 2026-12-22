@@ -4,10 +4,10 @@ import manifestJson from "../public/manifest.json";
 const manifest = manifestJson as chrome.runtime.ManifestV3;
 
 describe("extension manifest", () => {
-  test("is an MV3 action that opens a workspace without broad permissions", () => {
+  test("is an MV3 action that opens a workspace with only native messaging", () => {
     expect(manifest.manifest_version).toBe(3);
     expect(manifest.action?.default_popup).toBeUndefined();
-    expect(manifest.permissions ?? []).toEqual([]);
+    expect(manifest.permissions ?? []).toEqual(["nativeMessaging"]);
     expect(manifest.host_permissions ?? []).toEqual([]);
     expect(manifest.background?.service_worker).toBe("service-worker.js");
   });

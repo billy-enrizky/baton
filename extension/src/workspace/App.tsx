@@ -15,7 +15,7 @@ export function App() {
       try {
         const reply = await chrome.runtime.sendMessage({
           type: "baton-request",
-          request: { v: 1, kind: "request", id: 1, command: "ping" },
+          request: { v: 1, kind: "request", id: 1, command: "status" },
         });
         if (!active) return;
         if (reply?.ok && reply.response?.ok) {

@@ -45,11 +45,6 @@ body {
   padding-top: 20px;
 }
 
-.workspace__status h2 {
-  margin: 0 0 8px;
-  font-size: 15px;
-}
-
 .workspace__status p {
   margin: 0;
   font-size: 13px;
@@ -104,7 +99,12 @@ body {
 }
 
 .harness-list button:focus-visible,
-.picker-row select:focus-visible {
+.picker-row select:focus-visible,
+.picker-row input:focus-visible,
+.picker-row button:focus-visible,
+.composer input:focus-visible,
+.composer textarea:focus-visible,
+.composer button:focus-visible {
   outline: 2px solid color-mix(in srgb, CanvasText 70%, transparent);
   outline-offset: 2px;
 }
@@ -172,6 +172,19 @@ body {
   opacity: 0.5;
 }
 
+.composer button[data-action="send"] {
+  border-color: CanvasText;
+  background: CanvasText;
+  color: Canvas;
+}
+
+.composer button[data-action="send"]:disabled {
+  border-color: transparent;
+  background: color-mix(in srgb, CanvasText 12%, transparent);
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+  opacity: 1;
+}
+
 .composer {
   display: grid;
   gap: 12px;
@@ -205,9 +218,8 @@ body {
 
 .transcript h3 {
   margin: 0 0 6px;
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font-size: 12px;
+  font-weight: 600;
   opacity: 0.65;
 }
 

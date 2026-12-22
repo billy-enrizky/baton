@@ -97,10 +97,7 @@ def main() -> int:
 
         pid, master, screen, transcript, read, wait = start(binary, home, repo)
         assert wait(lambda: "Ask anything" in read(), 20), "composer missing"
-        for character in "/term":
-            os.write(master, character.encode())
-            pump(master, 0.005, transcript)
-        os.write(master, b"\r")
+        os.write(master, b"\x02")
         checks["pane opened"] = wait(lambda: "PANE_OK" in read(), 20)
         (evidence / "screen-open.txt").write_text(read())
         stop(pid, master)
@@ -112,17 +109,14 @@ def main() -> int:
         )
 
         pid, master, screen, transcript, read, wait = start(binary, home, repo)
-        offered = wait(lambda: "was open" in read(), 20)
-        checks["reopen offered"] = offered
-        (evidence / "screen-offer.txt").write_text(read())
-        os.write(master, b"\x02")
-        checks["pane reopened"] = wait(lambda: "PANE_OK" in read(), 20)
+        checks["pane auto-reopened"] = wait(lambda: "PANE_OK" in read(), 20)
+        checks["reopen note"] = "reopened" in read()
         (evidence / "screen-reopened.txt").write_text(read())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         stop(pid, master)
         passed = all(
             checks[key] is True
-            for key in ("pane opened", "pane recorded", "recorded program", "reopen offered", "pane reopened")
+            for key in ("pane opened", "pane recorded", "recorded program", "pane auto-reopened", "reopen note")
         )
     finally:
         for path in (home, repo):

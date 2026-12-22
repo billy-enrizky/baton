@@ -2682,6 +2682,8 @@ pub struct TuiState {
     /// A terminal shown beside the transcript. While it exists it owns every
     /// key, so the composer is visible but unfocused.
     secondary_terminal: Option<Box<crate::terminal::TerminalPane>>,
+    /// The pane recorded for this thread, offered again by ctrl+g after a restart.
+    terminal_reopen: Option<crate::terminal_reopen::TerminalRecord>,
     terminal_focus: bool,
     /// A read-only file snapshot that owns the screen until Esc.
     file_preview: Option<FilePreviewState>,
@@ -3149,6 +3151,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         pane_layouts: std::collections::HashMap::new(),
         nested_split: 50,
         secondary_terminal: None,
+        terminal_reopen: None,
         terminal_focus: false,
         file_preview: None,
         file_preview_scroll_max: std::cell::Cell::new(0),
@@ -3441,6 +3444,21 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
             "{} unfinished turn(s) were marked unverified at startup",
             reconciled.len()
         ));
+    }
+    if let Some(record) =
+        crate::terminal_reopen::load_for(&state.home, &state.thread.id, &state.thread.cwd)
+    {
+        let chord = state
+            .keymap
+            .binding("open_terminal")
+            .map(|binding| binding.spec())
+            .unwrap_or_else(|| "ctrl+b".to_string());
+        startup_notes.push(format!(
+            "pane {} was open in {} | {chord} reopens",
+            crate::sanitize::sanitize_single_line(&record.program),
+            crate::sanitize::sanitize_single_line(&record.cwd)
+        ));
+        state.terminal_reopen = Some(record);
     }
     if !startup_notes.is_empty() {
         state.notice = Some(startup_notes.join("\n"));
@@ -13747,6 +13765,15 @@ fn handle_key(
                     state.notice = Some(format!(
                         "terminal focused | {chord} leaves focus | ctrl+g closes"
                     ));
+                } else if let Some(record) = state.terminal_reopen.clone() {
+                    open_terminal_pane(
+                        state,
+                        record.program,
+                        record.args,
+                        std::path::PathBuf::from(record.cwd),
+                        Vec::new(),
+                        record.split,
+                    );
                 } else {
                     handle_command(state, store, engine_command_sender, "/term --split");
                 }
@@ -39828,6 +39855,18 @@ fn open_terminal_pane(
         24,
     ) {
         Ok(pane) => {
+            let _ = crate::terminal_reopen::remember(
+                &state.home,
+                crate::terminal_reopen::TerminalRecord {
+                    thread_id: state.thread.id.clone(),
+                    program: program.clone(),
+                    args: program_args.clone(),
+                    cwd: pane_cwd.to_string_lossy().to_string(),
+                    split,
+                    updated_at: 0,
+                },
+            );
+            state.terminal_reopen = None;
             if split {
                 state.secondary_terminal = Some(Box::new(pane));
                 state.terminal_focus = true;
@@ -46561,6 +46600,7 @@ mod tests {
             pane_layouts: std::collections::HashMap::new(),
             nested_split: 50,
             secondary_terminal: None,
+            terminal_reopen: None,
             terminal_focus: false,
             file_preview: None,
             file_preview_scroll_max: std::cell::Cell::new(0),
@@ -92046,6 +92086,37 @@ exit 1
             &store,
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn ctrl_g_reopens_the_recorded_pane() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.terminal_reopen = Some(crate::terminal_reopen::TerminalRecord {
+            thread_id: state.thread.id.clone(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf reopened".into()],
+            cwd: state.thread.cwd.clone(),
+            split: false,
+            updated_at: 0,
+        });
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(
+            matches!(state.overlay, Overlay::Terminal { .. }),
+            "recorded pane reopens"
+        );
+        assert!(state.terminal_reopen.is_none());
+        assert!(
+            crate::terminal_reopen::load(home.path(), &state.thread.id).is_some(),
+            "the reopened pane is recorded again"
         );
     }
 

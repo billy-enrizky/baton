@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
-    child_halves, child_halves_with_cleanup, standard_approval_choices, ActiveTurn,
-    AdapterLifecycle, AdapterTurnGuard, BackgroundTask, BackgroundTaskKind, BatonAdapter,
-    CompactSessionInput, LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest,
-    TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    child_halves, child_halves_with_cleanup, emit_tool_started, standard_approval_choices,
+    tool_input_json, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BackgroundTask,
+    BackgroundTaskKind, BatonAdapter, CompactSessionInput, LineWriter, SteerFuture, SteerHandle,
+    SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::process::{self, ProcessRecorder};
 use crate::types::{
@@ -1368,11 +1368,8 @@ impl BatonAdapter for ClaudeAdapter {
                                             effort: None,
                                         });
                                     }
-                                    let _ = emit.send(TurnEvent::ToolStarted {
-                                        id: call_id,
-                                        tool,
-                                        detail,
-                                    });
+                                    let input = block.get("input").and_then(tool_input_json);
+                                    emit_tool_started(&emit, call_id, tool, detail, input);
                                 }
                             }
                         }

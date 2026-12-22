@@ -8,10 +8,10 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
-    standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BatonAdapter,
-    CompactSessionInput, ForkSessionInput, LineReader, LineWriter, ModelListInput, RetryKind,
-    RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves,
-    TurnEvent, TurnEventSender, TurnStartInput,
+    emit_tool_started, standard_approval_choices, tool_input_json, ActiveTurn, AdapterLifecycle,
+    AdapterTurnGuard, BatonAdapter, CompactSessionInput, ForkSessionInput, LineReader, LineWriter,
+    ModelListInput, RetryKind, RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome,
+    SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::types::{
@@ -843,16 +843,21 @@ impl CodexAdapter {
                         }
                     }
                     "commandExecution" => {
-                        let command = crate::adapters::tidy_command(
-                            item.get("command").and_then(Value::as_str).unwrap_or(""),
-                        );
+                        let raw_command = item.get("command").and_then(Value::as_str).unwrap_or("");
+                        let command = crate::adapters::tidy_command(raw_command);
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
-                            let _ = emit.send(TurnEvent::ToolStarted {
-                                id: call_id,
-                                tool: "shell".into(),
-                                detail: Some(command),
+                            let input = json!({
+                                "command": raw_command,
+                                "cwd": item.get("cwd").and_then(Value::as_str),
                             });
+                            emit_tool_started(
+                                emit,
+                                call_id,
+                                "shell".into(),
+                                Some(command),
+                                tool_input_json(&input),
+                            );
                         } else {
                             let status = item.get("status").and_then(Value::as_str).unwrap_or("");
                             if status == "completed" || status == "failed" {
@@ -936,6 +941,7 @@ impl CodexAdapter {
                         let detail = item
                             .get("arguments")
                             .and_then(|arguments| tool_arguments_detail(arguments, 160));
+                        let input = item.get("arguments").and_then(tool_input_json);
                         if completed {
                             let success = item.get("success").and_then(Value::as_bool);
                             let exit_code = Some(if success == Some(false) { 1 } else { 0 });
@@ -946,11 +952,7 @@ impl CodexAdapter {
                                 exit_code,
                             });
                         } else {
-                            let _ = emit.send(TurnEvent::ToolStarted {
-                                id: call_id,
-                                tool,
-                                detail,
-                            });
+                            emit_tool_started(emit, call_id, tool, detail, input);
                         }
                     }
                     "imageView" => {
@@ -959,6 +961,10 @@ impl CodexAdapter {
                             .get("path")
                             .and_then(Value::as_str)
                             .map(|path| path.chars().take(120).collect::<String>());
+                        let input = path
+                            .as_deref()
+                            .map(|path| json!({ "path": path }))
+                            .and_then(|input| tool_input_json(&input));
                         if completed {
                             let _ = emit.send(TurnEvent::ToolCompleted {
                                 id: call_id,
@@ -967,11 +973,7 @@ impl CodexAdapter {
                                 exit_code: Some(0),
                             });
                         } else {
-                            let _ = emit.send(TurnEvent::ToolStarted {
-                                id: call_id,
-                                tool: "image".into(),
-                                detail: path,
-                            });
+                            emit_tool_started(emit, call_id, "image".into(), path, input);
                         }
                     }
                     "enteredReviewMode" => {
@@ -997,6 +999,7 @@ impl CodexAdapter {
                             .unwrap_or("")
                             .to_string();
                         let tool = "web search".to_string();
+                        let input = tool_input_json(&json!({ "query": &query }));
                         if completed {
                             let _ = emit.send(TurnEvent::ToolCompleted {
                                 id: call_id,
@@ -1005,11 +1008,7 @@ impl CodexAdapter {
                                 exit_code: Some(0),
                             });
                         } else {
-                            let _ = emit.send(TurnEvent::ToolStarted {
-                                id: call_id,
-                                tool,
-                                detail: Some(query),
-                            });
+                            emit_tool_started(emit, call_id, tool, Some(query), input);
                         }
                     }
                     "mcpToolCall" => {
@@ -1024,6 +1023,7 @@ impl CodexAdapter {
                         let detail = item
                             .get("arguments")
                             .and_then(|arguments| tool_arguments_detail(arguments, 160));
+                        let input = item.get("arguments").and_then(tool_input_json);
                         if !completed {
                             if let Some(id) = call_id.as_ref() {
                                 context.mcp_tool_names.insert(id.clone(), tool.clone());
@@ -1039,11 +1039,7 @@ impl CodexAdapter {
                                 exit_code,
                             });
                         } else {
-                            let _ = emit.send(TurnEvent::ToolStarted {
-                                id: call_id,
-                                tool,
-                                detail,
-                            });
+                            emit_tool_started(emit, call_id, tool, detail, input);
                         }
                     }
                     "contextCompaction" => {

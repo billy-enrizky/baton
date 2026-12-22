@@ -668,6 +668,12 @@ pub enum TurnEvent {
         detail: Option<String>,
         exit_code: Option<i64>,
     },
+    /// The command's own output, kept apart from the row label so the TUI can
+    /// show it only when the row is expanded.
+    ToolOutput {
+        id: Option<String>,
+        output: String,
+    },
     /// A status line a running tool reported. It replaces the row's detail
     /// without starting a new row, so a long task-backed call stays readable.
     ToolProgress {

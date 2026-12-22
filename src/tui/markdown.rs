@@ -1688,12 +1688,8 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         if source.contains('\u{1b}') || carried != SgrStyle::default() {
-            let (rendered, end) = colored_paragraph_lines(
-                source,
-                Style::default().fg(COLORS.text),
-                width,
-                carried,
-            );
+            let (rendered, end) =
+                colored_paragraph_lines(source, Style::default().fg(COLORS.text), width, carried);
             lines.extend(rendered);
             carried = end;
             index += 1;

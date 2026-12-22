@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "Baton",
+  "version": "0.1.0",
+  "description": "Open the Baton browser workspace.",
+  "action": {
+    "default_title": "Open Baton"
+  },
+  "background": {
+    "service_worker": "service-worker.js",
+    "type": "module"
+  }
+}

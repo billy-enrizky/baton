@@ -132,6 +132,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | OpenCode usage-limit reset | `scripts/opencode_usage_limit_probe.py` | zero, fake OpenCode v2 server; a prompt 429 body with `resets_at` must render `usage limit resets ... (in ...)` on the failed turn |
 | Antigravity command override | `scripts/antigravity_command_override_probe.py` | zero, fake wrapper off PATH; `commandOverrides.antigravity` must launch the wrapper with its leading arg and answer the turn |
 | Antigravity forwarded child tool calls | `scripts/antigravity_child_tool_probe.py` | zero, fake agy acp; a child tool call with a `<uuid>:<call id>` id must not render on the root while a root tool still does |
+| Antigravity full-disk exit | `scripts/antigravity_disk_full_probe.py` | zero, fake agy acp writes a disk-full line to the passed `--log-file` then exits 2; the failed turn must name the full disk and free space, not a generic close |
 | Codex command override | `scripts/codex_command_override_probe.py` | zero, fake app-server off PATH; `commandOverrides.codex` must launch the wrapper with its leading arg and answer the turn |
 | Claude command override | `scripts/claude_command_override_probe.py` | zero, fake stream-json wrapper off PATH; `commandOverrides.claude` must launch the wrapper with its leading arg and answer the turn |
 | OpenCode command override | `scripts/opencode_command_override_probe.py` | zero, fake server wrapper off PATH; `commandOverrides.opencode` must launch the wrapper with its leading arg before `serve` |

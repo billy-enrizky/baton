@@ -128,6 +128,9 @@ pub struct AcpAdapter {
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
     /// Antigravity writes each turn to a native SQLite trajectory under this profile.
     antigravity_profile: Option<PathBuf>,
+    /// agy's per-process ACP log, when the launch names one. A full disk can
+    /// stop the log before the abort, so the tail is the diagnostic source.
+    antigravity_log: Option<PathBuf>,
     /// How long a silent prompt may stay open after a reply-closing usage update.
     antigravity_settle_grace: Duration,
     /// How long a turn may stay open after the agent said it is done while a
@@ -2072,6 +2075,44 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
         .unwrap_or_default()
 }
 
+/// agy reports storage failures as an error log line. A stack dump can follow
+/// the abort, and a full disk can stop the log before the abort is written.
+fn antigravity_disk_full_line(line: &str) -> bool {
+    let line = line.trim_end();
+    (line.starts_with('E') || line.starts_with('W'))
+        && line.contains(".go:")
+        && (line.ends_with(": no space left on device")
+            || line.ends_with(": database or disk is full"))
+}
+
+/// Reads the tail agy could have written before its process exited. Only the
+/// last 8 KiB before `SIGABRT` (or the end) is evidence; an old full-disk line
+/// from an earlier process further up the log is not this exit's cause.
+fn antigravity_log_reports_full_disk(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let limit: u64 = 256 * 1024;
+    let mut reader = std::io::BufReader::new(file);
+    if reader
+        .seek(SeekFrom::Start(size.saturating_sub(limit)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if reader.take(limit).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let log = String::from_utf8_lossy(&bytes);
+    let end = log.rfind("\nSIGABRT: abort").unwrap_or(log.len());
+    let start = end.saturating_sub(8192);
+    let window = String::from_utf8_lossy(&log.as_bytes()[start..end]);
+    window.lines().any(antigravity_disk_full_line)
+}
+
 /// agy forwards a background child's tool calls onto the root session with a
 /// `<child uuid>:<call id>` toolCallId. A child row on the root splits a
 /// streaming reply and clutters the transcript, so it is dropped there.
@@ -3099,6 +3140,7 @@ impl AcpAdapter {
             session_model_options: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             antigravity_profile: None,
+            antigravity_log: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
             background_hold_grace: DEFAULT_BACKGROUND_HOLD_GRACE,
             grok_usage: None,
@@ -3110,7 +3152,7 @@ impl AcpAdapter {
     /// The Antigravity adapter. `agy usage` needs the same isolated profile as
     /// `agy acp`, but it runs in a short-lived process owned by this adapter.
     pub fn new_antigravity(spawner: HalvesSpawner, command: PathBuf, profile_dir: PathBuf) -> Self {
-        Self::new_antigravity_with_argv(spawner, vec![command.into_os_string()], profile_dir)
+        Self::new_antigravity_with_argv(spawner, vec![command.into_os_string()], profile_dir, None)
     }
 
     /// The Antigravity adapter with the full launch argv, so a configured
@@ -3119,6 +3161,7 @@ impl AcpAdapter {
         spawner: HalvesSpawner,
         argv: Vec<std::ffi::OsString>,
         profile_dir: PathBuf,
+        log_file: Option<PathBuf>,
     ) -> Self {
         let mut adapter = Self::new(ProviderId::Antigravity, spawner);
         adapter.antigravity_usage = Some(
@@ -3128,6 +3171,7 @@ impl AcpAdapter {
             ),
         );
         adapter.antigravity_profile = Some(profile_dir);
+        adapter.antigravity_log = log_file;
         adapter
     }
 
@@ -3162,6 +3206,7 @@ impl AcpAdapter {
             session_model_options: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             antigravity_profile: None,
+            antigravity_log: None,
             antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
             background_hold_grace: DEFAULT_BACKGROUND_HOLD_GRACE,
             grok_usage: None,
@@ -4247,6 +4292,18 @@ impl BatonAdapter for AcpAdapter {
                 Ok(())
             }
             Err(error) => {
+                let error = if self.builtin == Some(ProviderId::Antigravity)
+                    && self
+                        .antigravity_log
+                        .as_deref()
+                        .is_some_and(antigravity_log_reports_full_disk)
+                {
+                    anyhow::anyhow!(
+                        "Antigravity could not save the turn because its disk or database was full. Check free space on the machine running Baton before retrying."
+                    )
+                } else {
+                    error
+                };
                 let text = error.to_string();
                 emit_usage_limit_snapshot(&emit, self.builtin, &self.key, &text);
                 let _ = emit.send(TurnEvent::TurnFailed { error: text });
@@ -4303,17 +4360,17 @@ mod tests {
     use super::{
         acp_background_roster, acp_reply_limit_notice, acp_text_from_unknown, acp_tool_call_diff,
         acp_tool_call_output, acp_tool_command, acp_tool_detail, acp_tool_output,
-        acp_usage_limit_reset, antigravity_elicitation_form, antigravity_failure_notice,
-        antigravity_model_family, antigravity_model_level, antigravity_question_prompts,
-        antigravity_question_response, antigravity_session_loss_notice,
-        approval_decision_or_cancel, approval_summary, client_capabilities, effort_option,
-        elicitation_form_response, handle_session_update, merged_tool_call, merged_tool_update,
-        model_options, permission_choices, pick_permission_option, prompt_content,
-        question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
-        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
-        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, EffortOption,
-        HalvesSpawner, OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
-        ACP_TOOL_COMMAND_MAX_CHARS,
+        acp_usage_limit_reset, antigravity_disk_full_line, antigravity_elicitation_form,
+        antigravity_failure_notice, antigravity_log_reports_full_disk, antigravity_model_family,
+        antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
+        antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
+        client_capabilities, effort_option, elicitation_form_response, handle_session_update,
+        merged_tool_call, merged_tool_update, model_options, permission_choices,
+        pick_permission_option, prompt_content, question_answers_or_cancel,
+        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
+        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
+        AcpAdapter, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -5355,6 +5412,45 @@ mod tests {
     }
 
     #[test]
+    fn an_antigravity_disk_full_log_line_is_recognized() {
+        assert!(antigravity_disk_full_line(
+            "E1218 09:20:17.230196  80 errorreport.go:271] write /private/session: no space left on device"
+        ));
+        assert!(antigravity_disk_full_line(
+            "E1218 21:12:33.076844  656 dbtrajectory.go:653] TRAJ_STORAGE_V1_DISK_FULL: failed to save step 2: database or disk is full"
+        ));
+        assert!(!antigravity_disk_full_line(
+            "E1218 09:20:17.230196  80 errorreport.go:271] write /private/session: permission denied"
+        ));
+        assert!(!antigravity_disk_full_line("no space left on device"));
+    }
+
+    #[test]
+    fn an_antigravity_log_tail_reports_a_full_disk_before_the_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("acp.log");
+        let mut text = String::from(
+            "E1218 09:20:17.230196  80 errorreport.go:271] write /private/session: no space left on device\n",
+        );
+        text.push_str("SIGABRT: abort\n");
+        text.push_str(&"x".repeat(180_000));
+        std::fs::write(&log, &text).unwrap();
+        assert!(antigravity_log_reports_full_disk(&log));
+
+        let clean = dir.path().join("clean.log");
+        std::fs::write(&clean, "E1218 09:20:17 errorreport.go:271] write /private/session: permission denied\nSIGABRT: abort\n").unwrap();
+        assert!(!antigravity_log_reports_full_disk(&clean));
+
+        let old = dir.path().join("old.log");
+        let mut text = String::from(
+            "E1218 09:20:17 errorreport.go:271] write /private/session: no space left on device\n",
+        );
+        text.push_str(&"x".repeat(300_000));
+        std::fs::write(&old, &text).unwrap();
+        assert!(!antigravity_log_reports_full_disk(&old));
+    }
+
+    #[test]
     fn a_forwarded_child_tool_call_does_not_split_the_reply() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut text = String::new();
@@ -5415,7 +5511,11 @@ mod tests {
                     | TurnEvent::ToolOutput { .. }
             )
         });
-        assert_eq!(child_rows.count(), 1, "only the root tool renders: {events:?}");
+        assert_eq!(
+            child_rows.count(),
+            1,
+            "only the root tool renders: {events:?}"
+        );
         assert!(
             events.iter().any(|event| matches!(
                 event,

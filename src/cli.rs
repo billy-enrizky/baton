@@ -168,6 +168,12 @@ pub enum Commands {
         #[arg(long, value_name = "PATH")]
         socket: Option<String>,
     },
+    /// Run the Chrome native messaging host over stdin/stdout
+    NativeHost {
+        /// Override the local socket path (default: BATON_HOME/serve.sock)
+        #[arg(long, value_name = "PATH")]
+        socket: Option<String>,
+    },
     /// Connect to a paired host and print its status
     #[command(group(
         clap::ArgGroup::new("mutation")

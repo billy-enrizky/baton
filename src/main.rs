@@ -470,7 +470,9 @@ fn main_result(started: Instant) -> Result<()> {
     let serving = matches!(&command, cli::Commands::Serve { .. });
     let read_only_client = matches!(
         &command,
-        cli::Commands::Attach { .. } | cli::Commands::Audit { .. }
+        cli::Commands::Attach { .. }
+            | cli::Commands::Audit { .. }
+            | cli::Commands::NativeHost { .. }
     );
     let hosted_child = cli.host_id.is_some();
     if !serving && !hosted_child && !read_only_client {
@@ -1451,6 +1453,9 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::Serve { stdio, socket } => {
             run_serve(&home, stdio, socket.as_deref(), policy.as_ref())
+        }
+        cli::Commands::NativeHost { socket } => {
+            baton::native_host::run(&home, socket.as_deref().map(Path::new))
         }
         cli::Commands::Attach {
             url,

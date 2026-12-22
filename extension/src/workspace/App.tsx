@@ -9,6 +9,19 @@ import {
   type Thread,
 } from "./catalog";
 
+const roleLabels: Record<string, string> = {
+  user: "You",
+  assistant: "Assistant",
+  shell: "Terminal",
+  "shell-output": "Output",
+  diff: "Changes",
+  tool: "Tool",
+};
+
+function roleLabel(role: string) {
+  return roleLabels[role] ?? "Message";
+}
+
 type BridgeState =
   | { kind: "connecting" }
   | { kind: "connected" }
@@ -199,7 +212,6 @@ export function App() {
         <span className="workspace__version">v{version}</span>
       </header>
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
-        <h2>Browser workspace</h2>
         <p>{status}</p>
         {bridge.kind === "unavailable" ? (
           <p className="workspace__detail">{bridge.detail}</p>
@@ -210,8 +222,8 @@ export function App() {
           {error}
         </p>
       ) : null}
-      <section className="catalog" aria-label="Harness catalog">
-        <h2>Harness</h2>
+      <section className="catalog" aria-labelledby="harness-heading">
+        <h2 id="harness-heading">Harness</h2>
         <ul className="harness-list">
           {harnesses.map((harness) => (
             <li key={harness.id}>
@@ -277,8 +289,8 @@ export function App() {
           </button>
         </div>
       </section>
-      <section className="composer" aria-label="Prompt">
-        <h2>New turn</h2>
+      <section className="composer" aria-labelledby="composer-heading">
+        <h2 id="composer-heading">New turn</h2>
         <label>
           Working directory
           <input
@@ -304,20 +316,20 @@ export function App() {
           onClick={() => void send()}
           disabled={!prompt.trim() || sending || polling}
         >
-          {sending ? "Starting..." : polling ? "Turn running..." : "Send"}
+          {sending ? "Starting..." : polling ? "Turn running..." : "Send prompt"}
         </button>
       </section>
-      <section className="transcript" aria-label="Transcript" aria-live="polite">
-        <h2>Transcript</h2>
+      <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
+        <h2 id="transcript-heading">Transcript</h2>
         {messages.map((message) => (
           <article key={message.id} data-role={message.role}>
-            <h3>{message.role}</h3>
+            <h3>{roleLabel(message.role)}</h3>
             <pre>{message.text}</pre>
           </article>
         ))}
         {live ? (
           <article data-role="assistant" data-live="true">
-            <h3>assistant</h3>
+            <h3>Assistant</h3>
             <pre>{live}</pre>
           </article>
         ) : null}

@@ -313,14 +313,14 @@ jobs:
           mkdir -p "$logs"
           cargo_status=0
           fmt_status=0
-          if ! "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "ci/clippy-baseline.txt" >"$logs/cargo.log" 2>&1; then
-            cargo_status=1
-          fi
-          # rustfmt peaks near 9.5 GB on the largest source file. Running it
-          # after a cold Clippy compile instead of beside it keeps the peak
-          # from tripping the runner's memory-pressure kill.
+          # rustfmt peaks near 9.5 GB on the largest source file. It runs
+          # first, on a fresh runner, so a cold Clippy compile cannot leave
+          # page cache under it; Clippy then uses a small fraction of that.
           if ! "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/fmt-debt.sh" . "ci/fmt-baseline.txt" >"$logs/fmt.log" 2>&1; then
             fmt_status=1
+          fi
+          if ! "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "ci/clippy-baseline.txt" >"$logs/cargo.log" 2>&1; then
+            cargo_status=1
           fi
           cat "$logs/fmt.log"
           cat "$logs/cargo.log"

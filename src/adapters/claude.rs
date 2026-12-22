@@ -59,6 +59,9 @@ struct ClaudeBackgroundState {
     roster: HashMap<String, (BackgroundTaskKind, Option<String>)>,
     awaited: HashSet<String>,
     user_action: HashSet<String>,
+    /// Claude orders a task's `run_id` values by when the runs opened, so a
+    /// frame with an older id is a late notice for a previous run.
+    newest_run: HashMap<String, String>,
 }
 
 impl ClaudeBackgroundState {
@@ -83,12 +86,14 @@ impl ClaudeBackgroundState {
         self.roster.retain(|id, _| ids.contains(id));
         self.awaited.retain(|id| ids.contains(id));
         self.user_action.retain(|id| ids.contains(id));
+        self.newest_run.retain(|id, _| ids.contains(id));
     }
 
     fn remove(&mut self, id: &str) -> bool {
         let removed = self.roster.remove(id).is_some();
         self.awaited.remove(id);
         self.user_action.remove(id);
+        self.newest_run.remove(id);
         removed
     }
 }
@@ -264,6 +269,21 @@ impl ClaudeAdapter {
     fn apply_background_frame(&mut self, thread_id: &str, message: &Value) -> bool {
         let subtype = message.get("subtype").and_then(Value::as_str).unwrap_or("");
         let state = self.background.entry(thread_id.to_string()).or_default();
+        if matches!(subtype, "task_started" | "task_notification") {
+            if let (Some(task_id), Some(run_id)) = (
+                message.get("task_id").and_then(Value::as_str),
+                message.get("run_id").and_then(Value::as_str),
+            ) {
+                if let Some(newest) = state.newest_run.get(task_id) {
+                    if run_id < newest.as_str() {
+                        return false;
+                    }
+                }
+                state
+                    .newest_run
+                    .insert(task_id.to_string(), run_id.to_string());
+            }
+        }
         let before = state.snapshot();
         match subtype {
             "background_tasks_changed" => {
@@ -1749,6 +1769,45 @@ mod tests {
             !adapter.apply_background_frame("thread", &notified),
             "a late notification is ignored"
         );
+    }
+
+    #[test]
+    fn a_late_task_run_does_not_remove_a_newer_background_task() {
+        let spawner: ClaudeSpawner = Arc::new(|_, _| Err(anyhow::anyhow!("unused")));
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let started = json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "bg-1",
+            "task_type": "local_bash",
+            "description": "Compile the project",
+            "is_backgrounded": true,
+            "run_id": "run-2"
+        });
+        assert!(adapter.apply_background_frame("thread", &started));
+        assert_eq!(adapter.background_snapshot("thread").len(), 1);
+
+        let late = json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-1",
+            "run_id": "run-1"
+        });
+        assert!(!adapter.apply_background_frame("thread", &late));
+        assert_eq!(
+            adapter.background_snapshot("thread").len(),
+            1,
+            "an older run's notice must not remove the newer run"
+        );
+
+        let done = json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-1",
+            "run_id": "run-2"
+        });
+        assert!(adapter.apply_background_frame("thread", &done));
+        assert!(adapter.background_snapshot("thread").is_empty());
     }
 
     #[test]

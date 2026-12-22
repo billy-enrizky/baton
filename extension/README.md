@@ -35,6 +35,20 @@ The first e2e run may need `bunx playwright install chromium`.
 4. Choose "Load unpacked" and select `extension/dist`.
 5. Click the Baton toolbar action.
 
+## Native host
+
+The extension talks to `baton native-host` over Chrome native messaging. The host translates Chrome's length-prefixed frames to the Baton host socket and owns no state.
+
+Install it with the extension id shown on `chrome://extensions`:
+
+```sh
+sh native/install.sh --extension-id <id>
+```
+
+The installer writes an executable wrapper under `~/.baton/native-host` and a `com.baton.host.json` manifest into the Chrome, Chrome for Testing, and Chromium native messaging directories. Pass `--baton-bin`, `--home`, `--install-dir`, or repeated `--browser-dir` options for custom setups. On Windows, run `native/install.ps1 -ExtensionId <id>`; it writes the wrapper and registers the manifest under HKCU.
+
+The workspace sends `ping` through the service worker and shows whether the local host is reachable. It does not send prompts or read pages yet.
+
 ## Permissions
 
-The scaffold requests no permissions. Later slices add `tabs` for metadata, optional per-origin host permissions for page reads, `scripting` for snapshots, `identity` for browser OAuth where appropriate, `sessions` for undo, and `tabGroups` only when the user opts in. Every addition must be justified in the capability matrix.
+The extension requests `nativeMessaging` only. Later slices add `tabs` for metadata, optional per-origin host permissions for page reads, `scripting` for snapshots, `identity` for browser OAuth where appropriate, `sessions` for undo, and `tabGroups` only when the user opts in. Every addition must be justified in the capability matrix.

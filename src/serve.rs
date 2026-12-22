@@ -1732,6 +1732,28 @@ fn handle_socket_line(
     let id = value["id"].clone();
     let command = value["command"].as_str().unwrap_or_default();
     let mut grant = None;
+    // A same-uid native host can mint its own revocable grant. A same-uid
+    // process can already read the grant files, so this adds no privilege.
+    if command == "native-bootstrap" {
+        let request = crate::grants::GrantRequest {
+            label: Some("Chrome native host".to_string()),
+            ..crate::grants::GrantRequest::new(vec![
+                crate::grants::Scope::Read,
+                crate::grants::Scope::Operate,
+                crate::grants::Scope::Approve,
+            ])
+        };
+        return match crate::grants::mint(store, home, &request) {
+            Ok(minted) => response(
+                id,
+                json!({
+                    "grant_id": minted.summary.grant_id,
+                    "secret": minted.secret,
+                }),
+            ),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
     if command != "ping" {
         let (Some(grant_id), Some(secret)) = (value["grant_id"].as_str(), value["secret"].as_str())
         else {

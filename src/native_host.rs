@@ -2,16 +2,100 @@
 //!
 //! Chrome launches this process and frames each JSON message with a 32-bit
 //! native-endian length. Baton's host speaks newline-delimited JSON over a
-//! Unix socket. This module is only the framing bridge; it owns no state.
+//! Unix socket. This module is only the framing and credential bridge; it
+//! owns no turn, terminal, or transcript state.
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub const MAX_CHROME_TO_HOST_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_HOST_TO_CHROME_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct Credentials {
+    grant_id: String,
+    secret: String,
+}
+
+fn credentials_path(home: &Path) -> PathBuf {
+    home.join("native-host").join("credentials.json")
+}
+
+fn read_credentials(home: &Path) -> Option<Credentials> {
+    let bytes = std::fs::read(credentials_path(home)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn write_credentials(home: &Path, credentials: &Credentials) -> Result<()> {
+    let path = credentials_path(home);
+    if let Some(parent) = path.parent() {
+        crate::claim::create_private_dir(parent)?;
+    }
+    let bytes = serde_json::to_vec(credentials)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("write {}", path.display()))?;
+        file.write_all(&bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, &bytes).with_context(|| format!("write {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn inject_credentials(message: &mut Value, credentials: &Credentials) {
+    if let Some(object) = message.as_object_mut() {
+        object.insert("grant_id".to_string(), json!(credentials.grant_id));
+        object.insert("secret".to_string(), json!(credentials.secret));
+    }
+}
+
+#[cfg(unix)]
+fn bootstrap(stream: &mut std::os::unix::net::UnixStream, home: &Path) -> Result<Credentials> {
+    use std::time::Duration;
+
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let request = json!({"v": 1, "id": "native-bootstrap", "command": "native-bootstrap"});
+    stream.write_all(&serde_json::to_vec(&request)?)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut reader = io::BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    stream.set_read_timeout(None)?;
+    let response: Value = serde_json::from_str(line.trim()).context("bootstrap response")?;
+    if response.get("ok").and_then(Value::as_bool) != Some(true) {
+        anyhow::bail!("native host bootstrap failed: {response}");
+    }
+    let result = response
+        .get("result")
+        .ok_or_else(|| anyhow::anyhow!("bootstrap response has no result"))?;
+    let credentials = Credentials {
+        grant_id: result
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("bootstrap response has no grant id"))?
+            .to_string(),
+        secret: result
+            .get("secret")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("bootstrap response has no secret"))?
+            .to_string(),
+    };
+    write_credentials(home, &credentials)?;
+    Ok(credentials)
+}
 
 #[cfg(unix)]
 pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
@@ -20,10 +104,15 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
     let path = socket
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::serve::socket_path(home));
-    let stream = UnixStream::connect(&path)
+    let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("connect native host to {}", path.display()))?;
+    let credentials = match read_credentials(home) {
+        Some(credentials) => credentials,
+        None => bootstrap(&mut stream, home)?,
+    };
     let mut socket_writer = stream.try_clone().context("clone host socket")?;
     let mut socket_reader = io::BufReader::new(stream);
+    let credentials_file = credentials_path(home);
 
     let reader_thread = std::thread::spawn(move || -> Result<()> {
         let mut stdout = io::stdout().lock();
@@ -37,13 +126,34 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
                 continue;
             }
             let value: Value = serde_json::from_str(line.trim()).context("host sent invalid JSON")?;
+            if matches!(
+                value.pointer("/error/code").and_then(Value::as_str),
+                Some("revoked" | "expired" | "bad_secret")
+            ) {
+                let _ = std::fs::remove_file(&credentials_file);
+                return Ok(());
+            }
             write_frame(&mut stdout, &value)?;
         }
     });
 
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
-    while let Some(message) = read_frame(&mut reader)? {
+    while let Some(mut message) = read_frame(&mut reader)? {
+        if message.get("command").and_then(Value::as_str) == Some("native-bootstrap") {
+            let id = message.get("id").cloned().unwrap_or(Value::Null);
+            let refusal = json!({
+                "v": 1,
+                "kind": "response",
+                "id": id,
+                "ok": false,
+                "error": {"code": "not_permitted", "message": "native bootstrap is host-only"},
+            });
+            let mut stdout = io::stdout().lock();
+            write_frame(&mut stdout, &refusal)?;
+            continue;
+        }
+        inject_credentials(&mut message, &credentials);
         let bytes = serde_json::to_vec(&message).context("encode native message")?;
         socket_writer.write_all(&bytes)?;
         socket_writer.write_all(b"\n")?;
@@ -99,7 +209,7 @@ mod tests {
     #[test]
     fn a_frame_round_trips_native_endian_json() {
         let mut bytes = Vec::new();
-        let value = serde_json::json!({"v": 1, "id": 7, "command": "ping"});
+        let value = json!({"v": 1, "id": 7, "command": "ping"});
         write_frame(&mut bytes, &value).unwrap();
         let decoded = read_frame(&mut bytes.as_slice()).unwrap().unwrap();
         assert_eq!(decoded, value);
@@ -116,7 +226,7 @@ mod tests {
     #[test]
     fn a_host_frame_over_the_chrome_limit_is_refused() {
         let mut bytes = Vec::new();
-        let value = serde_json::json!({"data": "x".repeat(MAX_HOST_TO_CHROME_BYTES)});
+        let value = json!({"data": "x".repeat(MAX_HOST_TO_CHROME_BYTES)});
         let error = write_frame(&mut bytes, &value).unwrap_err();
         assert!(error.to_string().contains("over Chrome's"));
         assert!(bytes.is_empty());
@@ -125,5 +235,29 @@ mod tests {
     #[test]
     fn a_closed_stdin_ends_the_host() {
         assert!(read_frame(&mut &[][..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn credentials_round_trip_and_are_injected() {
+        let home = tempfile::tempdir().unwrap();
+        let credentials = Credentials {
+            grant_id: "grant-1".to_string(),
+            secret: "secret-1".to_string(),
+        };
+        write_credentials(home.path(), &credentials).unwrap();
+        assert_eq!(read_credentials(home.path()), Some(credentials.clone()));
+        let mut message = json!({"v": 1, "id": 1, "command": "status"});
+        inject_credentials(&mut message, &credentials);
+        assert_eq!(message["grant_id"], "grant-1");
+        assert_eq!(message["secret"], "secret-1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(credentials_path(home.path()))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

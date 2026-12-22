@@ -307,6 +307,24 @@ if ! output=$(bash "$root/check-ci.sh" --bootstrap "$root/fixtures/check-ci/chec
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/check-debt-parallel.yml" "$root/fixtures/check-ci/check-debt-serial.yml" 2>&1); then
+  echo "a serial debt layout was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+for changed in check-debt-budget.yml check-debt-extra.yml; do
+  set +e
+  output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/check-debt-parallel.yml" "$root/fixtures/check-ci/$changed" 2>&1)
+  code=$?
+  set -e
+  if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI013 ' <<< "$output"; then
+    echo "a changed debt proof was accepted: $changed" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+done
+
 set +e
 output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/changed-job-wiring.yml" --allow-change 2>&1)
 code=$?

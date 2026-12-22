@@ -62,8 +62,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-chrome.action.onClicked.addListener(() => {
+chrome.action.onClicked.addListener((tab) => {
+  if (tab.id !== undefined) {
+    void chrome.storage.session.set({ activeTabGrantId: tab.id });
+  }
   void chrome.tabs.create({ url: chrome.runtime.getURL(WORKSPACE_PATH) });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void chrome.storage.session.get("activeTabGrantId").then((stored) => {
+    if (stored.activeTabGrantId === tabId) {
+      return chrome.storage.session.remove("activeTabGrantId");
+    }
+    return undefined;
+  });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return;
+  void chrome.storage.session.get("activeTabGrantId").then((stored) => {
+    if (stored.activeTabGrantId === tabId) {
+      return chrome.storage.session.remove("activeTabGrantId");
+    }
+    return undefined;
+  });
 });
 
 connectNative();

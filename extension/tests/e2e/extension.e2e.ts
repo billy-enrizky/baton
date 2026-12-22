@@ -22,6 +22,16 @@ const fakeBin = mkdtempSync(join(tmpdir(), "baton-fake-bin-"));
 const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
 const demoFile = join(projectDir, "demo.txt");
 const errors: string[] = [];
+const tabServer = Bun.serve({
+  port: 0,
+  fetch() {
+    return new Response(
+      "<html><head><title>Tab fixture</title></head><body><h1>Tab fixture</h1><p>secret test-key</p></body></html>",
+      { headers: { "content-type": "text/html" } },
+    );
+  },
+});
+const tabUrl = `http://127.0.0.1:${tabServer.port}/fixture`;
 
 copyFileSync(
   join(extensionRoot, "..", "scripts", "demo_fake_codex.py"),
@@ -35,6 +45,17 @@ const unpack = process.platform === "win32"
 if (unpack.exitCode !== 0) {
   throw new Error(`failed to unpack ${archive}: ${unpack.stderr.toString()}`);
 }
+
+// Headless Chrome cannot answer optional permission prompts. Grant only the
+// loopback fixture origin in this unpacked test copy; the production manifest
+// keeps per-origin grants optional.
+const unpackedManifestPath = join(unpacked, "manifest.json");
+const unpackedManifest = JSON.parse(readFileSync(unpackedManifestPath, "utf8"));
+unpackedManifest.host_permissions = [
+  ...(unpackedManifest.host_permissions ?? []),
+  "http://127.0.0.1/*",
+];
+writeFileSync(unpackedManifestPath, JSON.stringify(unpackedManifest, null, 2));
 
 const batonBin =
   process.env.BATON_BIN ??
@@ -226,9 +247,80 @@ try {
     { timeout: 15000 },
   );
 
+  const target = await context.newPage();
+  await target.goto(tabUrl);
+  await target.bringToFront();
+  const { targetInfos: tabTargets } = await cdp.send("Target.getTargets", { filter: [{}] });
+  const fixtureTarget = tabTargets.find(
+    (entry) => entry.type === "tab" && entry.url === tabUrl,
+  );
+  if (!fixtureTarget) throw new Error("fixture tab target was not found");
+  await cdp.send("Target.activateTarget", { targetId: fixtureTarget.targetId });
+  const activeWorkspacePromise = context.waitForEvent("page", { timeout: 15000 });
+  await cdp.send("Extensions.triggerAction", {
+    id: extensionId,
+    targetId: fixtureTarget.targetId,
+  });
+  const activeWorkspace = await activeWorkspacePromise;
+  await activeWorkspace.waitForLoadState("domcontentloaded");
+  await activeWorkspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await activeWorkspace.locator('[data-action="read-active-tab"]').click();
+  await activeWorkspace.locator(".snapshot").waitFor({ timeout: 15000 });
+  const activeSnapshot = await activeWorkspace.locator(".snapshot pre").textContent();
+  if (!activeSnapshot?.includes("[redacted]") || activeSnapshot.includes("test-key")) {
+    throw new Error(`active tab snapshot was not redacted: ${activeSnapshot}`);
+  }
+
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const targetTabId = await workspace.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.title === "Tab fixture")?.id ?? null;
+  });
+  if (targetTabId === null) throw new Error("tab fixture was not listed");
+  const origin = new URL(tabUrl).origin;
+  await workspace.evaluate(async (value) => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 4242,
+        command: "tab-grant-create",
+        args: { origin: value },
+      },
+    });
+    if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+  }, origin);
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const targetRow = workspace.locator(`[data-tab-id="${targetTabId}"]`);
+  await targetRow.locator('[data-action="read-tab"]').waitFor({ timeout: 15000 });
+  await targetRow.locator('[data-action="read-tab"]').click();
+  await workspace.locator(".snapshot").waitFor({ timeout: 15000 });
+  const grantedSnapshot = await workspace.locator(".snapshot pre").textContent();
+  if (!grantedSnapshot?.includes("[redacted]") || grantedSnapshot.includes("test-key")) {
+    throw new Error(`granted snapshot was not redacted: ${grantedSnapshot}`);
+  }
+  const grantRow = workspace.locator(".grant-list li", { hasText: origin });
+  await grantRow.locator('[data-action="revoke-grant"]').click();
+  await targetRow.locator('[data-action="grant-read-tab"]').waitFor({ timeout: 15000 });
+  const remainingGrants = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: { v: 1, kind: "request", id: 4243, command: "tab-grants" },
+    });
+    return (reply?.response?.result?.origins ?? null) as string[] | null;
+  });
+  if (!remainingGrants || remainingGrants.length !== 0) {
+    throw new Error(`revoking left host grants behind: ${JSON.stringify(remainingGrants)}`);
+  }
+
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")
+    .all() as { action: string }[];
+  const tabActions = db
+    .query("select action from audit_events where action like 'tab.%'")
     .all() as { action: string }[];
   db.close();
   if (!ptyActions.some((row) => row.action === "pty.open")) {
@@ -236,6 +328,16 @@ try {
   }
   if (!ptyActions.some((row) => row.action === "pty.write")) {
     throw new Error("missing pty.write audit row");
+  }
+  for (const action of [
+    "tab.grant.create",
+    "tab.metadata.read",
+    "tab.snapshot.read",
+    "tab.grant.revoke",
+  ]) {
+    if (!tabActions.some((row) => row.action === action)) {
+      throw new Error(`missing ${action} audit row`);
+    }
   }
 
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
@@ -253,6 +355,8 @@ try {
       turnCompleted: true,
       ptySession: ptyId,
       ptyAuditRows: ptyActions.length,
+      tabAuditRows: tabActions.length,
+      snapshotRedacted: true,
       consoleErrors: errors.length,
     }),
   );
@@ -265,4 +369,5 @@ try {
   rmSync(batonHome, { recursive: true, force: true });
   rmSync(fakeBin, { recursive: true, force: true });
   rmSync(projectDir, { recursive: true, force: true });
+  tabServer.stop(true);
 }

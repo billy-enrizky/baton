@@ -275,3 +275,135 @@ body {
 .terminal-host .xterm {
   height: 100%;
 }
+
+.browser-tabs {
+  padding-top: 24px;
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.section-header h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.section-header__actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.section-header button {
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab-list,
+.grant-list {
+  display: grid;
+  gap: 8px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.tab-row,
+.grant-list li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  padding: 8px 0;
+}
+
+.grant-list li span {
+  overflow-wrap: anywhere;
+}
+
+.tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-origin {
+  max-width: 45%;
+  overflow: hidden;
+  font-size: 12px;
+  opacity: 0.65;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-row button,
+.grant-list button {
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.snapshot {
+  padding-top: 16px;
+}
+
+.snapshot h3 {
+  display: inline;
+  margin: 0;
+  font-size: 14px;
+}
+
+.snapshot__origin {
+  margin-left: 8px;
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+.snapshot pre {
+  margin: 8px 0 0;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+}
+
+@media (max-width: 640px) {
+  .section-header {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .section-header__actions {
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+
+  .tab-row {
+    flex-wrap: wrap;
+  }
+
+  .tab-title {
+    flex-basis: 100%;
+  }
+
+  .tab-origin {
+    max-width: 100%;
+    white-space: normal;
+  }
+}

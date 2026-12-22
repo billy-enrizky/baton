@@ -3457,13 +3457,14 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         if record.split && size.is_some_and(|(width, height)| auto_reopen_fits(width, height)) {
             // The first draw has not measured the pane split yet.
             state.secondary_pane_fits.set(true);
-            open_terminal_pane(
+            open_terminal_pane_with_history(
                 &mut state,
                 record.program,
                 record.args,
                 std::path::PathBuf::from(record.cwd),
                 Vec::new(),
                 true,
+                record.scrollback,
             );
             startup_notes.push(format!("pane {program} reopened in {cwd} | ctrl+g closes"));
         } else {
@@ -13461,6 +13462,7 @@ fn handle_key(
         if terminal_key(state, &mut pane, key) == TerminalOutcome::Handled {
             state.secondary_terminal = Some(pane);
         } else {
+            remember_terminal_pane(&state.home, &state.thread.id, &mut pane, true);
             pane.kill();
             state.terminal_focus = false;
         }
@@ -13475,6 +13477,7 @@ fn handle_key(
         if terminal_key(state, &mut pane, key) == TerminalOutcome::Handled {
             state.overlay = Overlay::Terminal { pane };
         } else {
+            remember_terminal_pane(&state.home, &state.thread.id, &mut pane, false);
             pane.kill();
         }
         return;
@@ -13816,13 +13819,14 @@ fn handle_key(
                         "terminal focused | {chord} leaves focus | ctrl+g closes"
                     ));
                 } else if let Some(record) = state.terminal_reopen.clone() {
-                    open_terminal_pane(
+                    open_terminal_pane_with_history(
                         state,
                         record.program,
                         record.args,
                         std::path::PathBuf::from(record.cwd),
                         Vec::new(),
                         record.split,
+                        record.scrollback,
                     );
                 } else {
                     handle_command(state, store, engine_command_sender, "/term --split");
@@ -40034,12 +40038,33 @@ fn open_terminal_pane(
     pane_env: Vec<(String, String)>,
     requested_split: bool,
 ) {
+    open_terminal_pane_with_history(
+        state,
+        program,
+        program_args,
+        pane_cwd,
+        pane_env,
+        requested_split,
+        String::new(),
+    );
+}
+
+fn open_terminal_pane_with_history(
+    state: &mut TuiState,
+    program: String,
+    program_args: Vec<String>,
+    pane_cwd: std::path::PathBuf,
+    pane_env: Vec<(String, String)>,
+    requested_split: bool,
+    scrollback: String,
+) {
     let split = requested_split && state.secondary_pane_fits.get();
-    match crate::terminal::TerminalPane::open_with_env(
+    match crate::terminal::TerminalPane::open_with_env_and_history(
         &program,
         &program_args,
         &pane_cwd,
         &pane_env,
+        &scrollback,
         80,
         24,
     ) {
@@ -40052,6 +40077,7 @@ fn open_terminal_pane(
                     args: program_args.clone(),
                     cwd: pane_cwd.to_string_lossy().to_string(),
                     split,
+                    scrollback,
                     updated_at: 0,
                 },
             );
@@ -40080,6 +40106,42 @@ fn open_terminal_pane(
         Err(error) => {
             state.notice = Some(format!("cannot open a terminal: {error}"));
         }
+    }
+}
+
+fn remember_terminal_pane(
+    home: &std::path::Path,
+    thread_id: &str,
+    pane: &mut crate::terminal::TerminalPane,
+    split: bool,
+) {
+    let _ = pane.pump();
+    let scrollback = pane.capture_scrollback(
+        crate::terminal_reopen::MAX_SCROLLBACK_LINES,
+        crate::terminal_reopen::MAX_SCROLLBACK_BYTES,
+    );
+    let _ = crate::terminal_reopen::remember(
+        home,
+        crate::terminal_reopen::TerminalRecord {
+            thread_id: thread_id.to_string(),
+            program: pane.program().to_string(),
+            args: pane.args().to_vec(),
+            cwd: pane.cwd().to_string_lossy().to_string(),
+            split,
+            scrollback,
+            updated_at: 0,
+        },
+    );
+}
+
+fn remember_open_terminal_panes(state: &mut TuiState) {
+    let home = state.home.clone();
+    let thread_id = state.thread.id.clone();
+    if let Some(pane) = state.secondary_terminal.as_mut() {
+        remember_terminal_pane(&home, &thread_id, pane, true);
+    }
+    if let Overlay::Terminal { pane } = &mut state.overlay {
+        remember_terminal_pane(&home, &thread_id, pane, false);
     }
 }
 
@@ -40341,6 +40403,7 @@ fn request_quit(state: &mut TuiState) {
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    remember_open_terminal_panes(state);
     state.quit = true;
 }
 
@@ -92460,6 +92523,7 @@ exit 1
             args: vec!["-c".into(), "printf reopened".into()],
             cwd: state.thread.cwd.clone(),
             split: false,
+            scrollback: "restored-history-line".into(),
             updated_at: 0,
         });
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -92478,6 +92542,63 @@ exit 1
             crate::terminal_reopen::load(home.path(), &state.thread.id).is_some(),
             "the reopened pane is recorded again"
         );
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("reopened") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("restored-history-line"), "{screen}");
+        assert!(screen.contains("reopened"), "{screen}");
+    }
+
+    #[test]
+    fn closing_a_split_pane_records_its_scrollback() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/term --split /bin/sh",
+        );
+        handle_paste(&mut state, "for i in $(seq 1 40); do echo keep-$i; done\n");
+
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(pane) = state.secondary_terminal.as_mut() {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("keep-40") {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(seen, "the shell never wrote the captured output");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+        assert!(state.secondary_terminal.is_none());
+        let record = crate::terminal_reopen::load(home.path(), &state.thread.id)
+            .expect("closed pane record");
+        assert!(record.split);
+        assert!(record.scrollback.contains("keep-40"), "{}", record.scrollback);
+        assert!(record.scrollback.contains("keep-1"), "{}", record.scrollback);
     }
 
     #[test]

@@ -86,7 +86,15 @@ def main() -> int:
     passed = False
     try:
         (home / "config.json").write_text(json.dumps({
-            "terminal": {"shell": "/bin/sh", "args": ["-c", "printf PANE_OK; sleep 30"]}
+            "terminal": {
+                "shell": "/bin/sh",
+                "args": ["-c", (
+                    'if [ -f .pane-history-marker ]; then printf REOPENED_OK; '
+                    'else : > .pane-history-marker; echo OLDEST_SCROLLBACK_LINE; '
+                    'i=1; while [ $i -le 140 ]; do echo SCROLL_$i; '
+                    'i=$((i+1)); done; printf SCROLLBACK_OK; fi; sleep 30'
+                )],
+            }
         }))
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
         subprocess.run(["git", "config", "user.email", "probe@example.com"], cwd=repo, check=True)
@@ -98,8 +106,10 @@ def main() -> int:
         pid, master, screen, transcript, read, wait = start(binary, home, repo)
         assert wait(lambda: "Ask anything" in read(), 20), "composer missing"
         os.write(master, b"\x02")
-        checks["pane opened"] = wait(lambda: "PANE_OK" in read(), 20)
+        checks["pane opened"] = wait(lambda: "SCROLLBACK_OK" in read(), 20)
         (evidence / "screen-open.txt").write_text(read())
+        os.write(master, b"\x07")
+        checks["pane closed"] = wait(lambda: "terminal closed" in read(), 10)
         stop(pid, master)
         stride = home / "terminal-panes.json"
         checks["pane recorded"] = stride.is_file()
@@ -107,16 +117,43 @@ def main() -> int:
         checks["recorded program"] = any(
             row.get("program") == "/bin/sh" for row in recorded.values()
         )
+        history = "\n".join(
+            row.get("scrollback", "") for row in recorded.values() if isinstance(row, dict)
+        )
+        checks["scrollback recorded"] = (
+            "OLDEST_SCROLLBACK_LINE" in history and "SCROLLBACK_OK" in history
+        )
 
         pid, master, screen, transcript, read, wait = start(binary, home, repo)
-        checks["pane auto-reopened"] = wait(lambda: "PANE_OK" in read(), 20)
+        checks["pane auto-reopened"] = wait(lambda: "REOPENED_OK" in read(), 20)
         checks["reopen note"] = "reopened" in read()
+        os.write(master, b"\x1b[17~")
+        wait(lambda: False, 0.4)
+        os.write(master, b"/OLDEST_SCROLLBACK_LINE\r")
+        checks["restored history search"] = wait(
+            lambda: (
+                "case: insensitive" in read()
+                and "no match" not in read()
+                and "OLDEST_SCROLLBACK_LINE" in read()
+                and "SCROLL_2" in read()
+            ),
+            10,
+        )
         (evidence / "screen-reopened.txt").write_text(read())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         stop(pid, master)
         passed = all(
             checks[key] is True
-            for key in ("pane opened", "pane recorded", "recorded program", "pane auto-reopened", "reopen note")
+            for key in (
+                "pane opened",
+                "pane closed",
+                "pane recorded",
+                "recorded program",
+                "scrollback recorded",
+                "pane auto-reopened",
+                "reopen note",
+                "restored history search",
+            )
         )
     finally:
         for path in (home, repo):

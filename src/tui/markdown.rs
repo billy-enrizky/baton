@@ -9,7 +9,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::path::Path;
 use std::rc::Rc;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use wezterm_bidi::{
+    bidi_class_for_char, BidiClass, BidiContext, Direction, ParagraphDirectionHint,
+};
 
 /// The SGR state active at one point in a line. A reset clears every field,
 /// matching how a shell paints its own output.
@@ -400,6 +404,267 @@ fn words_to_line(words: Vec<Word>, indent: usize, prefix: Vec<Span<'static>>) ->
         spans.extend(word.spans);
     }
     Line::from(spans)
+}
+
+/// Terminals that leave visual ordering to the application. An explicit
+/// `BATON_BIDI` value wins; otherwise only known LTR-only terminals get the
+/// application pass, so a terminal with native bidi is never reordered twice.
+fn bidi_layout_for(
+    override_value: Option<&str>,
+    windows_terminal: Option<&str>,
+    term_program: Option<&str>,
+    term: Option<&str>,
+) -> bool {
+    if let Some(value) = override_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if ["0", "false", "off"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+        {
+            return false;
+        }
+        if ["1", "true", "on"]
+            .iter()
+            .any(|on| value.eq_ignore_ascii_case(on))
+        {
+            return true;
+        }
+    }
+    if windows_terminal.is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    if term_program.is_some_and(|value| {
+        value.eq_ignore_ascii_case("ghostty") || value.eq_ignore_ascii_case("alacritty")
+    }) {
+        return true;
+    }
+    term.is_some_and(|value| value.eq_ignore_ascii_case("alacritty"))
+}
+
+fn bidi_layout_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        bidi_layout_for(
+            std::env::var("BATON_BIDI").ok().as_deref(),
+            std::env::var("WT_SESSION").ok().as_deref(),
+            std::env::var("TERM_PROGRAM").ok().as_deref(),
+            std::env::var("TERM").ok().as_deref(),
+        )
+    })
+}
+
+fn bidi_control(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+    )
+}
+
+fn rtl_character(character: char) -> bool {
+    matches!(
+        bidi_class_for_char(character),
+        BidiClass::RightToLeft | BidiClass::ArabicLetter
+    )
+}
+
+fn mirrored_character(character: char) -> char {
+    match character {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        _ => character,
+    }
+}
+
+/// Marks the characters of a URL token so bidi resolution treats it as one
+/// left-to-right literal and never moves it across shell or sentence marks.
+fn url_mask(text: &str) -> Vec<bool> {
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut mask = vec![false; chars.len()];
+    let mut index = 0usize;
+    while index < chars.len() {
+        let scheme = ["https://", "http://", "www."].into_iter().find(|token| {
+            let token = token.chars().collect::<Vec<_>>();
+            chars[index..].len() >= token.len() && chars[index..index + token.len()] == token[..]
+        });
+        let Some(scheme) = scheme else {
+            index += 1;
+            continue;
+        };
+        let mut end = index + scheme.chars().count();
+        while end < chars.len() && !chars[end].is_whitespace() && !")]}>\"'".contains(chars[end]) {
+            end += 1;
+        }
+        for slot in &mut mask[index..end] {
+            *slot = true;
+        }
+        index = end;
+    }
+    mask
+}
+
+/// Splits a wrapped row at its synthetic prefix or hanging indent, in display
+/// cells, so a list bullet or heading marker never moves to the right.
+fn split_at_width(
+    spans: Vec<Span<'static>>,
+    width: usize,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    if width == 0 {
+        return (Vec::new(), spans);
+    }
+    let mut prefix = Vec::new();
+    let mut content = Vec::new();
+    let mut used = 0usize;
+    let mut taking_content = false;
+    for span in spans {
+        if taking_content {
+            content.push(span);
+            continue;
+        }
+        let mut head = String::new();
+        let mut tail = String::new();
+        for grapheme in span.content.graphemes(true) {
+            let cells = UnicodeWidthStr::width(grapheme);
+            if !taking_content && used + cells <= width {
+                used += cells;
+                head.push_str(grapheme);
+            } else {
+                taking_content = true;
+                tail.push_str(grapheme);
+            }
+        }
+        if !head.is_empty() {
+            prefix.push(Span::styled(head, span.style));
+        }
+        if !tail.is_empty() {
+            content.push(Span::styled(tail, span.style));
+        }
+    }
+    (prefix, content)
+}
+
+/// Reorders the content spans into visual order when they contain a strong
+/// right-to-left character. Inline code and URLs stay left-to-right literals.
+fn reorder_bidi_spans(spans: &[Span<'static>]) -> Option<Vec<Span<'static>>> {
+    if !spans
+        .iter()
+        .any(|span| span.content.chars().any(rtl_character))
+        || spans
+            .iter()
+            .any(|span| span.content.chars().any(bidi_control))
+    {
+        return None;
+    }
+    let mut items: Vec<(String, Style, bool)> = Vec::new();
+    for span in spans {
+        let code = span.style.bg == Some(COLORS.code_bg);
+        let mask = if code {
+            vec![true; span.content.chars().count()]
+        } else {
+            url_mask(&span.content)
+        };
+        let mut character_index = 0usize;
+        for grapheme in span.content.graphemes(true) {
+            let count = grapheme.chars().count();
+            let masked = mask
+                .get(character_index..character_index + count)
+                .is_some_and(|slice| slice.iter().all(|value| *value));
+            items.push((grapheme.to_string(), span.style, masked));
+            character_index += count;
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let classes = items
+        .iter()
+        .map(|(text, _, masked)| {
+            if *masked {
+                'a'
+            } else {
+                text.chars().next().unwrap_or('a')
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut context = BidiContext::new();
+    context.set_reorder_non_spacing_marks(true);
+    context.resolve_paragraph(&classes, ParagraphDirectionHint::AutoLeftToRight);
+    let (levels, order) = context.reorder_line(0..classes.len());
+    if order.len() != items.len() {
+        return None;
+    }
+    let mut result: Vec<Span<'static>> = Vec::new();
+    let mut current: Option<(Style, String)> = None;
+    for logical in order {
+        let (text, style, _) = &items[logical];
+        let mut symbol = text.clone();
+        let level = levels.get(logical).copied().unwrap_or_default();
+        if level.direction() == Direction::RightToLeft {
+            if let Some(first) = symbol.chars().next() {
+                let mirrored = mirrored_character(first);
+                if mirrored != first {
+                    symbol = format!("{mirrored}{}", &symbol[first.len_utf8()..]);
+                }
+            }
+        }
+        match &mut current {
+            Some((current_style, buffer)) if *current_style == *style => buffer.push_str(&symbol),
+            Some((current_style, buffer)) => {
+                result.push(Span::styled(std::mem::take(buffer), *current_style));
+                *current_style = *style;
+                buffer.push_str(&symbol);
+            }
+            None => current = Some((*style, symbol)),
+        }
+    }
+    if let Some((style, buffer)) = current {
+        result.push(Span::styled(buffer, style));
+    }
+    Some(result)
+}
+
+fn apply_bidi_line(line: Line<'static>, indent: usize, enabled: bool) -> Line<'static> {
+    if !enabled {
+        return line;
+    }
+    let line_style = line.style;
+    let alignment = line.alignment;
+    let (prefix, content) = split_at_width(line.spans, indent);
+    let mut spans = prefix;
+    match reorder_bidi_spans(&content) {
+        Some(reordered) => spans.extend(reordered),
+        None => spans.extend(content),
+    }
+    let mut result = Line::from(spans);
+    result.style = line_style;
+    result.alignment = alignment;
+    result
+}
+
+fn wrap_prose(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    indent: usize,
+    bidi: bool,
+) -> Vec<Line<'static>> {
+    wrap_spans_with_indent(spans, width, indent)
+        .into_iter()
+        .map(|line| apply_bidi_line(line, indent, bidi))
+        .collect()
+}
+
+fn wrap_plain_prose(spans: Vec<Span<'static>>, width: usize, bidi: bool) -> Vec<Line<'static>> {
+    wrap_spans(spans, width)
+        .into_iter()
+        .map(|line| apply_bidi_line(line, 0, bidi))
+        .collect()
 }
 
 /// Wraps prose at whitespace boundaries and carries `subsequent_indent`
@@ -1569,6 +1834,10 @@ fn render_table(
 /// Renders Markdown into terminal lines. Fence markers are removed, code keeps
 /// its own tinted background, and every returned row is at most `width` cells.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+    render_with_bidi(text, width, bidi_layout_enabled())
+}
+
+fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> {
     let width = width.max(1);
     let raw_lines = text
         .split('\n')
@@ -1669,14 +1938,14 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 content,
                 Style::default().fg(text_color).add_modifier(Modifier::BOLD),
             );
-            lines.extend(wrap_spans_with_indent(spans, width, 0));
+            lines.extend(wrap_prose(spans, width, 0, bidi));
             index += 1;
             continue;
         }
         if let Some(content) = trimmed.strip_prefix("> ") {
             let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.border))];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.muted)));
-            lines.extend(wrap_spans_with_indent(spans, width, 2));
+            lines.extend(wrap_prose(spans, width, 2, bidi));
             index += 1;
             continue;
         }
@@ -1690,7 +1959,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             let prefix_width = prefix.width();
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
-            lines.extend(wrap_spans_with_indent(spans, width, prefix_width));
+            lines.extend(wrap_prose(spans, width, prefix_width, bidi));
             index += 1;
             continue;
         }
@@ -1713,9 +1982,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             paragraph.push_str(raw_lines[index].trim());
             index += 1;
         }
-        lines.extend(wrap_spans(
+        lines.extend(wrap_plain_prose(
             inline_spans(&paragraph, Style::default().fg(COLORS.text)),
             width,
+            bidi,
         ));
     }
     if lines.is_empty() {
@@ -2406,5 +2676,84 @@ mod tests {
             cache.render(&format!("# heading {index}"), 80);
         }
         assert_eq!(cache.entries.len(), 16);
+    }
+
+    #[test]
+    fn the_bidi_gate_prefers_an_override_and_known_ltr_only_terminals() {
+        assert!(bidi_layout_for(Some("1"), None, None, None));
+        assert!(!bidi_layout_for(
+            Some("off"),
+            Some("1"),
+            Some("ghostty"),
+            Some("alacritty")
+        ));
+        assert!(bidi_layout_for(None, Some("session"), None, None));
+        assert!(bidi_layout_for(None, None, Some("Ghostty"), None));
+        assert!(bidi_layout_for(None, None, None, Some("alacritty")));
+        assert!(!bidi_layout_for(
+            None,
+            None,
+            Some("iTerm.app"),
+            Some("xterm-256color")
+        ));
+    }
+
+    #[test]
+    fn a_hebrew_paragraph_is_reordered_only_when_the_pass_is_on() {
+        assert_eq!(text(&render_with_bidi("שלום עולם", 80, true)), "םלוע םולש");
+        assert_eq!(text(&render_with_bidi("שלום עולם", 80, false)), "שלום עולם");
+    }
+
+    #[test]
+    fn an_ltr_run_inside_rtl_prose_keeps_its_order() {
+        assert_eq!(
+            text(&render_with_bidi("abc שלום def", 80, true)),
+            "abc םולש def"
+        );
+    }
+
+    #[test]
+    fn a_list_bullet_stays_left_and_a_heading_reorders() {
+        assert_eq!(text(&render_with_bidi("- שלום", 80, true)), "• םולש");
+        assert_eq!(text(&render_with_bidi("# שלום", 80, true)), "םולש");
+    }
+
+    #[test]
+    fn fenced_code_keeps_logical_order() {
+        let rendered = text(&render_with_bidi("```\nשלום\n```", 80, true));
+        assert!(rendered.contains("שלום"), "{rendered}");
+        assert!(!rendered.contains("םולש"), "{rendered}");
+    }
+
+    #[test]
+    fn inline_code_stays_a_left_to_right_literal() {
+        let lines = render_with_bidi("`שלום` שלום", 80, true);
+        let code = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.style.bg == Some(COLORS.code_bg))
+            .expect("inline code span");
+        assert_eq!(code.content.as_ref(), "שלום");
+        assert!(text(&lines).contains("םולש"), "{}", text(&lines));
+    }
+
+    #[test]
+    fn a_url_stays_one_left_to_right_literal() {
+        let rendered = text(&render_with_bidi("שלום https://example.com/a", 80, true));
+        assert!(rendered.contains("https://example.com/a"), "{rendered}");
+    }
+
+    #[test]
+    fn a_bidi_control_character_refuses_the_pass() {
+        let input = "שלום \u{202E}abc";
+        assert_eq!(text(&render_with_bidi(input, 80, true)), input);
+    }
+
+    #[test]
+    fn an_ltr_paragraph_is_unchanged_with_the_pass_on() {
+        assert_eq!(
+            text(&render_with_bidi("plain text", 80, true)),
+            "plain text"
+        );
     }
 }

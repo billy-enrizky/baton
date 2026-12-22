@@ -41,6 +41,7 @@ clap_complete = "4"
 portable-pty = "0.9"
 regex = "1"
 vt100 = "0.18"
+wezterm-bidi = "0.2.3"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Power"] }

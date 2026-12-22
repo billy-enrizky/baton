@@ -656,6 +656,28 @@ fn tool_result_text(block: &Value) -> Option<String> {
     }
 }
 
+/// The full tool result text, with newlines kept for the expanded row. The
+/// renderer bounds it before display.
+fn tool_result_output(block: &Value) -> Option<String> {
+    let content = block.get("content")?;
+    let raw = if let Some(text) = content.as_str() {
+        text.to_string()
+    } else {
+        content
+            .as_array()?
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let text = crate::sanitize::sanitize_terminal_text(raw.trim());
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text.into_owned())
+    }
+}
+
 /// The last non-empty line of a tool result before the display text is
 /// flattened, so a failed tool names the actual error line.
 fn tool_result_failure_line(block: &Value) -> Option<String> {
@@ -1415,6 +1437,12 @@ impl BatonAdapter for ClaudeAdapter {
                                         detail
                                     };
                                     let exit_code = tool_result_exit_code(is_error, block);
+                                    if let Some(output) = tool_result_output(block) {
+                                        let _ = emit.send(TurnEvent::ToolOutput {
+                                            id: (!id.is_empty()).then_some(id.to_string()),
+                                            output,
+                                        });
+                                    }
                                     let _ = emit.send(TurnEvent::ToolCompleted {
                                         id: (!id.is_empty()).then_some(id.to_string()),
                                         tool,
@@ -1722,6 +1750,26 @@ mod tests {
         assert_eq!(tool_result_text(&json!({"content": ""})), None);
         assert_eq!(
             tool_result_text(&json!({"content": [{"type": "image"}]})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_tool_result_output_keeps_its_lines() {
+        assert_eq!(
+            tool_result_output(&json!({
+                "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
+            }))
+            .as_deref(),
+            Some("one\ntwo")
+        );
+        assert_eq!(
+            tool_result_output(&json!({"content": "  plain  "})).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(tool_result_output(&json!({"content": ""})), None);
+        assert_eq!(
+            tool_result_output(&json!({"content": [{"type": "image"}]})),
             None
         );
     }

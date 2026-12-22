@@ -667,6 +667,8 @@ struct ToolLine {
     started: Option<Instant>,
     duration: Option<Duration>,
     exit_code: Option<i64>,
+    /// The command's own output, shown only when long output is expanded.
+    output: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2620,6 +2622,8 @@ pub struct TuiState {
     monochrome: bool,
     /// Expands long diff cells in the transcript.
     expand_diffs: bool,
+    /// Expands each tool row to its full detail and captured output.
+    expand_tools: bool,
     /// Expands the coordinator's tool calls in the live orchestration view.
     /// Messages stay visible either way; only tool detail is collapsed.
     expand_planner: bool,
@@ -3107,6 +3111,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
         expand_diffs: false,
+        expand_tools: false,
         expand_planner: false,
         keymap,
         keymap_error,
@@ -3322,10 +3327,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         background: capability::Background::Dark,
         background_repaint: false,
         background_probe_at: None,
-        trust_requests_seen: pending_trust_requests
-            .iter()
-            .map(|row| row.id)
-            .collect(),
+        trust_requests_seen: pending_trust_requests.iter().map(|row| row.id).collect(),
         trust_requests_checked_at: Instant::now(),
         remote_pages: std::collections::HashMap::new(),
         remote_pending_send: None,
@@ -3406,7 +3408,11 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         startup_notes.push(format!(
             "{} trust request{} waiting | run /trust",
             pending_trust_requests.len(),
-            if pending_trust_requests.len() == 1 { "" } else { "s" }
+            if pending_trust_requests.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
         ));
     }
     let recent_threads = {
@@ -7388,7 +7394,43 @@ fn track_tool_started(
         started: Some(Instant::now()),
         duration: None,
         exit_code: None,
+        output: None,
     });
+}
+
+/// Keeps the last 64 lines and 8 KiB of a command's output, which is enough
+/// to read while the run is live without letting one call bloat the view.
+fn bounded_tool_output(text: &str) -> String {
+    let text = crate::sanitize::sanitize_for_markdown(text);
+    let mut lines = text.lines().collect::<Vec<_>>();
+    let mut skipped = 0usize;
+    if lines.len() > 64 {
+        skipped = lines.len() - 64;
+        lines = lines.split_off(skipped);
+    }
+    let mut output = lines.join("\n");
+    if output.chars().count() > 8192 {
+        output = output.chars().skip(output.chars().count() - 8192).collect();
+    }
+    if skipped > 0 {
+        output = format!("… {skipped} earlier lines\n{output}");
+    }
+    output
+}
+
+fn track_tool_output(lines: &mut [ToolLine], id: Option<String>, output: String) {
+    let position = match id.as_deref() {
+        Some(id) => lines
+            .iter()
+            .rposition(|line| line.id.as_deref() == Some(id)),
+        None => lines
+            .iter()
+            .rposition(|line| line.status == ToolStatus::Running)
+            .or_else(|| lines.len().checked_sub(1)),
+    };
+    if let Some(index) = position {
+        lines[index].output = Some(bounded_tool_output(&output));
+    }
 }
 
 fn track_tool_progress(lines: &mut [ToolLine], id: Option<String>, label: String) {
@@ -7451,6 +7493,7 @@ fn track_tool_completed(
             started: None,
             duration: None,
             exit_code,
+            output: None,
         });
     }
 }
@@ -7583,6 +7626,7 @@ fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntr
         started: None,
         duration: None,
         exit_code: None,
+        output: None,
     });
 }
 
@@ -7687,6 +7731,9 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             detail,
             exit_code,
         } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::ToolOutput { id, output } => {
+            track_tool_output(&mut state.tool_lines, id, output)
+        }
         TurnEvent::ToolProgress { id, label } => {
             track_tool_progress(&mut state.tool_lines, id, label)
         }
@@ -7936,6 +7983,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             detail,
             exit_code,
         } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::ToolOutput { id, output } => track_tool_output(&mut run.tool_lines, id, output),
         TurnEvent::ToolProgress { id, label } => {
             track_tool_progress(&mut run.tool_lines, id, label)
         }
@@ -13668,9 +13716,10 @@ fn handle_key(
             Some("expand_diffs") if reports_closed => {
                 // One gesture expands everything long on screen: diff cells and
                 // the coordinator's tool calls. Press again to collapse both.
-                let expand = !(state.expand_diffs && state.expand_planner);
+                let expand = !(state.expand_diffs && state.expand_planner && state.expand_tools);
                 state.expand_diffs = expand;
                 state.expand_planner = expand;
+                state.expand_tools = expand;
                 state.notice = Some(if expand {
                     "long output expanded".into()
                 } else {
@@ -22136,6 +22185,8 @@ fn tool_row_lines(
     status: ToolStatus,
     meta: Option<&str>,
     width: usize,
+    expanded: bool,
+    output: Option<&str>,
 ) -> Vec<Line<'static>> {
     let (marker_color, name_color) = match status {
         ToolStatus::Running => (COLORS.accent, COLORS.accent),
@@ -22169,27 +22220,115 @@ fn tool_row_lines(
         tool.to_string(),
         Style::default().fg(name_color).add_modifier(Modifier::BOLD),
     ));
+    let stopped = status == ToolStatus::Stopped && !detail.ends_with("(stopped)");
+    let mut tail = Vec::new();
+    if let Some(meta) = meta.filter(|meta| !meta.is_empty()) {
+        tail.push(Span::raw("  "));
+        tail.push(Span::styled(
+            meta.to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if stopped {
+        tail.push(Span::styled(
+            " (stopped)",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if !expanded {
+        let head_width = spans.iter().map(|span| span.content.width()).sum::<usize>();
+        let tail_width = tail.iter().map(|span| span.content.width()).sum::<usize>();
+        let gap = if detail.trim().is_empty() { 0 } else { 2 };
+        let available = width.saturating_sub(head_width + tail_width + gap);
+        if !detail.trim().is_empty() && available >= 4 {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                truncate_display(detail, available),
+                Style::default().fg(COLORS.muted),
+            ));
+        }
+        spans.extend(tail);
+        if head_width + tail_width > width.max(1) {
+            return markdown::wrap_spans_with_indent(spans, width.max(1), 2);
+        }
+        return vec![Line::from(spans)];
+    }
+    if detail.contains('\n') || detail.contains('\u{1b}') {
+        spans.extend(tail);
+        let mut lines = markdown::wrap_spans_with_indent(spans, width.max(1), 2);
+        let detail = crate::sanitize::sanitize_for_markdown(detail.trim());
+        lines.extend(indented_markdown(&detail, width, 4).into_iter().take(80));
+        if let Some(output) = output.filter(|output| !output.trim().is_empty()) {
+            lines.extend(tool_output_lines(output, width));
+        }
+        return lines;
+    }
     if !detail.trim().is_empty() {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
             detail.to_string(),
             Style::default().fg(COLORS.muted),
         ));
-        if status == ToolStatus::Stopped && !detail.ends_with("(stopped)") {
-            spans.push(Span::styled(
-                " (stopped)",
-                Style::default().fg(COLORS.muted),
-            ));
-        }
     }
-    if let Some(meta) = meta.filter(|meta| !meta.is_empty()) {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            meta.to_string(),
+    spans.extend(tail);
+    let mut lines = markdown::wrap_spans_with_indent(spans, width.max(1), 2);
+    if let Some(output) = output.filter(|output| !output.trim().is_empty()) {
+        lines.extend(tool_output_lines(output, width));
+    }
+    lines
+}
+
+/// A display-width cut with one ellipsis, so a collapsed row stays one line.
+fn truncate_display(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let limit = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let step = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + step > limit {
+            break;
+        }
+        out.push(ch);
+        used += step;
+    }
+    out.push('…');
+    out
+}
+
+/// Captured command output under an expanded row. Markdown tables and SGR
+/// color are rendered here too, so a tool's own report keeps its shape.
+fn tool_output_lines(output: &str, width: usize) -> Vec<Line<'static>> {
+    // Command output keeps its own line breaks; Markdown alone would fold
+    // them into one paragraph, so each break becomes a hard break.
+    let output = crate::sanitize::sanitize_for_markdown(output).replace('\n', "  \n");
+    let mut lines = indented_markdown(&output, width, 4);
+    if lines.len() > 80 {
+        lines.truncate(80);
+        lines.push(Line::styled(
+            "    … more output".to_string(),
             Style::default().fg(COLORS.muted),
         ));
     }
-    markdown::wrap_spans_with_indent(spans, width.max(1), 2)
+    lines
+}
+
+/// Renders Markdown into lines indented under a tool row.
+fn indented_markdown(text: &str, width: usize, indent: usize) -> Vec<Line<'static>> {
+    let limit = width.saturating_sub(indent).max(1);
+    markdown::render(text, limit)
+        .into_iter()
+        .map(|line| {
+            let mut spans = vec![Span::raw(" ".repeat(indent))];
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect()
 }
 
 /// What a finished tool row adds after the command: a failed exit code and
@@ -41741,6 +41880,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             tool_line.status,
             meta.as_deref(),
             width,
+            state.expand_tools,
+            tool_line.output.as_deref(),
         ));
     }
     for (_, text) in state
@@ -44489,7 +44630,15 @@ fn draw_secondary_body(
         match message.role.as_str() {
             "tool" => {
                 let (marker, label, status) = stored_tool_parts(&message.text);
-                lines.extend(tool_row_lines(marker, label, status, None, width));
+                lines.extend(tool_row_lines(
+                    marker,
+                    label,
+                    status,
+                    None,
+                    width,
+                    state.expand_tools,
+                    None,
+                ));
             }
             "orchestration" => {
                 for line in wrap(&message.text) {
@@ -44582,6 +44731,8 @@ fn draw_secondary_body(
                 tool_line.status,
                 meta.as_deref(),
                 width,
+                state.expand_tools,
+                tool_line.output.as_deref(),
             ));
         }
         if !run.streaming_text.is_empty() {
@@ -44804,7 +44955,9 @@ fn goal_status_label(state: &TuiState) -> Option<(String, ratatui::style::Color)
         started_at: state.thread.goal_started_at.clone(),
         paused_at: state.thread.goal_paused_at.clone(),
     };
-    let elapsed = clock.elapsed_seconds(chrono::Utc::now()).map(format_goal_elapsed);
+    let elapsed = clock
+        .elapsed_seconds(chrono::Utc::now())
+        .map(format_goal_elapsed);
     if state.goal_paused {
         let label = match elapsed {
             Some(elapsed) => format!("goal paused {elapsed}"),
@@ -45178,7 +45331,15 @@ impl TuiState {
             message_lines.push((message.id, all_lines.len()));
             if message.role == "tool" {
                 let (marker, label, status) = stored_tool_parts(&message.text);
-                all_lines.extend(tool_row_lines(marker, label, status, None, width));
+                all_lines.extend(tool_row_lines(
+                    marker,
+                    label,
+                    status,
+                    None,
+                    width,
+                    self.expand_tools,
+                    None,
+                ));
                 continue;
             }
             if message.role == "orchestration" {
@@ -45611,10 +45772,11 @@ impl TuiState {
     ) {
         // A draft thread has no row yet, so the clock stays in memory until
         // the first turn persists the goal.
-        if let Ok(clock) = store
-            .lock()
-            .unwrap()
-            .set_thread_goal(&self.thread.id, goal.as_deref(), paused)
+        if let Ok(clock) =
+            store
+                .lock()
+                .unwrap()
+                .set_thread_goal(&self.thread.id, goal.as_deref(), paused)
         {
             self.thread.goal_started_at = clock.started_at;
             self.thread.goal_paused_at = clock.paused_at;
@@ -46357,6 +46519,7 @@ mod tests {
             trust_requests_seen: Vec::new(),
             trust_requests_checked_at: Instant::now(),
             expand_diffs: false,
+            expand_tools: false,
             expand_planner: false,
             keymap: Default::default(),
             keymap_error: None,
@@ -54248,6 +54411,7 @@ mod tests {
             started: None,
             duration: None,
             exit_code: None,
+            output: None,
         });
         state.streaming_text = "partial answer".into();
         let lines = buffer_lines(&render_state(&state, 100, 30));
@@ -55289,6 +55453,8 @@ mod tests {
             ToolStatus::Done,
             None,
             80,
+            false,
+            None,
         );
         let rendered = lines
             .iter()
@@ -55309,9 +55475,12 @@ mod tests {
         };
         assert_eq!(span("shell").style.fg, Some(COLORS.text));
         assert!(span("shell").style.add_modifier.contains(Modifier::BOLD));
-        for word in ["cargo", "test", "--all"] {
-            assert_eq!(span(word).style.fg, Some(COLORS.muted), "{word}");
-        }
+        let detail = spans
+            .iter()
+            .find(|span| span.content.contains("cargo test --all"))
+            .copied()
+            .unwrap_or_else(|| panic!("missing detail: {spans:?}"));
+        assert_eq!(detail.style.fg, Some(COLORS.muted));
         assert!(!rendered.contains("/bin/zsh"), "{rendered}");
     }
 
@@ -55332,6 +55501,7 @@ mod tests {
             started: Some(Instant::now() - Duration::from_millis(1200)),
             duration: None,
             exit_code: None,
+            output: None,
         }];
         track_tool_completed(
             &mut lines,
@@ -55348,11 +55518,19 @@ mod tests {
         let meta = tool_line_meta(&lines[0]).expect("meta");
         assert!(meta.contains("exit 2"), "{meta}");
         assert!(meta.ends_with('s'), "{meta}");
-        let rendered = tool_row_lines("✗", &lines[0].label, ToolStatus::Failed, Some(&meta), 80)
-            .iter()
-            .map(line_plain_text)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let rendered = tool_row_lines(
+            "✗",
+            &lines[0].label,
+            ToolStatus::Failed,
+            Some(&meta),
+            80,
+            false,
+            None,
+        )
+        .iter()
+        .map(line_plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
         assert!(rendered.contains("exit 2"), "{rendered}");
     }
 
@@ -55366,6 +55544,7 @@ mod tests {
                 started: Some(Instant::now()),
                 duration: None,
                 exit_code: None,
+                output: None,
             },
             ToolLine {
                 id: Some("other".into()),
@@ -55374,6 +55553,7 @@ mod tests {
                 started: None,
                 duration: Some(Duration::from_millis(4)),
                 exit_code: None,
+                output: None,
             },
         ];
         track_tool_progress(
@@ -55399,6 +55579,7 @@ mod tests {
             started: None,
             duration: Some(Duration::from_millis(1200)),
             exit_code: Some(0),
+            output: None,
         };
         assert_eq!(tool_line_meta(&line).as_deref(), Some("1.2s"));
         let interrupted = ToolLine {
@@ -55416,6 +55597,8 @@ mod tests {
             ToolStatus::Done,
             None,
             30,
+            true,
+            None,
         );
         assert!(lines.len() > 1, "{lines:?}");
         for line in &lines {
@@ -55428,6 +55611,120 @@ mod tests {
         }
         let second = line_plain_text(&lines[1]);
         assert!(second.starts_with("  "), "{second:?}");
+    }
+
+    #[test]
+    fn a_long_tool_detail_collapses_to_one_line() {
+        let lines = tool_row_lines(
+            "✓",
+            "shell printf alpha beta gamma delta epsilon zeta eta theta iota",
+            ToolStatus::Done,
+            Some("1.2s"),
+            40,
+            false,
+            None,
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = line_plain_text(&lines[0]);
+        assert!(text.contains('…'), "{text}");
+        assert!(text.ends_with("1.2s"), "{text}");
+        let width: usize = lines[0].spans.iter().map(|span| span.content.width()).sum();
+        assert!(width <= 40, "{width}: {text}");
+    }
+
+    #[test]
+    fn an_expanded_tool_row_shows_its_output() {
+        let lines = tool_row_lines(
+            "✓",
+            "shell cat log",
+            ToolStatus::Done,
+            None,
+            24,
+            true,
+            Some("alpha beta gamma delta epsilon\nsecond line"),
+        );
+        let text = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("second line"), "{text}");
+        assert!(text.contains("alpha beta"), "{text}");
+        let width = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.width())
+            .max()
+            .unwrap_or(0);
+        assert!(width <= 24, "{width}: {text}");
+    }
+
+    #[test]
+    fn an_expanded_tool_output_renders_a_table_and_color() {
+        let output =
+            "| Name | Value |\n| --- | ---: |\n| alpha | 1 |\n\x1b[38;2;255;0;0mRED\x1b[0m";
+        let lines = tool_row_lines(
+            "✓",
+            "shell report",
+            ToolStatus::Done,
+            None,
+            40,
+            true,
+            Some(output),
+        );
+        let rendered = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("alpha │"), "{rendered}");
+        assert!(rendered.contains("┼"), "{rendered}");
+        assert!(rendered.contains("RED"), "{rendered}");
+        assert!(!rendered.contains("| ---"), "{rendered}");
+        let red = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("RED"))
+            .expect("red span");
+        assert_eq!(red.style.fg, Some(Color::Rgb(255, 0, 0)));
+        for line in &lines {
+            let width: usize = line.spans.iter().map(|span| span.content.width()).sum();
+            assert!(width <= 40, "{width}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn an_expanded_tool_input_renders_its_table() {
+        let lines = tool_row_lines(
+            "✓",
+            "shell report\n| A | B |\n| --- | --- |\n| x | y |",
+            ToolStatus::Done,
+            None,
+            40,
+            true,
+            None,
+        );
+        let rendered = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let flat = rendered.replace(' ', "");
+        assert!(flat.contains("A│B"), "{rendered}");
+        assert!(flat.contains("x│y"), "{rendered}");
+        assert!(!rendered.contains("| ---"), "{rendered}");
+    }
+
+    #[test]
+    fn bounded_tool_output_keeps_the_last_sixty_four_lines() {
+        let text = (1..=100)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bounded = bounded_tool_output(&text);
+        assert!(bounded.starts_with("… 36 earlier lines"), "{bounded}");
+        assert!(bounded.contains("line 37"), "{bounded}");
+        assert!(bounded.ends_with("line 100"), "{bounded}");
     }
 
     #[test]
@@ -59970,6 +60267,7 @@ JSON
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(text.contains("line-15"), "{text}");
         assert!(text.contains("ctrl+t collapse"), "{text}");
+        assert!(state.expand_tools);
 
         handle_key(
             &mut state,
@@ -59980,6 +60278,7 @@ JSON
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(text.contains("ctrl+t expand"), "{text}");
         assert!(!text.contains("line-15"), "{text}");
+        assert!(!state.expand_tools);
     }
 
     #[test]
@@ -90397,6 +90696,7 @@ exit 1
             started: None,
             duration: None,
             exit_code: None,
+            output: None,
         });
 
         handle_command(&mut state, &store, &sender, "/agents");

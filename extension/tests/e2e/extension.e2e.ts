@@ -52,6 +52,8 @@ const context = await chromium.launchPersistentContext(profile, {
     `--load-extension=${unpacked}`,
     "--no-first-run",
     "--no-default-browser-check",
+    "--use-mock-keychain",
+    "--password-store=basic",
   ],
   ignoreDefaultArgs: ["--disable-extensions"],
 });
@@ -144,7 +146,7 @@ try {
   const harnessCount = await workspace.locator("[data-harness]").count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
   await workspace.locator('[data-harness="codex"]').click();
-  await workspace.locator('select[name="model"] option').first().waitFor({ timeout: 15000 });
+  await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
   const modelCount = await workspace.locator('select[name="model"] option').count();
   if (modelCount < 1) throw new Error("no models loaded for codex");
 

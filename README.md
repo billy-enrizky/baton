@@ -773,6 +773,8 @@ Baton refuses a second host with exit code 3 and names the owning process. While
 
 A malformed line or unsupported version answers `malformed_line` or `bad_version` with `id: null` and keeps the host alive. An unknown command answers `not_implemented`. Closing stdin stops the host and releases the claim. The [CLI reference](https://baton.openbrowser.me/docs/reference/cli) lists every stdio command.
 
+`harnesses` lists every built-in harness and configured ACP agent with its auth state, current model, and effort support. `models` takes a provider and returns its merged static and cached catalog plus the current model. `efforts` returns the provider's effort values. These read-scope socket commands feed the extension's harness, model, and effort pickers.
+
 `baton native-host [--socket <path>]` speaks Chrome's native messaging framing on stdin/stdout and forwards to the same host socket. Chrome starts it from the manifest installed by the extension's `native/install.sh` or `native/install.ps1`. On first use it mints a revocable grant labeled `Chrome native host` and stores the credential in `BATON_HOME/native-host/credentials.json` at mode 0600, then adds it to extension requests. Revoke that grant with `baton grant revoke <id>`; the next request starts a fresh bootstrap. The bridge owns no turn, terminal, or transcript state, uses the same grants and audit log as other clients, and refuses a response over Chrome's 1 MB limit.
 
 ### 11.6 Pair a client

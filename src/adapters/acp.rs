@@ -549,6 +549,35 @@ fn acp_tool_detail(update: &Value, title: &str, fallback: &str) -> String {
 }
 
 /// A Write or Create title names a creation when the target file is missing.
+/// Text from a tool call's content blocks, or its raw output, for the
+/// expanded row. Diffs stay on their own path and are not repeated here.
+fn acp_tool_call_output(update: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(array) = update.get("content").and_then(Value::as_array) {
+        for block in array {
+            let content = block.get("content").unwrap_or(block);
+            if content.get("type").and_then(Value::as_str) != Some("text") {
+                continue;
+            }
+            if let Some(text) = content.get("text").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    parts.push(text.to_string());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(raw) = update.get("rawOutput").filter(|raw| !raw.is_null()) {
+            match raw.as_str() {
+                Some(text) if !text.trim().is_empty() => parts.push(text.to_string()),
+                Some(_) => {}
+                None => parts.push(raw.to_string()),
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn tool_call_label(title: &str, path: Option<&str>, cwd: Option<&Path>) -> String {
     let title = acp_sanitized_line(title, ACP_TOOL_TITLE_MAX_CHARS);
     let lower = title.to_ascii_lowercase();
@@ -3016,6 +3045,12 @@ fn handle_session_update(
                             let _ = emit.send(TurnEvent::DiffPatch { text: patch });
                         }
                     }
+                    if let Some(output) = acp_tool_call_output(update) {
+                        let _ = emit.send(TurnEvent::ToolOutput {
+                            id: (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
+                            output,
+                        });
+                    }
                     let _ = emit.send(TurnEvent::ToolCompleted {
                         id: (!tool_call_id.is_empty()).then_some(tool_call_id.clone()),
                         tool,
@@ -4254,17 +4289,18 @@ mod tests {
 
     use super::{
         acp_background_roster, acp_reply_limit_notice, acp_text_from_unknown, acp_tool_call_diff,
-        acp_tool_command, acp_tool_detail, acp_tool_output, acp_usage_limit_reset,
-        antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
-        antigravity_model_level, antigravity_question_prompts, antigravity_question_response,
-        antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
-        client_capabilities, effort_option, elicitation_form_response, handle_session_update,
-        merged_tool_call, merged_tool_update, model_options, permission_choices,
-        pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, tool_call_label,
-        tool_call_path, update_acp_background, xai_question_prompts, xai_question_response,
-        AcpAdapter, BackgroundTask, EffortOption, HalvesSpawner, OpenPrompt, TurnEvent,
-        ACP_CLIENT_FILE_MAX_BYTES, ACP_TOOL_COMMAND_MAX_CHARS,
+        acp_tool_call_output, acp_tool_command, acp_tool_detail, acp_tool_output,
+        acp_usage_limit_reset, antigravity_elicitation_form, antigravity_failure_notice,
+        antigravity_model_family, antigravity_model_level, antigravity_question_prompts,
+        antigravity_question_response, antigravity_session_loss_notice,
+        approval_decision_or_cancel, approval_summary, client_capabilities, effort_option,
+        elicitation_form_response, handle_session_update, merged_tool_call, merged_tool_update,
+        model_options, permission_choices, pick_permission_option, prompt_content,
+        question_answers_or_cancel, read_acp_client_text_file, remember_tool_call,
+        retained_prompt_cwd, tool_call_label, tool_call_path, update_acp_background,
+        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, EffortOption,
+        HalvesSpawner, OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        ACP_TOOL_COMMAND_MAX_CHARS,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -5896,6 +5932,29 @@ mod tests {
             )),
             "{events:?}"
         );
+    }
+
+    #[test]
+    fn tool_call_content_becomes_output() {
+        let update = json!({
+            "content": [
+                {"type": "content", "content": {"type": "text", "text": "one"}},
+                {"type": "text", "text": "two"},
+                {"type": "diff", "path": "x"}
+            ],
+            "rawOutput": {"ignored": true}
+        });
+        assert_eq!(acp_tool_call_output(&update).as_deref(), Some("one\ntwo"));
+        assert_eq!(
+            acp_tool_call_output(&json!({"rawOutput": "raw text"})).as_deref(),
+            Some("raw text")
+        );
+        assert_eq!(
+            acp_tool_call_output(&json!({"rawOutput": {"a": 1}})).as_deref(),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(acp_tool_call_output(&json!({"content": []})), None);
+        assert_eq!(acp_tool_call_output(&json!({})), None);
     }
 
     #[test]

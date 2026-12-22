@@ -994,6 +994,13 @@ pub fn build_adapters(
     let cwd_for_antigravity = cwd.to_path_buf();
     let antigravity_home = home.join("antigravity");
     let antigravity_gemini = antigravity_home.join("gemini");
+    // A stable per-home log lets a failed turn read why agy exited. agy
+    // rewrites it on spawn, so only the latest process is described.
+    let antigravity_log = antigravity_home
+        .join("antigravity-acp")
+        .join("log")
+        .join("acp-server-baton.log");
+    let antigravity_log_for_spawn = antigravity_log.clone();
     // A command override replaces the built-in agy program for the chat and
     // the usage read. It is read once at runtime start, like the keymap.
     let (antigravity_program, antigravity_leading) = crate::config::load_config_file(home)
@@ -1016,6 +1023,13 @@ pub fn build_adapters(
             command.arg("acp");
             command.arg("--gemini-dir").arg(&antigravity_gemini);
             command.arg("--app-data-dir").arg("antigravity-acp");
+            if let Some(log_dir) = antigravity_log_for_spawn.parent() {
+                std::fs::create_dir_all(log_dir)?;
+            }
+            // A fresh log per spawn keeps an old disk-full line from being
+            // mistaken for this process's cause.
+            let _ = std::fs::File::create(&antigravity_log_for_spawn);
+            command.arg("--log-file").arg(&antigravity_log_for_spawn);
             command.current_dir(&cwd_for_antigravity);
             command.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
             command.env("GEMINI_HOME", &antigravity_gemini);
@@ -1112,6 +1126,7 @@ pub fn build_adapters(
                     )
                     .collect(),
                 antigravity_home.join("gemini"),
+                Some(antigravity_log),
             ),
         )
             as Box<dyn crate::adapters::BatonAdapter>)),

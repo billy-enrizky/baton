@@ -14,14 +14,21 @@ import {
 } from "./catalog";
 import {
   auditTabs,
+  closeTab as closeTabAction,
   grantOrigin,
+  hasSessionsPermission,
   listGrants,
+  openSearch as openSearchAction,
+  openUrl as openUrlAction,
   originOf,
   readActiveTab,
   readTab,
   readTabs,
+  requestSessionsPermission,
   revokeOrigin,
+  undoTabAction,
   type Snapshot,
+  type TabActionKind,
   type TabInfo,
 } from "./browser";
 
@@ -66,6 +73,14 @@ export function App() {
   const [tabsBusy, setTabsBusy] = useState(false);
   const [grants, setGrants] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [openUrlValue, setOpenUrlValue] = useState("");
+  const [pendingClose, setPendingClose] = useState<number | null>(null);
+  const [lastAction, setLastAction] = useState<{
+    id: string;
+    kind: TabActionKind;
+    label: string;
+  } | null>(null);
+  const [sessionsGranted, setSessionsGranted] = useState(false);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
@@ -113,6 +128,8 @@ export function App() {
         }
         const origins = await listGrants();
         if (active) setGrants(origins);
+        const sessions = await hasSessionsPermission();
+        if (active) setSessionsGranted(sessions);
       } catch (caught) {
         if (active) setError(String(caught));
       }
@@ -214,10 +231,77 @@ export function App() {
       setTabsLoaded(true);
       await auditTabs(found);
       await refreshGrants();
+      setSessionsGranted(await hasSessionsPermission());
     } catch (caught) {
       setBrowserError(String(caught));
     } finally {
       setTabsBusy(false);
+    }
+  }
+
+  async function searchNow() {
+    const query = openUrlValue.trim();
+    if (!query) return;
+    setBrowserError(null);
+    try {
+      const opened = await openSearchAction(query, "Search the web");
+      setLastAction({ id: opened.actionId, kind: "open_search", label: `Searched ${query}` });
+      setOpenUrlValue("");
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function openUrlNow() {
+    const url = openUrlValue.trim();
+    if (!url) return;
+    setBrowserError(null);
+    try {
+      const opened = await openUrlAction(url, "Open URL");
+      setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
+      setOpenUrlValue("");
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function confirmClose(tab: TabInfo) {
+    setBrowserError(null);
+    try {
+      const closed = await closeTabAction(tab, "Close tab");
+      setLastAction({
+        id: closed.actionId,
+        kind: "close_tab",
+        label: `Closed ${tab.title || tab.url}`,
+      });
+      setPendingClose(null);
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+      setPendingClose(null);
+    }
+  }
+
+  async function undoLast() {
+    if (!lastAction) return;
+    setBrowserError(null);
+    try {
+      await undoTabAction(lastAction.id);
+      setLastAction(null);
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function enableSessions() {
+    setBrowserError(null);
+    try {
+      setSessionsGranted(await requestSessionsPermission());
+    } catch (caught) {
+      setBrowserError(String(caught));
     }
   }
 
@@ -492,6 +576,56 @@ export function App() {
             ))}
           </ul>
         ) : null}
+        <div className="open-row">
+          <label>
+            URL or search
+            <input
+              name="openUrl"
+              type="text"
+              value={openUrlValue}
+              onChange={(event) => setOpenUrlValue(event.target.value)}
+              placeholder="https://example.com or search terms"
+            />
+          </label>
+          <button
+            type="button"
+            data-action="open-url"
+            onClick={() => void openUrlNow()}
+            disabled={!openUrlValue.trim()}
+          >
+            Open URL
+          </button>
+          <button
+            type="button"
+            data-action="search-web"
+            onClick={() => void searchNow()}
+            disabled={!openUrlValue.trim()}
+          >
+            Search web
+          </button>
+        </div>
+        {lastAction ? (
+          <div className="undo-bar" role="status">
+            <span>{lastAction.label}</span>
+            {lastAction.kind === "close_tab" && !sessionsGranted ? (
+              <span className="undo-note">Session restore is off. This reopens the URL.</span>
+            ) : null}
+            <button type="button" data-action="undo-tab-action" onClick={() => void undoLast()}>
+              {lastAction.kind === "close_tab" && !sessionsGranted
+                ? "Reopen last closed tab"
+                : "Undo"}
+            </button>
+            {lastAction.kind === "close_tab" && !sessionsGranted ? (
+              <button
+                type="button"
+                data-action="enable-session-undo"
+                onClick={() => void enableSessions()}
+              >
+                Enable full undo
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {tabsLoaded && tabs.length === 0 ? <p>No tabs found.</p> : null}
         {tabs.length > 0 ? (
           <ul className="tab-list">
@@ -521,6 +655,32 @@ export function App() {
                       </button>
                     )
                   ) : null}
+                  {pendingClose === tab.id ? (
+                    <>
+                      <button
+                        type="button"
+                        data-action="confirm-close"
+                        onClick={() => void confirmClose(tab)}
+                      >
+                        Confirm close
+                      </button>
+                      <button
+                        type="button"
+                        data-action="cancel-close"
+                        onClick={() => setPendingClose(null)}
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      data-action="close-tab"
+                      onClick={() => setPendingClose(tab.id)}
+                    >
+                      Close
+                    </button>
+                  )}
                 </li>
               );
             })}

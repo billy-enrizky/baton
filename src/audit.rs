@@ -66,6 +66,10 @@ pub enum AuditAction {
     TabSnapshotRead,
     TabGrantCreate,
     TabGrantRevoke,
+    TabAction,
+    TabActionComplete,
+    TabActionUndo,
+    TabActionUndoComplete,
     ScheduleAdd,
     ScheduleRemove,
     SchedulePause,
@@ -120,6 +124,10 @@ impl AuditAction {
             AuditAction::TabSnapshotRead => "tab.snapshot.read",
             AuditAction::TabGrantCreate => "tab.grant.create",
             AuditAction::TabGrantRevoke => "tab.grant.revoke",
+            AuditAction::TabAction => "tab.action",
+            AuditAction::TabActionComplete => "tab.action.complete",
+            AuditAction::TabActionUndo => "tab.action.undo",
+            AuditAction::TabActionUndoComplete => "tab.action.undo.complete",
             AuditAction::ScheduleAdd => "schedule.add",
             AuditAction::ScheduleRemove => "schedule.remove",
             AuditAction::SchedulePause => "schedule.pause",
@@ -190,6 +198,10 @@ impl AuditAction {
             | AuditAction::PtyClose => OPERATE_SCOPE,
             AuditAction::TabMetadataRead | AuditAction::TabSnapshotRead => READ_SCOPE,
             AuditAction::TabGrantCreate | AuditAction::TabGrantRevoke => SETTINGS_SCOPE,
+            AuditAction::TabAction
+            | AuditAction::TabActionComplete
+            | AuditAction::TabActionUndo
+            | AuditAction::TabActionUndoComplete => OPERATE_SCOPE,
         }
     }
 }

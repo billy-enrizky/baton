@@ -315,6 +315,84 @@ try {
     throw new Error(`revoking left host grants behind: ${JSON.stringify(remainingGrants)}`);
   }
 
+  const openedUrl = `${tabUrl}?action=open`;
+  await workspace.locator('input[name="openUrl"]').fill(openedUrl);
+  await workspace.locator('[data-action="open-url"]').click();
+  await workspace.locator(".undo-bar").waitFor({ timeout: 15000 });
+  const openedTabId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, openedUrl);
+  if (openedTabId === null) throw new Error("open URL did not create a tab");
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (id) => {
+      try {
+        await chrome.tabs.get(id);
+        return false;
+      } catch {
+        return true;
+      }
+    },
+    openedTabId,
+    { timeout: 15000 },
+  );
+
+  const closeTarget = await context.newPage();
+  const closeUrl = `${tabUrl}?close=1`;
+  await closeTarget.goto(closeUrl);
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const closeTabId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, closeUrl);
+  if (closeTabId === null) throw new Error("close fixture was not listed");
+  const closeRow = workspace.locator(`[data-tab-id="${closeTabId}"]`);
+  await closeRow.locator('[data-action="close-tab"]').click();
+  await closeRow.locator('[data-action="confirm-close"]').click();
+  await workspace.locator(".undo-bar").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    async (id) => {
+      try {
+        await chrome.tabs.get(id);
+        return false;
+      } catch {
+        return true;
+      }
+    },
+    closeTabId,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (url) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.some((tab) => tab.url === url);
+    },
+    closeUrl,
+    { timeout: 15000 },
+  );
+
+  const goneTarget = await context.newPage();
+  const goneUrl = `${tabUrl}?gone=1`;
+  await goneTarget.goto(goneUrl);
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const goneTabId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, goneUrl);
+  if (goneTabId === null) throw new Error("disappearing fixture was not listed");
+  const goneRow = workspace.locator(`[data-tab-id="${goneTabId}"]`);
+  await goneRow.locator('[data-action="close-tab"]').click();
+  await goneTarget.close();
+  await goneRow.locator('[data-action="confirm-close"]').dispatchEvent("click");
+  await workspace.locator(".catalog__error").waitFor({ timeout: 15000 });
+  if ((await workspace.locator(".undo-bar").count()) > 0) {
+    throw new Error("a vanished tab produced an undo action");
+  }
+
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")
@@ -334,6 +412,10 @@ try {
     "tab.metadata.read",
     "tab.snapshot.read",
     "tab.grant.revoke",
+    "tab.action",
+    "tab.action.complete",
+    "tab.action.undo",
+    "tab.action.undo.complete",
   ]) {
     if (!tabActions.some((row) => row.action === action)) {
       throw new Error(`missing ${action} audit row`);

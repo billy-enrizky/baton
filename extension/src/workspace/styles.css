@@ -141,3 +141,79 @@ body {
   color: #dc2626;
   font-size: 13px;
 }
+
+.picker-row input,
+.composer input,
+.composer textarea {
+  min-width: 220px;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.picker-row button,
+.composer button {
+  align-self: end;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 7px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.picker-row button:disabled,
+.composer button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.composer {
+  display: grid;
+  gap: 12px;
+  padding-top: 24px;
+}
+
+.composer h2,
+.transcript h2 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.composer label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.composer textarea {
+  resize: vertical;
+}
+
+.transcript {
+  padding-top: 24px;
+}
+
+.transcript article {
+  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  padding: 12px 0;
+}
+
+.transcript h3 {
+  margin: 0 0 6px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.65;
+}
+
+.transcript pre {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

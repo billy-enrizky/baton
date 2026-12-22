@@ -660,7 +660,7 @@ impl EnginePool {
 
     /// The environment name comes from the host home, so a queue-delete audit
     /// row is attributed even when no provider engine was started.
-    fn environment(&self) -> String {
+    pub(crate) fn environment(&self) -> String {
         let home = self
             .inner
             .lock()
@@ -1741,6 +1741,7 @@ fn handle_socket_line(
                 crate::grants::Scope::Read,
                 crate::grants::Scope::Operate,
                 crate::grants::Scope::Approve,
+                crate::grants::Scope::Settings,
             ])
         };
         return match crate::grants::mint(store, home, &request) {
@@ -1760,9 +1761,10 @@ fn handle_socket_line(
             return error_response(id, "unauthenticated", "grant_id and secret are required");
         };
         let required = match command {
-            "submit" | "retry" | "queue-delete" | "trust-request" => "operate",
+            "submit" | "retry" | "queue-delete" | "trust-request" | "thread-create" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
+            "auth-api-key" => "settings",
             _ => "read",
         };
         match crate::grants::verify(store, grant_id, secret) {
@@ -1820,6 +1822,21 @@ fn handle_socket_line(
             return error_response(id, "malformed_line", "efforts args.provider is required");
         };
         return response(id, crate::host_catalog::efforts(provider));
+    }
+    if command == "auth-api-key" {
+        let grant = grant.expect("auth-api-key requires a verified grant");
+        return crate::host_commands::set_api_key(home, store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "thread-create" {
+        let grant = grant.expect("thread-create requires a verified grant");
+        return crate::host_commands::create_thread(
+            home,
+            store,
+            engine,
+            &grant.grant_id,
+            id,
+            &value,
+        );
     }
     if command == "submit" {
         let grant = grant.expect("submit requires a verified grant");
@@ -3135,7 +3152,7 @@ fn socket_peer_uid(_stream: &UnixStream) -> std::io::Result<u32> {
     ))
 }
 
-fn response(id: Value, result: Value) -> Value {
+pub(crate) fn response(id: Value, result: Value) -> Value {
     json!({
         "v": PROTOCOL_VERSION,
         "kind": "response",
@@ -3145,7 +3162,7 @@ fn response(id: Value, result: Value) -> Value {
     })
 }
 
-fn error_response(id: Value, code: &str, message: impl Into<String>) -> Value {
+pub(crate) fn error_response(id: Value, code: &str, message: impl Into<String>) -> Value {
     json!({
         "v": PROTOCOL_VERSION,
         "kind": "response",

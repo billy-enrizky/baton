@@ -31,6 +31,7 @@ pub mod handoff;
 pub mod harness_config;
 pub mod host;
 pub mod host_catalog;
+pub mod host_commands;
 pub mod inbox;
 pub mod keep_awake;
 pub mod key_guard;

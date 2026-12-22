@@ -1,9 +1,11 @@
 import { chromium } from "playwright";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -15,7 +17,16 @@ const archive = join(extensionRoot, "baton-extension.zip");
 const profile = mkdtempSync(join(tmpdir(), "baton-extension-profile-"));
 const unpacked = mkdtempSync(join(tmpdir(), "baton-extension-unpacked-"));
 const batonHome = join(mkdtempSync(join(tmpdir(), "baton-extension-home-")), "home");
+const fakeBin = mkdtempSync(join(tmpdir(), "baton-fake-bin-"));
+const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
+const demoFile = join(projectDir, "demo.txt");
 const errors: string[] = [];
+
+copyFileSync(
+  join(extensionRoot, "..", "scripts", "demo_fake_codex.py"),
+  join(fakeBin, "codex"),
+);
+chmodSync(join(fakeBin, "codex"), 0o755);
 
 const unpack = process.platform === "win32"
   ? Bun.spawnSync(["tar", "-xf", archive, "-C", unpacked])
@@ -31,7 +42,12 @@ const batonBin =
     : "baton");
 mkdirSync(batonHome, { recursive: true });
 const host = Bun.spawn([batonBin, "serve"], {
-  env: { ...process.env, BATON_HOME: batonHome },
+  env: {
+    ...process.env,
+    BATON_HOME: batonHome,
+    BATON_DEMO_FILE: demoFile,
+    PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+  },
   stdin: "pipe",
   stdout: "ignore",
   stderr: "inherit",
@@ -149,6 +165,22 @@ try {
   await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
   const modelCount = await workspace.locator('select[name="model"] option').count();
   if (modelCount < 1) throw new Error("no models loaded for codex");
+  await workspace.locator('input[name="apiKey"]').fill("test-key");
+  await workspace.locator('[data-action="save-api-key"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector('[data-harness="codex"]')?.textContent?.includes("api"),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('input[name="cwd"]').fill(projectDir);
+  await workspace.locator('textarea[name="prompt"]').fill("Write the demo file");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace
+    .locator(".transcript")
+    .getByText("rewrote the file")
+    .waitFor({ timeout: 30000 });
+  const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
+  if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
 
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
@@ -166,6 +198,8 @@ try {
       reloadedStatus: reloadedStatus?.trim(),
       harnessCount,
       modelCount,
+      demoLines,
+      turnCompleted: true,
       consoleErrors: errors.length,
     }),
   );
@@ -176,4 +210,6 @@ try {
   rmSync(profile, { recursive: true, force: true });
   rmSync(unpacked, { recursive: true, force: true });
   rmSync(batonHome, { recursive: true, force: true });
+  rmSync(fakeBin, { recursive: true, force: true });
+  rmSync(projectDir, { recursive: true, force: true });
 }

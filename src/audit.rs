@@ -57,6 +57,7 @@ pub enum AuditAction {
     QueueClear,
     QueueDelete,
     ThreadFork,
+    ThreadCreate,
     ScheduleAdd,
     ScheduleRemove,
     SchedulePause,
@@ -103,6 +104,7 @@ impl AuditAction {
             AuditAction::QueueClear => "queue.clear",
             AuditAction::QueueDelete => "queue.delete",
             AuditAction::ThreadFork => "thread.fork",
+            AuditAction::ThreadCreate => "thread.create",
             AuditAction::ScheduleAdd => "schedule.add",
             AuditAction::ScheduleRemove => "schedule.remove",
             AuditAction::SchedulePause => "schedule.pause",
@@ -144,9 +146,9 @@ impl AuditAction {
             | AuditAction::ProjectTerminalUntrust
             | AuditAction::ProjectSetup
             | AuditAction::ProjectTeardown => ADMIN_SCOPE,
-            AuditAction::TurnSubmit
-            | AuditAction::ScheduleTrigger
-            | AuditAction::LimitResume => OPERATE_SCOPE,
+            AuditAction::TurnSubmit | AuditAction::ScheduleTrigger | AuditAction::LimitResume => {
+                OPERATE_SCOPE
+            }
             AuditAction::ApprovalDecide
             | AuditAction::QuestionAnswer
             | AuditAction::QuestionCancel => APPROVE_SCOPE,
@@ -167,6 +169,7 @@ impl AuditAction {
             AuditAction::TurnSubmitRequest | AuditAction::QueueAdd | AuditAction::QueueDelete => {
                 OPERATE_SCOPE
             }
+            AuditAction::ThreadCreate => OPERATE_SCOPE,
         }
     }
 }

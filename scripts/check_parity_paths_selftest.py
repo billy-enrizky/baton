@@ -18,8 +18,8 @@ def git(root: Path, *args: str) -> str:
     ).strip()
 
 
-def make_repo(root: Path) -> tuple[str, str, str]:
-    """Commits: add docs/other.md, add docs/old.md, rename old.md to new.md."""
+def make_repo(root: Path) -> tuple[str, str, str, str]:
+    """Commits: add other.md, add and rename old.md, then add, change, and delete gone.md."""
     root.mkdir()
     git(root, "init", "-q", "-b", "main")
     git(root, "config", "user.email", "ci@example.invalid")
@@ -35,7 +35,16 @@ def make_repo(root: Path) -> tuple[str, str, str]:
     added = git(root, "rev-parse", "HEAD")
     git(root, "mv", "docs/old.md", "docs/new.md")
     git(root, "commit", "-qm", "rename")
-    return first, added, git(root, "rev-parse", "HEAD")
+    (root / "docs" / "gone.md").write_text("gone\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "gone")
+    (root / "docs" / "gone.md").write_text("gone again\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "change gone")
+    changed_gone = git(root, "rev-parse", "HEAD")
+    git(root, "rm", "-q", "docs/gone.md")
+    git(root, "commit", "-qm", "delete gone")
+    return first, added, changed_gone, git(root, "rev-parse", "HEAD")
 
 
 def side_commit(root: Path) -> str:
@@ -112,7 +121,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="parity-selftest-") as temp:
         root = Path(temp)
         t3 = root / "t3"
-        first, added, tip = make_repo(t3)
+        first, added, changed_gone, tip = make_repo(t3)
         side = side_commit(t3)
         pins = (tip, make_repo(root / "orca")[2], make_repo(root / "codex")[2])
         repo = root / "baton"
@@ -132,6 +141,21 @@ def main() -> int:
                 row(commit=f"`{added[:10]}`", upstream="T3: `docs/new.md`"),
                 0,
                 "0 bad commits",
+            ),
+            (
+                "deleted path alias",
+                row(
+                    commit=f"`{changed_gone[:10]}`",
+                    upstream="T3: `docs/gone.md` (now `docs/new.md`)",
+                ),
+                0,
+                "0 bad commits",
+            ),
+            (
+                "deleted path without alias",
+                row(commit=f"`{changed_gone[:10]}`", upstream="T3: `docs/new.md`"),
+                1,
+                "changed none of the cited upstream paths",
             ),
             (
                 "missing upstream",

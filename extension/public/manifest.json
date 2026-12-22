@@ -11,6 +11,7 @@
     "type": "module"
   },
   "permissions": [
-    "nativeMessaging"
+    "nativeMessaging",
+    "storage"
   ]
 }

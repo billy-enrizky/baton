@@ -58,6 +58,7 @@ pub mod project_setup;
 pub mod projects;
 pub mod provider_runtime;
 pub mod pty;
+pub mod pty_host;
 pub mod question_reply;
 pub mod redact;
 pub mod resources;

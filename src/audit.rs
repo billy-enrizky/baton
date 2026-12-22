@@ -58,6 +58,9 @@ pub enum AuditAction {
     QueueDelete,
     ThreadFork,
     ThreadCreate,
+    PtyOpen,
+    PtyWrite,
+    PtyClose,
     ScheduleAdd,
     ScheduleRemove,
     SchedulePause,
@@ -105,6 +108,9 @@ impl AuditAction {
             AuditAction::QueueDelete => "queue.delete",
             AuditAction::ThreadFork => "thread.fork",
             AuditAction::ThreadCreate => "thread.create",
+            AuditAction::PtyOpen => "pty.open",
+            AuditAction::PtyWrite => "pty.write",
+            AuditAction::PtyClose => "pty.close",
             AuditAction::ScheduleAdd => "schedule.add",
             AuditAction::ScheduleRemove => "schedule.remove",
             AuditAction::SchedulePause => "schedule.pause",
@@ -169,7 +175,10 @@ impl AuditAction {
             AuditAction::TurnSubmitRequest | AuditAction::QueueAdd | AuditAction::QueueDelete => {
                 OPERATE_SCOPE
             }
-            AuditAction::ThreadCreate => OPERATE_SCOPE,
+            AuditAction::ThreadCreate
+            | AuditAction::PtyOpen
+            | AuditAction::PtyWrite
+            | AuditAction::PtyClose => OPERATE_SCOPE,
         }
     }
 }

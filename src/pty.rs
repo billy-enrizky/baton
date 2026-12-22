@@ -224,6 +224,48 @@ impl PtySession {
         (bytes, truncated)
     }
 
+    /// Returns the newest scrollback once and clears the pending window under
+    /// one lock, so a reconnecting surface cannot lose output that arrives
+    /// between the history read and the pending drain.
+    pub fn attach(&mut self, limit: usize) -> PtySnapshot {
+        let mut guard = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start = guard.bytes.len().saturating_sub(limit);
+        let bytes = guard.bytes.iter().skip(start).copied().collect();
+        let truncated = guard.truncated || start > 0;
+        guard.pending.clear();
+        guard.pending_truncated = false;
+        PtySnapshot {
+            bytes,
+            truncated,
+            finished: guard.finished,
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .finished
+    }
+
+    /// Drains at most `limit` bytes. The second value is true when more output
+    /// remains or the pending window overflowed, so the caller can poll again
+    /// instead of treating the chunk as a complete screen.
+    pub fn take_output_limited(&mut self, limit: usize) -> (Vec<u8>, bool) {
+        let mut guard = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let take = guard.pending.len().min(limit);
+        let bytes: Vec<u8> = guard.pending.drain(..take).collect();
+        let more = !guard.pending.is_empty();
+        let truncated = std::mem::replace(&mut guard.pending_truncated, false) || more;
+        (bytes, truncated)
+    }
+
     pub fn try_wait(&mut self) -> Result<Option<PtyExit>> {
         match self.child.try_wait() {
             Ok(Some(status)) => Ok(Some(PtyExit {

@@ -1065,6 +1065,7 @@ pub async fn socket_loop(
     engine: Option<EnginePool>,
 ) -> Result<()> {
     let listener = TokioUnixListener::from_std(listener).context("register the host socket")?;
+    let pty = crate::pty_host::PtyRegistry::default();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     // The host terminal is the pairing surface. A daemonized host sees EOF
     // immediately and keeps serving with no host commands.
@@ -1094,12 +1095,13 @@ pub async fn socket_loop(
                 match accepted {
                     Ok((stream, _address)) => {
                         let store = store.clone();
-                        let engine = engine.clone();
-                        let home = home.to_path_buf();
-                        clients.push(tokio::spawn(async move {
-                            if let Err(error) =
-                                serve_socket_client(store, stream, engine, home).await
-                            {
+                            let engine = engine.clone();
+                            let home = home.to_path_buf();
+                            let pty = pty.clone();
+                            clients.push(tokio::spawn(async move {
+                                if let Err(error) =
+                                    serve_socket_client(store, stream, engine, home, pty).await
+                                {
                                 eprintln!("baton: socket client ended: {error}");
                             }
                         }));
@@ -1686,6 +1688,7 @@ async fn serve_socket_client(
     stream: UnixStream,
     engine: Option<EnginePool>,
     home: std::path::PathBuf,
+    pty: crate::pty_host::PtyRegistry,
 ) -> Result<()> {
     let peer = socket_peer_uid(&stream)?;
     let host = unsafe { libc::getuid() };
@@ -1706,7 +1709,7 @@ async fn serve_socket_client(
     while let Some(line) = lines.next_line().await? {
         let response = {
             let store = store.lock().unwrap();
-            handle_socket_line(&store, &home, &line, engine.as_ref())
+            handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
         };
         let mut text = serde_json::to_string(&response)?;
         text.push('\n');
@@ -1717,11 +1720,28 @@ async fn serve_socket_client(
 
 /// Socket requests carry a grant id and secret. `ping` is the only request
 /// answered without one, so a readiness probe needs no credential.
+#[cfg(test)]
 fn handle_socket_line(
     store: &BatonStore,
     home: &std::path::Path,
     line: &str,
     engine: Option<&EnginePool>,
+) -> Value {
+    handle_socket_line_with_pty(
+        store,
+        home,
+        line,
+        engine,
+        &crate::pty_host::PtyRegistry::default(),
+    )
+}
+
+fn handle_socket_line_with_pty(
+    store: &BatonStore,
+    home: &std::path::Path,
+    line: &str,
+    engine: Option<&EnginePool>,
+    pty: &crate::pty_host::PtyRegistry,
 ) -> Value {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return error_response(Value::Null, "malformed_line", "line is not JSON");
@@ -1761,7 +1781,8 @@ fn handle_socket_line(
             return error_response(id, "unauthenticated", "grant_id and secret are required");
         };
         let required = match command {
-            "submit" | "retry" | "queue-delete" | "trust-request" | "thread-create" => "operate",
+            "submit" | "retry" | "queue-delete" | "trust-request" | "thread-create"
+            | "pty-open" | "pty-write" | "pty-close" | "pty-resize" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
             "auth-api-key" => "settings",
@@ -1822,6 +1843,180 @@ fn handle_socket_line(
             return error_response(id, "malformed_line", "efforts args.provider is required");
         };
         return response(id, crate::host_catalog::efforts(provider));
+    }
+    if command == "pty-open" {
+        let grant = grant.expect("pty-open requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let cwd = args
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| crate::pty_host::default_cwd(home));
+        if !cwd.is_dir() {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("{} is not a directory", cwd.display()),
+            );
+        }
+        let program = args
+            .and_then(|args| args.get("program"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::shell::default_shell().to_string_lossy().to_string());
+        let program_args = args
+            .and_then(|args| args.get("args"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let cols = args
+            .and_then(|args| args.get("cols"))
+            .and_then(Value::as_u64)
+            .unwrap_or(80)
+            .clamp(1, 500) as u16;
+        let rows = args
+            .and_then(|args| args.get("rows"))
+            .and_then(Value::as_u64)
+            .unwrap_or(24)
+            .clamp(1, 200) as u16;
+        return match pty.open(&program, &program_args, &cwd, cols, rows) {
+            Ok(pty_id) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    Some(&pty_id),
+                    None,
+                    crate::audit::AuditAction::PtyOpen,
+                    &json!({"program": program, "cwd": cwd.to_string_lossy(), "cols": cols, "rows": rows}),
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(id, json!({"id": pty_id}))
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "pty-write" {
+        let grant = grant.expect("pty-write requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(pty_id) = args.and_then(|args| args.get("id")).and_then(Value::as_str) else {
+            return error_response(id, "malformed_line", "pty-write args.id is required");
+        };
+        let Some(data) = args
+            .and_then(|args| args.get("data"))
+            .and_then(Value::as_str)
+            .and_then(|data| {
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.decode(data).ok()
+            })
+        else {
+            return error_response(id, "malformed_line", "pty-write args.data must be base64");
+        };
+        return match pty.write(pty_id, &data) {
+            Ok(command) => {
+                if let Some(text) = command {
+                    let environment = engine
+                        .map(EnginePool::environment)
+                        .unwrap_or_else(|| "unclaimed".into());
+                    if let Ok(event) = crate::audit::grant_event(
+                        &grant.grant_id,
+                        &environment,
+                        Some(pty_id),
+                        None,
+                        crate::audit::AuditAction::PtyWrite,
+                        &json!({"pty": pty_id, "bytes": text.len(), "text": text}),
+                    ) {
+                        let _ = store.append_audit_event(&event);
+                    }
+                }
+                response(id, json!({"id": pty_id, "written": data.len()}))
+            }
+            Err(error) => error_response(id, "not_found", error.to_string()),
+        };
+    }
+    if command == "pty-resize" {
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(pty_id) = args.and_then(|args| args.get("id")).and_then(Value::as_str) else {
+            return error_response(id, "malformed_line", "pty-resize args.id is required");
+        };
+        let cols = args
+            .and_then(|args| args.get("cols"))
+            .and_then(Value::as_u64)
+            .unwrap_or(80)
+            .clamp(1, 500) as u16;
+        let rows = args
+            .and_then(|args| args.get("rows"))
+            .and_then(Value::as_u64)
+            .unwrap_or(24)
+            .clamp(1, 200) as u16;
+        return match pty.resize(pty_id, cols, rows) {
+            Ok(()) => response(id, json!({"id": pty_id, "cols": cols, "rows": rows})),
+            Err(error) => error_response(id, "not_found", error.to_string()),
+        };
+    }
+    if command == "pty-snapshot" {
+        let Some(pty_id) = value
+            .get("args")
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "pty-snapshot args.id is required");
+        };
+        return match pty.snapshot(pty_id) {
+            Ok(snapshot) => response(id, snapshot),
+            Err(error) => error_response(id, "not_found", error.to_string()),
+        };
+    }
+    if command == "pty-attach" {
+        let Some(pty_id) = value
+            .get("args")
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "pty-attach args.id is required");
+        };
+        return match pty.attach(pty_id) {
+            Ok(snapshot) => response(id, snapshot),
+            Err(error) => error_response(id, "not_found", error.to_string()),
+        };
+    }
+    if command == "pty-close" {
+        let grant = grant.expect("pty-close requires a verified grant");
+        let Some(pty_id) = value
+            .get("args")
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "pty-close args.id is required");
+        };
+        return match pty.close(pty_id) {
+            Ok(()) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    Some(pty_id),
+                    None,
+                    crate::audit::AuditAction::PtyClose,
+                    &json!({"pty": pty_id}),
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(id, json!({"id": pty_id, "closed": true}))
+            }
+            Err(error) => error_response(id, "not_found", error.to_string()),
+        };
     }
     if command == "auth-api-key" {
         let grant = grant.expect("auth-api-key requires a verified grant");
@@ -4963,6 +5158,86 @@ mod tests {
         assert!(error.to_string().contains("absolute"), "{error}");
         let error = parse_pair(vec!["--bogus"]).unwrap_err();
         assert!(error.to_string().contains("unknown pair option"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_mutations_require_operate_scope() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+
+        for (id, command, args) in [
+            (1, "pty-open", json!({"program": "/bin/sh"})),
+            (2, "pty-write", json!({"id": "missing", "data": "eAo="})),
+            (3, "pty-close", json!({"id": "missing"})),
+            (
+                4,
+                "pty-resize",
+                json!({"id": "missing", "cols": 80, "rows": 24}),
+            ),
+        ] {
+            let denied = handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(&read, command, id, args),
+                None,
+                &pty,
+            );
+            assert_eq!(
+                denied["error"]["code"], "not_permitted",
+                "{command}: {denied}"
+            );
+        }
+
+        let missing = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                "pty-write",
+                5,
+                json!({"id": "missing", "data": "eAo="}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(missing["error"]["code"], "not_found", "{missing}");
+
+        for (id, command) in [(6, "pty-attach"), (7, "pty-snapshot")] {
+            let read_ok = handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(&read, command, id, json!({"id": "missing"})),
+                None,
+                &pty,
+            );
+            assert_eq!(
+                read_ok["error"]["code"], "not_found",
+                "{command}: {read_ok}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -289,6 +289,21 @@ def main() -> int:
         after_text = "\n".join(after.lines())
         (evidence / "screen-after.txt").write_text(after_text + "\n")
 
+        find_text = ""
+        if not args.child_source:
+            os.write(master, b"/find Strict schemas\r")
+            if not wait_for_screen(
+                master, "find | 1 match", args.timeout, args.width, args.height, transcript
+            ):
+                raise RuntimeError("/find did not list the answered card")
+            pump(master, 0.2, transcript)
+            found = Screen(args.width, args.height)
+            found.feed(bytes(transcript).decode("utf-8", "replace"))
+            find_text = "\n".join(found.lines())
+            (evidence / "screen-find.txt").write_text(find_text + "\n")
+            os.write(master, b"\x1b")
+            pump(master, 0.2, transcript)
+
         if state_path.is_file():
             for line in state_path.read_text().splitlines():
                 try:
@@ -318,6 +333,13 @@ def main() -> int:
             missing.append("the raw key leaked to the question screen")
         if not any(line.endswith("קצר│") for line in before_text.splitlines()):
             missing.append("an RTL description aligned to the right edge")
+        if not args.child_source:
+            if "Strict schemas or UI flexibility?" not in find_text:
+                missing.append("the answered card's question text in /find")
+            if "[you]" not in find_text:
+                missing.append("the answered card as a user row in /find")
+            if SECRET in find_text:
+                missing.append("the raw key leaked into /find")
         passed = (
             answers is not None
             and answers.get("schema_preference", {}).get("answers") == expected["schema_preference"]

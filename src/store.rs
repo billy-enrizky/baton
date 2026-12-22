@@ -5210,6 +5210,49 @@ impl BatonStore {
         Ok(turn)
     }
 
+    /// Stores an answered card's user row inside the caller's transaction.
+    /// The answer belongs to the latest turn that asked; a thread with no turn
+    /// row takes the next message turn under its current provider.
+    fn insert_question_answer_message_on(
+        tx: &Connection,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<i64> {
+        let latest: Option<(i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT turn, provider, model FROM turns WHERE thread_id = ? ORDER BY turn DESC LIMIT 1",
+                params![thread_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (turn, provider, model) = match latest {
+            Some(row) => row,
+            None => {
+                let (provider, model): (String, Option<String>) = tx.query_row(
+                    "SELECT current_provider, current_model FROM threads WHERE id = ?",
+                    params![thread_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let turn: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(turn), 0) + 1 FROM messages WHERE thread_id = ?",
+                    params![thread_id],
+                    |row| row.get(0),
+                )?;
+                (turn, provider, model)
+            }
+        };
+        tx.execute(
+            "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, ?, 'user', ?, ?, ?, ?)",
+            params![thread_id, turn, provider, model, text, now_iso()],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE threads SET updated_at = ? WHERE id = ?",
+            params![now_iso(), thread_id],
+        )?;
+        Ok(id)
+    }
+
     /// Inserts the user message and the running turn row, after proving no
     /// other work owns the thread. A queue drain skips only the queue guard
     /// because the caller already popped one row.
@@ -6501,6 +6544,23 @@ impl BatonStore {
         let id = self.db.last_insert_rowid();
         self.touch_thread(thread_id)?;
         Ok(id)
+    }
+
+    /// Records an answered card and its audit row in one transaction. The
+    /// answer becomes a user row on the turn that asked, so `/find`, handoff,
+    /// and the transcript count it like a typed reply.
+    pub fn add_question_answer_with_audit(
+        &self,
+        thread_id: &str,
+        text: &str,
+        event: &NewAuditEvent,
+    ) -> Result<AuditEventRow> {
+        let created_at = now_iso();
+        let tx = self.write()?;
+        Self::insert_question_answer_message_on(&tx, thread_id, text)?;
+        let id = Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(Self::audit_event_row(id, created_at, event))
     }
 
     /// Stores one terminal command and its captured result as two adjacent
@@ -12668,6 +12728,78 @@ CREATE TABLE audit_events (
             turn.owner_start,
             crate::process::process_start(std::process::id())
         );
+    }
+
+    #[test]
+    fn an_answered_card_is_a_user_row_on_the_turn_that_asked() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "answer".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .submit_turn(&thread.id, ProviderId::Codex, Some("gpt"), "hello", false)
+            .unwrap();
+        let event = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "installation",
+            Some("question-1"),
+            Some(&thread.id),
+            crate::audit::AuditAction::QuestionAnswer,
+            &serde_json::json!({"request_id": "question-1", "prompts": 1}),
+        )
+        .unwrap();
+
+        store
+            .add_question_answer_with_audit(&thread.id, "> Which?\n\nCI", &event)
+            .unwrap();
+
+        let messages = store.list_messages(&thread.id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, "user");
+        assert_eq!(messages[1].turn, 1);
+        assert_eq!(messages[1].provider.as_deref(), Some("codex"));
+        assert_eq!(messages[1].model.as_deref(), Some("gpt"));
+        assert_eq!(messages[1].text, "> Which?\n\nCI");
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_answered_card_without_a_turn_row_takes_the_next_message_turn() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "answer".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("sonnet".into()),
+            })
+            .unwrap();
+        let event = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "installation",
+            Some("question-1"),
+            Some(&thread.id),
+            crate::audit::AuditAction::QuestionAnswer,
+            &serde_json::json!({"request_id": "question-1", "prompts": 1}),
+        )
+        .unwrap();
+
+        store
+            .add_question_answer_with_audit(&thread.id, "> Which?\n\nA", &event)
+            .unwrap();
+
+        let messages = store.list_messages(&thread.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].turn, 1);
+        assert_eq!(messages[0].provider.as_deref(), Some("claude"));
+        assert_eq!(messages[0].model.as_deref(), Some("sonnet"));
     }
 
     #[test]

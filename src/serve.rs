@@ -2256,7 +2256,13 @@ fn submit_request(
                         return error_response(id, "internal", error.to_string());
                     }
                 };
-                if let Err(error) = store.append_audit_event(&audit) {
+                let text = crate::question_reply::answer_transcript(
+                    &taken.pending.questions,
+                    &taken.answers,
+                );
+                if let Err(error) =
+                    store.add_question_answer_with_audit(&taken.pending.thread_id, &text, &audit)
+                {
                     engine_link.put_back_question(taken);
                     let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
                     return error_response(id, "internal", error.to_string());
@@ -3013,7 +3019,10 @@ fn answer_request(
             return error_response(id, "internal", error.to_string());
         }
     };
-    if let Err(error) = store.append_audit_event(&audit) {
+    let text = crate::question_reply::answer_transcript(&taken.pending.questions, &taken.answers);
+    if let Err(error) =
+        store.add_question_answer_with_audit(&taken.pending.thread_id, &text, &audit)
+    {
         engine.put_back_question(taken);
         let _ = store.forget_idempotent_request(key, ANSWER_OPERATION);
         return error_response(id, "internal", error.to_string());
@@ -5908,6 +5917,27 @@ mod tests {
         );
         assert!(engine.list_questions(&[], None).is_empty());
 
+        let messages = store.list_messages(&thread.id).unwrap();
+        let answer_row = messages.last().expect("the answered card is a row");
+        assert_eq!(answer_row.role, "user");
+        assert!(
+            answer_row.text.contains("Which features?"),
+            "{}",
+            answer_row.text
+        );
+        assert!(
+            answer_row.text.contains("CI, Installer"),
+            "{}",
+            answer_row.text
+        );
+        assert!(
+            answer_row.text.contains("Anything else?"),
+            "{}",
+            answer_row.text
+        );
+        assert!(answer_row.text.contains("***"), "{}", answer_row.text);
+        assert!(!answer_row.text.contains("private"), "{}", answer_row.text);
+
         let replay = handle_socket_line(
             &store,
             home.path(),
@@ -5968,6 +5998,11 @@ mod tests {
                 .count(),
             1,
             "a replay does not write a second row"
+        );
+        assert_eq!(
+            store.list_messages(&thread.id).unwrap().len(),
+            2,
+            "the seeded prompt plus one answer row; a replay adds none"
         );
     }
 

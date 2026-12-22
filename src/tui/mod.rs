@@ -30378,7 +30378,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     + 4
                     + if *expanded { 4 } else { 0 }
             }
-            Overlay::FindPicker { matches, .. } => matches.len().min(8) + 2,
+            Overlay::FindPicker { matches, .. } => matches.len().min(8) + 3,
             Overlay::EffortPicker { .. } => 10,
             Overlay::SnoozePicker { .. } => 9,
             Overlay::SchedulePicker { rows, selected, .. } => {
@@ -42718,11 +42718,14 @@ fn question_answer_payload(question: &QuestionState) -> serde_json::Value {
 }
 
 /// Records the answers before they are sent, so an answer cannot reach the
-/// provider with no row that names the request.
+/// provider with no row that names the request. A live card also stores its
+/// readable question and answer as a user row; a follow-up stores that row
+/// when its own prompt is submitted.
 fn record_question_answers(
     store: &Arc<Mutex<BatonStore>>,
     home: &std::path::Path,
     question: &QuestionState,
+    transcript: bool,
 ) -> anyhow::Result<()> {
     let event = crate::audit::event(
         crate::audit::TUI_ACTOR,
@@ -42732,7 +42735,13 @@ fn record_question_answers(
         crate::audit::AuditAction::QuestionAnswer,
         &question_answer_payload(question),
     )?;
-    store.lock().unwrap().append_audit_event(&event)?;
+    let store = store.lock().unwrap();
+    if transcript {
+        let text = crate::question_reply::answer_transcript(&question.questions, &question.answers);
+        store.add_question_answer_with_audit(&question.thread_id, &text, &event)?;
+    } else {
+        store.append_audit_event(&event)?;
+    }
     Ok(())
 }
 
@@ -43053,26 +43062,7 @@ fn question_answer_labels(prompt: Option<&QuestionPrompt>, answers: &[String]) -
 /// The display form of a question answer. A secret prompt keeps its option
 /// labels, because the provider wrote them, and hides every custom value.
 fn question_answer_display(prompt: Option<&QuestionPrompt>, answers: &[String]) -> String {
-    let Some(prompt) = prompt else {
-        return question_answer_labels(None, answers);
-    };
-    if !prompt.secret {
-        return question_answer_labels(Some(prompt), answers);
-    }
-    let labels = answers
-        .iter()
-        .map(|answer| {
-            prompt
-                .options
-                .iter()
-                .find(|option| &option.id == answer || &option.label == answer)
-                .map(|option| option.label.clone())
-        })
-        .collect::<Option<Vec<_>>>();
-    match labels {
-        Some(labels) if !labels.is_empty() => labels.join(", "),
-        _ => "***".to_string(),
-    }
+    crate::question_reply::answer_display(prompt, answers)
 }
 
 /// The two forms of a follow-up prompt. The provider reads the real answer;
@@ -43297,7 +43287,7 @@ fn finish_question_answers(
         .follow_up_questions
         .remove(&(question.thread_id.clone(), question.id.clone()));
     if follow_up {
-        match record_question_answers(store, &state.home, &question) {
+        match record_question_answers(store, &state.home, &question, false) {
             Ok(()) => {
                 let provider = store
                     .lock()
@@ -43329,7 +43319,7 @@ fn finish_question_answers(
         }
         return;
     }
-    match record_question_answers(store, &state.home, &question) {
+    match record_question_answers(store, &state.home, &question, true) {
         Ok(()) => {
             if question.respond.send(question.answers).is_err() {
                 state.notice = Some("question request expired".into());
@@ -51818,6 +51808,138 @@ mod tests {
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].action, "question.answer");
+    }
+
+    #[test]
+    fn a_live_question_answer_is_stored_and_found() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::QuestionRequest {
+                id: "question-request".into(),
+                source: None,
+                questions: vec![QuestionPrompt {
+                    id: "pick".into(),
+                    header: "Pick".into(),
+                    question: "Which features?".into(),
+                    options: vec![
+                        QuestionOption {
+                            id: String::new(),
+                            label: "CI".into(),
+                            description: String::new(),
+                        },
+                        QuestionOption {
+                            id: String::new(),
+                            label: "Installer".into(),
+                            description: String::new(),
+                        },
+                    ],
+                    allow_custom: false,
+                    multi_select: false,
+                    secret: false,
+                }],
+                respond: sender,
+            },
+        );
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers[0].answers, vec!["CI".to_string()]);
+
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].role, "user");
+        assert!(messages[0].text.contains("Which features?"), "{messages:?}");
+        assert!(messages[0].text.contains("CI"), "{messages:?}");
+        state.history = messages;
+        let _ = render_state(&state, 100, 20);
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/find Which features",
+        );
+        let Overlay::FindPicker { matches, .. } = &state.overlay else {
+            panic!("expected the find picker");
+        };
+        assert_eq!(matches.len(), 1, "{matches:?}");
+    }
+
+    #[test]
+    fn a_secret_question_answer_is_masked_in_the_stored_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, _receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::QuestionRequest {
+                id: "secret-question".into(),
+                source: None,
+                questions: vec![QuestionPrompt {
+                    id: "secret".into(),
+                    header: "Secret".into(),
+                    question: "Token?".into(),
+                    options: Vec::new(),
+                    allow_custom: true,
+                    multi_select: false,
+                    secret: true,
+                }],
+                respond: sender,
+            },
+        );
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        for character in "hunter2".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(messages[0].text.contains("Token?"), "{messages:?}");
+        assert!(messages[0].text.contains("***"), "{messages:?}");
+        assert!(!messages[0].text.contains("hunter2"), "{messages:?}");
     }
 
     #[test]
@@ -80817,6 +80939,20 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("no matches for \"absent\""));
+    }
+
+    #[test]
+    fn find_picker_shows_its_only_match() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::FindPicker {
+            selected: 0,
+            matches: vec![(1, "[you] ...the only needle...".into())],
+        };
+        let screen = buffer_lines(&render_state(&state, 100, 24)).join("\n");
+        assert!(screen.contains("find | 1 match"), "{screen}");
+        assert!(screen.contains("[you] ...the only needle..."), "{screen}");
     }
 
     #[test]

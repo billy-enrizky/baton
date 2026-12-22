@@ -7,6 +7,9 @@ use crate::types::ProviderId;
 
 pub const DEFAULT_HANDOFF_CHAR_BUDGET: usize = 24000;
 const PER_MESSAGE_CHAR_LIMIT: usize = 4000;
+const HANDOFF_PAGE_SIZE: usize = 64;
+const HANDOFF_FETCH_MARGIN: usize = 8192;
+const HANDOFF_MAX_FETCH_ROWS: usize = 4096;
 
 pub struct HandoffMessage {
     pub role: String,
@@ -48,7 +51,97 @@ pub fn parse_handoff_answer(answer: &str) -> HandoffChoice {
 pub struct PreviewInputs {
     pub messages: Vec<HandoffMessage>,
     pub unseen: usize,
+    pub omitted: usize,
     pub has_session: bool,
+}
+
+/// The newest unseen messages that can fit a handoff, plus the newest user
+/// instruction even when it falls outside that window. `omitted` counts real
+/// conversation rows the window left behind, so the rendered marker names the
+/// whole gap. A bare `/compact` is not conversation and is excluded.
+pub struct WindowedMessages {
+    pub messages: Vec<HandoffMessage>,
+    pub unseen: usize,
+    pub omitted: usize,
+}
+
+fn handoff_block_cost(text: &str) -> usize {
+    text.len().min(PER_MESSAGE_CHAR_LIMIT) + 96
+}
+
+fn handoff_message(row: &crate::store::MessageRow, secrets: &[String]) -> HandoffMessage {
+    HandoffMessage {
+        role: row.role.clone(),
+        provider: row.provider.clone(),
+        model: row.model.clone(),
+        text: crate::redact::redact(&row.text, secrets).into_owned(),
+    }
+}
+
+/// Loads only the newest unseen rows needed for the budget and the newest
+/// instruction. Pages walk backward through the thread index, so a long
+/// thread does not materialize every old tool row before the budget is known.
+pub fn windowed_messages(
+    store: &crate::store::BatonStore,
+    thread_id: &str,
+    covered_turn: i64,
+    secrets: &[String],
+    char_budget: Option<usize>,
+) -> Result<Option<WindowedMessages>> {
+    let (unseen, considered) = store.handoff_message_counts(thread_id, covered_turn)?;
+    if unseen == 0 {
+        return Ok(None);
+    }
+    let budget = char_budget.unwrap_or(DEFAULT_HANDOFF_CHAR_BUDGET);
+    let fetch_budget = budget.saturating_add(HANDOFF_FETCH_MARGIN);
+    let mut rows: Vec<crate::store::MessageRow> = Vec::new();
+    let mut loaded_considered = 0usize;
+    let mut scanned = 0usize;
+    let mut used = 0usize;
+    let mut before = i64::MAX;
+    'pages: loop {
+        let page = store.list_messages_since_turn_before(
+            thread_id,
+            covered_turn,
+            before,
+            HANDOFF_PAGE_SIZE,
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        before = page.first().map(|row| row.id).unwrap_or(0);
+        for row in page.into_iter().rev() {
+            scanned += 1;
+            if row.role == "user" && row.text.trim() == "/compact" {
+                if scanned >= HANDOFF_MAX_FETCH_ROWS {
+                    break 'pages;
+                }
+                continue;
+            }
+            loaded_considered += 1;
+            used += handoff_block_cost(&row.text);
+            rows.push(row);
+            if used >= fetch_budget || scanned >= HANDOFF_MAX_FETCH_ROWS {
+                break 'pages;
+            }
+        }
+    }
+    if let Some(instruction) = store.latest_handoff_instruction(thread_id, covered_turn)? {
+        if !rows.iter().any(|row| row.id == instruction.id) {
+            loaded_considered += 1;
+            rows.push(instruction);
+        }
+    }
+    rows.sort_by_key(|row| row.id);
+    let messages = rows
+        .iter()
+        .map(|row| handoff_message(row, secrets))
+        .collect();
+    Ok(Some(WindowedMessages {
+        messages,
+        unseen,
+        omitted: considered.saturating_sub(loaded_considered),
+    }))
 }
 
 pub fn preview_inputs(
@@ -57,19 +150,8 @@ pub fn preview_inputs(
     provider: ProviderId,
     home: &Path,
 ) -> Result<Option<PreviewInputs>> {
-    let prior = store.list_messages(&thread.id)?;
-    if prior.is_empty() {
-        return Ok(None);
-    }
     let session = store.get_provider_session(&thread.id, provider)?;
     let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
-    let unseen: Vec<&crate::store::MessageRow> = prior
-        .iter()
-        .filter(|message| message.turn > covered_turn)
-        .collect();
-    if unseen.is_empty() {
-        return Ok(None);
-    }
     let config = crate::config::resolve_config(home, Path::new(&thread.cwd));
     let secrets = crate::redact::collect(
         config
@@ -77,18 +159,13 @@ pub fn preview_inputs(
             .values()
             .filter_map(|provider| provider.api_key.as_deref()),
     );
-    let messages: Vec<HandoffMessage> = unseen
-        .iter()
-        .map(|message| HandoffMessage {
-            role: message.role.clone(),
-            provider: message.provider.clone(),
-            model: message.model.clone(),
-            text: crate::redact::redact(&message.text, &secrets).into_owned(),
-        })
-        .collect();
+    let Some(windowed) = windowed_messages(store, &thread.id, covered_turn, &secrets, None)? else {
+        return Ok(None);
+    };
     Ok(Some(PreviewInputs {
-        messages,
-        unseen: unseen.len(),
+        messages: windowed.messages,
+        unseen: windowed.unseen,
+        omitted: windowed.omitted,
         has_session: session.is_some(),
     }))
 }
@@ -107,15 +184,16 @@ pub fn preview_from_inputs(
     } else {
         NEW_HARNESS_INTRO
     };
-    let payload = handoff_prompt_with_intro(
+    let handoff = build_handoff_with_intro_and_omitted(
         &thread.cwd,
         &thread.title,
         &inputs.messages,
         git_status.as_deref(),
-        prompt,
         None,
         intro,
+        inputs.omitted,
     );
+    let payload = wrap_prompt_with_handoff(&handoff, prompt);
     let payload = crate::skill_dispatch::prompt_for_provider_from_in(
         provider,
         &payload,
@@ -160,6 +238,26 @@ pub fn build_handoff_with_intro(
     char_budget: Option<usize>,
     intro: &str,
 ) -> String {
+    build_handoff_with_intro_and_omitted(
+        cwd,
+        thread_title,
+        messages,
+        git_status,
+        char_budget,
+        intro,
+        0,
+    )
+}
+
+pub fn build_handoff_with_intro_and_omitted(
+    cwd: &str,
+    thread_title: &str,
+    messages: &[HandoffMessage],
+    git_status: Option<&str>,
+    char_budget: Option<usize>,
+    intro: &str,
+    omitted_before: usize,
+) -> String {
     let budget = char_budget.unwrap_or(DEFAULT_HANDOFF_CHAR_BUDGET);
     let mut sections: Vec<String> = Vec::new();
     sections.push("[baton context handoff]".to_string());
@@ -172,7 +270,11 @@ pub fn build_handoff_with_intro(
     sections.push("## Prior conversation (oldest first)".to_string());
     let fixed_estimate: usize = sections.iter().map(|section| section.len() + 1).sum::<usize>() + 200;
     let git_len = git_status.map(|status| status.len()).unwrap_or(0);
-    let rendered = render_messages(messages, budget.saturating_sub(fixed_estimate + git_len));
+    let rendered = render_messages(
+        messages,
+        budget.saturating_sub(fixed_estimate + git_len),
+        omitted_before,
+    );
     if rendered.is_empty() {
         sections.push("(no prior messages)".to_string());
     } else {
@@ -269,7 +371,7 @@ fn render_block(message: &HandoffMessage) -> String {
 /// Renders the newest messages that fit, reserving the latest instruction so a
 /// long run of replies cannot push the user's last direction out of the
 /// handoff.
-fn render_messages(messages: &[HandoffMessage], budget: usize) -> String {
+fn render_messages(messages: &[HandoffMessage], budget: usize, omitted_before: usize) -> String {
     if budget == 0 {
         return String::new();
     }
@@ -300,7 +402,8 @@ fn render_messages(messages: &[HandoffMessage], budget: usize) -> String {
     let considered = messages
         .iter()
         .filter(|message| !is_compaction_command(message))
-        .count();
+        .count()
+        .saturating_add(omitted_before);
     let mut lines: Vec<String> = blocks.into_iter().flatten().collect();
     if included < considered {
         lines.insert(
@@ -476,7 +579,7 @@ mod tests {
         }
         messages.push(message("user", "/compact"));
 
-        let rendered = render_messages(&messages, 5_000);
+        let rendered = render_messages(&messages, 5_000, 0);
         assert!(
             rendered.contains("Keep the public API unchanged."),
             "{rendered}"
@@ -499,7 +602,7 @@ mod tests {
             ));
         }
 
-        let rendered = render_messages(&messages, 2_000);
+        let rendered = render_messages(&messages, 2_000, 0);
         assert!(
             rendered.contains("the last direction: keep the CLI stable"),
             "{rendered}"
@@ -513,9 +616,96 @@ mod tests {
         let messages: Vec<HandoffMessage> = (0..5)
             .map(|index| message("assistant", &format!("reply {index}")))
             .collect();
-        let rendered = render_messages(&messages, 30);
+        let rendered = render_messages(&messages, 30, 0);
         assert!(rendered.contains("reply 4"), "{rendered}");
         assert!(!rendered.contains("reply 0"), "{rendered}");
+    }
+
+    #[test]
+    fn a_terminal_row_does_not_hide_an_unseen_conversation_row() {
+        let (_home, store, thread) = seeded();
+        store
+            .add_message(
+                "thread-handoff",
+                3,
+                "assistant",
+                Some("claude"),
+                None,
+                "unseen after the shell",
+            )
+            .unwrap();
+        store
+            .add_terminal_result("thread-handoff", "printf shell", "exit 0", "shell")
+            .unwrap();
+        let windowed = windowed_messages(&store, &thread.id, 2, &[], None)
+            .unwrap()
+            .expect("one unseen conversation row");
+        assert_eq!(windowed.unseen, 1);
+        assert_eq!(windowed.messages.len(), 1);
+        assert_eq!(windowed.messages[0].text, "unseen after the shell");
+    }
+
+    #[test]
+    fn a_long_thread_window_keeps_the_latest_instruction_without_loading_every_row() {
+        let (_home, store, thread) = seeded();
+        for index in 0..2000 {
+            store
+                .add_message(
+                    "thread-handoff",
+                    index + 3,
+                    "assistant",
+                    Some("claude"),
+                    None,
+                    &format!("reply {index} {}", "z".repeat(800)),
+                )
+                .unwrap();
+        }
+        let secrets = crate::redact::collect(["sk-live-abcdef123456"]);
+        let windowed = windowed_messages(&store, &thread.id, 0, &secrets, None)
+            .unwrap()
+            .expect("unseen messages");
+        assert_eq!(windowed.unseen, 2002);
+        assert!(
+            windowed.messages.len() < 60,
+            "loaded {} messages",
+            windowed.messages.len()
+        );
+        assert!(windowed.omitted > 0, "{}", windowed.omitted);
+        assert!(
+            windowed.messages.first().is_some_and(|message| {
+                message.role == "user" && message.text.contains("older secret")
+            }),
+            "the latest instruction must survive outside the window: {:?}",
+            windowed.messages.first().map(|message| &message.text)
+        );
+        assert!(
+            windowed
+                .messages
+                .last()
+                .is_some_and(|message| message.text.starts_with("reply 1999")),
+            "the newest reply must be present"
+        );
+        assert!(
+            windowed
+                .messages
+                .iter()
+                .all(|message| !message.text.contains("sk-live-abcdef123456")),
+            "the window still redacts secrets"
+        );
+
+        let payload = build_handoff_with_intro_and_omitted(
+            &thread.cwd,
+            &thread.title,
+            &windowed.messages,
+            None,
+            None,
+            NEW_HARNESS_INTRO,
+            windowed.omitted,
+        );
+        assert!(
+            payload.contains("earlier messages omitted"),
+            "the window must name the omitted history: {payload}"
+        );
     }
 
     #[test]

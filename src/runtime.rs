@@ -10,7 +10,7 @@ use crate::adapters::{
 };
 use crate::checkpoints::{capture_checkpoint_from_snapshot, capture_checkpoint_tree_from_snapshot};
 use crate::config::{provider_auth_env, resolve_config};
-use crate::handoff::{derive_title, git_status_summary, HandoffMessage};
+use crate::handoff::{derive_title, git_status_summary};
 use crate::store::{BatonStore, NewThread, SubmitRefused, ThreadRow};
 use crate::types::{PermissionMode, ProviderId, RateLimitInfo, TurnPhase, TurnUsage};
 
@@ -2331,7 +2331,17 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         None => (expanded_prompt, None),
     };
 
-    let (prior_messages, turn, session) = {
+    let mut secret_values: Vec<&str> = config
+        .providers
+        .values()
+        .filter_map(|provider| provider.api_key.as_deref())
+        .collect();
+    if let Some(key) = agent_api_key.as_deref() {
+        secret_values.push(key);
+    }
+    let secrets = crate::redact::collect(secret_values);
+
+    let (windowed, turn, session) = {
         let store = store.lock().unwrap();
         let current = store
             .get_thread(thread_id)?
@@ -2342,7 +2352,6 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         {
             anyhow::bail!("the thread harness changed before the turn started");
         }
-        let prior = store.list_messages(thread_id)?;
         let mut session = store.get_provider_session(thread_id, &key)?;
         if session
             .as_ref()
@@ -2351,6 +2360,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             store.clear_provider_session(thread_id, &key)?;
             session = None;
         }
+        let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
+        let windowed = if skip_handoff {
+            None
+        } else {
+            crate::handoff::windowed_messages(&store, thread_id, covered_turn, &secrets, None)?
+        };
         let audit = crate::audit::event(
             crate::audit::HOST_ENGINE_ACTOR,
             &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
@@ -2378,7 +2393,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 &audit,
             )?
             .0;
-        (prior, turn, session)
+        (windowed, turn, session)
     };
 
     let mut turn_ledger = TurnLedger::submitted(store, thread_id, turn);
@@ -2400,48 +2415,29 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             .rename_thread_if_placeholder(thread_id, &title)?;
     }
 
-    let mut secret_values: Vec<&str> = config
-        .providers
-        .values()
-        .filter_map(|provider| provider.api_key.as_deref())
-        .collect();
-    if let Some(key) = agent_api_key.as_deref() {
-        secret_values.push(key);
-    }
-    let secrets = crate::redact::collect(secret_values);
     let mut prompt = prompt_text.clone();
-    // A native session has already read the turns up to its marker. Sending it
-    // again would spend cache and repeat context, so only unseen turns travel.
-    let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
-    let unseen: Vec<&crate::store::MessageRow> = prior_messages
-        .iter()
-        .filter(|message| message.turn > covered_turn)
-        .collect();
-    if !skip_handoff && !unseen.is_empty() {
-        let handoff_messages: Vec<HandoffMessage> = unseen
-            .iter()
-            .map(|message| HandoffMessage {
-                role: message.role.clone(),
-                provider: message.provider.clone(),
-                model: message.model.clone(),
-                text: crate::redact::redact(&message.text, &secrets).into_owned(),
-            })
-            .collect();
-        let git_status = git_status_summary(std::path::Path::new(&cwd), 50);
-        let intro = if session.is_some() {
-            crate::handoff::RESUME_INTRO
-        } else {
-            crate::handoff::NEW_HARNESS_INTRO
-        };
-        prompt = crate::handoff::handoff_prompt_with_intro(
-            &cwd,
-            &thread_title,
-            &handoff_messages,
-            git_status.as_deref(),
-            &prompt_text,
-            None,
-            intro,
-        );
+    // A native session has already read the turns up to its marker, and the
+    // store window holds only the newest unseen rows plus the latest
+    // instruction, so a long thread never materializes every old tool row.
+    if !skip_handoff {
+        if let Some(windowed) = windowed {
+            let git_status = git_status_summary(std::path::Path::new(&cwd), 50);
+            let intro = if session.is_some() {
+                crate::handoff::RESUME_INTRO
+            } else {
+                crate::handoff::NEW_HARNESS_INTRO
+            };
+            let handoff = crate::handoff::build_handoff_with_intro_and_omitted(
+                &cwd,
+                &thread_title,
+                &windowed.messages,
+                git_status.as_deref(),
+                None,
+                intro,
+                windowed.omitted,
+            );
+            prompt = crate::handoff::wrap_prompt_with_handoff(&handoff, &prompt_text);
+        }
     }
     if let Some(provider) = builtin {
         let current = dispatch_prompt.as_deref().unwrap_or(&prompt_text);

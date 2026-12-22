@@ -6605,6 +6605,45 @@ impl BatonStore {
         Ok(rows)
     }
 
+    /// Total messages after a covered turn and how many of them are real
+    /// conversation rows. A bare `/compact` is excluded from the second count
+    /// because the handoff never renders it.
+    pub fn handoff_message_counts(
+        &self,
+        thread_id: &str,
+        covered_turn: i64,
+    ) -> Result<(usize, usize)> {
+        let (total, considered): (i64, i64) = self.db.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN role = 'user' AND TRIM(text, char(9) || char(10) || char(11) || char(12) || char(13) || ' ') = '/compact' THEN 0 ELSE 1 END), 0)
+             FROM messages WHERE thread_id = ? AND turn > ?",
+            params![thread_id, covered_turn],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((total.max(0) as usize, considered.max(0) as usize))
+    }
+
+    /// The newest user instruction after a covered turn that is not a bare
+    /// `/compact`. The handoff keeps it even when the recent-message window
+    /// starts after it.
+    pub fn latest_handoff_instruction(
+        &self,
+        thread_id: &str,
+        covered_turn: i64,
+    ) -> Result<Option<MessageRow>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT id, thread_id, turn, role, provider, model, text, created_at
+                 FROM messages
+                 WHERE thread_id = ? AND turn > ? AND role = 'user' AND TRIM(text, char(9) || char(10) || char(11) || char(12) || char(13) || ' ') <> '/compact'
+                 ORDER BY id DESC LIMIT 1",
+                params![thread_id, covered_turn],
+                Self::map_message,
+            )
+            .optional()?)
+    }
+
     /// Messages before an id, oldest first, capped at `limit`. A transcript
     /// page prepends this result and keeps its scroll anchored.
     pub fn list_messages_before(
@@ -6619,6 +6658,31 @@ impl BatonStore {
         )?;
         let mut rows = statement
             .query_map(params![thread_id, before, limit as i64], Self::map_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Messages newer than a covered turn, walking backward from an id
+    /// cursor and returning the page oldest first. The handoff budget pages
+    /// through this without loading messages the provider already saw.
+    pub fn list_messages_since_turn_before(
+        &self,
+        thread_id: &str,
+        after_turn: i64,
+        before: i64,
+        limit: usize,
+    ) -> Result<Vec<MessageRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, thread_id, turn, role, provider, model, text, created_at
+             FROM messages WHERE thread_id = ? AND turn > ? AND id < ?
+             ORDER BY id DESC LIMIT ?",
+        )?;
+        let mut rows = statement
+            .query_map(
+                params![thread_id, after_turn, before, limit as i64],
+                Self::map_message,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
         Ok(rows)

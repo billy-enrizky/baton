@@ -1,7 +1,7 @@
 # Cross-provider handoff
 
 ## Sub-features
-- A turn that switches harness attaches a handoff of the turns the target provider has not covered, capped at 24,000 characters. Configured secrets are redacted before the payload leaves the thread.
+- A turn that switches harness attaches a handoff of the turns the target provider has not covered, capped at 24,000 characters. The store walks backward from the newest unseen row and stops at the budget plus an 8,000-character margin, so a long thread never loads every old tool row. The newest real user instruction is always kept even when it sits outside that window, a bare `/compact` is never conversation, and the payload marks the total omitted count. Configured secrets are redacted before the payload leaves the thread.
 - The TUI previews the payload when the target harness or the target profile differs from the last stored turn. Enter sends with it, `n` sends without it, and Esc returns to the composer.
 - A lost native session on the same harness and profile sends immediately and the runtime builds the handoff without a preview. Neither the provider nor the account changed.
 - On a terminal, `baton exec` prints the payload and asks `[y]es with handoff, [n]o handoff, [c]ancel`. Empty or unknown input cancels, so an accidental Enter never sends a turn.
@@ -30,6 +30,8 @@ cargo test --locked --test core exec_preview_handoff_prints_the_redacted_payload
 
 - `preview_redacts_unseen_turns_and_uses_the_resume_intro` proves the covered-turn filter, redaction, resume intro, and prompt-once shape.
 - `preview_returns_none_when_every_turn_is_covered` proves a fully covered session has nothing to preview.
+- `a_long_thread_window_keeps_the_latest_instruction_without_loading_every_row` builds 2,002 unseen rows, proves fewer than 60 load, keeps the newest reply and the older instruction, reports omissions, and still redacts a configured secret. On a synthetic 20,000-message thread, two 10-run samples measured median 13.3ms and 16.4ms versus 80.6ms and 210.6ms for the former whole-history path in the same debug build, with worst p95 60.0ms versus 289.2ms.
+- `a_terminal_row_does_not_hide_an_unseen_conversation_row` proves a newer turn 0 shell row cannot hide an unseen conversation row.
 - `handoff_answers_are_explicit_and_empty_cancels` proves `y`/`yes`, `n`/`no`, and the cancel default.
 - `exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn` runs the binary, proves the payload is redacted, and proves the thread still has only its original messages.
 

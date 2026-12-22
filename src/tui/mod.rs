@@ -91730,6 +91730,31 @@ exit 1
     }
 
     #[test]
+    fn a_settled_subagent_starts_a_fresh_row() {
+        let mut entries = Vec::new();
+        track_subagent_started(&mut entries, Some("s1".into()), "Explore".into(), None, None);
+        track_subagent_finished(
+            &mut entries,
+            Some("s1".into()),
+            "Explore".into(),
+            "done".into(),
+            None,
+            None,
+        );
+        track_subagent_started(
+            &mut entries,
+            Some("s1".into()),
+            "Explore".into(),
+            Some("second run".into()),
+            None,
+        );
+        assert_eq!(entries.len(), 2, "a settled entry is not reused");
+        assert_eq!(entries[0].status, "done");
+        assert_eq!(entries[1].status, "running");
+        assert_eq!(entries[1].label, "Explore | second run");
+    }
+
+    #[test]
     fn orchestration_task_position_matches_the_followup_task() {
         let store = BatonStore::memory().unwrap();
         store

@@ -79,6 +79,7 @@ pub mod task_folder_pr;
 pub mod task_folder_ship;
 pub mod tasks;
 pub mod terminal;
+pub mod terminal_reopen;
 pub mod text_input;
 pub mod tui;
 pub mod types;

@@ -1195,8 +1195,7 @@ mod tests {
 
     #[test]
     fn a_scrollback_snapshot_keeps_the_newest_bounded_lines() {
-        let (program, args) =
-            sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
+        let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
         let exit = pump_until_exit(&mut pane);
         pump_until(&mut pane, |pane| rendered_text(pane).contains("line-200"));
@@ -1213,15 +1212,18 @@ mod tests {
 
     #[test]
     fn a_scrollback_snapshot_is_bounded_by_bytes() {
-        let (program, args) =
-            sh("i=1; while [ $i -le 40 ]; do echo line-$i; i=$((i+1)); done");
+        let (program, args) = sh("i=1; while [ $i -le 40 ]; do echo line-$i; i=$((i+1)); done");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
         let exit = pump_until_exit(&mut pane);
         pump_until(&mut pane, |pane| rendered_text(pane).contains("line-40"));
         assert!(exit.success(), "{exit:?}");
 
         let snapshot = pane.capture_scrollback(200, 64);
-        assert!(snapshot.len() <= 64, "snapshot was {} bytes", snapshot.len());
+        assert!(
+            snapshot.len() <= 64,
+            "snapshot was {} bytes",
+            snapshot.len()
+        );
         assert!(snapshot.contains("line-40"), "{snapshot}");
     }
 

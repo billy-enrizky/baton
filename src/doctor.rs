@@ -518,6 +518,7 @@ fn probe_latest(update: &HarnessUpdate) -> (Option<String>, Option<String>) {
 fn run_latest_command(program: &str, args: &[&str]) -> std::result::Result<String, String> {
     let mut command = std::process::Command::new(program);
     command.args(args).stdin(std::process::Stdio::null());
+    crate::windows_path::bound_windows_child_path_std(&mut command);
     match crate::git_workflow::run_command_with_timeout(
         command,
         "latest release",
@@ -595,6 +596,7 @@ fn latest_line(update: &HarnessUpdate) -> Option<String> {
 fn probe_version(executable: &Path) -> Option<String> {
     let mut command = std::process::Command::new(executable);
     command.arg("--version").stdin(std::process::Stdio::null());
+    crate::windows_path::bound_windows_child_path_std(&mut command);
     let output = crate::git_workflow::run_command_with_timeout(
         command,
         "harness --version",
@@ -763,6 +765,7 @@ pub fn run_harness_update(
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null());
+    crate::windows_path::bound_windows_child_path_std(&mut command);
     let output = crate::git_workflow::run_command_with_timeout_cancel(
         command,
         "harness update",

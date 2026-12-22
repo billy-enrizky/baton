@@ -1065,10 +1065,10 @@ pub fn build_adapters(
             // Cursor's ACP authenticate opens a browser login. Fail fast with
             // a clear hint instead of hanging a headless turn.
             if auth_env.is_empty() {
-                let status = std::process::Command::new(&cursor_spawn_program)
-                    .args(&cursor_spawn_leading)
-                    .arg("status")
-                    .output()?;
+                let mut status_command = std::process::Command::new(&cursor_spawn_program);
+                status_command.args(&cursor_spawn_leading).arg("status");
+                crate::windows_path::bound_windows_child_path_std(&mut status_command);
+                let status = status_command.output()?;
                 let text = format!(
                     "{}{}",
                     String::from_utf8_lossy(&status.stdout),
@@ -1155,6 +1155,7 @@ pub fn build_adapters(
                     for (key, value) in auth_env {
                         child.env(key, value);
                     }
+                    crate::windows_path::bound_windows_child_path_tokio(&mut child);
                     let child = child.spawn()?;
                     crate::adapters::child_halves(child)
                 },

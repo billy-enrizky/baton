@@ -546,6 +546,49 @@ fn is_root_claude_frame(value: &Value) -> bool {
     matches!(value.get("parent_tool_use_id"), None | Some(Value::Null))
 }
 
+/// The fallback a Claude `model_refusal_fallback` frame reports: the model the
+/// session moved to, whether it applies past this query, and the frame's own
+/// notice. A frame about a different query's original model is ignored.
+fn claude_refusal_fallback(
+    message: &Value,
+    requested_model: &str,
+) -> Option<(String, bool, Option<String>)> {
+    if message.get("type").and_then(Value::as_str) != Some("system")
+        || message.get("subtype").and_then(Value::as_str) != Some("model_refusal_fallback")
+    {
+        return None;
+    }
+    let model = message
+        .get("fallback_model")
+        .and_then(Value::as_str)?
+        .trim();
+    if model.is_empty() {
+        return None;
+    }
+    let normalize = |value: &str| {
+        value
+            .trim()
+            .to_ascii_lowercase()
+            .trim_end_matches("[1m]")
+            .to_string()
+    };
+    let original = message
+        .get("original_model")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !original.is_empty() && normalize(original) != normalize(requested_model) {
+        return None;
+    }
+    let session_scope = message.get("scope").and_then(Value::as_str) != Some("local");
+    let notice = message
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(300).collect::<String>());
+    Some((model.to_string(), session_scope, notice))
+}
+
 /// Claude reports one window per model in `modelUsage`. A result that names
 /// different windows is ambiguous, so it reports none instead of guessing.
 fn context_window_from_model_usage(value: Option<&Value>) -> Option<i64> {
@@ -1175,6 +1218,7 @@ impl BatonAdapter for ClaudeAdapter {
         // `tool_result.tool_use_id`. Keep the label so both events match.
         let mut tool_calls: HashMap<String, (String, Option<String>, Option<String>)> =
             HashMap::new();
+        let mut refusal_fallbacks: HashSet<String> = HashSet::new();
 
         loop {
             let line = tokio::select! {
@@ -1213,6 +1257,20 @@ impl BatonAdapter for ClaudeAdapter {
                         native_session_id: session_id.clone(),
                         rollout_path: None,
                     });
+                }
+            }
+            if let Some((fallback, session_scope, notice)) =
+                claude_refusal_fallback(&message, &input.model)
+            {
+                if refusal_fallbacks.insert(fallback.clone()) {
+                    let _ = emit.send(TurnEvent::Notice {
+                        text: notice.unwrap_or_else(|| {
+                            format!("claude switched to {fallback} after a safeguard refusal")
+                        }),
+                    });
+                }
+                if session_scope {
+                    let _ = emit.send(TurnEvent::ModelKept { model: fallback });
                 }
             }
             match message_type {
@@ -1834,6 +1892,136 @@ mod tests {
         assert_eq!(
             context_window_from_model_usage(Some(&serde_json::json!({ "a": {} }))),
             None
+        );
+    }
+
+    #[test]
+    fn a_refusal_fallback_names_its_scope_and_model() {
+        let session = json!({
+            "type": "system",
+            "subtype": "model_refusal_fallback",
+            "scope": "session",
+            "original_model": "claude-opus-5-5[1m]",
+            "fallback_model": "claude-opus-4-8",
+            "content": "Switched to Claude Opus 4.8"
+        });
+        assert_eq!(
+            claude_refusal_fallback(&session, "claude-opus-5-5"),
+            Some((
+                "claude-opus-4-8".into(),
+                true,
+                Some("Switched to Claude Opus 4.8".into())
+            ))
+        );
+        let local = json!({
+            "type": "system",
+            "subtype": "model_refusal_fallback",
+            "scope": "local",
+            "original_model": "claude-opus-5-5",
+            "fallback_model": "claude-opus-4-8"
+        });
+        assert_eq!(
+            claude_refusal_fallback(&local, "claude-opus-5-5").map(|(_, session, _)| session),
+            Some(false)
+        );
+        let other_query = json!({
+            "type": "system",
+            "subtype": "model_refusal_fallback",
+            "scope": "session",
+            "original_model": "claude-sonnet-4-5",
+            "fallback_model": "claude-opus-4-8"
+        });
+        assert_eq!(
+            claude_refusal_fallback(&other_query, "claude-opus-5-5"),
+            None
+        );
+        assert_eq!(
+            claude_refusal_fallback(&json!({"type": "system", "subtype": "init"}), "m"),
+            None
+        );
+    }
+
+    async fn refusal_fallback_events(scope: &str) -> Vec<TurnEvent> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("spawned twice"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let input = TurnStartInput {
+            thread_id: "thread-fallback".into(),
+            turn: 1,
+            cwd: "/work".into(),
+            model: "claude-opus-5-5".into(),
+            effort: None,
+            prompt: "hello".into(),
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+        };
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            for frame in [
+                json!({
+                    "type": "system",
+                    "subtype": "model_refusal_fallback",
+                    "scope": scope,
+                    "original_model": "claude-opus-5-5",
+                    "fallback_model": "claude-opus-4-8",
+                    "content": "Switched to Claude Opus 4.8"
+                }),
+                json!({"type": "result", "result": "done"}),
+            ] {
+                server_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            server_write.flush().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(adapter.start_turn(input, None, sender), driver);
+        result.unwrap();
+        receiver.try_iter().collect()
+    }
+
+    #[tokio::test]
+    async fn a_session_refusal_fallback_moves_the_thread_model() {
+        let events = refusal_fallback_events("session").await;
+        assert!(
+            events.iter().any(
+                |event| matches!(event, TurnEvent::ModelKept { model } if model == "claude-opus-4-8")
+            ),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |event| matches!(event, TurnEvent::Notice { text } if text == "Switched to Claude Opus 4.8")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_refusal_fallback_keeps_the_thread_model() {
+        let events = refusal_fallback_events("local").await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ModelKept { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |event| matches!(event, TurnEvent::Notice { text } if text == "Switched to Claude Opus 4.8")
+            ),
+            "{events:?}"
         );
     }
 

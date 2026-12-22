@@ -1,0 +1,14 @@
+import { describe, expect, test } from "bun:test";
+import manifestJson from "../public/manifest.json";
+
+const manifest = manifestJson as chrome.runtime.ManifestV3;
+
+describe("extension manifest", () => {
+  test("is an MV3 action that opens a workspace without broad permissions", () => {
+    expect(manifest.manifest_version).toBe(3);
+    expect(manifest.action?.default_popup).toBeUndefined();
+    expect(manifest.permissions ?? []).toEqual([]);
+    expect(manifest.host_permissions ?? []).toEqual([]);
+    expect(manifest.background?.service_worker).toBe("service-worker.js");
+  });
+});

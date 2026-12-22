@@ -1,0 +1,6 @@
+node_modules/
+dist/
+baton-extension.zip
+playwright-report/
+test-results/
+.DS_Store

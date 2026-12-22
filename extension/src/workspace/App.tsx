@@ -12,6 +12,18 @@ import {
   type ModelCatalog,
   type Thread,
 } from "./catalog";
+import {
+  auditTabs,
+  grantOrigin,
+  listGrants,
+  originOf,
+  readActiveTab,
+  readTab,
+  readTabs,
+  revokeOrigin,
+  type Snapshot,
+  type TabInfo,
+} from "./browser";
 
 const roleLabels: Record<string, string> = {
   user: "You",
@@ -49,6 +61,12 @@ export function App() {
   const [polling, setPolling] = useState(false);
   const [sending, setSending] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [tabs, setTabs] = useState<TabInfo[]>([]);
+  const [tabsLoaded, setTabsLoaded] = useState(false);
+  const [tabsBusy, setTabsBusy] = useState(false);
+  const [grants, setGrants] = useState<string[]>([]);
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
 
@@ -93,6 +111,8 @@ export function App() {
           setSelected(first.id);
           await loadHarness(first);
         }
+        const origins = await listGrants();
+        if (active) setGrants(origins);
       } catch (caught) {
         if (active) setError(String(caught));
       }
@@ -174,6 +194,72 @@ export function App() {
       setEffort(effortCatalog.effort.values[0] ?? "default");
     } catch (caught) {
       setError(String(caught));
+    }
+  }
+
+  async function refreshGrants() {
+    try {
+      setGrants(await listGrants());
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function readTabsNow() {
+    setTabsBusy(true);
+    setBrowserError(null);
+    try {
+      const found = await readTabs();
+      setTabs(found);
+      setTabsLoaded(true);
+      await auditTabs(found);
+      await refreshGrants();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    } finally {
+      setTabsBusy(false);
+    }
+  }
+
+  async function allowAndRead(tab: TabInfo) {
+    const origin = originOf(tab.url);
+    if (!origin) return;
+    setBrowserError(null);
+    try {
+      await grantOrigin(origin);
+      await refreshGrants();
+      setSnapshot(await readTab(tab));
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function readActivePage() {
+    setBrowserError(null);
+    try {
+      setSnapshot(await readActiveTab());
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function readGranted(tab: TabInfo) {
+    setBrowserError(null);
+    try {
+      setSnapshot(await readTab(tab));
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function revoke(origin: string) {
+    setBrowserError(null);
+    try {
+      await revokeOrigin(origin);
+    } catch (caught) {
+      setBrowserError(String(caught));
+    } finally {
+      await refreshGrants();
     }
   }
 
@@ -366,6 +452,86 @@ export function App() {
               }}
             />
           </Suspense>
+        ) : null}
+      </section>
+      <section className="browser-tabs" aria-labelledby="tabs-heading">
+        <div className="section-header">
+          <h2 id="tabs-heading">Browser tabs</h2>
+          <div className="section-header__actions">
+            <button
+              type="button"
+              data-action="read-active-tab"
+              onClick={() => void readActivePage()}
+            >
+              Read active page
+            </button>
+            <button type="button" data-action="read-tabs" onClick={() => void readTabsNow()}>
+              {tabsBusy ? "Reading..." : "Read tabs"}
+            </button>
+          </div>
+        </div>
+        {browserError ? (
+          <p className="catalog__error" role="alert">
+            {browserError}
+          </p>
+        ) : null}
+        {grants.length > 0 ? (
+          <ul className="grant-list">
+            {grants.map((origin) => (
+              <li key={origin}>
+                <span>{origin}</span>
+                <button
+                  type="button"
+                  data-action="revoke-grant"
+                  data-origin={origin}
+                  onClick={() => void revoke(origin)}
+                >
+                  Revoke
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {tabsLoaded && tabs.length === 0 ? <p>No tabs found.</p> : null}
+        {tabs.length > 0 ? (
+          <ul className="tab-list">
+            {tabs.map((tab) => {
+              const origin = originOf(tab.url);
+              const granted = origin !== null && grants.includes(origin);
+              return (
+                <li key={tab.id} className="tab-row" data-tab-id={tab.id}>
+                  <span className="tab-title">{tab.title || "Untitled"}</span>
+                  <span className="tab-origin">{origin ?? "Unsupported page"}</span>
+                  {origin ? (
+                    granted ? (
+                      <button
+                        type="button"
+                        data-action="read-tab"
+                        onClick={() => void readGranted(tab)}
+                      >
+                        Read page
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-action="grant-read-tab"
+                        onClick={() => void allowAndRead(tab)}
+                      >
+                        Allow and read
+                      </button>
+                    )
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+        {snapshot ? (
+          <article className="snapshot">
+            <h3>{snapshot.title || snapshot.origin}</h3>
+            <span className="snapshot__origin">{snapshot.origin}</span>
+            <pre>{snapshot.text}</pre>
+          </article>
         ) : null}
       </section>
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">

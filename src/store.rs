@@ -874,7 +874,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1245,6 +1245,11 @@ CREATE TABLE IF NOT EXISTS grants (
   revoked_at TEXT,
   label TEXT
 );
+CREATE TABLE IF NOT EXISTS browser_tab_grants (
+  origin TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  revoked_at TEXT
+);
 CREATE TABLE IF NOT EXISTS audit_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   actor TEXT NOT NULL CHECK (length(actor) > 0),
@@ -1384,8 +1389,9 @@ SELECT
     queue_edit_drafts.body,
     queue_edit_drafts.updated_at,
     subagents.effort,
-    schedules.claimed_at
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies
+    schedules.claimed_at,
+    browser_tab_grants.origin
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1454,6 +1460,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("live_replies", "updated_at"),
     ("subagents", "effort"),
     ("schedules", "claimed_at"),
+    ("browser_tab_grants", "origin"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -3932,12 +3939,7 @@ impl BatonStore {
     /// freezes while paused, and shifts its start forward by the paused span on
     /// resume, so elapsed time never includes a paused span. A repeated call
     /// with the same goal and pause flag leaves the clock untouched.
-    pub fn set_thread_goal(
-        &self,
-        id: &str,
-        goal: Option<&str>,
-        paused: bool,
-    ) -> Result<GoalClock> {
+    pub fn set_thread_goal(&self, id: &str, goal: Option<&str>, paused: bool) -> Result<GoalClock> {
         let write = self.write()?;
         let (current_goal, current_paused, current_started, current_paused_at): (
             Option<String>,
@@ -3974,7 +3976,9 @@ impl BatonStore {
                     }
                 } else {
                     let started_at = match (current_started, current_paused_at) {
-                        (Some(started), Some(paused_at)) => Some(shift_start(&started, &paused_at, &now)),
+                        (Some(started), Some(paused_at)) => {
+                            Some(shift_start(&started, &paused_at, &now))
+                        }
                         _ => Some(now.clone()),
                     };
                     GoalClock {
@@ -5975,6 +5979,70 @@ impl BatonStore {
             grant: row.summary(),
             event: Self::audit_event_row(id, created_at, event),
         })))
+    }
+
+    /// Grants one browser origin and commits the audit row in the same
+    /// transaction, so a grant can never exist without its record.
+    pub fn grant_browser_origin_with_audit(
+        &self,
+        origin: &str,
+        event: &NewAuditEvent,
+    ) -> Result<()> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "INSERT INTO browser_tab_grants (origin, created_at, revoked_at) VALUES (?, ?, NULL) \
+             ON CONFLICT(origin) DO UPDATE SET created_at = excluded.created_at, revoked_at = NULL",
+            params![origin, created_at],
+        )?;
+        Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Revokes one live browser origin and commits the audit row. Returns
+    /// false when the origin was not granted.
+    pub fn revoke_browser_origin_with_audit(
+        &self,
+        origin: &str,
+        event: &NewAuditEvent,
+    ) -> Result<bool> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        let changed = write.execute(
+            "UPDATE browser_tab_grants SET revoked_at = ? \
+             WHERE origin = ? AND revoked_at IS NULL",
+            params![created_at, origin],
+        )?;
+        if changed == 0 {
+            write.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(true)
+    }
+
+    pub fn browser_origin_granted(&self, origin: &str) -> Result<bool> {
+        let found = self
+            .db
+            .query_row(
+                "SELECT 1 FROM browser_tab_grants WHERE origin = ? AND revoked_at IS NULL",
+                params![origin],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_browser_origins(&self) -> Result<Vec<String>> {
+        let mut statement = self.db.prepare(
+            "SELECT origin FROM browser_tab_grants WHERE revoked_at IS NULL ORDER BY origin",
+        )?;
+        let rows = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     fn map_audit_event(row: &rusqlite::Row) -> rusqlite::Result<AuditEventRow> {
@@ -13356,7 +13424,10 @@ CREATE TABLE audit_events (
         let started = store
             .set_thread_goal(&thread.id, Some("ship the parser"), false)
             .unwrap();
-        let started_at = started.started_at.clone().expect("a set goal starts its clock");
+        let started_at = started
+            .started_at
+            .clone()
+            .expect("a set goal starts its clock");
         assert!(started.paused_at.is_none());
 
         // A repeated call with the same goal and pause flag is idempotent.
@@ -13369,7 +13440,10 @@ CREATE TABLE audit_events (
             .set_thread_goal(&thread.id, Some("ship the parser"), true)
             .unwrap();
         assert_eq!(paused.started_at.as_deref(), Some(started_at.as_str()));
-        let paused_at = paused.paused_at.clone().expect("pausing records its instant");
+        let paused_at = paused
+            .paused_at
+            .clone()
+            .expect("pausing records its instant");
 
         // A repeat while paused keeps the same frozen instant.
         let paused_again = store
@@ -13390,9 +13464,7 @@ CREATE TABLE audit_events (
 
         // Resuming shifts the start forward by the paused span, so the elapsed
         // value at the resume instant does not jump by the pause duration.
-        let before_resume = paused
-            .elapsed_seconds(chrono::Utc::now())
-            .unwrap();
+        let before_resume = paused.elapsed_seconds(chrono::Utc::now()).unwrap();
         let resumed = store
             .set_thread_goal(&thread.id, Some("ship the parser"), false)
             .unwrap();
@@ -13400,9 +13472,7 @@ CREATE TABLE audit_events (
         // Instants are millisecond-stamped, so a fast set and pause can share
         // one stamp; the start only ever moves forward.
         assert!(resumed.started_at.as_deref() >= Some(started_at.as_str()));
-        let after_resume = resumed
-            .elapsed_seconds(chrono::Utc::now())
-            .unwrap();
+        let after_resume = resumed.elapsed_seconds(chrono::Utc::now()).unwrap();
         assert!((after_resume - before_resume).abs() <= 2);
 
         // A new objective restarts the clock and clears a paused instant.
@@ -13412,10 +13482,7 @@ CREATE TABLE audit_events (
         assert!(replaced.paused_at.is_none());
         assert!(replaced.started_at >= resumed.started_at);
         assert!(
-            replaced
-                .elapsed_seconds(chrono::Utc::now())
-                .unwrap_or(999)
-                <= 1,
+            replaced.elapsed_seconds(chrono::Utc::now()).unwrap_or(999) <= 1,
             "a new objective restarts the clock"
         );
 

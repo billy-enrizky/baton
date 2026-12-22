@@ -1785,7 +1785,7 @@ fn handle_socket_line_with_pty(
             | "pty-open" | "pty-write" | "pty-close" | "pty-resize" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
-            "auth-api-key" => "settings",
+            "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" => "settings",
             _ => "read",
         };
         match crate::grants::verify(store, grant_id, secret) {
@@ -1843,6 +1843,215 @@ fn handle_socket_line_with_pty(
             return error_response(id, "malformed_line", "efforts args.provider is required");
         };
         return response(id, crate::host_catalog::efforts(provider));
+    }
+    if command == "tab-grant-create" {
+        let grant = grant.expect("tab-grant-create requires a verified grant");
+        let Some(raw) = value
+            .get("args")
+            .and_then(|args| args.get("origin"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-grant-create args.origin is required",
+            );
+        };
+        let Some(origin) = crate::browser::http_origin(raw) else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-grant-create origin must be an http(s) URL",
+            );
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabGrantCreate,
+            &json!({"origin": origin}),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.grant_browser_origin_with_audit(&origin, &event) {
+            Ok(()) => response(id, json!({"origin": origin, "granted": true})),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "tab-grant-revoke" {
+        let grant = grant.expect("tab-grant-revoke requires a verified grant");
+        let Some(raw) = value
+            .get("args")
+            .and_then(|args| args.get("origin"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-grant-revoke args.origin is required",
+            );
+        };
+        let Some(origin) = crate::browser::http_origin(raw) else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-grant-revoke origin must be an http(s) URL",
+            );
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabGrantRevoke,
+            &json!({"origin": origin}),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.revoke_browser_origin_with_audit(&origin, &event) {
+            Ok(revoked) => response(id, json!({"origin": origin, "revoked": revoked})),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "tab-grants" {
+        return match store.list_browser_origins() {
+            Ok(origins) => response(id, json!({"origins": origins})),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "tab-metadata-read" {
+        let grant = grant
+            .as_ref()
+            .expect("tab-metadata-read verified its grant");
+        let Some(tabs) = value
+            .get("args")
+            .and_then(|args| args.get("tabs"))
+            .and_then(Value::as_array)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-metadata-read args.tabs is required",
+            );
+        };
+        if tabs.len() > 2000 {
+            return error_response(id, "too_many_tabs", "read at most 2000 tabs per request");
+        }
+        let mut windows = std::collections::BTreeSet::new();
+        let mut origins = std::collections::BTreeSet::new();
+        for tab in tabs {
+            if let Some(window) = tab.get("windowId").and_then(Value::as_i64) {
+                windows.insert(window);
+            }
+            if let Some(origin) = tab
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(crate::browser::http_origin)
+            {
+                origins.insert(origin);
+            }
+        }
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabMetadataRead,
+            &json!({
+                "count": tabs.len(),
+                "windows": windows.len(),
+                "origins": origins.into_iter().collect::<Vec<_>>(),
+            }),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        return response(id, json!({"count": tabs.len()}));
+    }
+    if command == "tab-snapshot" {
+        let grant = grant.as_ref().expect("tab-snapshot verified its grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(url) = args
+            .and_then(|args| args.get("url"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "tab-snapshot args.url is required");
+        };
+        let Some(origin) = crate::browser::http_origin(url) else {
+            return error_response(id, "malformed_line", "tab-snapshot needs an http(s) URL");
+        };
+        let active_tab = args
+            .and_then(|args| args.get("via"))
+            .and_then(Value::as_str)
+            == Some("activeTab");
+        if !active_tab && !store.browser_origin_granted(&origin).unwrap_or(false) {
+            return error_response(
+                id,
+                "not_permitted",
+                format!("page reads for {origin} are not granted"),
+            );
+        }
+        let title = args
+            .and_then(|args| args.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let text = args
+            .and_then(|args| args.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if text.len() > 4 * 1024 * 1024 {
+            return error_response(id, "too_large", "tab snapshot text exceeds 4 MiB");
+        }
+        let secrets = event_secrets(home, home);
+        let (title, _) = crate::browser::sanitize_snapshot_text(title, &secrets, 4096);
+        let (text, truncated) = crate::browser::sanitize_snapshot_text(
+            text,
+            &secrets,
+            crate::browser::MAX_SNAPSHOT_BYTES,
+        );
+        let url = url.chars().take(8192).collect::<String>();
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabSnapshotRead,
+            &json!({
+                "origin": origin,
+                "url": url,
+                "bytes": text.len(),
+                "truncated": truncated,
+                "via": if active_tab { "activeTab" } else { "origin" },
+            }),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        return response(
+            id,
+            json!({
+                "origin": origin,
+                "url": url,
+                "title": title,
+                "text": text,
+                "bytes": text.len(),
+                "truncated": truncated,
+                "via": if active_tab { "activeTab" } else { "origin" },
+            }),
+        );
     }
     if command == "pty-open" {
         let grant = grant.expect("pty-open requires a verified grant");
@@ -5236,6 +5445,141 @@ mod tests {
             assert_eq!(
                 read_ok["error"]["code"], "not_found",
                 "{command}: {read_ok}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_grants_scope_snapshot_reads_and_redact() {
+        use crate::config::{AuthMode, BatonConfigFile, ProviderAuthFile};
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert(
+            "codex".to_string(),
+            ProviderAuthFile {
+                mode: Some(AuthMode::Api),
+                api_key: Some("sk-test-secret-123456".to_string()),
+                ..Default::default()
+            },
+        );
+        crate::config::save_config_file(
+            home.path(),
+            &BatonConfigFile {
+                providers,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let grant = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let request = |command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+        let call = |command: &str, id: u64, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(command, id, args),
+                None,
+                &crate::pty_host::PtyRegistry::default(),
+            )
+        };
+
+        let created = call(
+            "tab-grant-create",
+            1,
+            json!({"origin": "https://example.com/path"}),
+        );
+        assert_eq!(created["result"]["origin"], "https://example.com");
+        let listed = call("tab-grants", 2, json!({}));
+        assert_eq!(listed["result"]["origins"], json!(["https://example.com"]));
+
+        let snapshot = call(
+            "tab-snapshot",
+            3,
+            json!({
+                "url": "https://example.com/page",
+                "title": "Example",
+                "text": "hello sk-test-secret-123456",
+            }),
+        );
+        assert_eq!(snapshot["result"]["text"], "hello [redacted]");
+        assert_eq!(snapshot["result"]["truncated"], false);
+
+        let metadata = call(
+            "tab-metadata-read",
+            4,
+            json!({"tabs": [
+                {"windowId": 1, "url": "https://example.com/a"},
+                {"windowId": 2, "url": "file:///tmp/a"},
+            ]}),
+        );
+        assert_eq!(metadata["result"]["count"], 2);
+
+        let revoked = call(
+            "tab-grant-revoke",
+            5,
+            json!({"origin": "https://example.com"}),
+        );
+        assert_eq!(revoked["result"]["revoked"], true);
+        let denied = call(
+            "tab-snapshot",
+            6,
+            json!({"url": "https://example.com/page", "title": "Example", "text": "again"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let active = call(
+            "tab-snapshot",
+            7,
+            json!({
+                "url": "https://example.com/page",
+                "title": "Example",
+                "text": "active tab",
+                "via": "activeTab",
+            }),
+        );
+        assert_eq!(active["result"]["text"], "active tab");
+        assert_eq!(active["result"]["via"], "activeTab");
+
+        let invalid = call(
+            "tab-grant-create",
+            8,
+            json!({"origin": "file:///etc/passwd"}),
+        );
+        assert_eq!(invalid["error"]["code"], "malformed_line");
+
+        let actions = store
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect::<Vec<_>>();
+        for expected in [
+            "tab.grant.create",
+            "tab.metadata.read",
+            "tab.snapshot.read",
+            "tab.grant.revoke",
+        ] {
+            assert!(
+                actions.iter().any(|action| action == expected),
+                "{expected}"
             );
         }
     }

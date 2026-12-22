@@ -21,6 +21,7 @@ pub const TUI_ACTOR: &str = "tui";
 pub const HOST_SESSION_CONFIRMATION: &str = "host_session";
 pub const SCHEDULER_CONFIRMATION: &str = "host_schedule";
 pub const ADMIN_SCOPE: &str = "admin";
+pub const READ_SCOPE: &str = "read";
 pub const OPERATE_SCOPE: &str = "operate";
 pub const APPROVE_SCOPE: &str = "approve";
 pub const GIT_SCOPE: &str = "git";
@@ -61,6 +62,10 @@ pub enum AuditAction {
     PtyOpen,
     PtyWrite,
     PtyClose,
+    TabMetadataRead,
+    TabSnapshotRead,
+    TabGrantCreate,
+    TabGrantRevoke,
     ScheduleAdd,
     ScheduleRemove,
     SchedulePause,
@@ -111,6 +116,10 @@ impl AuditAction {
             AuditAction::PtyOpen => "pty.open",
             AuditAction::PtyWrite => "pty.write",
             AuditAction::PtyClose => "pty.close",
+            AuditAction::TabMetadataRead => "tab.metadata.read",
+            AuditAction::TabSnapshotRead => "tab.snapshot.read",
+            AuditAction::TabGrantCreate => "tab.grant.create",
+            AuditAction::TabGrantRevoke => "tab.grant.revoke",
             AuditAction::ScheduleAdd => "schedule.add",
             AuditAction::ScheduleRemove => "schedule.remove",
             AuditAction::SchedulePause => "schedule.pause",
@@ -179,6 +188,8 @@ impl AuditAction {
             | AuditAction::PtyOpen
             | AuditAction::PtyWrite
             | AuditAction::PtyClose => OPERATE_SCOPE,
+            AuditAction::TabMetadataRead | AuditAction::TabSnapshotRead => READ_SCOPE,
+            AuditAction::TabGrantCreate | AuditAction::TabGrantRevoke => SETTINGS_SCOPE,
         }
     }
 }

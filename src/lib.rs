@@ -4,6 +4,7 @@ mod test_support;
 pub mod acp_registry;
 pub mod activity;
 pub mod adapters;
+pub mod browser;
 pub mod antigravity_profile;
 pub mod antigravity_usage;
 pub mod attach;

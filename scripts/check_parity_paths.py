@@ -17,6 +17,7 @@ UPSTREAM_ROW = re.compile(
 )
 PATH_TOKEN = re.compile(r"`([^`]+)`")
 COMMIT_TOKEN = re.compile(r"`([0-9a-f]{7,40})`")
+RENAME_PAIR = re.compile(r"`([^`]+)`\s*\(now\s*`([^`]+)`\)")
 BATON_PATH = re.compile(
     r"^(?:(?:src|tests|docs|scripts|ci|\.agents|\.github)/[\w./-]+|"
     r"Cargo\.toml|Cargo\.lock|README\.md|install\.sh|install\.ps1)$"
@@ -139,6 +140,28 @@ def baton_evidence(kind: str, cells: list[str]) -> str | None:
     return None
 
 
+def parse_evidence(evidence: str) -> tuple[list[str], dict[str, str]]:
+    """The current paths in one evidence cell and the old-to-new rename aliases.
+
+    A deleted upstream file is written as `old/path` (now `new/path`): the new
+    path is cited for existence and the old path still counts for the commits
+    that changed it before the deletion.
+    """
+    paths: list[str] = []
+    renames: dict[str, str] = {}
+    for group in evidence.split(";"):
+        match = re.match(r"(T3|Orca|Codex):\s*(.*)", group.strip())
+        if not match:
+            continue
+        body = match.group(2)
+        renames.update(RENAME_PAIR.findall(body))
+        for path in PATH_TOKEN.findall(body):
+            if path in renames:
+                continue
+            paths.append(path)
+    return paths, renames
+
+
 def iter_evidence(document: Path):
     for line_number, kind, cells in table_rows(document):
         evidence = upstream_evidence(kind, cells)
@@ -149,7 +172,7 @@ def iter_evidence(document: Path):
             if not match:
                 continue
             label = {"T3": "T3 Code", "Orca": "Orca", "Codex": "Codex"}[match.group(1)]
-            for path in PATH_TOKEN.findall(match.group(2)):
+            for path in parse_evidence(match.group(0))[0]:
                 yield line_number, label, path
 
 
@@ -387,23 +410,19 @@ def iter_refresh_row_problems(document: Path, repo: Path):
 
 
 def refresh_row_paths(cells: list[str]) -> list[str]:
-    paths: list[str] = []
-    for group in cells[3].split(";"):
-        match = re.match(r"(T3|Orca|Codex):\s*(.*)", group.strip())
-        if match:
-            paths.extend(PATH_TOKEN.findall(match.group(2)))
-    return paths
+    return parse_evidence(cells[3])[0]
 
 
 def iter_refresh_rows(document: Path):
-    """Yield (line_number, label, commits, cited upstream paths) per refresh row."""
+    """Yield (line_number, label, commits, cited paths, rename aliases) per refresh row."""
     for line_number, kind, cells in table_rows(document):
         if kind != "refresh" or len(cells) != 5:
             continue
         label = REFRESH_LABELS.get(cells[0])
         if label is None:
             continue
-        yield line_number, label, COMMIT_TOKEN.findall(cells[1]), refresh_row_paths(cells)
+        paths, renames = parse_evidence(cells[3])
+        yield line_number, label, COMMIT_TOKEN.findall(cells[1]), paths, renames
 
 
 def git(checkout: Path, *args: str) -> subprocess.CompletedProcess:
@@ -463,10 +482,21 @@ def resolve_commit(checkout: Path, commit: str) -> str | None:
     return resolved.stdout.strip()
 
 
-def path_problem(checkout: Path, pin: str, commits: list[str], paths: list[str]) -> str | None:
+def path_problem(
+    checkout: Path,
+    pin: str,
+    commits: list[str],
+    paths: list[str],
+    renames: dict[str, str] | None = None,
+) -> str | None:
     fulls = {full for commit in commits if (full := resolve_commit(checkout, commit))}
+    renamed = renames or {}
     for path in paths:
-        if not (history(checkout, pin, path) & fulls):
+        changed = history(checkout, pin, path)
+        for old, new in renamed.items():
+            if new == path:
+                changed = changed | history(checkout, pin, old)
+        if not (changed & fulls):
             return f"cited path {path} was changed by none of the listed commits"
     return None
 
@@ -534,14 +564,14 @@ def main() -> int:
     refresh_commits = 0
     bad_commits: list[tuple[int, str, str, str]] = []
     bad_paths: list[tuple[int, str]] = []
-    for line_number, label, commits, paths in iter_refresh_rows(args.document):
+    for line_number, label, commits, paths, renames in iter_refresh_rows(args.document):
         checkout, pin = upstreams[label]
         refresh_commits += len(commits)
         for commit in commits:
-            problem = commit_problem(checkout, pin, commit, paths)
+            problem = commit_problem(checkout, pin, commit, paths + list(renames))
             if problem:
                 bad_commits.append((line_number, label, commit, problem))
-        problem = path_problem(checkout, pin, commits, paths)
+        problem = path_problem(checkout, pin, commits, paths, renames)
         if problem:
             bad_paths.append((line_number, problem))
 

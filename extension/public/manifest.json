@@ -19,5 +19,8 @@
   "optional_host_permissions": [
     "http://*/*",
     "https://*/*"
+  ],
+  "optional_permissions": [
+    "sessions"
   ]
 }

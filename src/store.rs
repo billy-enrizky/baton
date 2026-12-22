@@ -874,7 +874,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 33;
+pub const SCHEMA_VERSION: i64 = 34;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1250,6 +1250,16 @@ CREATE TABLE IF NOT EXISTS browser_tab_grants (
   created_at TEXT NOT NULL,
   revoked_at TEXT
 );
+CREATE TABLE IF NOT EXISTS browser_tab_actions (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  result TEXT,
+  undo_payload TEXT,
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  undone_at TEXT
+);
 CREATE TABLE IF NOT EXISTS audit_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   actor TEXT NOT NULL CHECK (length(actor) > 0),
@@ -1390,8 +1400,9 @@ SELECT
     queue_edit_drafts.updated_at,
     subagents.effort,
     schedules.claimed_at,
-    browser_tab_grants.origin
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants
+    browser_tab_grants.origin,
+    browser_tab_actions.id
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1461,6 +1472,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("subagents", "effort"),
     ("schedules", "claimed_at"),
     ("browser_tab_grants", "origin"),
+    ("browser_tab_actions", "id"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -6043,6 +6055,88 @@ impl BatonStore {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn insert_tab_action_with_audit(
+        &self,
+        id: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+        event: &NewAuditEvent,
+    ) -> Result<()> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "INSERT INTO browser_tab_actions (id, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+            params![id, kind, payload.to_string(), created_at],
+        )?;
+        Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(())
+    }
+
+    pub fn complete_tab_action_with_audit(
+        &self,
+        id: &str,
+        result: &serde_json::Value,
+        undo: &serde_json::Value,
+        event: &NewAuditEvent,
+    ) -> Result<bool> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        let changed = write.execute(
+            "UPDATE browser_tab_actions \
+             SET result = ?, undo_payload = ?, completed_at = ? \
+             WHERE id = ? AND completed_at IS NULL",
+            params![result.to_string(), undo.to_string(), created_at, id],
+        )?;
+        if changed == 0 {
+            write.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(true)
+    }
+
+    pub fn tab_action_for_undo(&self, id: &str) -> Result<Option<(String, serde_json::Value)>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT kind, undo_payload FROM browser_tab_actions \
+                 WHERE id = ? AND completed_at IS NOT NULL AND undone_at IS NULL",
+                params![id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(kind, undo)| {
+            let undo = undo
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            (kind, undo)
+        }))
+    }
+
+    pub fn mark_tab_action_undone_with_audit(
+        &self,
+        id: &str,
+        result: &serde_json::Value,
+        event: &NewAuditEvent,
+    ) -> Result<bool> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        let changed = write.execute(
+            "UPDATE browser_tab_actions SET undone_at = ?, result = ? \
+             WHERE id = ? AND undone_at IS NULL",
+            params![created_at, result.to_string(), id],
+        )?;
+        if changed == 0 {
+            write.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(true)
     }
 
     fn map_audit_event(row: &rusqlite::Row) -> rusqlite::Result<AuditEventRow> {

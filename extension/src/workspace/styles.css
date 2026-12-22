@@ -407,3 +407,71 @@ body {
     white-space: normal;
   }
 }
+
+.open-row {
+  display: flex;
+  align-items: end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.open-row label {
+  display: grid;
+  flex: 1;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.open-row input {
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.open-row button,
+.undo-bar button {
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 6px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.undo-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.undo-bar > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.undo-note {
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+@media (max-width: 640px) {
+  .open-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .undo-bar {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+}

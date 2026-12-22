@@ -1786,6 +1786,10 @@ fn handle_socket_line_with_pty(
             "respond" | "answer" => "approve",
             "trust" => "trust",
             "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" => "settings",
+            "tab-action"
+            | "tab-action-complete"
+            | "tab-action-undo"
+            | "tab-action-undo-complete" => "operate",
             _ => "read",
         };
         match crate::grants::verify(store, grant_id, secret) {
@@ -1843,6 +1847,190 @@ fn handle_socket_line_with_pty(
             return error_response(id, "malformed_line", "efforts args.provider is required");
         };
         return response(id, crate::host_catalog::efforts(provider));
+    }
+    if command == "tab-action" {
+        let grant = grant.expect("tab-action requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(kind) = args
+            .and_then(|args| args.get("kind"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "tab-action args.kind is required");
+        };
+        if !matches!(
+            kind,
+            "open_url" | "open_search" | "close_tab" | "restore_closed_tab"
+        ) {
+            return error_response(id, "malformed_line", "unsupported tab action");
+        }
+        let approved = args
+            .and_then(|args| args.get("approved"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if kind == "close_tab" && !approved {
+            return error_response(id, "approval_required", "closing a tab needs user approval");
+        }
+        let target = args
+            .and_then(|args| args.get("target"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if target.to_string().len() > 16 * 1024 {
+            return error_response(id, "too_large", "tab action target exceeds 16 KiB");
+        }
+        let reason = args
+            .and_then(|args| args.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(500)
+            .collect::<String>();
+        let turn = args
+            .and_then(|args| args.get("turn"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let action_id = uuid::Uuid::new_v4().to_string();
+        let payload = json!({
+            "id": &action_id,
+            "kind": kind,
+            "target": target,
+            "reason": reason,
+            "approved": approved,
+            "turn": turn,
+        });
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabAction,
+            &payload,
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.insert_tab_action_with_audit(&action_id, kind, &payload, &event) {
+            Ok(()) => response(id, json!({"actionId": action_id, "kind": kind})),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "tab-action-complete" {
+        let grant = grant.expect("tab-action-complete requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(action_id) = args
+            .and_then(|args| args.get("actionId"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-action-complete args.actionId is required",
+            );
+        };
+        let result = args
+            .and_then(|args| args.get("result"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let undo = args
+            .and_then(|args| args.get("undo"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let payload = json!({"id": action_id, "result": &result, "undo": &undo});
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabActionComplete,
+            &payload,
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.complete_tab_action_with_audit(action_id, &result, &undo, &event) {
+            Ok(true) => response(id, json!({"ok": true})),
+            Ok(false) => error_response(id, "not_found", "tab action is missing or complete"),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "tab-action-undo" {
+        let grant = grant.expect("tab-action-undo requires a verified grant");
+        let Some(action_id) = value
+            .get("args")
+            .and_then(|args| args.get("actionId"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-action-undo args.actionId is required",
+            );
+        };
+        let (kind, undo) = match store.tab_action_for_undo(action_id) {
+            Ok(Some(found)) => found,
+            Ok(None) => return error_response(id, "not_found", "tab action cannot be undone"),
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabActionUndo,
+            &json!({"id": action_id, "kind": &kind}),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        return response(
+            id,
+            json!({"actionId": action_id, "kind": kind, "undo": undo}),
+        );
+    }
+    if command == "tab-action-undo-complete" {
+        let grant = grant.expect("tab-action-undo-complete requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(action_id) = args
+            .and_then(|args| args.get("actionId"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "tab-action-undo-complete args.actionId is required",
+            );
+        };
+        let result = args
+            .and_then(|args| args.get("result"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let payload = json!({"id": action_id, "result": &result});
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::TabActionUndoComplete,
+            &payload,
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.mark_tab_action_undone_with_audit(action_id, &result, &event) {
+            Ok(true) => response(id, json!({"ok": true})),
+            Ok(false) => error_response(id, "not_found", "tab action was already undone"),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
     }
     if command == "tab-grant-create" {
         let grant = grant.expect("tab-grant-create requires a verified grant");
@@ -5445,6 +5633,97 @@ mod tests {
             assert_eq!(
                 read_ok["error"]["code"], "not_found",
                 "{command}: {read_ok}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tab_actions_require_approval_and_record_undo() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let request = |command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+        let call = |command: &str, id: u64, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(command, id, args),
+                None,
+                &crate::pty_host::PtyRegistry::default(),
+            )
+        };
+
+        let refused = call(
+            "tab-action",
+            1,
+            json!({"kind": "close_tab", "target": {"tabId": 7}, "reason": "close", "approved": false}),
+        );
+        assert_eq!(refused["error"]["code"], "approval_required");
+
+        let opened = call(
+            "tab-action",
+            2,
+            json!({
+                "kind": "open_url",
+                "target": {"url": "https://example.com"},
+                "reason": "open",
+                "approved": true,
+            }),
+        );
+        let action_id = opened["result"]["actionId"].as_str().unwrap().to_string();
+        let completed = call(
+            "tab-action-complete",
+            3,
+            json!({"actionId": action_id, "result": {"tabId": 9}, "undo": {"tabId": 9}}),
+        );
+        assert_eq!(completed["result"]["ok"], true);
+
+        let undo = call("tab-action-undo", 4, json!({"actionId": action_id}));
+        assert_eq!(undo["result"]["kind"], "open_url");
+        assert_eq!(undo["result"]["undo"]["tabId"], 9);
+        let done = call(
+            "tab-action-undo-complete",
+            5,
+            json!({"actionId": action_id, "result": {"closed": true}}),
+        );
+        assert_eq!(done["result"]["ok"], true);
+        let again = call("tab-action-undo", 6, json!({"actionId": action_id}));
+        assert_eq!(again["error"]["code"], "not_found");
+
+        let actions = store
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect::<Vec<_>>();
+        for expected in [
+            "tab.action",
+            "tab.action.complete",
+            "tab.action.undo",
+            "tab.action.undo.complete",
+        ] {
+            assert!(
+                actions.iter().any(|action| action == expected),
+                "{expected}"
             );
         }
     }

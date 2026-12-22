@@ -1049,7 +1049,10 @@ pub fn scan_opencode_sessions(binary: &str, limit: usize) -> Vec<DiscoveredSessi
 /// EAGAIN, ENOMEM, or ETXTBSY for a moment. Retry only those, twice.
 fn scanner_command(binary: &str, args: &[&str]) -> Option<std::process::Output> {
     for attempt in 0..3 {
-        match std::process::Command::new(binary).args(args).output() {
+        let mut command = std::process::Command::new(binary);
+        command.args(args);
+        crate::windows_path::bound_windows_child_path_std(&mut command);
+        match command.output() {
             Ok(output) => return Some(output),
             Err(error) if attempt < 2 && transient_spawn_error(&error) => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1175,8 +1178,10 @@ pub fn hydrate_session(session: &mut DiscoveredSession) -> anyhow::Result<()> {
     if !session.messages.is_empty() {
         return Ok(());
     }
-    let output = std::process::Command::new(&export.binary)
-        .args(["export", &export.session_id])
+    let mut command = std::process::Command::new(&export.binary);
+    command.args(["export", &export.session_id]);
+    crate::windows_path::bound_windows_child_path_std(&mut command);
+    let output = command
         .output()
         .with_context(|| format!("cannot run {} export", export.binary))?;
     if !output.status.success() {

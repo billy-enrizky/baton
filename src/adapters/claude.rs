@@ -533,6 +533,7 @@ impl ClaudeAdapter {
             command.env(key, value);
         }
         command.current_dir(&input.cwd);
+        crate::windows_path::bound_windows_child_path_tokio(&mut command);
         let child = command.spawn()?;
         let Some(recorder) = recorder else {
             return child_halves(child);

@@ -25,6 +25,7 @@ pub fn spawn_tracked_provider(
     recorder: &ProcessRecorder,
 ) -> Result<TransportHalves> {
     command.kill_on_drop(true);
+    crate::windows_path::bound_windows_child_path_tokio(&mut command);
     let child = command.spawn()?;
     let pid = child
         .id()
@@ -207,6 +208,7 @@ pub fn build_opencode_adapter_with_recorder(
                 uuid::Uuid::new_v4().simple()
             );
             let mut command = opencode_command(port, &password, auth_env, spawn_override.as_ref());
+            crate::windows_path::bound_windows_child_path_tokio(&mut command);
             let mut child = command.spawn()?;
             let pid = child
                 .id()
@@ -924,6 +926,7 @@ async fn run_droid_compaction(
     for (key, value) in &agent.env {
         command.env(key, value);
     }
+    crate::windows_path::bound_windows_child_path_tokio(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| anyhow::anyhow!("Droid compaction could not start: {error}"))?;

@@ -255,10 +255,39 @@ impl OpenCodeAdapter {
         let status = response.status();
         let text = response.text().await?;
         if !status.is_success() {
-            anyhow::bail!("opencode {path} failed ({status}): {text}");
+            let note = usage_limit_reset_note(&text, chrono::Utc::now()).unwrap_or_default();
+            anyhow::bail!("opencode {path} failed ({status}): {text}{note}");
         }
         Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }
+}
+
+/// An early start failure must release the turn's event sender, or the
+/// runtime's forwarder never sees the channel close and the thread stays
+/// running with no error on screen.
+async fn fail_start_turn(runtime: &OpenCodeRuntime, error: anyhow::Error) -> Result<()> {
+    *runtime.current_emit.lock().await = None;
+    Err(error)
+}
+
+/// ChatGPT-backed OpenAI models put the usage-limit reset in the 429 body as
+/// Unix seconds. The raw body stays in the error; the note names the wait in
+/// the same clock and countdown language as `/limits`.
+fn usage_limit_reset_note(body: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let frame: Value = serde_json::from_str(body).ok()?;
+    let stamp = frame
+        .pointer("/error/resets_at")
+        .and_then(Value::as_f64)
+        .filter(|stamp| stamp.is_finite())?;
+    let reset = chrono::DateTime::from_timestamp(stamp as i64, 0)?;
+    if reset <= now {
+        return None;
+    }
+    Some(format!(
+        "; usage limit resets {} ({})",
+        crate::snooze::wake_label(reset, now),
+        crate::snooze::reset_countdown((reset - now).num_seconds().max(0))
+    ))
 }
 
 enum EventWait {
@@ -834,7 +863,8 @@ async fn run_sync_turn(
     let status = response.status();
     let text = response.text().await?;
     if !status.is_success() {
-        anyhow::bail!("opencode message route failed ({status}): {text}");
+        let note = usage_limit_reset_note(&text, chrono::Utc::now()).unwrap_or_default();
+        anyhow::bail!("opencode message route failed ({status}): {text}{note}");
     }
     let frame: Value = serde_json::from_str(&text)?;
     match sync_turn_outcome(&frame) {
@@ -1732,7 +1762,10 @@ impl BatonAdapter for OpenCodeAdapter {
         *runtime.current_emit.lock().await = Some(emit.clone());
         let _ = &self.current_model;
         let model = resolve_turn_model(&runtime, &input.cwd, &input.model, &emit).await;
-        let (model_provider, _) = parse_model_slug(&model)?;
+        let (model_provider, _) = match parse_model_slug(&model) {
+            Ok(value) => value,
+            Err(error) => return fail_start_turn(&runtime, error).await,
+        };
         let sync_first = runtime
             .sync_providers
             .lock()
@@ -1832,14 +1865,21 @@ impl BatonAdapter for OpenCodeAdapter {
                     .post(&runtime, &format!("/api/session/{session_id}/model"), body)
                     .await;
                 // opencode >= 2 wraps the prompt text and accepts file parts.
-                let prompt_body = prompt_body(&input.prompt, std::path::Path::new(&input.cwd))?;
-                let admitted = self
+                let prompt_body = match prompt_body(&input.prompt, std::path::Path::new(&input.cwd)) {
+                    Ok(body) => body,
+                    Err(error) => return fail_start_turn(&runtime, error).await,
+                };
+                let admitted = match self
                     .post(
                         &runtime,
                         &format!("/api/session/{session_id}/prompt"),
                         prompt_body,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => return fail_start_turn(&runtime, error).await,
+                };
                 // The admitted input id is the user message id; OpenCode's
                 // revert API cuts history at this message.
                 if let Some(message_id) = admitted
@@ -1867,12 +1907,17 @@ impl BatonAdapter for OpenCodeAdapter {
                     "model": { "providerID": provider_id, "modelID": model_id },
                     "parts": [ { "type": "text", "text": input.prompt } ]
                 });
-                self.post(
-                    &runtime,
-                    &format!("/session/{session_id}/prompt_async"),
-                    body,
-                )
-                .await?;
+                match self
+                    .post(
+                        &runtime,
+                        &format!("/session/{session_id}/prompt_async"),
+                        body,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => return fail_start_turn(&runtime, error).await,
+                }
             }
         }
         *runtime.active_turn.lock().await = Some(ActiveTurn {
@@ -3004,5 +3049,35 @@ mod tests {
             None
         );
         assert_eq!(edit_summary("edit", &json!({})), None);
+    }
+
+    fn at(value: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn a_usage_limit_body_names_the_reset_wait() {
+        let now = at("2026-10-27T15:22:00Z");
+        let body = r#"{"error":{"type":"usage_limit_reached","resets_at":1793114741,"resets_in_seconds":222}}"#;
+        let note = usage_limit_reset_note(body, now).expect("a reset note");
+        assert!(note.contains("usage limit resets"), "{note}");
+        assert!(note.contains("in 3m"), "{note}");
+    }
+
+    #[test]
+    fn a_usage_limit_body_without_a_future_reset_adds_no_note() {
+        let now = at("2026-10-27T15:22:00Z");
+        assert!(
+            usage_limit_reset_note(r#"{"error":{"type":"usage_limit_reached"}}"#, now).is_none()
+        );
+        assert!(usage_limit_reset_note(
+            r#"{"error":{"resets_at":1793114741}}"#,
+            at("2026-10-28T00:00:00Z")
+        )
+        .is_none());
+        assert!(usage_limit_reset_note("not json", now).is_none());
+        assert!(usage_limit_reset_note(r#"{"error":{"resets_at":"soon"}}"#, now).is_none());
     }
 }

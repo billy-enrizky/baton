@@ -10985,29 +10985,7 @@ fn rate_limit_reset(resets_at: Option<i64>, now: chrono::DateTime<chrono::Utc>) 
 /// Human countdown for a limit reset. Days and hours are the useful units under
 /// pressure; minutes matter inside the hour.
 fn rate_limit_countdown(seconds: i64) -> String {
-    if seconds < 60 {
-        return "in under a minute".to_string();
-    }
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        return format!("in {minutes}m");
-    }
-    let hours = minutes / 60;
-    let rest = minutes % 60;
-    if hours < 24 {
-        return if rest == 0 {
-            format!("in {hours}h")
-        } else {
-            format!("in {hours}h {rest}m")
-        };
-    }
-    let days = hours / 24;
-    let rest_hours = hours % 24;
-    if rest_hours == 0 {
-        format!("in {days}d")
-    } else {
-        format!("in {days}d {rest_hours}h")
-    }
+    crate::snooze::reset_countdown(seconds)
 }
 
 fn apply_archive_command(

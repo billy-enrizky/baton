@@ -3448,17 +3448,32 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     if let Some(record) =
         crate::terminal_reopen::load_for(&state.home, &state.thread.id, &state.thread.cwd)
     {
-        let chord = state
-            .keymap
-            .binding("open_terminal")
-            .map(|binding| binding.spec())
-            .unwrap_or_else(|| "ctrl+b".to_string());
-        startup_notes.push(format!(
-            "pane {} was open in {} | {chord} reopens",
-            crate::sanitize::sanitize_single_line(&record.program),
-            crate::sanitize::sanitize_single_line(&record.cwd)
-        ));
-        state.terminal_reopen = Some(record);
+        let program = crate::sanitize::sanitize_single_line(&record.program);
+        let cwd = crate::sanitize::sanitize_single_line(&record.cwd);
+        let size = crossterm::terminal::size().ok();
+        if record.split && size.is_some_and(|(width, height)| auto_reopen_fits(width, height)) {
+            // The first draw has not measured the pane split yet.
+            state.secondary_pane_fits.set(true);
+            open_terminal_pane(
+                &mut state,
+                record.program,
+                record.args,
+                std::path::PathBuf::from(record.cwd),
+                Vec::new(),
+                true,
+            );
+            startup_notes.push(format!("pane {program} reopened in {cwd} | ctrl+g closes"));
+        } else {
+            let chord = state
+                .keymap
+                .binding("open_terminal")
+                .map(|binding| binding.spec())
+                .unwrap_or_else(|| "ctrl+b".to_string());
+            startup_notes.push(format!(
+                "pane {program} was open in {cwd} | {chord} reopens"
+            ));
+            state.terminal_reopen = Some(record);
+        }
     }
     if !startup_notes.is_empty() {
         state.notice = Some(startup_notes.join("\n"));
@@ -39892,6 +39907,12 @@ fn open_terminal_pane(
             state.notice = Some(format!("cannot open a terminal: {error}"));
         }
     }
+}
+
+/// A split pane is reopened automatically only when the window keeps the
+/// same split shape the pane was closed in.
+fn auto_reopen_fits(width: u16, height: u16) -> bool {
+    width >= 100 || height >= 24
 }
 
 fn project_name_for_trust(path: &str) -> String {
@@ -92087,6 +92108,13 @@ exit 1
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         );
+    }
+
+    #[test]
+    fn a_split_pane_auto_reopens_only_when_the_window_fits() {
+        assert!(auto_reopen_fits(120, 36));
+        assert!(auto_reopen_fits(80, 24));
+        assert!(!auto_reopen_fits(80, 20));
     }
 
     #[test]

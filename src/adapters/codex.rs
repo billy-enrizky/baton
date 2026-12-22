@@ -860,6 +860,13 @@ impl CodexAdapter {
                                 let failed =
                                     status == "failed" || exit_code.is_some_and(|code| code != 0);
                                 let output = item.get("aggregatedOutput").and_then(Value::as_str);
+                                if let Some(output) = output.filter(|text| !text.trim().is_empty())
+                                {
+                                    let _ = emit.send(TurnEvent::ToolOutput {
+                                        id: call_id.clone(),
+                                        output: output.to_string(),
+                                    });
+                                }
                                 let _ = emit.send(TurnEvent::ToolCompleted {
                                     id: call_id,
                                     tool: "shell".into(),

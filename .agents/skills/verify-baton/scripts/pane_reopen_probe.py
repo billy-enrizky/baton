@@ -89,11 +89,13 @@ def main() -> int:
             "terminal": {
                 "shell": "/bin/sh",
                 "args": ["-c", (
-                    'if [ -f .pane-history-marker ]; then printf REOPENED_OK; '
+                    'if [ -f .pane-history-marker ]; then '
+                    'printf \'REOPENED_OK:%s\' "$PANE_REOPEN_ENV"; '
                     'else : > .pane-history-marker; echo OLDEST_SCROLLBACK_LINE; '
                     'i=1; while [ $i -le 140 ]; do echo SCROLL_$i; '
                     'i=$((i+1)); done; printf SCROLLBACK_OK; fi; sleep 30'
                 )],
+                "env": {"PANE_REOPEN_ENV": "env-restored"},
             }
         }))
         subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
@@ -125,7 +127,8 @@ def main() -> int:
         )
 
         pid, master, screen, transcript, read, wait = start(binary, home, repo)
-        checks["pane auto-reopened"] = wait(lambda: "REOPENED_OK" in read(), 20)
+        checks["pane auto-reopened"] = wait(lambda: "REOPENED_OK:env-restored" in read(), 20)
+        checks["environment restored"] = "REOPENED_OK:env-restored" in read()
         checks["reopen note"] = "reopened" in read()
         os.write(master, b"\x1b[17~")
         wait(lambda: False, 0.4)
@@ -151,6 +154,7 @@ def main() -> int:
                 "recorded program",
                 "scrollback recorded",
                 "pane auto-reopened",
+                "environment restored",
                 "reopen note",
                 "restored history search",
             )

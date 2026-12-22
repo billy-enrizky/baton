@@ -34,6 +34,7 @@ use crate::store::{
     NewReviewNote, NewThread, PinMoveOutcome, RunVerdict, ThreadOpenWork, ThreadRow,
 };
 use crate::sync;
+use crate::terminal_reopen::TerminalEnvironmentSource;
 use crate::types::{
     normalize_reasoning_effort, ApprovalChoice, ApprovalDecision, PermissionMode, ProviderId,
     QuestionAnswer, QuestionPrompt, SessionMode, TurnPhase,
@@ -3457,12 +3458,16 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         if record.split && size.is_some_and(|(width, height)| auto_reopen_fits(width, height)) {
             // The first draw has not measured the pane split yet.
             state.secondary_pane_fits.set(true);
+            let pane_env = terminal_environment_for_record(&state.home, &store, &record);
             open_terminal_pane_with_history(
                 &mut state,
                 record.program,
                 record.args,
                 std::path::PathBuf::from(record.cwd),
-                Vec::new(),
+                TerminalPaneEnvironment {
+                    values: pane_env,
+                    source: record.environment,
+                },
                 true,
                 record.scrollback,
             );
@@ -12751,6 +12756,11 @@ enum TerminalOutcome {
     Closed,
 }
 
+struct TerminalPaneEnvironment {
+    values: Vec<(String, String)>,
+    source: TerminalEnvironmentSource,
+}
+
 /// Every key belongs to the terminal until the user closes it, except the
 /// terminal binding itself, which the caller turns into a focus toggle. The
 /// caller owns the pane's placement, so closing reports back instead of
@@ -13819,12 +13829,16 @@ fn handle_key(
                         "terminal focused | {chord} leaves focus | ctrl+g closes"
                     ));
                 } else if let Some(record) = state.terminal_reopen.clone() {
+                    let pane_env = terminal_environment_for_record(&state.home, store, &record);
                     open_terminal_pane_with_history(
                         state,
                         record.program,
                         record.args,
                         std::path::PathBuf::from(record.cwd),
-                        Vec::new(),
+                        TerminalPaneEnvironment {
+                            values: pane_env,
+                            source: record.environment,
+                        },
                         record.split,
                         record.scrollback,
                     );
@@ -19822,7 +19836,10 @@ fn handle_key(
                             program,
                             program_args,
                             pane_cwd,
-                            pane_env,
+                            TerminalPaneEnvironment {
+                                values: pane_env,
+                                source: TerminalEnvironmentSource::Project { root: root.clone() },
+                            },
                             requested_split,
                         );
                     }
@@ -27278,7 +27295,12 @@ fn handle_command(
                                 program,
                                 program_args,
                                 directory,
-                                pane_env,
+                                TerminalPaneEnvironment {
+                                    values: pane_env,
+                                    source: TerminalEnvironmentSource::Project {
+                                        root: root.clone(),
+                                    },
+                                },
                                 requested_split,
                             );
                         } else {
@@ -27312,7 +27334,7 @@ fn handle_command(
                     }
                 }
             }
-            let (program, program_args, pane_cwd, pane_env) = if args.is_empty() {
+            let (program, program_args, pane_cwd, pane_env, environment) = if args.is_empty() {
                 let (program, program_args) =
                     terminal.configured_shell().unwrap_or_else(terminal_shell);
                 let directory = match terminal.working_directory(&cwd) {
@@ -27322,7 +27344,13 @@ fn handle_command(
                         return;
                     }
                 };
-                (program, program_args, directory, terminal.environment())
+                (
+                    program,
+                    program_args,
+                    directory,
+                    terminal.environment(),
+                    TerminalEnvironmentSource::ConfigShell,
+                )
             } else if let Some(agent) = terminal.agent(&args[0]) {
                 let directory = match agent.working_directory(&cwd) {
                     Ok(directory) => directory,
@@ -27336,16 +27364,26 @@ fn handle_command(
                     agent.args.clone(),
                     directory,
                     agent.environment(),
+                    TerminalEnvironmentSource::ConfigAgent { id: agent.id.clone() },
                 )
             } else {
-                (args[0].clone(), args[1..].to_vec(), cwd.clone(), Vec::new())
+                (
+                    args[0].clone(),
+                    args[1..].to_vec(),
+                    cwd.clone(),
+                    Vec::new(),
+                    TerminalEnvironmentSource::None,
+                )
             };
             open_terminal_pane(
                 state,
                 program,
                 program_args,
                 pane_cwd,
-                pane_env,
+                TerminalPaneEnvironment {
+                    values: pane_env,
+                    source: environment,
+                },
                 requested_split,
             );
         }
@@ -40035,7 +40073,7 @@ fn open_terminal_pane(
     program: String,
     program_args: Vec<String>,
     pane_cwd: std::path::PathBuf,
-    pane_env: Vec<(String, String)>,
+    environment: TerminalPaneEnvironment,
     requested_split: bool,
 ) {
     open_terminal_pane_with_history(
@@ -40043,7 +40081,7 @@ fn open_terminal_pane(
         program,
         program_args,
         pane_cwd,
-        pane_env,
+        environment,
         requested_split,
         String::new(),
     );
@@ -40054,10 +40092,14 @@ fn open_terminal_pane_with_history(
     program: String,
     program_args: Vec<String>,
     pane_cwd: std::path::PathBuf,
-    pane_env: Vec<(String, String)>,
+    environment: TerminalPaneEnvironment,
     requested_split: bool,
     scrollback: String,
 ) {
+    let TerminalPaneEnvironment {
+        values: pane_env,
+        source: environment,
+    } = environment;
     let split = requested_split && state.secondary_pane_fits.get();
     match crate::terminal::TerminalPane::open_with_env_and_history(
         &program,
@@ -40077,6 +40119,7 @@ fn open_terminal_pane_with_history(
                     args: program_args.clone(),
                     cwd: pane_cwd.to_string_lossy().to_string(),
                     split,
+                    environment,
                     scrollback,
                     updated_at: 0,
                 },
@@ -40116,6 +40159,9 @@ fn remember_terminal_pane(
     split: bool,
 ) {
     let _ = pane.pump();
+    let environment = crate::terminal_reopen::load(home, thread_id)
+        .map(|record| record.environment)
+        .unwrap_or_default();
     let scrollback = pane.capture_scrollback(
         crate::terminal_reopen::MAX_SCROLLBACK_LINES,
         crate::terminal_reopen::MAX_SCROLLBACK_BYTES,
@@ -40128,10 +40174,70 @@ fn remember_terminal_pane(
             args: pane.args().to_vec(),
             cwd: pane.cwd().to_string_lossy().to_string(),
             split,
+            environment,
             scrollback,
             updated_at: 0,
         },
     );
+}
+
+fn terminal_environment_for_record(
+    home: &std::path::Path,
+    store: &Arc<Mutex<BatonStore>>,
+    record: &crate::terminal_reopen::TerminalRecord,
+) -> Vec<(String, String)> {
+    match &record.environment {
+        TerminalEnvironmentSource::None => Vec::new(),
+        TerminalEnvironmentSource::ConfigShell => {
+            let terminal = crate::config::load_terminal_config(home);
+            let (program, args) = terminal.configured_shell().unwrap_or_else(terminal_shell);
+            if program == record.program && args == record.args {
+                terminal.environment()
+            } else {
+                Vec::new()
+            }
+        }
+        TerminalEnvironmentSource::ConfigAgent { id } => {
+            let terminal = crate::config::load_terminal_config(home);
+            let Some(agent) = terminal.agent(id) else {
+                return Vec::new();
+            };
+            if agent.command == record.program && agent.args == record.args {
+                agent.environment()
+            } else {
+                Vec::new()
+            }
+        }
+        TerminalEnvironmentSource::Project { root } => {
+            let Ok(Some(project)) =
+                crate::project_config::read_terminal(std::path::Path::new(root))
+            else {
+                return Vec::new();
+            };
+            let trusted = store
+                .lock()
+                .unwrap()
+                .project_terminal_trust_digest(root)
+                .unwrap_or(None);
+            if trusted.as_deref() != Some(project.sha256.as_str()) {
+                return Vec::new();
+            }
+            let Some((program, args)) = project.config.configured_shell() else {
+                return Vec::new();
+            };
+            let Ok(directory) = project.config.working_directory(std::path::Path::new(root)) else {
+                return Vec::new();
+            };
+            if program == record.program
+                && args == record.args
+                && directory == std::path::Path::new(&record.cwd)
+            {
+                project.config.environment()
+            } else {
+                Vec::new()
+            }
+        }
+    }
 }
 
 fn remember_open_terminal_panes(state: &mut TuiState) {
@@ -91924,7 +92030,7 @@ exit 1
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join("baton.json"),
-            r#"{"terminal":{"shell":"/bin/sh","args":["-c","sleep 0.05"],"cwd":".","env":{"PROBE_ENV":"1"}}}"#,
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","sleep 0.05"],"cwd":".","env":{"PROBE_ENV":"project-env-marker"}}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -91966,6 +92072,20 @@ exit 1
                 .unwrap()
                 .is_none(),
             "terminal trust must not approve worktree.setup"
+        );
+        let record = crate::terminal_reopen::load(home.path(), &state.thread.id)
+            .expect("project pane record");
+        assert_eq!(
+            record.environment,
+            TerminalEnvironmentSource::Project {
+                root: project.path().to_string_lossy().to_string()
+            }
+        );
+        let saved = std::fs::read_to_string(crate::terminal_reopen::panes_path(home.path()))
+            .unwrap_or_default();
+        assert!(
+            !saved.contains("project-env-marker"),
+            "a project environment value reached the recovery file: {saved}"
         );
         state.overlay = Overlay::None;
         handle_command(&mut state, &store, &sender, "/term");
@@ -92523,6 +92643,7 @@ exit 1
             args: vec!["-c".into(), "printf reopened".into()],
             cwd: state.thread.cwd.clone(),
             split: false,
+            environment: TerminalEnvironmentSource::None,
             scrollback: "restored-history-line".into(),
             updated_at: 0,
         });
@@ -92556,6 +92677,188 @@ exit 1
         }
         assert!(screen.contains("restored-history-line"), "{screen}");
         assert!(screen.contains("reopened"), "{screen}");
+    }
+
+    fn terminal_record(
+        program: &str,
+        args: &[&str],
+        cwd: &str,
+        environment: TerminalEnvironmentSource,
+    ) -> crate::terminal_reopen::TerminalRecord {
+        crate::terminal_reopen::TerminalRecord {
+            thread_id: "thread".into(),
+            program: program.into(),
+            args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            cwd: cwd.into(),
+            split: true,
+            environment,
+            scrollback: String::new(),
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn restored_config_environment_is_attached_to_the_same_pane() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","sleep 1"],"env":{"REOPEN_SHELL":"shell-value"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let record = terminal_record(
+            "/bin/sh",
+            &["-c", "sleep 1"],
+            "/work",
+            TerminalEnvironmentSource::ConfigShell,
+        );
+
+        assert_eq!(
+            terminal_environment_for_record(home.path(), &store, &record),
+            vec![("REOPEN_SHELL".into(), "shell-value".into())]
+        );
+
+        let mut changed = record;
+        changed.program = "/bin/bash".into();
+        assert!(
+            terminal_environment_for_record(home.path(), &store, &changed).is_empty(),
+            "a changed command must not borrow the old environment"
+        );
+    }
+
+    #[test]
+    fn restored_agent_environment_requires_the_same_command() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"terminal":{"agents":[{"id":"probe","command":"/bin/sh","args":["-c","sleep 1"],"env":{"REOPEN_AGENT":"agent-value"}}]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let record = terminal_record(
+            "/bin/sh",
+            &["-c", "sleep 1"],
+            "/work",
+            TerminalEnvironmentSource::ConfigAgent { id: "probe".into() },
+        );
+        assert_eq!(
+            terminal_environment_for_record(home.path(), &store, &record),
+            vec![("REOPEN_AGENT".into(), "agent-value".into())]
+        );
+
+        let mut changed = record;
+        changed.args = vec!["-c".into(), "sleep 2".into()];
+        assert!(terminal_environment_for_record(home.path(), &store, &changed).is_empty());
+    }
+
+    #[test]
+    fn restored_project_environment_requires_current_trust_and_command() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","sleep 1"],"env":{"REOPEN_PROJECT":"project-value"}}}"#,
+        )
+        .unwrap();
+        let root = project.path().to_string_lossy().to_string();
+        let project_terminal = crate::project_config::read_terminal(project.path())
+            .unwrap()
+            .expect("project terminal");
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let record = terminal_record(
+            "/bin/sh",
+            &["-c", "sleep 1"],
+            &root,
+            TerminalEnvironmentSource::Project { root: root.clone() },
+        );
+        assert!(
+            terminal_environment_for_record(home.path(), &store, &record).is_empty(),
+            "an untrusted project supplied its environment"
+        );
+
+        let event = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            &crate::claim::installation_id(home.path()).unwrap_or_else(|| "test".into()),
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTerminalTrust,
+            &serde_json::json!({ "config_sha256": project_terminal.sha256 }),
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_project_terminal_trust(
+                &root,
+                Some(&project_terminal.sha256),
+                &crate::store::now_iso(),
+                &event,
+            )
+            .unwrap();
+        assert_eq!(
+            terminal_environment_for_record(home.path(), &store, &record),
+            vec![("REOPEN_PROJECT".into(), "project-value".into())]
+        );
+
+        let mut changed = record.clone();
+        changed.program = "/bin/bash".into();
+        assert!(terminal_environment_for_record(home.path(), &store, &changed).is_empty());
+
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","sleep 1"],"env":{"REOPEN_PROJECT":"changed"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            terminal_environment_for_record(home.path(), &store, &record).is_empty(),
+            "a changed project config kept the old terminal environment"
+        );
+    }
+
+    #[test]
+    fn ctrl_g_reopens_with_the_configured_environment() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","printf 'ENV:%s' \"$REOPEN_VALUE\""],"env":{"REOPEN_VALUE":"restored-value"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.terminal_reopen = Some(terminal_record(
+            "/bin/sh",
+            &["-c", r#"printf 'ENV:%s' "$REOPEN_VALUE""#],
+            &state.thread.cwd,
+            TerminalEnvironmentSource::ConfigShell,
+        ));
+        state.terminal_reopen.as_mut().unwrap().split = false;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+
+        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("ENV:restored-value") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("ENV:restored-value"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
     }
 
     #[test]
@@ -92597,8 +92900,16 @@ exit 1
         let record = crate::terminal_reopen::load(home.path(), &state.thread.id)
             .expect("closed pane record");
         assert!(record.split);
-        assert!(record.scrollback.contains("keep-40"), "{}", record.scrollback);
-        assert!(record.scrollback.contains("keep-1"), "{}", record.scrollback);
+        assert!(
+            record.scrollback.contains("keep-40"),
+            "{}",
+            record.scrollback
+        );
+        assert!(
+            record.scrollback.contains("keep-1"),
+            "{}",
+            record.scrollback
+        );
     }
 
     #[test]
@@ -92735,6 +93046,16 @@ exit 1
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         );
+        let record =
+            crate::terminal_reopen::load(home.path(), &state.thread.id).expect("agent pane record");
+        assert_eq!(
+            record.environment,
+            TerminalEnvironmentSource::ConfigAgent { id: "probe".into() }
+        );
+        assert_eq!(
+            serde_json::to_value(&record.environment).unwrap(),
+            serde_json::json!({"kind": "config_agent", "id": "probe"})
+        );
     }
 
     #[test]
@@ -92774,6 +93095,13 @@ exit 1
             &store,
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+        let record =
+            crate::terminal_reopen::load(home.path(), &state.thread.id).expect("shell pane record");
+        assert_eq!(record.environment, TerminalEnvironmentSource::ConfigShell);
+        assert_eq!(
+            serde_json::to_value(&record.environment).unwrap(),
+            serde_json::json!({"kind": "config_shell"})
         );
     }
 

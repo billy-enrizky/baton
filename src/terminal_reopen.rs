@@ -3,8 +3,8 @@
 //! the pane's environment is never written.
 
 use serde::{Deserialize, Serialize};
-use std::io::Write as _;
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const MAX_RECORDS: usize = 32;
@@ -16,6 +16,22 @@ const MAX_ARGS: usize = 32;
 pub const MAX_SCROLLBACK_BYTES: usize = 16 * 1024;
 pub const MAX_SCROLLBACK_LINES: usize = 200;
 
+/// Where a pane's environment came from. Only this reference is written; the
+/// values are read again from the current config when the pane reopens.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TerminalEnvironmentSource {
+    #[default]
+    None,
+    ConfigShell,
+    ConfigAgent {
+        id: String,
+    },
+    Project {
+        root: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalRecord {
     pub thread_id: String,
@@ -26,6 +42,8 @@ pub struct TerminalRecord {
     #[serde(default)]
     pub split: bool,
     #[serde(default)]
+    pub environment: TerminalEnvironmentSource,
+    #[serde(default)]
     pub scrollback: String,
     #[serde(default)]
     pub updated_at: i64,
@@ -33,6 +51,18 @@ pub struct TerminalRecord {
 
 pub fn panes_path(home: &Path) -> PathBuf {
     home.join("terminal-panes.json")
+}
+
+fn valid_environment(source: &TerminalEnvironmentSource) -> bool {
+    match source {
+        TerminalEnvironmentSource::None | TerminalEnvironmentSource::ConfigShell => true,
+        TerminalEnvironmentSource::ConfigAgent { id } => {
+            id.len() <= 128 && crate::config::is_safe_terminal_agent_id(id)
+        }
+        TerminalEnvironmentSource::Project { root } => {
+            !root.is_empty() && root.len() <= MAX_FIELD_BYTES && !root.chars().any(char::is_control)
+        }
+    }
 }
 
 fn valid_scrollback(text: &str) -> bool {
@@ -51,6 +81,7 @@ fn valid(record: &TerminalRecord) -> bool {
         && record.cwd.len() <= MAX_FIELD_BYTES
         && record.args.len() <= MAX_ARGS
         && record.args.iter().all(|arg| arg.len() <= MAX_FIELD_BYTES)
+        && valid_environment(&record.environment)
         && valid_scrollback(&record.scrollback)
 }
 
@@ -162,8 +193,8 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        load, load_for, panes_path, remember, TerminalRecord, MAX_SCROLLBACK_BYTES,
-        MAX_SCROLLBACK_LINES,
+        load, load_for, panes_path, remember, TerminalEnvironmentSource, TerminalRecord,
+        MAX_SCROLLBACK_BYTES, MAX_SCROLLBACK_LINES,
     };
 
     fn record(thread: &str) -> TerminalRecord {
@@ -173,6 +204,7 @@ mod tests {
             args: vec!["-l".to_string()],
             cwd: "/work".to_string(),
             split: true,
+            environment: TerminalEnvironmentSource::None,
             scrollback: String::new(),
             updated_at: 0,
         }
@@ -182,12 +214,21 @@ mod tests {
     fn a_pane_round_trips_and_replaces_its_thread() {
         let home = tempfile::tempdir().unwrap();
         let mut first = record("t1");
+        first.environment = TerminalEnvironmentSource::ConfigAgent {
+            id: "probe".to_string(),
+        };
         first.scrollback = "alpha\nbeta".to_string();
         remember(home.path(), first).unwrap();
         let loaded = load(home.path(), "t1").expect("record");
         assert_eq!(loaded.program, "/bin/zsh");
         assert_eq!(loaded.args, vec!["-l".to_string()]);
         assert_eq!(loaded.cwd, "/work");
+        assert_eq!(
+            loaded.environment,
+            TerminalEnvironmentSource::ConfigAgent {
+                id: "probe".to_string()
+            }
+        );
         assert_eq!(loaded.scrollback, "alpha\nbeta");
         assert!(loaded.split);
         assert!(loaded.updated_at > 0);
@@ -280,6 +321,7 @@ mod tests {
         .unwrap();
         let loaded = load(home.path(), "t1").expect("old record");
         assert_eq!(loaded.program, "/bin/zsh");
+        assert_eq!(loaded.environment, TerminalEnvironmentSource::None);
         assert!(loaded.scrollback.is_empty());
     }
 
@@ -291,20 +333,27 @@ mod tests {
         remember(home.path(), bad).unwrap();
         assert!(load(home.path(), "t1").is_none());
 
-        let mut control = record("t2");
-        control.scrollback = "alpha\u{1b}[31mred".to_string();
-        remember(home.path(), control).unwrap();
+        let mut unsafe_agent = record("t2");
+        unsafe_agent.environment = TerminalEnvironmentSource::ConfigAgent {
+            id: "../probe".to_string(),
+        };
+        remember(home.path(), unsafe_agent).unwrap();
         assert!(load(home.path(), "t2").is_none());
 
-        let mut too_long = record("t3");
-        too_long.scrollback = "x".repeat(MAX_SCROLLBACK_BYTES + 1);
-        remember(home.path(), too_long).unwrap();
+        let mut control = record("t3");
+        control.scrollback = "alpha\u{1b}[31mred".to_string();
+        remember(home.path(), control).unwrap();
         assert!(load(home.path(), "t3").is_none());
 
-        let mut too_many = record("t4");
+        let mut too_long = record("t4");
+        too_long.scrollback = "x".repeat(MAX_SCROLLBACK_BYTES + 1);
+        remember(home.path(), too_long).unwrap();
+        assert!(load(home.path(), "t4").is_none());
+
+        let mut too_many = record("t5");
         too_many.scrollback = "x\n".repeat(MAX_SCROLLBACK_LINES + 1);
         remember(home.path(), too_many).unwrap();
-        assert!(load(home.path(), "t4").is_none());
+        assert!(load(home.path(), "t5").is_none());
 
         std::fs::write(panes_path(home.path()), b"not json").unwrap();
         assert!(load(home.path(), "t1").is_none());

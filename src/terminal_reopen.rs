@@ -1,15 +1,20 @@
 //! Remembers the last terminal pane per thread so ctrl+g can reopen it after
-//! a restart. Only the program, arguments, cwd, and split flag are kept; the
-//! pane's environment is never written.
+//! a restart. The launch fields and a bounded plaintext scrollback are kept;
+//! the pane's environment is never written.
 
 use serde::{Deserialize, Serialize};
+use std::io::Write as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const MAX_RECORDS: usize = 32;
-const MAX_FILE_BYTES: u64 = 64 * 1024;
+const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_FIELD_BYTES: usize = 4096;
 const MAX_ARGS: usize = 32;
+/// The most history a reopen record carries. The live pane keeps more, but a
+/// recovery snapshot trades depth for a small, quick-to-load home file.
+pub const MAX_SCROLLBACK_BYTES: usize = 16 * 1024;
+pub const MAX_SCROLLBACK_LINES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalRecord {
@@ -21,11 +26,21 @@ pub struct TerminalRecord {
     #[serde(default)]
     pub split: bool,
     #[serde(default)]
+    pub scrollback: String,
+    #[serde(default)]
     pub updated_at: i64,
 }
 
 pub fn panes_path(home: &Path) -> PathBuf {
     home.join("terminal-panes.json")
+}
+
+fn valid_scrollback(text: &str) -> bool {
+    text.len() <= MAX_SCROLLBACK_BYTES
+        && text.lines().count() <= MAX_SCROLLBACK_LINES
+        && text
+            .chars()
+            .all(|ch| ch == '\n' || ch == '\t' || !ch.is_control())
 }
 
 fn valid(record: &TerminalRecord) -> bool {
@@ -36,6 +51,7 @@ fn valid(record: &TerminalRecord) -> bool {
         && record.cwd.len() <= MAX_FIELD_BYTES
         && record.args.len() <= MAX_ARGS
         && record.args.iter().all(|arg| arg.len() <= MAX_FIELD_BYTES)
+        && valid_scrollback(&record.scrollback)
 }
 
 fn read_map(home: &Path) -> Option<BTreeMap<String, TerminalRecord>> {
@@ -86,7 +102,8 @@ pub fn remember(home: &Path, record: TerminalRecord) -> std::io::Result<()> {
         .unwrap_or_default();
     let mut record = record;
     record.updated_at = now();
-    map.insert(record.thread_id.clone(), record);
+    let current = record.thread_id.clone();
+    map.insert(current.clone(), record);
     while map.len() > MAX_RECORDS {
         let oldest = map
             .iter()
@@ -99,9 +116,39 @@ pub fn remember(home: &Path, record: TerminalRecord) -> std::io::Result<()> {
             None => break,
         }
     }
-    let body = serde_json::to_vec_pretty(&map).map_err(std::io::Error::other)?;
+    let mut body = serde_json::to_vec_pretty(&map).map_err(std::io::Error::other)?;
+    while body.len() as u64 > MAX_FILE_BYTES && map.len() > 1 {
+        let oldest = map
+            .iter()
+            .filter(|(id, _)| id.as_str() != current)
+            .min_by_key(|(id, record)| (record.updated_at, (*id).clone()))
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) => {
+                map.remove(&id);
+                body = serde_json::to_vec_pretty(&map).map_err(std::io::Error::other)?;
+            }
+            None => break,
+        }
+    }
+    if body.len() as u64 > MAX_FILE_BYTES {
+        return Ok(());
+    }
     let temp = home.join(format!(".terminal-panes-{}.tmp", std::process::id()));
-    std::fs::write(&temp, body)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    file.write_all(&body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+    }
     std::fs::rename(&temp, &path)
 }
 
@@ -114,7 +161,10 @@ fn now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{load, load_for, panes_path, remember, TerminalRecord};
+    use super::{
+        load, load_for, panes_path, remember, TerminalRecord, MAX_SCROLLBACK_BYTES,
+        MAX_SCROLLBACK_LINES,
+    };
 
     fn record(thread: &str) -> TerminalRecord {
         TerminalRecord {
@@ -123,6 +173,7 @@ mod tests {
             args: vec!["-l".to_string()],
             cwd: "/work".to_string(),
             split: true,
+            scrollback: String::new(),
             updated_at: 0,
         }
     }
@@ -130,11 +181,14 @@ mod tests {
     #[test]
     fn a_pane_round_trips_and_replaces_its_thread() {
         let home = tempfile::tempdir().unwrap();
-        remember(home.path(), record("t1")).unwrap();
+        let mut first = record("t1");
+        first.scrollback = "alpha\nbeta".to_string();
+        remember(home.path(), first).unwrap();
         let loaded = load(home.path(), "t1").expect("record");
         assert_eq!(loaded.program, "/bin/zsh");
         assert_eq!(loaded.args, vec!["-l".to_string()]);
         assert_eq!(loaded.cwd, "/work");
+        assert_eq!(loaded.scrollback, "alpha\nbeta");
         assert!(loaded.split);
         assert!(loaded.updated_at > 0);
 
@@ -183,12 +237,74 @@ mod tests {
     }
 
     #[test]
+    fn the_written_file_never_exceeds_its_read_limit() {
+        let home = tempfile::tempdir().unwrap();
+        for index in 0..40 {
+            let mut row = record(&format!("thread-{index:02}"));
+            row.scrollback = "\\".repeat(super::MAX_SCROLLBACK_BYTES / 2);
+            remember(home.path(), row).unwrap();
+            let bytes = std::fs::metadata(panes_path(home.path())).unwrap().len();
+            assert!(
+                bytes <= super::MAX_FILE_BYTES,
+                "record file grew to {bytes} bytes"
+            );
+        }
+        assert!(
+            load(home.path(), "thread-39").is_some(),
+            "the newest record was dropped to fit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_record_file_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        remember(home.path(), record("t1")).unwrap();
+        let mode = std::fs::metadata(panes_path(home.path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "record file mode is {mode:o}");
+    }
+
+    #[test]
+    fn an_old_record_without_scrollback_still_loads() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            panes_path(home.path()),
+            r#"{"t1":{"thread_id":"t1","program":"/bin/zsh","args":[],"cwd":"/work","split":false,"updated_at":1}}"#,
+        )
+        .unwrap();
+        let loaded = load(home.path(), "t1").expect("old record");
+        assert_eq!(loaded.program, "/bin/zsh");
+        assert!(loaded.scrollback.is_empty());
+    }
+
+    #[test]
     fn an_invalid_or_unsafe_file_yields_nothing() {
         let home = tempfile::tempdir().unwrap();
         let mut bad = record("t1");
         bad.program.clear();
         remember(home.path(), bad).unwrap();
         assert!(load(home.path(), "t1").is_none());
+
+        let mut control = record("t2");
+        control.scrollback = "alpha\u{1b}[31mred".to_string();
+        remember(home.path(), control).unwrap();
+        assert!(load(home.path(), "t2").is_none());
+
+        let mut too_long = record("t3");
+        too_long.scrollback = "x".repeat(MAX_SCROLLBACK_BYTES + 1);
+        remember(home.path(), too_long).unwrap();
+        assert!(load(home.path(), "t3").is_none());
+
+        let mut too_many = record("t4");
+        too_many.scrollback = "x\n".repeat(MAX_SCROLLBACK_LINES + 1);
+        remember(home.path(), too_many).unwrap();
+        assert!(load(home.path(), "t4").is_none());
 
         std::fs::write(panes_path(home.path()), b"not json").unwrap();
         assert!(load(home.path(), "t1").is_none());

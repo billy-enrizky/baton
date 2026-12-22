@@ -168,14 +168,15 @@ fn sgr_at(text: &str) -> Option<(usize, &str, usize)> {
     Some((start, params, start + 3 + end))
 }
 
-/// Splits a line into the runs each SGR style covers. Returns None when the
-/// line has no SGR, so the ordinary path stays untouched.
-fn sgr_segments(line: &str) -> Option<Vec<(SgrStyle, String)>> {
+/// Splits a line into the runs each SGR style covers, starting from the style
+/// an earlier line left active. Returns the ending style too, so color persists
+/// across lines until a reset, as it does in a terminal.
+fn sgr_segments(line: &str, start: SgrStyle) -> Option<(Vec<(SgrStyle, String)>, SgrStyle)> {
     if !line.contains('\u{1b}') {
         return None;
     }
     let mut segments = Vec::new();
-    let mut style = SgrStyle::default();
+    let mut style = start;
     let mut rest = line;
     let mut saw_sgr = false;
     loop {
@@ -196,17 +197,22 @@ fn sgr_segments(line: &str) -> Option<Vec<(SgrStyle, String)>> {
             }
         }
     }
-    saw_sgr.then_some(segments)
+    saw_sgr.then_some((segments, style))
 }
 
 /// The line with its SGR sequences removed, for block-shape tests.
 fn strip_sgr(line: &str) -> Option<String> {
-    sgr_segments(line).map(|segments| {
-        segments
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<String>()
-    })
+    if !line.contains('\u{1b}') {
+        return None;
+    }
+    let mut output = String::new();
+    let mut rest = line;
+    while let Some((start, _, end)) = sgr_at(rest) {
+        output.push_str(&rest[..start]);
+        rest = &rest[end..];
+    }
+    output.push_str(rest);
+    Some(output)
 }
 
 fn code_style() -> Style {
@@ -1213,18 +1219,28 @@ fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line
 
 /// SGR wins over the language highlighter because it is the color the harness
 /// or command chose; the tinted code background and wrapping stay the same.
-fn colored_code_body_lines(line: &str, width: usize) -> Vec<Line<'static>> {
+fn colored_code_body_lines(
+    line: &str,
+    width: usize,
+    start: SgrStyle,
+) -> (Vec<Line<'static>>, SgrStyle) {
     let expanded = line.replace('\t', "    ");
     let base = code_style();
-    match sgr_segments(&expanded) {
-        Some(segments) => code_lines_from_spans(
-            segments
-                .into_iter()
-                .map(|(style, text)| Span::styled(text, style.apply(base)))
-                .collect(),
-            width,
+    match sgr_segments(&expanded, start) {
+        Some((segments, end)) => (
+            code_lines_from_spans(
+                segments
+                    .into_iter()
+                    .map(|(style, text)| Span::styled(text, style.apply(base)))
+                    .collect(),
+                width,
+            ),
+            end,
         ),
-        None => code_body_lines(&expanded, CodeLanguage::Other, width),
+        None => (
+            code_lines_from_spans(vec![Span::styled(expanded, start.apply(base))], width),
+            start,
+        ),
     }
 }
 
@@ -1249,16 +1265,24 @@ fn code_lines_from_spans(source: Vec<Span<'static>>, width: usize) -> Vec<Line<'
 
 /// A prose line whose SGR runs each keep their color, with inline Markdown
 /// parsed inside every run.
-fn colored_paragraph_lines(line: &str, base: Style, width: usize) -> Vec<Line<'static>> {
-    match sgr_segments(line) {
-        Some(segments) => {
+fn colored_paragraph_lines(
+    line: &str,
+    base: Style,
+    width: usize,
+    start: SgrStyle,
+) -> (Vec<Line<'static>>, SgrStyle) {
+    match sgr_segments(line, start) {
+        Some((segments, end)) => {
             let mut spans = Vec::new();
             for (style, text) in segments {
                 spans.extend(inline_spans(&text, style.apply(base)));
             }
-            wrap_spans(spans, width)
+            (wrap_spans(spans, width), end)
         }
-        None => wrap_spans(inline_spans(line, base), width),
+        None => (
+            wrap_spans(inline_spans(line, start.apply(base)), width),
+            start,
+        ),
     }
 }
 
@@ -1539,6 +1563,8 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut in_code = false;
     let mut fence_kind = CodeLanguage::Other;
+    // Color carries across lines, as a terminal keeps its current SGR state.
+    let mut carried = SgrStyle::default();
     let mut index = 0usize;
     while index < raw_lines.len() {
         let source = raw_lines[index];
@@ -1558,8 +1584,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             continue;
         }
         if in_code {
-            if source.contains('\u{1b}') {
-                lines.extend(colored_code_body_lines(source, width));
+            if source.contains('\u{1b}') || carried != SgrStyle::default() {
+                let (rendered, end) = colored_code_body_lines(source, width, carried);
+                lines.extend(rendered);
+                carried = end;
             } else {
                 lines.extend(code_body_lines(line, fence_kind, width));
             }
@@ -1659,12 +1687,15 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             index += 1;
             continue;
         }
-        if source.contains('\u{1b}') {
-            lines.extend(colored_paragraph_lines(
+        if source.contains('\u{1b}') || carried != SgrStyle::default() {
+            let (rendered, end) = colored_paragraph_lines(
                 source,
                 Style::default().fg(COLORS.text),
                 width,
-            ));
+                carried,
+            );
+            lines.extend(rendered);
+            carried = end;
             index += 1;
             continue;
         }
@@ -1855,6 +1886,40 @@ mod tests {
             .expect("RED span");
         assert_eq!(red.style.fg, Some(Color::Rgb(255, 0, 0)));
         assert!(text(&lines).contains("alpha"));
+    }
+
+    #[test]
+    fn ansi_color_persists_until_a_reset() {
+        let lines = render("\x1b[31mfirst\nsecond\x1b[0m\nthird", 40);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let style = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content.contains(needle))
+                .map(|span| span.style)
+                .unwrap_or_else(|| panic!("missing {needle} in {:?}", text(&lines)))
+        };
+        assert_eq!(style("first").fg, Some(Color::Red));
+        assert_eq!(style("second").fg, Some(Color::Red));
+        assert_eq!(style("third").fg, Some(COLORS.text));
+        let code = render("```\n\x1b[32mgreen\nstill green\x1b[0m\nplain\n```", 40);
+        let spans = code
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let green = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content.contains(needle))
+                .map(|span| span.style.fg)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        assert_eq!(green("green"), Some(Color::Green));
+        assert_eq!(green("still green"), Some(Color::Green));
+        assert_eq!(green("plain"), Some(COLORS.text));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 :root {
   color-scheme: light dark;
+  --canvas: Canvas;
+  --canvas-text: CanvasText;
   font-family: system-ui, sans-serif;
   font-synthesis: none;
 }
@@ -11,8 +13,8 @@
 body {
   margin: 0;
   min-width: 320px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
 }
 
 .workspace {
@@ -25,7 +27,7 @@ body {
   display: flex;
   align-items: baseline;
   gap: 12px;
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   padding-bottom: 12px;
 }
 
@@ -83,7 +85,7 @@ body {
   align-items: baseline;
   justify-content: space-between;
   gap: 16px;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 8px;
   background: transparent;
   color: inherit;
@@ -94,8 +96,8 @@ body {
 }
 
 .harness-list button[aria-pressed="true"] {
-  border-color: color-mix(in srgb, CanvasText 55%, transparent);
-  background: color-mix(in srgb, CanvasText 6%, transparent);
+  border-color: color-mix(in srgb, var(--canvas-text) 55%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 6%, transparent);
 }
 
 .harness-list button:focus-visible,
@@ -105,7 +107,7 @@ body {
 .composer input:focus-visible,
 .composer textarea:focus-visible,
 .composer button:focus-visible {
-  outline: 2px solid color-mix(in srgb, CanvasText 70%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--canvas-text) 70%, transparent);
   outline-offset: 2px;
 }
 
@@ -129,10 +131,10 @@ body {
 
 .picker-row select {
   min-width: 220px;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 6px 8px;
   font: inherit;
 }
@@ -146,10 +148,10 @@ body {
 .composer input,
 .composer textarea {
   min-width: 220px;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 6px 8px;
   font: inherit;
 }
@@ -157,10 +159,10 @@ body {
 .picker-row button,
 .composer button {
   align-self: end;
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 7px 12px;
   font: inherit;
   cursor: pointer;
@@ -183,10 +185,10 @@ body {
 .suggestions button {
   width: 100%;
   text-align: left;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 6px 10px;
   font: inherit;
   cursor: pointer;
@@ -199,15 +201,15 @@ body {
 }
 
 .composer button[data-action="send"] {
-  border-color: CanvasText;
-  background: CanvasText;
-  color: Canvas;
+  border-color: var(--canvas-text);
+  background: var(--canvas-text);
+  color: var(--canvas);
 }
 
 .composer button[data-action="send"]:disabled {
   border-color: transparent;
-  background: color-mix(in srgb, CanvasText 12%, transparent);
-  color: color-mix(in srgb, CanvasText 60%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 12%, transparent);
+  color: color-mix(in srgb, var(--canvas-text) 60%, transparent);
   opacity: 1;
 }
 
@@ -238,7 +240,7 @@ body {
 }
 
 .transcript article {
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   padding: 12px 0;
 }
 
@@ -301,14 +303,14 @@ body {
 .message-body__markdown blockquote {
   margin: 0 0 8px;
   padding-left: 10px;
-  border-left: 2px solid color-mix(in srgb, CanvasText 25%, transparent);
-  color: color-mix(in srgb, CanvasText 75%, transparent);
+  border-left: 2px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
+  color: color-mix(in srgb, var(--canvas-text) 75%, transparent);
 }
 
 .message-body__markdown code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.92em;
-  background: color-mix(in srgb, CanvasText 8%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
   padding: 1px 4px;
   border-radius: 4px;
 }
@@ -316,7 +318,7 @@ body {
 .message-body__markdown pre {
   margin: 8px 0;
   padding: 10px;
-  background: color-mix(in srgb, CanvasText 6%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 6%, transparent);
   border-radius: 6px;
   overflow-x: auto;
 }
@@ -333,7 +335,7 @@ body {
 
 .message-body__markdown hr {
   border: 0;
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   margin: 12px 0;
 }
 
@@ -355,7 +357,7 @@ body {
 
 .message-body__markdown th,
 .message-body__markdown td {
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   padding: 6px 8px;
   text-align: left;
   vertical-align: top;
@@ -390,7 +392,7 @@ body {
   }
 
   .message-body__markdown tr {
-    border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
     padding: 6px 0;
   }
 
@@ -458,7 +460,7 @@ body {
   display: block;
   width: 100%;
   border: 0;
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   background: transparent;
   color: inherit;
   padding: 8px 0 0;
@@ -470,7 +472,7 @@ body {
 }
 
 .message-body__toggle:focus-visible {
-  outline: 2px solid color-mix(in srgb, CanvasText 70%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--canvas-text) 70%, transparent);
   outline-offset: 2px;
 }
 
@@ -483,7 +485,7 @@ body {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   border-radius: 6px;
   padding: 8px;
   font-size: 12px;
@@ -503,7 +505,7 @@ body {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   border-radius: 6px;
   padding: 8px;
   font-size: 12px;
@@ -533,7 +535,7 @@ body {
 .interactions article {
   display: grid;
   gap: 8px;
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   padding: 12px 0;
 }
 
@@ -568,7 +570,7 @@ body {
   overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  border: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   border-radius: 6px;
   padding: 8px;
   font-size: 12px;
@@ -607,17 +609,17 @@ body {
 
 .terminal-header button {
   margin-left: auto;
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 10px;
   font: inherit;
   cursor: pointer;
 }
 
 .terminal-pane {
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 8px;
   padding: 8px;
 }
@@ -653,10 +655,10 @@ body {
 }
 
 .section-header button {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 10px;
   font: inherit;
   cursor: pointer;
@@ -676,7 +678,7 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   padding: 8px 0;
 }
 
@@ -703,10 +705,10 @@ body {
 
 .tab-row button,
 .grant-list button {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 10px;
   font: inherit;
   cursor: pointer;
@@ -778,20 +780,20 @@ body {
 
 .open-row input {
   min-width: 0;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 6px 8px;
   font: inherit;
 }
 
 .open-row button,
 .undo-bar button {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 6px 10px;
   font: inherit;
   cursor: pointer;
@@ -831,10 +833,10 @@ body {
 }
 
 .tab-row select {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 8px;
   font: inherit;
 }
@@ -881,10 +883,10 @@ body {
 }
 
 .settings-nav button {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 999px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 10px;
   font: inherit;
   font-size: 12px;
@@ -947,14 +949,14 @@ body {
   gap: 4px;
   width: 72px;
   padding: 8px 6px;
-  border-right: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
 }
 
 .app-rail button {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: CanvasText;
+  color: var(--canvas-text);
   padding: 8px 4px;
   font: inherit;
   font-size: 11px;
@@ -963,7 +965,7 @@ body {
 
 .app-rail button:hover,
 .app-rail button:focus-visible {
-  background: color-mix(in srgb, CanvasText 10%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 10%, transparent);
 }
 
 .subagent-sheet {
@@ -972,15 +974,15 @@ body {
   z-index: 40;
   width: min(420px, 90vw);
   padding: 16px;
-  background: Canvas;
-  border-left: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  background: var(--canvas);
+  border-left: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   overflow: auto;
 }
 
 .subagent-sheet .section-header {
   position: sticky;
   top: 0;
-  background: Canvas;
+  background: var(--canvas);
 }
 
 button:focus-visible,
@@ -1002,7 +1004,7 @@ textarea:focus-visible {
   align-items: center;
   min-height: 24px;
   padding: 4px 12px;
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   font-size: 12px;
   opacity: 0.8;
 }
@@ -1036,8 +1038,8 @@ textarea:focus-visible {
   flex-direction: column;
   height: 100dvh;
   min-width: 0;
-  border-left: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
-  background: Canvas;
+  border-left: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
+  background: var(--canvas);
   overflow: hidden;
 }
 
@@ -1046,7 +1048,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 8px;
   padding: 8px;
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
 }
 
 .right-panel__tabs {
@@ -1059,10 +1061,10 @@ textarea:focus-visible {
 
 .right-panel__tabs button,
 .right-panel__header > button {
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 8px;
   font: inherit;
   font-size: 12px;
@@ -1104,10 +1106,10 @@ textarea:focus-visible {
 }
 
 .workspace__toggle {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 10px;
   font: inherit;
   cursor: pointer;
@@ -1118,7 +1120,7 @@ textarea:focus-visible {
   top: 0;
   height: 100dvh;
   overflow-y: auto;
-  border-right: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   padding: 16px;
 }
 
@@ -1131,7 +1133,7 @@ textarea:focus-visible {
   display: grid;
   gap: 8px;
   padding: 8px 0;
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
 }
 
 .resume-panel h3 {
@@ -1154,7 +1156,7 @@ textarea:focus-visible {
   display: grid;
   gap: 6px;
   padding: 8px 0;
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
 }
 
 .drafts h3 {
@@ -1198,7 +1200,7 @@ textarea:focus-visible {
 
 .environment-pill {
   margin-left: auto;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 999px;
   padding: 2px 8px;
   font-size: 11px;
@@ -1234,10 +1236,10 @@ textarea:focus-visible {
 }
 
 .sidebar__header button {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 8px;
   font: inherit;
   cursor: pointer;
@@ -1253,10 +1255,10 @@ textarea:focus-visible {
 .sidebar__search input,
 .agent-search input {
   min-width: 0;
-  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 6px 8px;
   font: inherit;
 }
@@ -1280,10 +1282,10 @@ textarea:focus-visible {
 }
 
 .thread-pin {
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 8px;
   font: inherit;
   cursor: pointer;
@@ -1312,7 +1314,7 @@ textarea:focus-visible {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: CanvasText;
+  color: var(--canvas-text);
   padding: 8px;
   font: inherit;
   text-align: left;
@@ -1320,11 +1322,11 @@ textarea:focus-visible {
 }
 
 .thread-row:hover {
-  background: color-mix(in srgb, CanvasText 6%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 6%, transparent);
 }
 
 .thread-row[aria-current="true"] {
-  background: color-mix(in srgb, CanvasText 10%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 10%, transparent);
 }
 
 .thread-row__title {
@@ -1349,7 +1351,7 @@ textarea:focus-visible {
   display: grid;
   gap: 8px;
   padding: 8px 0;
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
 }
 
 .workspace-list h3 {
@@ -1366,15 +1368,15 @@ textarea:focus-visible {
   gap: 6px;
   margin-top: auto;
   padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
 }
 
 .sidebar__footer button {
   flex: 1;
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 6px;
-  background: Canvas;
-  color: CanvasText;
+  background: var(--canvas);
+  color: var(--canvas-text);
   padding: 4px 6px;
   font: inherit;
   font-size: 11px;
@@ -1393,7 +1395,7 @@ textarea:focus-visible {
 .sidebar__skeleton {
   height: 32px;
   border-radius: 6px;
-  background: color-mix(in srgb, CanvasText 8%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
 }
 
 .sidebar__empty,
@@ -1410,7 +1412,7 @@ textarea:focus-visible {
 .sidebar__search input:focus-visible,
 .thread-row:focus-visible,
 .sidebar__resize:focus-visible {
-  outline: 2px solid color-mix(in srgb, CanvasText 70%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--canvas-text) 70%, transparent);
   outline-offset: 2px;
 }
 
@@ -1425,7 +1427,7 @@ textarea:focus-visible {
     inset: 0 0 0 auto;
     z-index: 30;
     width: min(88vw, 480px);
-    box-shadow: -8px 0 24px color-mix(in srgb, CanvasText 18%, transparent);
+    box-shadow: -8px 0 24px color-mix(in srgb, var(--canvas-text) 18%, transparent);
   }
 }
 
@@ -1444,7 +1446,7 @@ textarea:focus-visible {
     inset: 0 auto 0 0;
     z-index: 20;
     width: min(80vw, 320px) !important;
-    background: Canvas;
+    background: var(--canvas);
   }
 }
 
@@ -1455,7 +1457,7 @@ textarea:focus-visible {
   display: grid;
   place-items: start center;
   padding-top: 20vh;
-  background: color-mix(in srgb, CanvasText 20%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 20%, transparent);
 }
 
 .command-palette [cmdk-item] {
@@ -1466,17 +1468,17 @@ textarea:focus-visible {
 
 .command-palette {
   width: min(560px, 90vw);
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 8px;
-  background: Canvas;
-  color: CanvasText;
-  box-shadow: 0 16px 48px color-mix(in srgb, CanvasText 20%, transparent);
+  background: var(--canvas);
+  color: var(--canvas-text);
+  box-shadow: 0 16px 48px color-mix(in srgb, var(--canvas-text) 20%, transparent);
 }
 
 .command-palette [cmdk-input] {
   width: 100%;
   border: 0;
-  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   background: transparent;
   color: inherit;
   padding: 12px;
@@ -1498,7 +1500,7 @@ textarea:focus-visible {
 }
 
 .command-palette [cmdk-item][data-selected="true"] {
-  background: color-mix(in srgb, CanvasText 10%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 10%, transparent);
 }
 
 .command-palette [cmdk-empty] {

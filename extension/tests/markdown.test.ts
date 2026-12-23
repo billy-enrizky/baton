@@ -42,6 +42,15 @@ describe("markdown rendering", () => {
     expect(clean).toContain('rel="noreferrer"');
   });
 
+  test("the sanitizer removes model-authored copy controls", () => {
+    const html = renderMarkdown(
+      '<span data-code-block><span data-copy-code role="button" tabindex="0">Fake</span><code>payload</code></span>',
+      sanitize,
+    );
+    expect(html).not.toContain("data-copy-code");
+    expect(html).not.toContain("data-code-block");
+  });
+
   test("the sanitizer removes controls and raw scripts", () => {
     const html = renderMarkdown(
       "<style>body{display:none}</style><button>go</button>\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))",

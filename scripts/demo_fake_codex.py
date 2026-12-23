@@ -213,6 +213,10 @@ for line in sys.stdin:
                 },
             },
         })
+        final_text = "rewrote the file"
+        if "code sample" in prompt_text:
+            final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
+            final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"
         send({
             "jsonrpc": "2.0",
             "method": "turn/completed",
@@ -222,7 +226,7 @@ for line in sys.stdin:
                     "id": "demo-turn",
                     "status": "completed",
                     "items": [
-                        {"type": "agentMessage", "id": "demo-msg", "text": "rewrote the file"}
+                        {"type": "agentMessage", "id": "demo-msg", "text": final_text}
                     ],
                 },
             },

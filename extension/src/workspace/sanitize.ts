@@ -2,6 +2,7 @@ import DOMPurify, { type Config } from "dompurify";
 
 export const SANITIZE_OPTIONS: Config = {
   ADD_ATTR: ["target"],
+  FORBID_ATTR: ["data-copy-code", "data-code-block"],
   FORBID_TAGS: [
     "style",
     "form",

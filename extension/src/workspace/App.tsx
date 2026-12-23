@@ -195,6 +195,7 @@ export function App() {
   const [apiKey, setApiKey] = useState("");
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [composerExpanded, setComposerExpanded] = useState(false);
   const [thread, setThread] = useState<Thread | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState("");
@@ -879,6 +880,7 @@ export function App() {
       }
       if (result.delivered) {
         setPrompt("");
+        setComposerExpanded(false);
         setTurnNotice("Steer delivered to the running turn.");
       } else if (result.rejected) {
         await request("queue-add", {
@@ -887,6 +889,7 @@ export function App() {
           idempotency_key: crypto.randomUUID(),
         });
         setPrompt("");
+        setComposerExpanded(false);
         await refreshQueue(thread.id);
         setTurnNotice(
           `Steer not delivered (${result.reason ?? "unknown"}); queued for after this turn.`,
@@ -1894,6 +1897,7 @@ export function App() {
         idempotency_key: crypto.randomUUID(),
       });
       setPrompt("");
+      setComposerExpanded(false);
       const entries = await refreshQueue(target.id);
       if (entries.length > 0) {
         await drainNext(target.id);
@@ -1906,6 +1910,7 @@ export function App() {
         idempotency_key: crypto.randomUUID(),
       });
       setPrompt("");
+      setComposerExpanded(false);
       setTurnRunning(true);
       setPolling(true);
     }
@@ -3476,28 +3481,39 @@ export function App() {
         </label>
         <label>
           Prompt
-          <textarea
-            name="prompt"
-            rows={4}
-            value={prompt}
-            onChange={(event) => {
-              const text = event.target.value;
-              setPrompt(text);
-              saveDraft(thread?.id ?? "new", text);
-            }}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowDown" && slashMatches.length > 0) {
-                event.preventDefault();
-                focusSlashSuggestion(0);
-              } else if (event.key === "Escape" && slashMatches.length > 0) {
-                event.preventDefault();
-                setPrompt("");
-                clearDraft(thread?.id ?? "new");
-              }
-            }}
-            aria-expanded={slashMatches.length > 0}
-            aria-controls={slashMatches.length > 0 ? "slash-suggestions" : undefined}
-          />
+          <div
+            className="composer__field"
+            data-composer-input
+            data-expanded={composerExpanded ? "true" : "false"}
+          >
+            <textarea
+              name="prompt"
+              rows={composerExpanded ? 8 : 1}
+              value={prompt}
+              placeholder="Ask anything..."
+              onFocus={() => setComposerExpanded(true)}
+              onBlur={() => {
+                if (!prompt.trim()) setComposerExpanded(false);
+              }}
+              onChange={(event) => {
+                const text = event.target.value;
+                setPrompt(text);
+                saveDraft(thread?.id ?? "new", text);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown" && slashMatches.length > 0) {
+                  event.preventDefault();
+                  focusSlashSuggestion(0);
+                } else if (event.key === "Escape" && slashMatches.length > 0) {
+                  event.preventDefault();
+                  setPrompt("");
+                  clearDraft(thread?.id ?? "new");
+                }
+              }}
+              aria-expanded={slashMatches.length > 0}
+              aria-controls={slashMatches.length > 0 ? "slash-suggestions" : undefined}
+            />
+          </div>
         </label>
         {slashMatches.length > 0 ? (
           <ul

@@ -172,7 +172,7 @@ def main() -> int:
             master, "approval: run the test suite", 15, transcript, 120, 36
         )
         checks["view lists the choices"] = wait_for(
-            master, "1 Allow once | 2 Deny", 5, transcript, 120, 36
+            master, "1 Allow once, 2 Deny", 5, transcript, 120, 36
         )
         os.write(master, b"a")
         checks["answer is reported"] = wait_for(

@@ -38674,9 +38674,9 @@ fn draw_remote_view(
                 )
             })
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join(", ");
         lines.push(Line::styled(
-            format!("choices: {choices} | a allow | d deny"),
+            format!("choices: {choices}, a allow, d deny"),
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -38717,7 +38717,7 @@ fn draw_remote_view(
                         )
                     })
                     .collect::<Vec<_>>()
-                    .join(" | ");
+                    .join(", ");
                 lines.push(Line::styled(
                     format!("options: {options}"),
                     Style::default().fg(COLORS.muted),
@@ -59770,7 +59770,7 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("approval: run the test suite"), "{text}");
         assert!(
-            text.contains("choices: 1 Allow once | 2 Deny | a allow | d deny"),
+            text.contains("choices: 1 Allow once, 2 Deny, a allow, d deny"),
             "{text}"
         );
     }
@@ -59878,7 +59878,7 @@ mod tests {
         );
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("question: Which features?"), "{text}");
-        assert!(text.contains("options: 1 CI | 2 Installer"), "{text}");
+        assert!(text.contains("options: 1 CI, 2 Installer"), "{text}");
     }
 
     #[test]

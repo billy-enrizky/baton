@@ -192,6 +192,7 @@ export function App() {
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [threadQuery, setThreadQuery] = useState("");
+  const [projectScope, setProjectScope] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(280);
@@ -207,7 +208,9 @@ export function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
+  const projects = Array.from(new Set(threads.map((entry) => entry.cwd))).sort();
   const visibleThreads = threads.filter((entry) => {
+    if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
     return [entry.title, entry.provider, entry.cwd].some((value) =>
@@ -1773,6 +1776,21 @@ export function App() {
             }}
           />
         </label>
+        <label className="sidebar__scope">
+          Project
+          <select
+            name="projectScope"
+            value={projectScope}
+            onChange={(event) => setProjectScope(event.target.value)}
+          >
+            <option value="">All projects</option>
+            {projects.map((cwd) => (
+              <option key={cwd} value={cwd}>
+                {cwd}
+              </option>
+            ))}
+          </select>
+        </label>
         {Object.keys(drafts).length > 0 ? (
           <section className="drafts" aria-label="Drafts" data-drafts>
             <h3>Drafts</h3>
@@ -1835,6 +1853,29 @@ export function App() {
           onPointerDown={beginResize}
           onKeyDown={resizeWithKey}
         />
+        <div className="sidebar__footer">
+          <button
+            type="button"
+            data-action="footer-activity"
+            onClick={() => document.getElementById("activity-heading")?.scrollIntoView()}
+          >
+            Activity
+          </button>
+          <button
+            type="button"
+            data-action="footer-usage"
+            onClick={() => document.getElementById("usage-heading")?.scrollIntoView()}
+          >
+            Usage
+          </button>
+          <button
+            type="button"
+            data-action="footer-settings"
+            onClick={() => document.getElementById("settings-heading")?.scrollIntoView()}
+          >
+            Settings
+          </button>
+        </div>
       </aside>
       <main className="workspace">
         <header className="workspace__header">

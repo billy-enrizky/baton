@@ -737,3 +737,13 @@ body {
 .openbrowser .section-header__actions {
   margin: 12px 0;
 }
+
+.snapshot__trust,
+.snapshot__warning {
+  margin: 4px 0;
+  font-size: 12px;
+}
+
+.snapshot__warning {
+  font-weight: 600;
+}

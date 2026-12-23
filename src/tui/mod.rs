@@ -32978,16 +32978,12 @@ fn draw_settings_picker(
     value_index: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let full = format!(
-        "settings | {provider} + global | ↑↓ categories | ←→ values | enter apply | esc close"
-    );
-    let header = if full.chars().count() <= inner_width {
-        full
-    } else {
-        let compact = format!("settings | {provider} + global | ↑↓ ←→ enter esc");
-        elide_end(&compact, inner_width)
-    };
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("Settings: global and {provider}"),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     let visible = categories.len().min(5);
     let start = if category_index < visible {
         0
@@ -33006,7 +33002,7 @@ fn draw_settings_picker(
         let cursor = if index == category_index { "❯" } else { " " };
         if category.action == SettingsAction::ReadOnly {
             lines.push(Line::styled(
-                format!("{cursor} {} | read-only", category.label),
+                format!("{cursor} {}  read-only", category.label),
                 style,
             ));
         } else if let Some(lock) = category.locked.as_deref() {
@@ -33016,7 +33012,7 @@ fn draw_settings_picker(
                 .map(|value| value.as_str())
                 .unwrap_or("?");
             lines.push(Line::styled(
-                format!("{cursor} {}: {shown_value} | {lock}", category.label),
+                format!("{cursor} {}: {shown_value}, {lock}", category.label),
                 style,
             ));
         } else {
@@ -33032,12 +33028,12 @@ fn draw_settings_picker(
                 .unwrap_or("?");
             let mut suffix = String::new();
             if let Some(hint) = category.hint.as_deref() {
-                suffix.push_str(" | ");
+                suffix.push_str(", ");
                 suffix.push_str(hint);
             }
             if index == category_index && shown_index != category.current {
                 if let Some(current) = category.values.get(category.current) {
-                    suffix.push_str(&format!(" | current {current}"));
+                    suffix.push_str(&format!(", current {current}"));
                 }
             }
             lines.push(Line::styled(
@@ -33059,12 +33055,21 @@ fn draw_settings_picker(
                 }
             })
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join(", ");
         lines.push(Line::styled(
             format!("options: {options}"),
             Style::default().fg(COLORS.muted),
         ));
     }
+    let footer = fit_picker_header(
+        &[
+            "↑↓ categories, ←→ values, enter apply, esc close",
+            "↑↓ categories, ←→ values, enter, esc",
+            "↑↓, ←→, enter, esc",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -50058,7 +50063,7 @@ mod tests {
         // The theme row makes the global section one row taller, so give the
         // picker enough height to show every provider row.
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
-        assert!(text.contains("settings | claude + global"), "{text}");
+        assert!(text.contains("Settings: global and claude"), "{text}");
         assert!(
             text.contains("esc close"),
             "the picker names itself and its exit"
@@ -50067,18 +50072,18 @@ mod tests {
         assert!(text.contains("notifications bell: on"), "{text}");
         assert!(text.contains("schedule missed run: coalesce"), "{text}");
         assert!(
-            text.contains("theme: auto | terminal background: dark"),
+            text.contains("theme: auto, terminal background: dark"),
             "{text}"
         );
-        assert!(text.contains("options: orchestrate | [single]"), "{text}");
-        assert!(text.contains("permission mode | read-only"), "{text}");
+        assert!(text.contains("options: orchestrate, [single]"), "{text}");
+        assert!(text.contains("permission mode  read-only"), "{text}");
         assert!(
             !text.contains("api key | read-only"),
             "the fifth row is the window; later rows scroll into view: {text}"
         );
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
-        assert!(narrow.contains("settings |"), "{narrow}");
+        assert!(narrow.contains("Settings: global and claude"), "{narrow}");
         assert!(
             narrow.contains("enter") && narrow.contains("esc"),
             "the narrow header keeps the apply and close keys: {narrow}"
@@ -70654,7 +70659,7 @@ exit 1
             category_index: 1,
             value_index: 0,
         };
-        check(&mut state, "settings", "harness | read-only");
+        check(&mut state, "settings", "harness  read-only");
 
         state.overlay = Overlay::McpPicker { selected: 1 };
         check(&mut state, "mcp", "add server");

@@ -12,6 +12,8 @@ import {
   type Message,
   type MessagesPage,
   type ModelCatalog,
+  type OpenBrowserInstallResult,
+  type OpenBrowserStatus,
   type Thread,
   type ThreadSummary,
 } from "./catalog";
@@ -103,6 +105,10 @@ export function App() {
   const [sessionsGranted, setSessionsGranted] = useState(false);
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
+  const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
+  const [openBrowserBusy, setOpenBrowserBusy] = useState(false);
+  const [openBrowserMessage, setOpenBrowserMessage] = useState<string | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
@@ -159,6 +165,13 @@ export function App() {
             setLocalImport(report);
             const listed = await request<{ threads: ThreadSummary[] }>("threads");
             if (active) setThreads(listed.threads);
+          })
+          .catch((caught) => {
+            if (active) setError(String(caught));
+          });
+        void request<OpenBrowserStatus>("openbrowser-status", {})
+          .then((status) => {
+            if (active) setOpenBrowser(status);
           })
           .catch((caught) => {
             if (active) setError(String(caught));
@@ -226,6 +239,30 @@ export function App() {
     const catalog = await request<{ harnesses: Harness[] }>("harnesses");
     setHarnesses(catalog.harnesses);
     return catalog.harnesses;
+  }
+
+  async function installOpenBrowser(kind: "cli" | "mcp" | "skills") {
+    setOpenBrowserBusy(true);
+    setOpenBrowserMessage(null);
+    try {
+      const result = await request<OpenBrowserInstallResult>("openbrowser-install", {
+        kind,
+        target: openBrowserTarget,
+        cwd: cwd || undefined,
+      });
+      setOpenBrowser(result.status);
+      setOpenBrowserMessage(
+        result.ok === false
+          ? "OpenBrowser setup failed"
+          : result.already_configured
+            ? "OpenBrowser is already configured"
+            : "OpenBrowser setup complete",
+      );
+    } catch (caught) {
+      setOpenBrowserMessage(String(caught));
+    } finally {
+      setOpenBrowserBusy(false);
+    }
   }
 
   function openThread(summary: ThreadSummary) {
@@ -762,6 +799,106 @@ export function App() {
               }}
             />
           </Suspense>
+        ) : null}
+      </section>
+      <section className="openbrowser" aria-labelledby="openbrowser-heading">
+        <div className="section-header">
+          <h2 id="openbrowser-heading">OpenBrowser</h2>
+          <a
+            href={openBrowser?.star_url ?? "https://github.com/billy-enrizky/openbrowser-ai"}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Star on GitHub
+          </a>
+        </div>
+        {openBrowser ? (
+          <>
+            <p className="workspace__detail" data-openbrowser>
+              {openBrowser.cli.installed
+                ? `CLI ${openBrowser.cli.version ?? "installed"}`
+                : "CLI not installed"}
+              {openBrowser.skills_installed ? ", skills installed" : ""}
+            </p>
+            <p className="workspace__detail">
+              {[
+                openBrowser.installers.python
+                  ? `Python ${openBrowser.installers.python}`
+                  : "Python 3.12+ missing",
+                openBrowser.installers.uv ? "uv" : null,
+                openBrowser.installers.pipx ? "pipx" : null,
+                openBrowser.installers.pip ? "pip" : null,
+                openBrowser.installers.npx ? "npx" : null,
+              ]
+                .filter(Boolean)
+                .join(", ")}
+            </p>
+            <div className="section-header__actions">
+              <button
+                type="button"
+                data-action="install-openbrowser-cli"
+                title="Requires Python 3.12+ and uv, pipx, or pip. Downloads the CLI and Chromium."
+                onClick={() => void installOpenBrowser("cli")}
+                disabled={openBrowserBusy}
+              >
+                {openBrowser.cli.installed ? "Reinstall CLI" : "Install CLI"}
+              </button>
+              <label>
+                MCP target
+                <select
+                  value={openBrowserTarget}
+                  onChange={(event) => setOpenBrowserTarget(event.target.value)}
+                >
+                  <option value="claude">Claude project</option>
+                  <option value="codex">Codex</option>
+                  <option value="opencode">OpenCode</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                data-action="install-openbrowser-mcp"
+                title="Adds uvx openbrowser-ai --mcp to the selected harness config."
+                onClick={() => void installOpenBrowser("mcp")}
+                disabled={openBrowserBusy}
+              >
+                Add MCP
+              </button>
+              <button
+                type="button"
+                data-action="install-openbrowser-skills"
+                title="Runs npx skills add billy-enrizky/openbrowser-ai in the working directory."
+                onClick={() => void installOpenBrowser("skills")}
+                disabled={openBrowserBusy}
+              >
+                Install skills
+              </button>
+            </div>
+            <ul className="grant-list">
+              {openBrowser.mcp.map((entry) => (
+                <li key={entry.target}>
+                  <span>
+                    {entry.target === "claude_project"
+                      ? "Claude project"
+                      : entry.target === "claude_global"
+                        ? "Claude global"
+                        : entry.target === "codex"
+                          ? "Codex"
+                          : "OpenCode"}
+                  </span>
+                  <span className="tab-origin">
+                    {entry.configured ? "Configured" : "Not configured"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <p className="workspace__detail">Checking OpenBrowser...</p>
+        )}
+        {openBrowserMessage ? (
+          <p className="workspace__detail" role="status">
+            {openBrowserMessage}
+          </p>
         ) : null}
       </section>
       <section className="browser-tabs" aria-labelledby="tabs-heading">

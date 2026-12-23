@@ -47,6 +47,7 @@ pub mod mcp_secret;
 pub mod memory;
 pub mod memory_files;
 pub mod models;
+pub mod openbrowser;
 pub mod native_host;
 pub mod notify;
 pub mod opencode_usage;

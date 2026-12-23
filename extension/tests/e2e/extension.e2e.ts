@@ -40,6 +40,31 @@ copyFileSync(
   join(fakeBin, "codex"),
 );
 chmodSync(join(fakeBin, "codex"), 0o755);
+const openBrowserCli = join(fakeBin, "openbrowser-ai");
+const openBrowserInstaller = join(fakeBin, "install-openbrowser.sh");
+writeFileSync(
+  openBrowserInstaller,
+  `#!/bin/sh
+cat > '${openBrowserCli}' <<'EOF'
+#!/bin/sh
+echo "openbrowser-ai 0.1.260"
+EOF
+chmod +x '${openBrowserCli}'
+echo installed
+`,
+);
+chmodSync(openBrowserInstaller, 0o755);
+writeFileSync(
+  join(fakeBin, "npx"),
+  `#!/bin/sh
+if [ "$1" = "skills" ] && [ "$2" = "add" ]; then
+  mkdir -p "$PWD/.claude/skills/setup"
+  printf '%s\n' '---' 'name: setup' 'description: OpenBrowser setup' '---' > "$PWD/.claude/skills/setup/SKILL.md"
+fi
+echo "npx $*"
+`,
+);
+chmodSync(join(fakeBin, "npx"), 0o755);
 
 const unpack = process.platform === "win32"
   ? Bun.spawnSync(["tar", "-xf", archive, "-C", unpacked])
@@ -144,7 +169,8 @@ const host = Bun.spawn([batonBin, "serve"], {
     GEMINI_HOME: join(localHome, ".gemini"),
     XDG_CONFIG_HOME: join(localHome, ".config"),
     BATON_OPENCODE_BIN: "/definitely/missing/opencode",
-    PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+    BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
+    PATH: `${fakeBin}:/usr/bin:/bin`,
   },
   stdin: "pipe",
   stdout: "ignore",
@@ -340,6 +366,50 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('input[name="cwd"]').fill(projectDir);
+  await workspace.locator("[data-openbrowser]").waitFor({ timeout: 15000 });
+  const openBrowserInitial = await workspace.locator("[data-openbrowser]").textContent();
+  if (!openBrowserInitial?.includes("CLI not installed")) {
+    throw new Error(`unexpected OpenBrowser status: ${openBrowserInitial}`);
+  }
+  const starHref = await workspace
+    .locator(".openbrowser a")
+    .getAttribute("href");
+  if (starHref !== "https://github.com/billy-enrizky/openbrowser-ai") {
+    throw new Error(`unexpected star link: ${starHref}`);
+  }
+  await workspace.locator('[data-action="install-openbrowser-cli"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-openbrowser]")
+        ?.textContent?.includes("openbrowser-ai 0.1.260"),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="install-openbrowser-skills"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-openbrowser]")
+        ?.textContent?.includes("skills installed"),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="install-openbrowser-mcp"]').click();
+  await workspace.waitForFunction(
+    () =>
+      Array.from(document.querySelectorAll(".openbrowser .grant-list li")).some(
+        (row) =>
+          row.textContent?.includes("Claude project") &&
+          row.textContent.includes("Configured"),
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
+  const openBrowserMcp = readFileSync(join(projectDir, ".mcp.json"), "utf8");
+  if (!openBrowserMcp.includes("openbrowser-ai")) {
+    throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
+  }
   await workspace.locator('textarea[name="prompt"]').fill("Write the demo file");
   await workspace.locator('[data-action="send"]').click();
   await workspace
@@ -883,9 +953,15 @@ try {
   const localImports = db
     .query("select action from audit_events where action = 'local.import'")
     .all() as { action: string }[];
+  const openBrowserInstalls = db
+    .query("select action from audit_events where action = 'openbrowser.install'")
+    .all() as { action: string }[];
   db.close();
   if (localImports.length === 0) {
     throw new Error("missing local.import audit row");
+  }
+  if (openBrowserInstalls.length < 3) {
+    throw new Error("missing openbrowser.install audit rows");
   }
   if (!ptyActions.some((row) => row.action === "pty.open")) {
     throw new Error("missing pty.open audit row");

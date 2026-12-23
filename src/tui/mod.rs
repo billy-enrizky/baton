@@ -30786,7 +30786,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SkillsRegistryInstalling { error, .. } => 6 + usize::from(error.is_some()),
             Overlay::SkillRemoveConfirm { .. } => 5,
-            Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 5,
+            Overlay::SnippetsPicker { .. } => {
+                state.custom_commands.len().min(8)
+                    + 5
+                    + usize::from(state.custom_commands.is_empty())
+            }
             Overlay::SnippetRemoveConfirm { .. } => 5,
             Overlay::MemoryImportConfirm { .. } => 7,
             Overlay::MemoryPicker { listing, .. } => {
@@ -34416,6 +34420,13 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             inner_width,
         )
     };
+    let inner_height = area.height.saturating_sub(2) as usize;
+    while lines.len() + 1 < inner_height {
+        lines.push(Line::raw(""));
+    }
+    if lines.len() + 1 > inner_height {
+        lines.truncate(inner_height.saturating_sub(1));
+    }
     lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
@@ -69178,6 +69189,27 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("snippet /deploy inserted"));
+    }
+
+    #[test]
+    fn empty_snippets_picker_keeps_the_footer_visible() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SnippetsPicker { selected: 0 };
+
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Snippets: 0"), "{text}");
+        assert!(text.contains("no snippets yet"), "{text}");
+        assert!(text.contains("press a to add one"), "{text}");
+        assert!(text.contains("a add, esc close"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 30, 30)).join("\n");
+        assert!(narrow.contains("a add, esc close"), "{narrow}");
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 30),
+            "no empty snippet row paints past the border: {narrow}"
+        );
     }
 
     #[test]

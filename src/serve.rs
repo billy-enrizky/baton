@@ -2811,6 +2811,16 @@ fn handle_socket_line_with_pty(
         let grant = grant.as_ref().expect("a read command verified its grant");
         return handoff_preview_request(store, home, grant, id, &value);
     }
+    if command == "subagents" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return subagents_request(store, grant, id, &value);
+    }
+    if command == "orchestration-runs" {
+        return orchestration_runs_request(store, id, &value);
+    }
+    if command == "audit" {
+        return audit_request(store, id, &value);
+    }
     if command == "sessions" {
         let sources = crate::local_import::LocalSources::from_environment();
         return sessions_request(store, &sources, id, &value);
@@ -4757,6 +4767,170 @@ fn handoff_preview_request(
         ),
         Err(error) => error_response(id, "internal", error.to_string()),
     }
+}
+
+fn subagents_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let thread = match args
+        .and_then(|args| args.get("thread"))
+        .and_then(Value::as_str)
+    {
+        Some(thread) if !thread.is_empty() => Some(thread),
+        _ => None,
+    };
+    let rows = match thread {
+        Some(thread_id) => {
+            let thread = match store.get_thread(thread_id) {
+                Ok(Some(thread)) => thread,
+                Ok(None) => {
+                    return error_response(
+                        id,
+                        "not_found",
+                        format!("no thread matches {thread_id}"),
+                    )
+                }
+                Err(error) => return error_response(id, "internal", error.to_string()),
+            };
+            let cwd =
+                std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+            if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+                return error_response(
+                    id,
+                    "not_permitted",
+                    format!("thread {thread_id} is outside the grant's project allowlist"),
+                );
+            }
+            match store.list_subagents(thread_id) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|row| (thread.title.clone(), row))
+                    .collect::<Vec<_>>(),
+                Err(error) => return error_response(id, "internal", error.to_string()),
+            }
+        }
+        None => match store.list_all_subagents(100) {
+            Ok(rows) => rows,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        },
+    };
+    response(
+        id,
+        json!({
+            "subagents": rows
+                .iter()
+                .map(|(title, row)| {
+                    json!({
+                        "thread_id": row.thread_id,
+                        "thread_title": title,
+                        "turn": row.turn,
+                        "provider": row.provider,
+                        "name": row.name,
+                        "detail": row.detail,
+                        "effort": row.effort,
+                        "status": row.status,
+                        "started_at": row.started_at,
+                        "finished_at": row.finished_at,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn orchestration_runs_request(store: &BatonStore, id: Value, value: &Value) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let limit = args
+        .and_then(|args| args.get("limit"))
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, 100) as usize;
+    let all = args
+        .and_then(|args| args.get("all"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut runs = match store.list_orchestration_runs(500) {
+        Ok(runs) => runs,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    if !all {
+        runs.retain(|run| run.archived_at.is_none());
+    }
+    runs.truncate(limit);
+    let values: Vec<Value> = runs
+        .iter()
+        .map(|run| {
+            let tasks = store.list_orchestration_tasks(&run.id).unwrap_or_default();
+            json!({
+                "id": run.id,
+                "goal": run.goal,
+                "coordinator_provider": run.coordinator_provider.as_str(),
+                "coordinator_model": run.coordinator_model,
+                "summary": run.summary,
+                "status": run.status,
+                "created_at": run.created_at,
+                "finished_at": run.finished_at,
+                "tasks": tasks
+                    .iter()
+                    .map(|task| {
+                        json!({
+                            "id": task.id,
+                            "title": task.title,
+                            "provider": task.provider.as_str(),
+                            "model": task.model,
+                            "status": task.status,
+                            "thread_id": task.thread_id,
+                            "worktree_path": task.worktree_path,
+                            "branch": task.branch,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    response(id, json!({ "runs": values }))
+}
+
+fn audit_request(store: &BatonStore, id: Value, value: &Value) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let limit = args
+        .and_then(|args| args.get("limit"))
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let thread = args
+        .and_then(|args| args.get("thread"))
+        .and_then(Value::as_str)
+        .filter(|thread| !thread.is_empty());
+    let events = match store.list_audit_events(limit) {
+        Ok(events) => events,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "events": events
+                .iter()
+                .filter(|event| thread.is_none_or(|thread| event.thread_id.as_deref() == Some(thread)))
+                .map(|event| {
+                    json!({
+                        "id": event.id,
+                        "actor": event.actor,
+                        "action": event.action,
+                        "scope": event.scope,
+                        "target": event.target,
+                        "thread_id": event.thread_id,
+                        "result": event.result,
+                        "created_at": event.created_at,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+    )
 }
 
 fn answer_request(
@@ -8247,6 +8421,77 @@ mod tests {
         assert!(audit
             .iter()
             .any(|event| event.action == "turn.submit_request"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activity_reads_subagents_runs_and_audit_rows() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        store
+            .add_subagent(
+                &thread.id,
+                1,
+                "codex",
+                Some("call-1"),
+                "Explore",
+                Some("map the repo"),
+                Some("high"),
+                "done",
+                "2026-12-23T00:00:00Z",
+                Some("2026-12-23T00:01:00Z"),
+            )
+            .unwrap();
+        let subagents = subagents_request(
+            &store,
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id}}),
+        );
+        assert_eq!(subagents["ok"], true, "{subagents}");
+        assert_eq!(subagents["result"]["subagents"][0]["name"], "Explore");
+        assert_eq!(subagents["result"]["subagents"][0]["status"], "done");
+
+        let runs = orchestration_runs_request(&store, json!(2), &json!({"args": {}}));
+        assert_eq!(runs["ok"], true, "{runs}");
+        assert_eq!(runs["result"]["runs"].as_array().map(Vec::len), Some(0));
+
+        let event = crate::audit::event(
+            crate::audit::HOST_TERMINAL_ACTOR,
+            "test",
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::TurnSubmitRequest,
+            &json!({"thread_id": thread.id}),
+        )
+        .unwrap();
+        store.append_audit_event(&event).unwrap();
+        let audit = audit_request(&store, json!(3), &json!({"args": {"limit": 10}}));
+        assert_eq!(audit["ok"], true, "{audit}");
+        assert!(audit["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["action"] == "turn.submit_request"));
+        let filtered = audit_request(
+            &store,
+            json!(4),
+            &json!({"args": {"thread": thread.id, "limit": 10}}),
+        );
+        assert!(filtered["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["thread_id"] == thread.id));
     }
 
     #[cfg(unix)]

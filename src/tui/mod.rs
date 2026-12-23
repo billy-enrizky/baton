@@ -43959,27 +43959,27 @@ fn draw_question(
     }
     let (footer, compact) = if question.custom.is_some() {
         (
-            "type an answer | enter submit | esc back",
-            "type an answer | enter | esc",
+            "type an answer, enter submit, esc back",
+            "type an answer, enter, esc",
         )
     } else if prompt.multi_select && prompt.allow_custom {
         (
-            "space toggle | enter submit | esc type an answer",
-            "space toggle | enter | esc custom",
+            "space toggle, enter submit, esc type an answer",
+            "space toggle, enter, esc custom",
         )
     } else if prompt.multi_select {
-        ("space toggle | enter submit", "space toggle | enter")
+        ("space toggle, enter submit", "space toggle, enter")
     } else if prompt.allow_custom {
         (
-            "up/down select | enter answer | esc type an answer",
-            "up/down | enter | esc custom",
+            "up/down select, enter answer, esc type an answer",
+            "up/down, enter, esc custom",
         )
     } else {
-        ("up/down select | enter answer", "up/down | enter")
+        ("up/down select, enter answer", "up/down, enter")
     };
     let footer = if text.pages > 1 {
         format!(
-            "page {}/{} alt+pgup/pgdn | {footer}",
+            "page {}/{} alt+pgup/pgdn, {footer}",
             text.page + 1,
             text.pages
         )
@@ -43987,7 +43987,7 @@ fn draw_question(
         footer.to_string()
     };
     let compact = if text.pages > 1 {
-        format!("page {}/{} | {compact}", text.page + 1, text.pages)
+        format!("page {}/{}, {compact}", text.page + 1, text.pages)
     } else {
         compact.to_string()
     };
@@ -44034,7 +44034,7 @@ fn draw_approval(
         };
         let mut text = format!("{marker} {}", choice.label);
         if !choice.kind.is_empty() {
-            text.push_str(&format!(" | {}", choice.kind));
+            text.push_str(&format!("  {}", choice.kind));
         }
         let style = if index == approval.selected {
             Style::default()
@@ -44047,9 +44047,9 @@ fn draw_approval(
     }
     let footer = fit_picker_header(
         &[
-            "[y] once | [a] session | [n] deny | up/down select | enter choose",
-            "[y] once | [a] session | [n] deny | enter",
-            "[y] once | [a] session | [n] deny",
+            "[y] once, [a] session, [n] deny, up/down select, enter choose",
+            "[y] once, [a] session, [n] deny, enter",
+            "[y] once, [a] session, [n] deny",
         ],
         inner_width,
     );
@@ -51611,7 +51611,7 @@ mod tests {
             "the approval command was clipped: {text}"
         );
         assert!(
-            text.contains("[y] once | [a] session | [n] deny | enter"),
+            text.contains("[y] once, [a] session, [n] deny, enter"),
             "the approval keys survive at fifty columns: {text}"
         );
         assert!(
@@ -53471,7 +53471,7 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("[x] Readme"), "{text}");
         assert!(text.contains("[x] CI"), "{text}");
-        assert!(text.contains("space toggle | enter submit"), "{text}");
+        assert!(text.contains("space toggle, enter submit"), "{text}");
 
         handle_key(
             &mut state,
@@ -53532,9 +53532,9 @@ mod tests {
         assert!(screen.contains("Flexible"), "{screen}");
         assert!(screen.contains("Other (type an answer)"), "{screen}");
 
-        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        let narrow = buffer_lines(&render_state(&state, 46, 30)).join("\n");
         assert!(
-            narrow.contains("up/down | enter | esc custom"),
+            narrow.contains("up/down, enter, esc custom"),
             "the compact question footer keeps select, answer, and custom: {narrow}"
         );
     }

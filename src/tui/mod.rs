@@ -30505,7 +30505,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::WorkerPicker { .. } => worker_choices(state).len().min(8) + 5,
             Overlay::ModePicker { .. } => 7,
             Overlay::AuthProviderPicker { .. } => 6,
-            Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 5,
             Overlay::ProfilePicker { provider, .. } => {
                 let file = crate::config::load_config_file(&state.home).unwrap_or_default();
                 crate::config::profile_names(&file, *provider).len() + 5
@@ -37867,16 +37867,13 @@ fn draw_profile_provider_picker(
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let position = format!(" | {}/{}", selected + 1, count);
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            &format!("profiles{position} | ↑↓ select | enter choose | esc close"),
-            &format!("profiles{position} | ↑↓ | enter | esc"),
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "Profile: choose a harness",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let active = effective_profile_choice(state, &file, *provider);
         let marker = if active.is_some() { "●" } else { " " };
@@ -37893,10 +37890,15 @@ fn draw_profile_provider_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {} | {detail}", provider_label(*provider)),
+            format!("{cursor} {marker} {}  {detail}", provider_label(*provider)),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter choose, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -70526,13 +70528,8 @@ exit 1
         check_narrow_header(&mut state, "model harness", 46, "Model: choose a harness");
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
-        check(&mut state, "profiles", "profiles | 2/6");
-        check_narrow_header(
-            &mut state,
-            "profiles",
-            50,
-            "profiles | 2/6 | ↑↓ | enter | esc",
-        );
+        check(&mut state, "profiles", "Profile: choose a harness");
+        check_narrow_header(&mut state, "profiles", 50, "Profile: choose a harness");
 
         std::fs::write(
             home.path().join("config.json"),

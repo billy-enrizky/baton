@@ -273,7 +273,7 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
         </div>
       ) : null}
       {error ? (
-        <p className="catalog__error" role="alert">
+        <p className="workspace__error" role="alert">
           {error}
         </p>
       ) : null}

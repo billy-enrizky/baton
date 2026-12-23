@@ -524,6 +524,25 @@ const context = await chromium.launchPersistentContext(profile, {
   ignoreDefaultArgs: ["--disable-extensions"],
 });
 
+async function selectHarness(page: import("playwright").Page, id: string) {
+  const select = page.locator('select[name="harness"]');
+  await select.waitFor({ timeout: 15000 });
+  await select.locator(`option[value="${id}"]`).waitFor({
+    state: "attached",
+    timeout: 15000,
+  });
+  await select.selectOption(id);
+}
+
+async function openSessionSettings(page: import("playwright").Page) {
+  const details = page.locator("[data-session-settings]");
+  await details.waitFor({ timeout: 15000 });
+  if ((await details.getAttribute("open")) === null) {
+    await details.locator("summary").click();
+  }
+  await details.locator('input[name="cwd"]').waitFor({ timeout: 15000 });
+}
+
 async function waitForUndoClear(page: import("playwright").Page) {
   await page.waitForFunction(
     () => document.querySelectorAll(".undo-bar").length === 0,
@@ -608,8 +627,8 @@ try {
     if ((await workspace.locator('[data-home="true"]').count()) !== 1) {
       throw new Error("the empty workspace did not start in the home composer");
     }
-    if (await workspace.locator(".catalog").count()) {
-      throw new Error("the home composer exposed the full harness catalog");
+    if (await workspace.locator("[data-session-settings]").count()) {
+      throw new Error("the home composer exposed session settings");
     }
     if (await workspace.locator(".sidebar").isVisible()) {
       throw new Error("the home sidebar did not start collapsed");
@@ -646,15 +665,28 @@ try {
       throw new Error(`home composer did not expand: ${homeExpandedHeight}px`);
     }
     await openWorkspace.click();
-    await workspace.locator(".catalog").waitFor({ timeout: 15000 });
+    await workspace.locator("[data-session-settings]").waitFor({ timeout: 15000 });
     await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
   }
   budgets.startupMs = Date.now() - startupStarted;
+  const sessionSettings = workspace.locator("[data-session-settings]");
+  if ((await sessionSettings.getAttribute("open")) !== null) {
+    throw new Error("session settings did not start collapsed");
+  }
+  await sessionSettings.locator("summary").focus();
+  await workspace.keyboard.press("Enter");
+  await sessionSettings.locator('input[name="cwd"]').waitFor({ timeout: 15000 });
+  await sessionSettings.locator("summary").click();
+  await sessionSettings
+    .locator('input[name="cwd"]')
+    .waitFor({ state: "hidden", timeout: 15000 });
   const firstStatus = await workspace.locator(".workspace__status").textContent();
   if (!existsSync(join(batonHome, "native-host", "credentials.json"))) {
     throw new Error("native host did not bootstrap its grant");
   }
-  await workspace.locator('[data-harness="codex"]').waitFor({ timeout: 15000 });
+  await workspace
+    .locator('select[name="harness"] option[value="codex"]')
+    .waitFor({ state: "attached", timeout: 15000 });
   await workspace.locator("[data-local-import]").waitFor({ timeout: 15000 });
   const localImport = await workspace.locator("[data-local-import]").textContent();
   if (
@@ -823,19 +855,27 @@ try {
     .getByText("Imported local prompt")
     .waitFor({ timeout: 15000 });
 
-  const harnessCount = await workspace.locator("[data-harness]").count();
+  const harnessCount = await workspace
+    .locator('select[name="harness"] option')
+    .count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
-  await workspace.locator('[data-harness="codex"]').click();
+  await selectHarness(workspace, "codex");
   await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
   const modelCount = await workspace.locator('select[name="model"] option').count();
   if (modelCount < 1) throw new Error("no models loaded for codex");
+  await openSessionSettings(workspace);
   await workspace.locator('input[name="apiKey"]').fill("test-key");
   await workspace.locator('[data-action="save-api-key"]').click();
   await workspace.waitForFunction(
-    () => document.querySelector('[data-harness="codex"]')?.textContent?.includes("api"),
+    () =>
+      document
+        .querySelector("[data-harness-auth]")
+        ?.textContent?.toLowerCase()
+        .includes("api"),
     undefined,
     { timeout: 15000 },
   );
+  await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(projectDir);
   await workspace.locator('[data-rail="openbrowser"]').click();
   await workspace.locator("[data-openbrowser]").waitFor({ timeout: 15000 });
@@ -1391,7 +1431,8 @@ try {
 
   // Approvals and questions: the fake harness asks, and the workspace answers.
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
-  await workspace.locator('[data-harness="codex"]').click();
+  await selectHarness(workspace, "codex");
+  await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(projectDir);
   await workspace.locator('textarea[name="prompt"]').fill("approval turn");
   await workspace.locator('[data-action="send"]').click();
@@ -1935,7 +1976,7 @@ try {
   await workspace
     .locator(`[data-tab-id="${goneTabId}"] [data-action="confirm-close"]`)
     .dispatchEvent("click");
-  await workspace.locator(".catalog__error").waitFor({ timeout: 15000 });
+  await workspace.locator(".workspace__error").waitFor({ timeout: 15000 });
   if ((await workspace.locator(".undo-bar").count()) > 0) {
     throw new Error("a vanished tab produced an undo action");
   }
@@ -2194,9 +2235,16 @@ try {
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.bringToFront();
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  if (
+    (await workspace
+      .locator("[data-session-settings]")
+      .getAttribute("open")) === null
+  ) {
+    throw new Error("session settings did not stay open across reload");
+  }
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
-  await workspace.locator('[data-harness="codex"]').click();
+  await selectHarness(workspace, "codex");
   await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.locator('textarea[name="prompt"]').fill("slow turn");
@@ -2442,13 +2490,12 @@ try {
     throw new Error(`profile switch did not persist: ${JSON.stringify(profileConfig)}`);
   }
   await workspace.locator('[data-rail="threads"]').click();
-  await workspace.locator('[data-harness="claude"]').click();
+  await selectHarness(workspace, "claude");
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(
     () =>
-      document
-        .querySelector('[data-harness="codex"]')
-        ?.getAttribute("aria-pressed") === "true",
+      (document.querySelector('select[name="harness"]') as HTMLSelectElement)
+        ?.value === "codex",
     undefined,
     { timeout: 15000 },
   );
@@ -2501,6 +2548,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-rail="threads"]').click();
+  await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(savedProjectKey);
   await workspace.locator('[data-rail="settings"]').click();
   await workspace.waitForFunction(
@@ -2532,6 +2580,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-rail="threads"]').click();
+  await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(projectDir);
   await workspace.locator('[data-rail="settings"]').click();
   await workspace.waitForFunction(

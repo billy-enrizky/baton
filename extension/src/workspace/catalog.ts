@@ -20,6 +20,28 @@ export type Harness = {
   };
 };
 
+export type HarnessProfile = {
+  name: string;
+  active: boolean;
+  status: "ready" | "cooling" | "signed_out";
+  cooldown_until: number | null;
+  mode: string;
+  description: string;
+  model: string;
+  api_key_present: boolean;
+};
+
+export type ProviderProfiles = {
+  id: string;
+  name: string;
+  active: string;
+  profiles: HarnessProfile[];
+};
+
+export type ProfileCatalog = {
+  providers: ProviderProfiles[];
+};
+
 export type ModelCatalog = {
   provider: string;
   current: string;

@@ -36,6 +36,7 @@ import {
   type OrchestrationRun,
   type OpenBrowserInstallResult,
   type OpenBrowserStatus,
+  type ProfileCatalog,
   type InterruptResult,
   type QueueDrainResult,
   type QueueEntry,
@@ -253,6 +254,12 @@ export function App() {
     "idle" | "loading" | "ready" | "unavailable"
   >("idle");
   const [gitSaved, setGitSaved] = useState(false);
+  const [profileCatalog, setProfileCatalog] = useState<ProfileCatalog | null>(
+    null,
+  );
+  const [profileForms, setProfileForms] = useState<Record<string, string>>({});
+  const [profileBusy, setProfileBusy] = useState<string | null>(null);
+  const [profileMessage, setProfileMessage] = useState<string | null>(null);
   const [projectForm, setProjectForm] = useState<ProjectSettings>({
     name: "",
     model: "",
@@ -507,6 +514,13 @@ export function App() {
         const catalog = await request<{ harnesses: Harness[] }>("harnesses");
         if (!active) return;
         setHarnesses(catalog.harnesses);
+        void request<ProfileCatalog>("profiles", {})
+          .then((profiles) => {
+            if (active) applyProfiles(profiles);
+          })
+          .catch((caught) => {
+            if (active) setError(String(caught));
+          });
         const first = catalog.harnesses[0];
         if (first) {
           setSelected(first.id);
@@ -621,6 +635,34 @@ export function App() {
       window.clearTimeout(timer);
     };
   }, [polling, thread]);
+
+  function applyProfiles(catalog: ProfileCatalog) {
+    setProfileCatalog(catalog);
+    setProfileForms(
+      Object.fromEntries(
+        catalog.providers.map((provider) => [provider.id, provider.active]),
+      ),
+    );
+  }
+
+  async function useProfile(provider: string) {
+    const profile = profileForms[provider] ?? "default";
+    setProfileBusy(provider);
+    setProfileMessage(null);
+    try {
+      const catalog = await request<ProfileCatalog>("profile-use", {
+        provider,
+        profile,
+      });
+      applyProfiles(catalog);
+      await refreshHarnesses();
+      setProfileMessage(`${provider} account set to ${profile}`);
+    } catch (caught) {
+      setProfileMessage(String(caught));
+    } finally {
+      setProfileBusy(null);
+    }
+  }
 
   async function refreshHarnesses() {
     const catalog = await request<{ harnesses: Harness[] }>("harnesses");
@@ -2191,6 +2233,16 @@ export function App() {
       action: () => document.getElementById("settings-heading")?.scrollIntoView(),
     },
     {
+      id: "switch-account",
+      label: "Switch harness account",
+      action: () => {
+        document.getElementById("settings-accounts")?.scrollIntoView();
+        document
+          .querySelector<HTMLSelectElement>('select[name^="profile-"]')
+          ?.focus();
+      },
+    },
+    {
       id: "focus-search",
       label: "Search the web",
       action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
@@ -3545,6 +3597,17 @@ export function App() {
           </button>
           <button
             type="button"
+            data-settings-nav="accounts"
+            onClick={() =>
+              document
+                .getElementById("settings-accounts")
+                ?.scrollIntoView({ block: "start" })
+            }
+          >
+            Accounts
+          </button>
+          <button
+            type="button"
             data-settings-nav="openbrowser"
             onClick={() =>
               document
@@ -3741,6 +3804,69 @@ export function App() {
             </span>
           ) : null}
         </div>
+        <h3 id="settings-accounts">Accounts</h3>
+        <p className="workspace__detail">
+          Harness profiles from Baton config. Switching applies to new turns;
+          a thread with a pinned profile keeps it.
+        </p>
+        {profileCatalog ? (
+          profileCatalog.providers.map((provider) => {
+            const active = provider.profiles.find((profile) => profile.active);
+            return (
+              <div
+                className="picker-row"
+                key={provider.id}
+                data-profile-provider={provider.id}
+                data-profile-active={active?.name ?? provider.active}
+              >
+                <label>
+                  {provider.name}
+                  <select
+                    name={`profile-${provider.id}`}
+                    value={profileForms[provider.id] ?? provider.active}
+                    onChange={(event) => {
+                      setProfileMessage(null);
+                      setProfileForms((current) => ({
+                        ...current,
+                        [provider.id]: event.target.value,
+                      }));
+                    }}
+                  >
+                    {provider.profiles.map((profile) => (
+                      <option key={profile.name} value={profile.name}>
+                        {profile.name}
+                        {profile.status === "ready"
+                          ? ""
+                          : ` (${profile.status === "signed_out" ? "signed out" : "cooling"})`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <span className="workspace__detail">
+                  {[active?.description, active?.model]
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+                <button
+                  type="button"
+                  data-action="use-profile"
+                  data-provider={provider.id}
+                  disabled={profileBusy === provider.id}
+                  onClick={() => void useProfile(provider.id)}
+                >
+                  {profileBusy === provider.id ? "Switching..." : "Use account"}
+                </button>
+              </div>
+            );
+          })
+        ) : (
+          <p className="workspace__detail">Loading accounts...</p>
+        )}
+        {profileMessage ? (
+          <p className="workspace__detail" role="status" data-profile-message>
+            {profileMessage}
+        </p>
+        ) : null}
         <h3 id="settings-project">Current project</h3>
         <p className="workspace__detail" data-project-cwd>
           {thread?.cwd ?? "No thread selected"}

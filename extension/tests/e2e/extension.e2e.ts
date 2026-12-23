@@ -120,6 +120,17 @@ const batonBin = join(
 copyFileSync(batonSource, batonBin);
 chmodSync(batonBin, 0o755);
 mkdirSync(batonHome, { recursive: true });
+writeFileSync(
+  join(batonHome, "config.json"),
+  JSON.stringify({
+    profiles: {
+      codex: {
+        work: { mode: "subscription" },
+        personal: { mode: "api", apiKeyEnv: "BATON_PROFILE_TEST_KEY" },
+      },
+    },
+  }),
+);
 const localHome = join(batonHome, "user-home");
 const claudeConfigDir = join(localHome, ".claude");
 const codexHome = join(localHome, ".codex");
@@ -2204,6 +2215,22 @@ try {
   await workspace.locator('input[name="defaultEffort"]').fill(launchEffort);
   await workspace.locator('[data-action="save-launch-defaults"]').click();
   await workspace.locator("[data-launch-saved]").waitFor({ timeout: 15000 });
+  const codexProfiles = workspace.locator('[data-profile-provider="codex"]');
+  await codexProfiles.waitFor({ timeout: 15000 });
+  if ((await codexProfiles.getAttribute("data-profile-active")) !== "default") {
+    throw new Error("Codex did not start on the default profile");
+  }
+  await codexProfiles.locator('select[name="profile-codex"]').selectOption("work");
+  await codexProfiles.locator('[data-action="use-profile"]').click();
+  await workspace
+    .locator("[data-profile-message]", { hasText: "codex account set to work" })
+    .waitFor({ timeout: 15000 });
+  const profileConfig = JSON.parse(
+    readFileSync(join(batonHome, "config.json"), "utf8"),
+  );
+  if (profileConfig.activeProfiles?.codex !== "work") {
+    throw new Error(`profile switch did not persist: ${JSON.stringify(profileConfig)}`);
+  }
   await workspace.locator('[data-harness="claude"]').click();
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(
@@ -2309,6 +2336,35 @@ try {
     "Baton Test",
     { timeout: 15000 },
   );
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-profile-provider="codex"]')
+        ?.getAttribute("data-profile-active") === "work",
+    undefined,
+    { timeout: 15000 },
+  );
+  if (
+    (await workspace.locator('select[name="profile-codex"]').inputValue()) !==
+    "work"
+  ) {
+    throw new Error("profile selection did not survive reload");
+  }
+  await workspace
+    .locator('[data-profile-provider="codex"] select[name="profile-codex"]')
+    .selectOption("default");
+  await workspace
+    .locator('[data-profile-provider="codex"] [data-action="use-profile"]')
+    .click();
+  await workspace
+    .locator("[data-profile-message]", { hasText: "codex account set to default" })
+    .waitFor({ timeout: 15000 });
+  const defaultProfileConfig = JSON.parse(
+    readFileSync(join(batonHome, "config.json"), "utf8"),
+  );
+  if (defaultProfileConfig.activeProfiles?.codex !== undefined) {
+    throw new Error("default profile did not clear the active profile");
+  }
 
   const pageCdp = await context.newCDPSession(workspace);
   await pageCdp.send("Performance.enable");

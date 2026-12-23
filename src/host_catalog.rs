@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::config;
 use crate::models;
+use crate::store::BatonStore;
 use crate::types::{ProviderId, ProviderKey};
 
 fn provider_label(provider: ProviderId) -> &'static str {
@@ -81,6 +82,67 @@ pub fn harnesses(home: &Path, cwd: &Path) -> Value {
     json!({ "harnesses": rows })
 }
 
+pub fn profiles(home: &Path, cwd: &Path, store: &BatonStore) -> Value {
+    let file = config::load_config_file(home).unwrap_or_default();
+    let sign_outs = store.list_profile_sign_outs().unwrap_or_default();
+    let cooldown_rows = store.list_profile_cooldowns().unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    let providers = ProviderId::all()
+        .iter()
+        .map(|provider| {
+            let active = config::active_profile_name(&file, *provider);
+            let active_name = active.clone().unwrap_or_else(|| "default".to_string());
+            let cooldowns = crate::profile_cooldown::active(&cooldown_rows, *provider, now);
+            let mut names = vec!["default".to_string()];
+            names.extend(config::profile_names(&file, *provider));
+            let profiles = names
+                .into_iter()
+                .map(|name| {
+                    let pin = if name == "default" { "" } else { name.as_str() };
+                    let auth = config::resolve_provider_config_pinned(
+                        *provider,
+                        home,
+                        cwd,
+                        None,
+                        None,
+                        None,
+                        Some(pin),
+                    );
+                    let key = crate::profile_cooldown::key(&name);
+                    let signed_out = sign_outs
+                        .iter()
+                        .any(|row| row.provider == *provider && row.profile == key);
+                    let cooling = cooldowns.get(key).copied();
+                    let status = if signed_out {
+                        "signed_out"
+                    } else if cooling.is_some() {
+                        "cooling"
+                    } else {
+                        "ready"
+                    };
+                    json!({
+                        "name": name,
+                        "active": name == active_name,
+                        "status": status,
+                        "cooldown_until": cooling,
+                        "mode": auth.mode.as_str(),
+                        "description": config::describe_auth_with_profile(&auth),
+                        "model": auth.model,
+                        "api_key_present": config::api_credentials_present(&auth),
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "id": provider.as_str(),
+                "name": provider_label(*provider),
+                "active": active_name,
+                "profiles": profiles,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({ "providers": providers })
+}
+
 pub fn models(home: &Path, cwd: &Path, provider: ProviderId) -> Value {
     let resolved = config::resolve_config(home, cwd);
     let auth = resolved.for_provider(provider);
@@ -124,6 +186,48 @@ mod tests {
             .contains(&json!("persistent")));
         let opencode = rows.iter().find(|row| row["id"] == "opencode").unwrap();
         assert_eq!(opencode["effort"]["supported"], false);
+    }
+
+    #[test]
+    fn profiles_list_default_and_named_entries_without_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{
+                "activeProfiles": {"codex": "work"},
+                "profiles": {
+                    "codex": {
+                        "work": {"mode": "subscription"},
+                        "personal": {"mode": "api", "apiKey": "profile-secret"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let value = profiles(home.path(), home.path(), &store);
+        let codex = value["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == "codex")
+            .unwrap();
+        assert_eq!(codex["active"], "work");
+        let names = codex["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|profile| profile["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["default", "personal", "work"]);
+        assert!(codex["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|profile| profile["name"] == "work" && profile["active"] == true));
+        assert!(!serde_json::to_string(&value)
+            .unwrap()
+            .contains("profile-secret"));
     }
 
     #[test]

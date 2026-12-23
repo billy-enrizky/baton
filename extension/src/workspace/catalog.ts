@@ -166,6 +166,52 @@ export type QuestionRequest = {
   thread_id: string;
   questions: QuestionPrompt[];
 };
+export type Subagent = {
+  thread_id: string;
+  thread_title: string;
+  turn: number;
+  provider: string;
+  name: string;
+  detail: string | null;
+  effort: string | null;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+};
+
+export type OrchestrationTask = {
+  id: string;
+  title: string;
+  provider: string;
+  model: string;
+  status: string;
+  thread_id: string | null;
+  worktree_path: string | null;
+  branch: string | null;
+};
+
+export type OrchestrationRun = {
+  id: string;
+  goal: string;
+  coordinator_provider: string;
+  coordinator_model: string;
+  summary: string | null;
+  status: string;
+  created_at: string;
+  finished_at: string | null;
+  tasks: OrchestrationTask[];
+};
+
+export type AuditEvent = {
+  id: number;
+  actor: string;
+  action: string;
+  scope: string;
+  target: string | null;
+  thread_id: string | null;
+  result: string;
+  created_at: string;
+};
 
 export type InterruptResult = {
   thread_id: string;

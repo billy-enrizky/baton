@@ -16,12 +16,14 @@ import { MessageBody } from "./MessageBody";
 import {
   request,
   type Approval,
+  type AuditEvent,
   type EffortCatalog,
   type Harness,
   type LocalImportReport,
   type Message,
   type MessagesPage,
   type ModelCatalog,
+  type OrchestrationRun,
   type OpenBrowserInstallResult,
   type OpenBrowserStatus,
   type InterruptResult,
@@ -34,6 +36,7 @@ import {
   type SessionSummary,
   type SteerResult,
   type SteerStatus,
+  type Subagent,
   type Thread,
   type ThreadSummary,
 } from "./catalog";
@@ -126,6 +129,10 @@ export function App() {
   const [questions, setQuestions] = useState<QuestionRequest[]>([]);
   const [answers, setAnswers] = useState<Record<string, Record<string, string>>>({});
   const [interactionBusy, setInteractionBusy] = useState(false);
+  const [subagents, setSubagents] = useState<Subagent[]>([]);
+  const [runs, setRuns] = useState<OrchestrationRun[]>([]);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [activityBusy, setActivityBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -484,6 +491,25 @@ export function App() {
       setError(String(caught));
     } finally {
       setSteerBusy(false);
+    }
+  }
+
+  async function refreshActivity() {
+    setActivityBusy(true);
+    try {
+      const threadArgs = thread ? { thread: thread.id } : {};
+      const [subagentPage, runPage, auditPage] = await Promise.all([
+        request<{ subagents: Subagent[] }>("subagents", threadArgs),
+        request<{ runs: OrchestrationRun[] }>("orchestration-runs", { limit: 10 }),
+        request<{ events: AuditEvent[] }>("audit", { limit: 50, ...threadArgs }),
+      ]);
+      setSubagents(subagentPage.subagents);
+      setRuns(runPage.runs);
+      setAuditEvents(auditPage.events);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setActivityBusy(false);
     }
   }
 
@@ -2053,6 +2079,66 @@ export function App() {
             <MessageBody text={live} role="assistant" live />
           </article>
         ) : null}
+      </section>
+      <section className="activity" aria-labelledby="activity-heading" data-activity>
+        <div className="section-header">
+          <h2 id="activity-heading">Activity</h2>
+          <button
+            type="button"
+            data-action="refresh-activity"
+            onClick={() => void refreshActivity()}
+            disabled={activityBusy}
+          >
+            {activityBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        <h3>Subagents</h3>
+        {subagents.length === 0 ? (
+          <p className="workspace__detail">No subagents recorded.</p>
+        ) : (
+          <ul className="grant-list" data-subagents>
+            {subagents.map((subagent) => (
+              <li key={`${subagent.thread_id}:${subagent.turn}:${subagent.name}`}>
+                <span>{subagent.name}</span>
+                <span className="tab-origin">
+                  {[subagent.status, subagent.provider, subagent.thread_title]
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <h3>Orchestration</h3>
+        {runs.length === 0 ? (
+          <p className="workspace__detail">No orchestration runs.</p>
+        ) : (
+          <ul className="grant-list" data-orchestration>
+            {runs.map((run) => (
+              <li key={run.id}>
+                <span>{run.goal}</span>
+                <span className="tab-origin">
+                  {[run.status, `${run.tasks.length} task(s)`].join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <h3>Audit</h3>
+        {auditEvents.length === 0 ? (
+          <p className="workspace__detail">No audit events.</p>
+        ) : (
+          <ul className="grant-list" data-audit>
+            {auditEvents.map((event) => (
+              <li key={event.id}>
+                <span>{event.action}</span>
+                <span className="tab-origin">
+                  {[event.scope, event.actor, event.created_at].join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       </main>
       {paletteOpen ? (

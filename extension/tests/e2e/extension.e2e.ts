@@ -703,6 +703,32 @@ try {
     { timeout: 30000 },
   );
 
+  // Activity: subagents, orchestration runs, and the host audit log.
+  await workspace.locator("[data-activity]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-activity"]').click();
+  await workspace
+    .locator("[data-audit]")
+    .getByText("turn.submit_request")
+    .first()
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator("[data-audit]")
+    .getByText("approval.decide")
+    .first()
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator("[data-audit]")
+    .getByText("question.answer")
+    .first()
+    .waitFor({ timeout: 15000 });
+  const activityText = await workspace.locator("[data-activity]").textContent();
+  if (
+    !activityText?.includes("No subagents recorded.") ||
+    !activityText.includes("No orchestration runs.")
+  ) {
+    throw new Error(`activity empty states missing: ${activityText}`);
+  }
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

@@ -454,6 +454,15 @@ body {
   outline-offset: 2px;
 }
 
+.activity {
+  padding-top: 24px;
+}
+
+.activity h3 {
+  margin: 12px 0 8px;
+  font-size: 13px;
+}
+
 .interactions {
   padding-top: 24px;
 }

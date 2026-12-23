@@ -21,6 +21,8 @@ export type Snapshot = {
   text: string;
   bytes: number;
   truncated: boolean;
+  trust: "untrusted_page";
+  injection_signals: string[];
 };
 
 export function originOf(url: string): string | null {

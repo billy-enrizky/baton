@@ -1098,6 +1098,12 @@ export function App() {
           <article className="snapshot">
             <h3>{snapshot.title || snapshot.origin}</h3>
             <span className="snapshot__origin">{snapshot.origin}</span>
+            <p className="snapshot__trust">Untrusted page content</p>
+            {snapshot.injection_signals.length > 0 ? (
+              <p className="snapshot__warning" role="note">
+                Possible prompt injection: {snapshot.injection_signals.join(", ")}
+              </p>
+            ) : null}
             <pre>{snapshot.text}</pre>
           </article>
         ) : null}

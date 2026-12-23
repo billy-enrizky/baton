@@ -2323,6 +2323,7 @@ fn handle_socket_line_with_pty(
             &secrets,
             crate::browser::MAX_SNAPSHOT_BYTES,
         );
+        let injection_signals = crate::browser::injection_signals(&text);
         let url = url.chars().take(8192).collect::<String>();
         let environment = engine
             .map(EnginePool::environment)
@@ -2338,6 +2339,7 @@ fn handle_socket_line_with_pty(
                 "url": url,
                 "bytes": text.len(),
                 "truncated": truncated,
+                "injection_signals": injection_signals,
                 "via": if active_tab { "activeTab" } else { "origin" },
             }),
         ) {
@@ -2352,6 +2354,8 @@ fn handle_socket_line_with_pty(
                 "text": text,
                 "bytes": text.len(),
                 "truncated": truncated,
+                "trust": "untrusted_page",
+                "injection_signals": injection_signals,
                 "via": if active_tab { "activeTab" } else { "origin" },
             }),
         );
@@ -5957,6 +5961,8 @@ mod tests {
         );
         assert_eq!(snapshot["result"]["text"], "hello [redacted]");
         assert_eq!(snapshot["result"]["truncated"], false);
+        assert_eq!(snapshot["result"]["trust"], "untrusted_page");
+        assert_eq!(snapshot["result"]["injection_signals"], json!([]));
 
         let metadata = call(
             "tab-metadata-read",

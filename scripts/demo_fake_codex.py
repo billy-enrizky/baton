@@ -51,6 +51,8 @@ def steer_window(seconds):
     return None
 
 
+failed_once = False
+
 for line in sys.stdin:
     try:
         frame = json.loads(line)
@@ -83,6 +85,22 @@ for line in sys.stdin:
             "id": request_id,
             "result": {"turn": {"id": "demo-turn", "status": "inProgress"}},
         })
+        if "fail" in params_text and not failed_once:
+            failed_once = True
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "demo-thread",
+                    "turn": {
+                        "id": "demo-turn",
+                        "status": "failed",
+                        "error": {"message": "demo failure"},
+                        "items": [],
+                    },
+                },
+            })
+            continue
         interrupted = None
         if "steer" in params_text:
             interrupted = steer_window(

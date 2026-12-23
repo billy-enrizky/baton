@@ -27,6 +27,8 @@ import {
   type QueueDrainResult,
   type QueueEntry,
   type QueuePage,
+  type RetryableTurn,
+  type SessionSummary,
   type SteerResult,
   type SteerStatus,
   type Thread,
@@ -107,6 +109,10 @@ export function App() {
   const [steerBusy, setSteerBusy] = useState(false);
   const [turnNotice, setTurnNotice] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueEntry[]>([]);
+  const [retryable, setRetryable] = useState<RetryableTurn[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [resumeOpen, setResumeOpen] = useState(false);
+  const [resumeBusy, setResumeBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -141,6 +147,7 @@ export function App() {
   const drainGraceUntil = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
+  const retryFirst = retryable[0];
   const visibleThreads = threads.filter((entry) => {
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
@@ -288,11 +295,13 @@ export function App() {
             } else {
               setTurnRunning(false);
               setPolling(false);
+              void refreshRetryable(thread.id);
               return;
             }
           } else if (sawActivity) {
             setTurnRunning(false);
             setPolling(false);
+            void refreshRetryable(thread.id);
             return;
           }
         }
@@ -464,6 +473,77 @@ export function App() {
     }
   }
 
+  async function refreshRetryable(threadId: string) {
+    try {
+      const result = await request<{ turns: RetryableTurn[] }>("retryable", {
+        thread: threadId,
+      });
+      setRetryable(result.turns);
+      return result.turns;
+    } catch (caught) {
+      setError(String(caught));
+      return [];
+    }
+  }
+
+  async function retryTurn(turn: number) {
+    if (!thread) return;
+    setError(null);
+    setTurnNotice(null);
+    try {
+      await request("retry", {
+        thread: thread.id,
+        turn,
+        idempotency_key: crypto.randomUUID(),
+      });
+      setRetryable([]);
+      setTurnRunning(true);
+      setPolling(true);
+      setTurnNotice(`Retrying turn ${turn}...`);
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
+  async function loadSessions() {
+    setResumeBusy(true);
+    setError(null);
+    try {
+      const result = await request<{ sessions: SessionSummary[] }>("sessions", {});
+      setSessions(result.sessions);
+      setResumeOpen(true);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setResumeBusy(false);
+    }
+  }
+
+  async function resumeSession(session: SessionSummary) {
+    setResumeBusy(true);
+    setError(null);
+    try {
+      const result = await request<{ thread: Thread }>("session-import", {
+        provider: session.provider,
+        session_id: session.native_session_id,
+        cwd: cwd || undefined,
+      });
+      setResumeOpen(false);
+      openThread({
+        id: result.thread.id,
+        title: result.thread.title,
+        cwd: result.thread.cwd,
+        provider: result.thread.provider,
+        running_turns: 0,
+      });
+      await refreshThreads();
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setResumeBusy(false);
+    }
+  }
+
   async function deleteQueued(queueId: number) {
     if (!thread) return;
     setError(null);
@@ -507,6 +587,7 @@ export function App() {
     setLive("");
     setPrompt("");
     setQueue([]);
+    setRetryable([]);
     setTurnRunning(false);
     setTurnNotice(null);
     setPolling(false);
@@ -597,6 +678,7 @@ export function App() {
     setPolling(true);
     void chrome.storage.local.set({ thread: next });
     void refreshQueue(summary.id);
+    void refreshRetryable(summary.id);
   }
 
   async function loadHarness(harness: Harness) {
@@ -876,6 +958,7 @@ export function App() {
       }
       const text = prompt;
       setTurnNotice(null);
+      setRetryable([]);
       if (turnRunning || polling || queue.length > 0) {
         await request("queue-add", {
           thread: target.id,
@@ -950,6 +1033,19 @@ export function App() {
       action: () => void interruptRunning(),
     },
     {
+      id: "retry",
+      label: "Retry last failed turn",
+      action: () => {
+        const turn = retryable[0]?.turn;
+        if (turn) void retryTurn(turn);
+      },
+    },
+    {
+      id: "resume",
+      label: "Resume local session",
+      action: () => void loadSessions(),
+    },
+    {
       id: "focus-open-url",
       label: "Open URL",
       action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
@@ -984,14 +1080,58 @@ export function App() {
       >
         <div className="sidebar__header">
           <h2>Threads</h2>
-          <button
-            type="button"
-            data-action="new-thread"
-            onClick={startNewThread}
-          >
-            New thread
-          </button>
+          <div className="sidebar__actions">
+            <button
+              type="button"
+              data-action="resume-session"
+              onClick={() => void loadSessions()}
+            >
+              Resume
+            </button>
+            <button
+              type="button"
+              data-action="new-thread"
+              onClick={startNewThread}
+            >
+              New thread
+            </button>
+          </div>
         </div>
+        {resumeOpen ? (
+          <section className="resume-panel" aria-label="Resume local session">
+            <h3>Resume local session</h3>
+            {resumeBusy ? (
+              <p className="sidebar__empty">Loading sessions...</p>
+            ) : sessions.length === 0 ? (
+              <p className="sidebar__empty">No unimported sessions.</p>
+            ) : (
+              <ul className="thread-list">
+                {sessions.map((session) => (
+                  <li key={`${session.provider}:${session.native_session_id}`}>
+                    <button
+                      type="button"
+                      className="thread-row"
+                      data-session-id={session.native_session_id}
+                      onClick={() => void resumeSession(session)}
+                    >
+                      <span className="thread-row__title">
+                        {session.title || session.native_session_id}
+                      </span>
+                      <span className="thread-row__provider">{session.provider}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <button
+              type="button"
+              data-action="close-resume"
+              onClick={() => setResumeOpen(false)}
+            >
+              Close
+            </button>
+          </section>
+        ) : null}
         <label className="sidebar__search">
           Search threads
           <input
@@ -1240,6 +1380,20 @@ export function App() {
                 ? "Queue prompt"
                 : "Send prompt"}
         </button>
+        {retryFirst && !turnRunning ? (
+          <div className="composer__retry">
+            <button
+              type="button"
+              data-action="retry-turn"
+              onClick={() => void retryTurn(retryFirst.turn)}
+            >
+              Retry turn {retryFirst.turn}
+            </button>
+            <span className="workspace__detail">
+              {retryFirst.error_preview ?? retryFirst.phase}
+            </span>
+          </div>
+        ) : null}
         {turnRunning ? (
           <div className="composer__turn-actions">
             <button

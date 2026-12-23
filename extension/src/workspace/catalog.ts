@@ -106,6 +106,25 @@ export type SteerStatus = {
   rejected: boolean;
   reason: string | null;
 };
+export type RetryableTurn = {
+  turn: number;
+  provider: string;
+  model: string | null;
+  phase: string;
+  error_preview: string | null;
+  prompt_preview: string;
+  prompt_len: number;
+};
+
+export type SessionSummary = {
+  provider: string;
+  native_session_id: string;
+  title: string;
+  model: string | null;
+  cwd: string | null;
+  last_active_ms: number;
+  messages: number;
+};
 
 export type InterruptResult = {
   thread_id: string;

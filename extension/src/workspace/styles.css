@@ -790,6 +790,34 @@ body {
   padding: 16px;
 }
 
+.sidebar__actions {
+  display: flex;
+  gap: 6px;
+}
+
+.resume-panel {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+}
+
+.resume-panel h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.resume-panel > button {
+  justify-self: start;
+}
+
+.composer__retry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .sidebar__header {
   display: flex;
   align-items: center;

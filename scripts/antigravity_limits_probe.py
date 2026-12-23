@@ -170,7 +170,7 @@ def main() -> int:
         os.write(master, b"/limits\r")
         first = wait_for(
             master,
-            ["Gemini | 5-hour", "10% used", "Claude & GPT | Weekly", "60% used"],
+            ["Gemini 5-hour", "10% used", "Claude & GPT Weekly", "60% used"],
             args.timeout,
             args.width,
             args.height,
@@ -184,7 +184,7 @@ def main() -> int:
         os.write(master, b"/limits\r")
         second = wait_for(
             master,
-            ["Gemini | 5-hour", "30% used", "Claude & GPT | Weekly", "80% used"],
+            ["Gemini 5-hour", "30% used", "Claude & GPT Weekly", "80% used"],
             args.timeout,
             args.width,
             args.height,

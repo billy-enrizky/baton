@@ -226,7 +226,7 @@ fn parse_usage(stdout: &str) -> Result<RateLimitInfo> {
                     bucket.name.as_deref().unwrap_or(length).trim(),
                 )
             };
-            let mut label = format!("{group_name} | {window_name}");
+            let mut label = format!("{group_name} {window_name}");
             label = label.chars().take(80).collect();
             let resets_at = bucket
                 .reset_time
@@ -294,13 +294,13 @@ mod tests {
         let info = parse_usage(USAGE).unwrap();
         assert_eq!(info.plan_type.as_deref(), Some("subscription"));
         assert_eq!(info.windows.len(), 3);
-        assert_eq!(info.windows[0].label, "Gemini | 5-hour");
+        assert_eq!(info.windows[0].label, "Gemini 5-hour");
         assert_eq!(info.windows[0].used_percent, 10);
         assert_eq!(info.windows[0].window_duration_mins, Some(300));
         assert_eq!(info.windows[0].resets_at, Some(1_796_328_000));
         assert_eq!(info.windows[1].used_percent, 75);
         assert_eq!(info.windows[1].resets_at, None);
-        assert_eq!(info.windows[2].label, "Claude & GPT | Weekly");
+        assert_eq!(info.windows[2].label, "Claude & GPT Weekly");
         assert_eq!(info.windows[2].used_percent, 60);
     }
 

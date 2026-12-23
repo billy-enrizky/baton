@@ -376,7 +376,7 @@ mod tests {
                 credits_unlimited: false,
                 windows: vec![crate::types::NamedRateLimitWindow {
                     id: "gemini-5h".into(),
-                    label: "Gemini | 5-hour".into(),
+                    label: "Gemini 5-hour".into(),
                     kind: "session".into(),
                     used_percent: 10,
                     window_duration_mins: Some(300),
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(value["provider"], "antigravity");
         assert_eq!(
             value["rate_limits"]["windows"][0]["label"],
-            "Gemini | 5-hour"
+            "Gemini 5-hour"
         );
         assert_eq!(value["rate_limits"]["windows"][0]["used_percent"], 10);
     }

@@ -151,8 +151,8 @@ def main() -> int:
         rendered = screen_text(transcript, args.width, args.height)
         (evidence / "screen.txt").write_text(rendered + "\n")
         checks.append(("plan label", "grok | grok-pro | reported" in rendered))
-        checks.append(("weekly label", "primary | 168h window | 63% used" in rendered))
-        checks.append(("monthly label", "secondary | 720h window | 25% used" in rendered))
+        checks.append(("weekly label", "primary: 168h window, 63% used" in rendered))
+        checks.append(("monthly label", "secondary: 720h window, 25% used" in rendered))
         request = Handler.requests[0] if Handler.requests else {}
         (evidence / "request.json").write_text(json.dumps(Handler.requests, indent=2) + "\n")
         checks.append(("bearer token", request.get("authorization") == "Bearer probe-grok-token"))

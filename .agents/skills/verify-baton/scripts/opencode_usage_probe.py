@@ -131,7 +131,7 @@ def main() -> int:
                 "local totals visible",
                 wait_for_screen(
                     master,
-                    "local totals | 20 sessions | 4 messages | 13 days",
+                    "local totals: 20 sessions, 4 messages, 13 days",
                     args.timeout,
                     transcript,
                     args.width,
@@ -142,15 +142,15 @@ def main() -> int:
         pump(master, 0.5, transcript)
         screen = screen_text(transcript, args.width, args.height)
         (evidence / "screen.txt").write_text(screen + "\n")
-        checks.append(("local plan label", "opencode | local stats" in screen))
+        checks.append(("local plan label", "opencode: local stats" in screen))
         checks.append(
             (
                 "token totals",
-                "tokens | input 71.6k | output 23 | cache read 1.8k | cache write 0"
+                "tokens: input 71.6k, output 23, cache read 1.8k, cache write 0"
                 in screen,
             )
         )
-        checks.append(("cost total", "cost | $0.00" in screen))
+        checks.append(("cost total", "cost: $0.00" in screen))
         checks.append(("snapshot age", "reported just now" in screen))
         checks.append(("stats command ran", args_log.is_file() and "stats" in args_log.read_text()))
     finally:

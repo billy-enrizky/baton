@@ -662,6 +662,47 @@ try {
     .locator("[data-handoff]")
     .waitFor({ state: "detached", timeout: 15000 });
 
+  // Approvals and questions: the fake harness asks, and the workspace answers.
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await workspace.locator('[data-harness="codex"]').click();
+  await workspace.locator('input[name="cwd"]').fill(projectDir);
+  await workspace.locator('textarea[name="prompt"]').fill("approval turn");
+  await workspace.locator('[data-action="send"]').click();
+  const approval = workspace.locator("[data-approval-id]").first();
+  await approval.waitFor({ timeout: 30000 });
+  const approvalText = await approval.textContent();
+  if (!approvalText?.includes("Run the demo command?")) {
+    throw new Error(`approval summary missing: ${approvalText}`);
+  }
+  await approval.locator('[data-choice="accept"]').click();
+  await workspace
+    .locator("[data-approvals]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 30000 },
+  );
+
+  await workspace.locator('textarea[name="prompt"]').fill("question turn");
+  await workspace.locator('[data-action="send"]').click();
+  const question = workspace.locator("[data-question-id]").first();
+  await question.waitFor({ timeout: 30000 });
+  await question.locator('[data-action="question-option"]', { hasText: "Alpha" }).click();
+  await question.locator('[data-action="answer-question"]').click();
+  await workspace
+    .locator("[data-questions]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 30000 },
+  );
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

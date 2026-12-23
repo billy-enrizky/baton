@@ -86,6 +86,24 @@ type ProjectSettings = {
   effort: string;
 };
 
+type LaunchDefaults = {
+  harness: string;
+  model: string;
+  effort: string;
+};
+
+function parseLaunchDefaults(value: unknown): LaunchDefaults {
+  if (!value || typeof value !== "object") {
+    return { harness: "", model: "", effort: "" };
+  }
+  const record = value as Record<string, unknown>;
+  return {
+    harness: typeof record.harness === "string" ? record.harness : "",
+    model: typeof record.model === "string" ? record.model : "",
+    effort: typeof record.effort === "string" ? record.effort : "",
+  };
+}
+
 function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
   if (!value || typeof value !== "object") return {};
   const parsed: Record<string, ProjectSettings> = {};
@@ -210,6 +228,17 @@ export function App() {
   const [projectSettings, setProjectSettings] = useState<
     Record<string, ProjectSettings>
   >({});
+  const [launchDefaults, setLaunchDefaults] = useState<LaunchDefaults>({
+    harness: "",
+    model: "",
+    effort: "",
+  });
+  const [launchForm, setLaunchForm] = useState<LaunchDefaults>({
+    harness: "",
+    model: "",
+    effort: "",
+  });
+  const [launchSaved, setLaunchSaved] = useState(false);
   const [projectForm, setProjectForm] = useState<ProjectSettings>({
     name: "",
     model: "",
@@ -338,6 +367,7 @@ export function App() {
           "notificationsEnabled",
           "defaultCwd",
           "projectSettings",
+          "launchDefaults",
           "pinnedThreads",
           "rightPanelOpen",
           "rightPanelTab",
@@ -360,6 +390,9 @@ export function App() {
         }
         if (active && stored.projectSettings) {
           setProjectSettings(parseProjectSettings(stored.projectSettings));
+        }
+        if (active && stored.launchDefaults) {
+          setLaunchDefaults(parseLaunchDefaults(stored.launchDefaults));
         }
         if (active && stored.rightPanelOpen === true) setRightPanelOpen(true);
         if (
@@ -1139,11 +1172,30 @@ export function App() {
     setTurnRunning(false);
     setTurnNotice(null);
     setPolling(false);
+    if (
+      launchDefaults.harness &&
+      harnesses.some((harness) => harness.id === launchDefaults.harness)
+    ) {
+      setSelected(launchDefaults.harness);
+    }
+    if (launchDefaults.model) setModel(launchDefaults.model);
+    if (launchDefaults.effort) setEffort(launchDefaults.effort);
     const settings = projectSettings[projectKey];
     if (settings?.model) setModel(settings.model);
     if (settings?.effort) setEffort(settings.effort);
     void chrome.storage.local.remove("thread");
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+  }
+
+  async function saveLaunchDefaults() {
+    const next = {
+      harness: launchForm.harness,
+      model: launchForm.model.trim(),
+      effort: launchForm.effort.trim(),
+    };
+    setLaunchDefaults(next);
+    await chrome.storage.local.set({ launchDefaults: next });
+    setLaunchSaved(true);
   }
 
   async function saveProjectSettings() {
@@ -1755,6 +1807,11 @@ export function App() {
     );
     setProjectSaved(false);
   }, [projectKey, projectSettings]);
+
+  useEffect(() => {
+    setLaunchForm(launchDefaults);
+    setLaunchSaved(false);
+  }, [launchDefaults]);
 
   useEffect(() => {
     if (rightPanelOpen && rightPanelTab === "agents") {
@@ -3487,6 +3544,74 @@ export function App() {
           >
             Save directory
           </button>
+        </div>
+        <h3>Agent launch defaults</h3>
+        <div className="picker-row">
+          <label>
+            Harness
+            <select
+              name="defaultHarness"
+              value={launchForm.harness}
+              onChange={(event) => {
+                setLaunchSaved(false);
+                setLaunchForm((current) => ({
+                  ...current,
+                  harness: event.target.value,
+                }));
+              }}
+            >
+              <option value="">First available</option>
+              {harnesses.map((harness) => (
+                <option key={harness.id} value={harness.id}>
+                  {harness.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Model
+            <input
+              name="defaultModel"
+              type="text"
+              value={launchForm.model}
+              onChange={(event) => {
+                setLaunchSaved(false);
+                setLaunchForm((current) => ({
+                  ...current,
+                  model: event.target.value,
+                }));
+              }}
+              placeholder="Use harness default"
+            />
+          </label>
+          <label>
+            Effort
+            <input
+              name="defaultEffort"
+              type="text"
+              value={launchForm.effort}
+              onChange={(event) => {
+                setLaunchSaved(false);
+                setLaunchForm((current) => ({
+                  ...current,
+                  effort: event.target.value,
+                }));
+              }}
+              placeholder="Use harness default"
+            />
+          </label>
+          <button
+            type="button"
+            data-action="save-launch-defaults"
+            onClick={() => void saveLaunchDefaults()}
+          >
+            Save defaults
+          </button>
+          {launchSaved ? (
+            <span className="workspace__detail" data-launch-saved>
+              Launch defaults saved
+            </span>
+          ) : null}
         </div>
         <h3 id="settings-project">Current project</h3>
         <p className="workspace__detail" data-project-cwd>

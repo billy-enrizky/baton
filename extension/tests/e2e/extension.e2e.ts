@@ -2135,6 +2135,27 @@ try {
   await workspace.locator('input[name="projectEffort"]').fill(savedProjectEffort);
   await workspace.locator('[data-action="save-project-settings"]').click();
   await workspace.locator("[data-project-saved]").waitFor({ timeout: 15000 });
+  const launchModel = await workspace
+    .locator('select[name="model"]')
+    .inputValue();
+  const launchEffort = await workspace
+    .locator('select[name="effort"]')
+    .inputValue();
+  await workspace.locator('select[name="defaultHarness"]').selectOption("codex");
+  await workspace.locator('input[name="defaultModel"]').fill(launchModel);
+  await workspace.locator('input[name="defaultEffort"]').fill(launchEffort);
+  await workspace.locator('[data-action="save-launch-defaults"]').click();
+  await workspace.locator("[data-launch-saved]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-harness="claude"]').click();
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-harness="codex"]')
+        ?.getAttribute("aria-pressed") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
   const modelOptions = await workspace
     .locator('select[name="model"] option')
     .evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
@@ -2181,6 +2202,20 @@ try {
       (document.querySelector('input[name="projectModel"]') as HTMLInputElement)
         ?.value === expected,
     savedProjectModel,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector('select[name="defaultHarness"]') as HTMLSelectElement)
+        ?.value === "codex",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('input[name="defaultModel"]') as HTMLInputElement)
+        ?.value === expected,
+    launchModel,
     { timeout: 15000 },
   );
 

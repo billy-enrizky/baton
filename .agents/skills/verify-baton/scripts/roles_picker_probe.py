@@ -77,7 +77,7 @@ def main() -> int:
         assert wait_for_screen(master, "Ask anything", args.timeout, transcript, args.width, args.height), "composer"
         type_keys(master, "/roles", transcript)
         os.write(master, b"\r")
-        checks.append(("picker opens", wait_for_screen(master, "roles (4)", args.timeout, transcript, args.width, args.height)))
+        checks.append(("picker opens", wait_for_screen(master, "Roles:", args.timeout, transcript, args.width, args.height)))
         screen = screen_text(transcript, args.width, args.height)
         checks.append(("prompt action named", "e edit prompt" in screen))
         checks.append(("hooks action named", "h edit hooks" in screen))
@@ -108,7 +108,7 @@ def main() -> int:
         checks.append(
             (
                 "picker reopens",
-                wait_for_screen(master, "roles (4)", args.timeout, transcript, args.width, args.height),
+                wait_for_screen(master, "Roles:", args.timeout, transcript, args.width, args.height),
             )
         )
         os.write(master, b"h")

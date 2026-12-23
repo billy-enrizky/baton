@@ -931,7 +931,7 @@ def main() -> int:
             "default session mode: orchestrate",
             "notifications bell: off",
             "options: [orchestrate] | single",
-            "permission mode | read-only",
+            "permission mode  read-only",
             "enter apply",
             "esc",
         ]
@@ -973,7 +973,7 @@ def main() -> int:
         settings_harness = screen_text(transcript, args.width, args.height)
         if "options: [default] | acceptEdits | bypassPermissions | plan" not in settings_harness:
             missing.append("settings harness option row")
-        if "permission mode | read-only" not in settings_harness:
+        if "permission mode  read-only" not in settings_harness:
             missing.append("settings harness read-only row")
         (evidence / "settings-harness-options-screen.txt").write_text(
             settings_harness + "\n"

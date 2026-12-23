@@ -157,7 +157,7 @@ def main() -> int:
             raise RuntimeError("the refusal did not name the locked setting and value")
         text = screen_text(args.width, args.height, transcript)
         (evidence / "screen-refused.txt").write_text(text + "\n")
-        if "settings |" not in text:
+        if "Settings:" not in text:
             raise RuntimeError("the settings picker closed after a locked change")
 
         os.write(master, b"\x1b")

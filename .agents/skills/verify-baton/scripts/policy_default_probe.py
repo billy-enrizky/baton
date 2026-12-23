@@ -152,7 +152,7 @@ def main() -> int:
         pump(master, 0.3, transcript)
         os.write(master, b"/settings\r")
         if not wait_for_screen(
-            master, "settings |", args.timeout, args.width, args.height, transcript
+            master, "Settings:", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("settings did not reopen")
         os.write(master, b"\x1b[D")

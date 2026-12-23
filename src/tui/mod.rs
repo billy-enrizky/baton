@@ -1046,6 +1046,15 @@ impl LocalImportOutcome {
     fn notice(&self, automatic: bool) -> Option<String> {
         let adopted = self.harness.mcp_adopted.len();
         if automatic {
+            let session_changed = self.sessions.imported > 0 || self.sessions.skipped > 0;
+            if let Some(error) = self.harness.mcp_error.as_deref() {
+                let mcp = format!("MCP servers unavailable: {error}");
+                return Some(if session_changed {
+                    format!("{}, {mcp}", self.sessions.notice())
+                } else {
+                    mcp
+                });
+            }
             return match (self.sessions.imported, adopted) {
                 (0, 0) if self.sessions.skipped == 0 => None,
                 (0, 0) => Some(self.sessions.notice()),
@@ -2452,6 +2461,7 @@ const FILE_REF_DIRECTORY_SUGGESTIONS: usize = 4;
 const GREP_PICKER_LIMIT: usize = 200;
 const SESSIONS_PICKER_LIMIT: usize = 50;
 const LOCAL_IMPORT_PENDING_NOTICE: &str = "importing local harness state";
+const LOCAL_IMPORT_RUNNING_NOTICE: &str = "a local import is already running";
 
 const PROVIDERS: [ProviderId; 6] = [
     ProviderId::Claude,
@@ -16064,6 +16074,7 @@ fn handle_key(
                 let Some((name, enabled)) = servers.get(selected).cloned() else {
                     return;
                 };
+                let _registry_lock = sync::lock_mcp_registry();
                 let mut registry = match sync::load_mcp_registry(&state.home) {
                     Ok(registry) => registry,
                     Err(error) => {
@@ -16146,6 +16157,7 @@ fn handle_key(
                         Err(error) => (false, format!("cannot remove project MCP server: {error}")),
                     }
                 } else {
+                    let _registry_lock = sync::lock_mcp_registry();
                     match sync::load_mcp_registry(&state.home) {
                         Ok(mut registry) => {
                             if registry.servers.remove(&row.name).is_some() {
@@ -21130,7 +21142,10 @@ fn apply_local_import_event(state: &mut TuiState, event: LocalImportEvent) {
         Ok(outcome) => match outcome.notice(event.automatic) {
             Some(notice) => state.notice = Some(notice),
             None if event.automatic
-                && state.notice.as_deref() == Some(LOCAL_IMPORT_PENDING_NOTICE) =>
+                && matches!(
+                    state.notice.as_deref(),
+                    Some(LOCAL_IMPORT_PENDING_NOTICE | LOCAL_IMPORT_RUNNING_NOTICE)
+                ) =>
             {
                 state.notice = None;
             }
@@ -28440,7 +28455,7 @@ fn handle_command(
                 return;
             }
             if state.local_import_pending {
-                state.notice = Some("a local import is already running".into());
+                state.notice = Some(LOCAL_IMPORT_RUNNING_NOTICE.into());
                 return;
             }
             state.local_import_pending = true;
@@ -31827,6 +31842,7 @@ fn mcp_login_failure_notice(server: &str, status: impl std::fmt::Display) -> Str
 }
 
 fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
+    let _registry_lock = sync::lock_mcp_registry();
     let mut registry = match sync::load_mcp_registry(&state.home) {
         Ok(registry) => registry,
         Err(error) => {
@@ -60370,6 +60386,42 @@ mod tests {
             state.notice.as_deref(),
             None,
             "a quiet pass clears its own pending notice"
+        );
+
+        state.notice = Some(LOCAL_IMPORT_RUNNING_NOTICE.into());
+        state.local_import_pending = true;
+        apply_local_import_event(
+            &mut state,
+            LocalImportEvent {
+                automatic: true,
+                result: Ok(LocalImportOutcome {
+                    sessions: crate::scanner::SessionImportReport::default(),
+                    harness: harness_report(0, 14, 6),
+                }),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            None,
+            "a quiet pass clears the duplicate-run notice"
+        );
+
+        let mut broken_registry = harness_report(0, 14, 6);
+        broken_registry.mcp_error = Some("registry is invalid".into());
+        state.local_import_pending = true;
+        apply_local_import_event(
+            &mut state,
+            LocalImportEvent {
+                automatic: true,
+                result: Ok(LocalImportOutcome {
+                    sessions: crate::scanner::SessionImportReport::default(),
+                    harness: broken_registry,
+                }),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("MCP servers unavailable: registry is invalid")
         );
 
         state.local_import_pending = true;

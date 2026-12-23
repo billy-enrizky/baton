@@ -340,6 +340,18 @@ pub fn mcp_registry_path(home: &Path) -> PathBuf {
     home.join("mcp.json")
 }
 
+/// Serializes in-process MCP registry load-modify-save pairs. Adoption runs in
+/// a background import thread while `/mcp` edits run in the TUI thread, so a
+/// stale snapshot must not overwrite a user edit. Hold this guard across the
+/// whole load, edit, and save.
+static MCP_REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn lock_mcp_registry() -> std::sync::MutexGuard<'static, ()> {
+    MCP_REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn load_mcp_registry(home: &Path) -> Result<BatonMcpRegistry> {
     let path = mcp_registry_path(home);
     if !path.exists() {
@@ -410,6 +422,7 @@ pub fn adopt_harness_mcp_servers_at(
     baton_home: &Path,
     sources: &HarnessMcpSources,
 ) -> Result<McpAdoptionReport> {
+    let _registry_lock = lock_mcp_registry();
     let mut registry = load_mcp_registry(baton_home)?;
     let mut report = McpAdoptionReport::default();
     let discovered = [
@@ -3811,6 +3824,27 @@ mod tests {
         let global =
             scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
         assert!(global.is_empty());
+    }
+
+    #[test]
+    fn the_mcp_registry_lock_serializes_an_edit_with_adoption() {
+        let guard = lock_mcp_registry();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = lock_mcp_registry();
+            sender.send(()).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the second load-modify-save waits for the first"
+        );
+        drop(guard);
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the lock releases after the first edit");
+        worker.join().unwrap();
     }
 
     #[test]

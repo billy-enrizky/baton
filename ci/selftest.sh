@@ -134,6 +134,22 @@ if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-pair-base.yml" "$root/fixtures/check-ci/selection-pair-head.yml" 2>&1); then
+  echo "the immutable selection pair was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-pair-base.yml" "$root/fixtures/check-ci/selection-pair-untrusted-head.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI020 selection classifies a file list without the immutable event pair' <<< "$output"; then
+  echo "a selection pair without the event head was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 set +e
 output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-plan-base.yml" "$root/fixtures/check-ci/selection-plan-unbudgeted.yml" 2>&1)
 code=$?

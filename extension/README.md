@@ -47,8 +47,8 @@ sh native/install.sh --extension-id <id>
 
 The installer writes an executable wrapper under `~/.baton/native-host` and a `com.baton.host.json` manifest into the Chrome, Chrome for Testing, and Chromium native messaging directories. Pass `--baton-bin`, `--home`, `--install-dir`, or repeated `--browser-dir` options for custom setups. On Windows, run `native/install.ps1 -ExtensionId <id>`; it writes the wrapper and registers the manifest under HKCU.
 
-The workspace sends requests through the service worker, shows whether the local host is reachable, lists harnesses and models, saves an API key through the host, and streams a turn. Long assistant and tool text starts collapsed at 320px and opens from a full-width Show more row; user prompts and the live stream stay open. A Markdown pipe table becomes a real table with the header repeated per cell below 560px. It does not read pages yet.
+The workspace sends requests through the service worker, shows whether the local host is reachable, lists harnesses and models, saves an API key through the host, and streams a turn. It reads tab metadata and page snapshots through revocable per-origin grants, and runs tab actions with approval and undo. Long assistant and tool text starts collapsed at 320px and opens from a full-width Show more row; user prompts and the live stream stay open. A Markdown pipe table becomes a real table with the header repeated per cell below 560px.
 
 ## Permissions
 
-The extension requests `nativeMessaging` only. Later slices add `tabs` for metadata, optional per-origin host permissions for page reads, `scripting` for snapshots, `identity` for browser OAuth where appropriate, `sessions` for undo, and `tabGroups` only when the user opts in. Every addition must be justified in the capability matrix.
+The extension requests `nativeMessaging`, `storage`, `tabs`, and `scripting`. Page reads use optional `http` and `https` host permissions granted per origin at runtime, and session restore uses the optional `sessions` permission. `identity` for browser OAuth and `tabGroups` for explicit tab grouping remain future additions and must be justified in the capability matrix.

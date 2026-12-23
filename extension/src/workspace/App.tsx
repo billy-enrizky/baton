@@ -3398,6 +3398,7 @@ export function App() {
                 type="button"
                 data-harness={harness.id}
                 aria-pressed={selected === harness.id}
+                title={harness.auth.description}
                 onClick={() => {
                   setSelected(harness.id);
                   void loadHarness(harness);

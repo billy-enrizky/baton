@@ -1661,3 +1661,100 @@ textarea:focus-visible {
   align-items: center;
   gap: 6px;
 }
+
+button,
+a,
+input,
+select,
+textarea {
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    opacity 120ms ease,
+    transform 100ms ease;
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.workspace-shell[data-home="false"] .catalog .harness-list {
+  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+}
+
+.workspace-shell[data-home="false"] .catalog .harness-list button {
+  display: block;
+  padding: 8px 10px;
+}
+
+.workspace-shell[data-home="false"] .catalog .harness-list button span {
+  display: none;
+}
+
+.workspace-shell[data-home="false"] .composer {
+  gap: 10px;
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 18%, transparent);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.workspace-shell[data-home="false"] .composer h2 {
+  display: none;
+}
+
+.workspace-shell[data-home="false"] .composer textarea {
+  min-height: 96px;
+  border-color: transparent;
+  padding: 8px;
+  background: transparent;
+}
+
+.workspace-shell[data-home="false"] .composer textarea:focus-visible {
+  outline-offset: 0;
+}
+
+.workspace-shell[data-home="false"] .composer label {
+  font-size: 11px;
+}
+
+.workspace-shell[data-home="false"] .composer input {
+  min-width: 0;
+}
+
+.workspace-shell[data-home="false"] .workspace__status {
+  padding-top: 12px;
+}
+
+.workspace-shell[data-home="false"] .workspace__status p {
+  font-size: 12px;
+  opacity: 0.65;
+}
+
+.home-hero button {
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
+  border-radius: 999px;
+  padding: 6px 12px;
+  text-decoration: none;
+}
+
+.settings h3,
+.openbrowser h3,
+.browser-tabs h3 {
+  margin-top: 24px;
+  font-size: 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button,
+  a,
+  input,
+  select,
+  textarea {
+    transition: none;
+  }
+
+  button:active:not(:disabled) {
+    transform: none;
+  }
+}

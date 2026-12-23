@@ -31,6 +31,26 @@
 - MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
 - `/mcp toggle <name>` and the picker flip an entry between enabled and disabled and save the registry
 
+## Local adoption
+
+On TUI startup Baton reads the MCP tables from `~/.codex/config.toml`,
+`~/.claude.json`, `~/.gemini/config/mcp_config.json`,
+`~/.gemini/settings.json`, `~/.cursor/mcp.json`, and
+`~/.config/opencode/opencode.json`. A name Baton does not already own is added
+to `~/.baton/mcp.json`; an existing Baton entry always wins. A Codex
+`bearer_token_env_var` becomes `Authorization: Bearer ${NAME}`, and an
+`env_http_headers` value becomes `${NAME}`. A malformed, symlinked, or
+oversized file is ignored so one harness cannot block the others. The first
+adoption reports `imported N MCP servers from local harnesses`.
+
+```sh
+cargo test --locked --lib adopting_mcp_servers_reads_every_local_harness_shape
+cargo test --locked --lib an_existing_baton_server_wins_over_a_harness_copy
+cargo test --locked --lib an_unsafe_harness_name_is_skipped_and_the_safe_one_is_adopted
+cargo test --locked --lib a_second_adoption_adds_nothing_and_a_malformed_file_does_not_block_others
+cargo test --locked --lib adopting_with_no_harness_files_writes_no_registry
+```
+
 ## How to get to it (user POV)
 Point an MCP client at `baton mcp`. The server's working directory decides the
 default thread for tools that omit `thread`.

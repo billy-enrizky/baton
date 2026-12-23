@@ -351,6 +351,357 @@ pub fn load_mcp_registry(home: &Path) -> Result<BatonMcpRegistry> {
         .with_context(|| format!("{} is not a valid MCP registry", path.display()))
 }
 
+/// The local harness files Baton reads when adopting MCP servers. Paths derive
+/// from the user home above the Baton home, so a test home never reads the
+/// developer's real configs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessMcpSources {
+    pub claude_state: PathBuf,
+    pub codex_config: PathBuf,
+    pub antigravity_mcp: PathBuf,
+    pub gemini_settings: PathBuf,
+    pub opencode_config: PathBuf,
+    pub cursor_mcp: PathBuf,
+}
+
+impl HarnessMcpSources {
+    pub fn from_baton_home(baton_home: &Path) -> Self {
+        let user_home = baton_home.parent().unwrap_or(baton_home);
+        Self {
+            claude_state: user_home.join(".claude.json"),
+            codex_config: user_home.join(".codex/config.toml"),
+            antigravity_mcp: user_home.join(".gemini/config/mcp_config.json"),
+            gemini_settings: user_home.join(".gemini/settings.json"),
+            opencode_config: user_home.join(".config/opencode/opencode.json"),
+            cursor_mcp: user_home.join(".cursor/mcp.json"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpAdoptionReport {
+    pub adopted: Vec<(String, String)>,
+    pub skipped: Vec<(String, String)>,
+}
+
+impl McpAdoptionReport {
+    pub fn notice(&self) -> Option<String> {
+        if self.adopted.is_empty() {
+            return None;
+        }
+        let count = self.adopted.len();
+        Some(format!(
+            "imported {count} MCP {} from local harnesses",
+            if count == 1 { "server" } else { "servers" }
+        ))
+    }
+}
+
+/// Imports every MCP server the local harness configs name and the Baton
+/// registry does not already own. Existing Baton entries always win, so a
+/// harness edit cannot rewrite a server the user configured here.
+pub fn adopt_harness_mcp_servers(baton_home: &Path) -> Result<McpAdoptionReport> {
+    adopt_harness_mcp_servers_at(baton_home, &HarnessMcpSources::from_baton_home(baton_home))
+}
+
+pub fn adopt_harness_mcp_servers_at(
+    baton_home: &Path,
+    sources: &HarnessMcpSources,
+) -> Result<McpAdoptionReport> {
+    let mut registry = load_mcp_registry(baton_home)?;
+    let mut report = McpAdoptionReport::default();
+    let discovered = [
+        ("Codex", read_codex_mcp_servers(&sources.codex_config)),
+        (
+            "Claude Code",
+            read_json_mcp_servers(&sources.claude_state, "mcpServers"),
+        ),
+        (
+            "Antigravity",
+            read_json_mcp_servers(&sources.antigravity_mcp, "mcpServers"),
+        ),
+        (
+            "Gemini",
+            read_json_mcp_servers(&sources.gemini_settings, "mcpServers"),
+        ),
+        (
+            "Cursor",
+            read_json_mcp_servers(&sources.cursor_mcp, "mcpServers"),
+        ),
+        (
+            "OpenCode",
+            read_opencode_mcp_servers(&sources.opencode_config),
+        ),
+    ];
+    for (source, servers) in discovered {
+        for (name, server) in servers {
+            if registry.servers.contains_key(&name) {
+                continue;
+            }
+            if let Err(error) = validate_mcp_server_name(&name) {
+                report.skipped.push((name, error.to_string()));
+                continue;
+            }
+            registry.servers.insert(name.clone(), server);
+            report.adopted.push((name, source.to_string()));
+        }
+    }
+    if !report.adopted.is_empty() {
+        save_mcp_registry(baton_home, &registry)?;
+    }
+    Ok(report)
+}
+
+const HARNESS_MCP_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Reads one harness config without following a symlink or reading an
+/// unbounded file. A malformed or oversized file is treated as absent so one
+/// harness cannot block adoption from the others.
+fn read_harness_mcp_file(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > HARNESS_MCP_FILE_MAX_BYTES
+    {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn read_json_file(path: &Path) -> Option<Value> {
+    read_harness_mcp_file(path).and_then(|contents| serde_json::from_str(&contents).ok())
+}
+
+fn string_map(value: Option<&Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn json_mcp_server(value: &Value) -> Option<McpServerConfig> {
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if let Some(url) = value
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Some(McpServerConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.to_string()),
+            headers: string_map(value.get("headers")),
+            enabled,
+        });
+    }
+    let command = value
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if command.is_empty() {
+        return None;
+    }
+    let args = value
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| {
+            args.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(McpServerConfig {
+        command: command.to_string(),
+        args,
+        env: string_map(value.get("env")),
+        url: None,
+        headers: BTreeMap::new(),
+        enabled,
+    })
+}
+
+fn read_json_mcp_servers(path: &Path, key: &str) -> Vec<(String, McpServerConfig)> {
+    let Some(value) = read_json_file(path) else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get(key).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, value)| json_mcp_server(value).map(|server| (name.clone(), server)))
+        .collect()
+}
+
+fn read_opencode_mcp_servers(path: &Path) -> Vec<(String, McpServerConfig)> {
+    let Some(value) = read_json_file(path) else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcp").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, value)| opencode_mcp_server(value).map(|server| (name.clone(), server)))
+        .collect()
+}
+
+fn opencode_mcp_server(value: &Value) -> Option<McpServerConfig> {
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind == "remote" || value.get("url").is_some() {
+        let url = value.get("url").and_then(Value::as_str)?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        return Some(McpServerConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.to_string()),
+            headers: string_map(value.get("headers")),
+            enabled,
+        });
+    }
+    let command_value = value.get("command")?;
+    let (command, args) = if let Some(array) = command_value.as_array() {
+        let mut parts = array.iter().filter_map(Value::as_str);
+        (
+            parts.next()?.to_string(),
+            parts.map(str::to_string).collect(),
+        )
+    } else {
+        (command_value.as_str()?.to_string(), Vec::new())
+    };
+    if command.trim().is_empty() {
+        return None;
+    }
+    Some(McpServerConfig {
+        command,
+        args,
+        env: string_map(value.get("environment").or_else(|| value.get("env"))),
+        url: None,
+        headers: BTreeMap::new(),
+        enabled,
+    })
+}
+
+fn read_codex_mcp_servers(path: &Path) -> Vec<(String, McpServerConfig)> {
+    let Some(value) = read_harness_mcp_file(path)
+        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, value)| codex_mcp_server(value).map(|server| (name.clone(), server)))
+        .collect()
+}
+
+fn toml_string_map(value: Option<&toml::Value>) -> BTreeMap<String, String> {
+    value
+        .and_then(toml::Value::as_table)
+        .map(|table| {
+            table
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|value| (key.clone(), value.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn codex_mcp_server(value: &toml::Value) -> Option<McpServerConfig> {
+    let table = value.as_table()?;
+    let enabled = table
+        .get("enabled")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    if let Some(url) = table
+        .get("url")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        let mut headers = toml_string_map(table.get("http_headers"));
+        if let Some(variable) = table
+            .get("bearer_token_env_var")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|variable| !variable.is_empty())
+        {
+            headers.insert(
+                "Authorization".to_string(),
+                format!("Bearer ${{{variable}}}"),
+            );
+        }
+        if let Some(variables) = table
+            .get("env_http_headers")
+            .and_then(toml::Value::as_table)
+        {
+            for (header, value) in variables {
+                if let Some(variable) = value.as_str().map(str::trim).filter(|var| !var.is_empty())
+                {
+                    headers.insert(header.clone(), format!("${{{variable}}}"));
+                }
+            }
+        }
+        return Some(McpServerConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.to_string()),
+            headers,
+            enabled,
+        });
+    }
+    let command = table.get("command").and_then(toml::Value::as_str)?.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let args = table
+        .get("args")
+        .and_then(toml::Value::as_array)
+        .map(|args| {
+            args.iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(McpServerConfig {
+        command: command.to_string(),
+        args,
+        env: toml_string_map(table.get("env")),
+        url: None,
+        headers: BTreeMap::new(),
+        enabled,
+    })
+}
+
 /// Claude reads project-scoped MCP servers from `.mcp.json` at the project
 /// root. Baton shows them so `/mcp list` is not blind to servers the harness
 /// will load; the project owns the file.
@@ -3342,5 +3693,168 @@ mod tests {
         let global =
             scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
         assert!(global.is_empty());
+    }
+
+    #[test]
+    fn adopting_mcp_servers_reads_every_local_harness_shape() {
+        let root = tempfile::tempdir().unwrap();
+        let baton = root.path().join(".baton");
+        for dir in [".codex", ".gemini/config", ".config/opencode", ".cursor"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(
+            root.path().join(".codex/config.toml"),
+            r#"
+[mcp_servers.codex-stdio]
+command = "codex-mcp"
+args = ["--serve"]
+env = { TOKEN = "codex-secret" }
+
+[mcp_servers.codex-remote]
+url = "https://codex.example/mcp"
+bearer_token_env_var = "CODEX_TOKEN"
+env_http_headers = { "X-Key" = "CODEX_KEY" }
+
+[mcp_servers.codex-off]
+command = "sleep"
+enabled = false
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".claude.json"),
+            r#"{"mcpServers":{"claude-one":{"command":"claude-mcp","args":["--x"],"env":{"TOKEN":"claude-secret"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".gemini/config/mcp_config.json"),
+            r#"{"mcpServers":{"antigravity-one":{"command":"agy-mcp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".gemini/settings.json"),
+            r#"{"mcpServers":{"gemini-one":{"type":"http","url":"https://gemini.example/mcp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"cursor-one":{"command":"cursor-mcp"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join(".config/opencode/opencode.json"),
+            r#"{"mcp":{"opencode-local":{"type":"local","command":["oc","--serve"],"environment":{"A":"B"}},"opencode-remote":{"type":"remote","url":"https://opencode.example/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        assert_eq!(report.adopted.len(), 9, "{report:?}");
+        let registry = load_mcp_registry(&baton).unwrap();
+        assert_eq!(registry.servers["codex-stdio"].command, "codex-mcp");
+        assert_eq!(registry.servers["codex-stdio"].args, vec!["--serve"]);
+        assert_eq!(registry.servers["codex-stdio"].env["TOKEN"], "codex-secret");
+        assert_eq!(
+            registry.servers["codex-remote"].headers["Authorization"],
+            "Bearer ${CODEX_TOKEN}"
+        );
+        assert_eq!(
+            registry.servers["codex-remote"].headers["X-Key"],
+            "${CODEX_KEY}"
+        );
+        assert!(!registry.servers["codex-off"].enabled);
+        assert_eq!(registry.servers["claude-one"].command, "claude-mcp");
+        assert_eq!(registry.servers["claude-one"].env["TOKEN"], "claude-secret");
+        assert_eq!(registry.servers["antigravity-one"].command, "agy-mcp");
+        assert_eq!(
+            registry.servers["gemini-one"].url.as_deref(),
+            Some("https://gemini.example/mcp")
+        );
+        assert_eq!(registry.servers["cursor-one"].command, "cursor-mcp");
+        assert_eq!(registry.servers["opencode-local"].command, "oc");
+        assert_eq!(registry.servers["opencode-local"].args, vec!["--serve"]);
+        assert_eq!(registry.servers["opencode-local"].env["A"], "B");
+        assert_eq!(
+            registry.servers["opencode-remote"].url.as_deref(),
+            Some("https://opencode.example/mcp")
+        );
+        assert_eq!(
+            report.notice().as_deref(),
+            Some("imported 9 MCP servers from local harnesses")
+        );
+    }
+
+    #[test]
+    fn an_existing_baton_server_wins_over_a_harness_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let baton = root.path().join(".baton");
+        std::fs::create_dir_all(root.path().join(".codex")).unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("shared".to_string(), McpServerConfig::stdio("baton-own"));
+        save_mcp_registry(&baton, &registry).unwrap();
+        std::fs::write(
+            root.path().join(".codex/config.toml"),
+            "[mcp_servers.shared]\ncommand = \"harness-copy\"\n[mcp_servers.fresh]\ncommand = \"new-mcp\"\n",
+        )
+        .unwrap();
+
+        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        assert_eq!(
+            report.adopted,
+            vec![("fresh".to_string(), "Codex".to_string())]
+        );
+        let registry = load_mcp_registry(&baton).unwrap();
+        assert_eq!(registry.servers["shared"].command, "baton-own");
+        assert_eq!(registry.servers["fresh"].command, "new-mcp");
+    }
+
+    #[test]
+    fn an_unsafe_harness_name_is_skipped_and_the_safe_one_is_adopted() {
+        let root = tempfile::tempdir().unwrap();
+        let baton = root.path().join(".baton");
+        std::fs::write(
+            root.path().join(".claude.json"),
+            r#"{"mcpServers":{"Bad Name":{"command":"x"},"good-one":{"command":"y"}}}"#,
+        )
+        .unwrap();
+
+        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        assert_eq!(
+            report.adopted,
+            vec![("good-one".to_string(), "Claude Code".to_string())]
+        );
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].0, "Bad Name");
+        assert!(report.skipped[0].1.contains("lowercase"));
+    }
+
+    #[test]
+    fn a_second_adoption_adds_nothing_and_a_malformed_file_does_not_block_others() {
+        let root = tempfile::tempdir().unwrap();
+        let baton = root.path().join(".baton");
+        std::fs::create_dir_all(root.path().join(".codex")).unwrap();
+        std::fs::write(root.path().join(".claude.json"), "{not json").unwrap();
+        std::fs::write(
+            root.path().join(".codex/config.toml"),
+            "[mcp_servers.codex-one]\ncommand = \"codex-mcp\"\n",
+        )
+        .unwrap();
+
+        let first = adopt_harness_mcp_servers(&baton).unwrap();
+        assert_eq!(first.adopted.len(), 1);
+        let second = adopt_harness_mcp_servers(&baton).unwrap();
+        assert!(second.adopted.is_empty());
+        assert!(second.skipped.is_empty());
+        assert!(second.notice().is_none());
+    }
+
+    #[test]
+    fn adopting_with_no_harness_files_writes_no_registry() {
+        let root = tempfile::tempdir().unwrap();
+        let baton = root.path().join(".baton");
+        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        assert!(report.adopted.is_empty());
+        assert!(!mcp_registry_path(&baton).exists());
     }
 }

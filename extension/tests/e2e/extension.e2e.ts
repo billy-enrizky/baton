@@ -850,6 +850,27 @@ try {
   await workspace.locator('select[name="projectScope"]').selectOption(projectDir);
   await workspace.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
   await workspace.locator('select[name="projectScope"]').selectOption("");
+
+  // Workspaces rail item: open the list, filter by project, and toggle closed.
+  await workspace.locator('[data-rail="workspaces"]').click();
+  await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
+  await workspace.locator(`[data-workspace="${projectDir}"]`).click();
+  await workspace
+    .locator("[data-workspace-list]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  const workspaceScope = await workspace
+    .locator('select[name="projectScope"]')
+    .inputValue();
+  if (workspaceScope !== projectDir) {
+    throw new Error(`workspace list did not apply project scope: ${workspaceScope}`);
+  }
+  await workspace.locator('[data-rail="workspaces"]').click();
+  await workspace.locator("[data-workspace-list]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-rail="workspaces"]').click();
+  await workspace
+    .locator("[data-workspace-list]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.locator('select[name="projectScope"]').selectOption("");
   await workspace.locator('[data-action="footer-settings"]').click();
   await workspace.waitForFunction(
     () => {

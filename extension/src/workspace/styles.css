@@ -1248,6 +1248,22 @@ textarea:focus-visible {
   font-size: 12px;
 }
 
+.workspace-list {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+}
+
+.workspace-list h3 {
+  margin: 0;
+}
+
+.workspace-list .thread-row__title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .sidebar__footer {
   display: flex;
   gap: 6px;

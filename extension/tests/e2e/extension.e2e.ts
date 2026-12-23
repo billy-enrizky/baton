@@ -116,6 +116,11 @@ writeFileSync(
     env: { ANTHROPIC_API_KEY: "fixture-secret" },
   }),
 );
+mkdirSync(join(batonHome, "..", ".codex"), { recursive: true });
+writeFileSync(
+  join(batonHome, "..", ".codex", "config.toml"),
+  '[mcp_servers.fixture-mcp]\ncommand = "echo"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = "fixture-secret"\n',
+);
 const warm = Bun.spawnSync([batonBin, "--version"]);
 if (warm.exitCode !== 0) {
   throw new Error(`baton warm-up failed: ${warm.stderr.toString()}`);
@@ -268,7 +273,11 @@ try {
   await workspace.locator('[data-harness="codex"]').waitFor({ timeout: 15000 });
   await workspace.locator("[data-local-import]").waitFor({ timeout: 15000 });
   const localImport = await workspace.locator("[data-local-import]").textContent();
-  if (!localImport?.includes("1 session") || !localImport.includes("1 skill")) {
+  if (
+    !localImport?.includes("1 session") ||
+    !localImport.includes("1 skill") ||
+    !localImport.includes("1 MCP server")
+  ) {
     throw new Error(`local import did not run automatically: ${localImport}`);
   }
   const localImportReply = await workspace.evaluate(async () => {
@@ -299,6 +308,24 @@ try {
   if (JSON.stringify(localImportReply).includes("fixture-secret")) {
     throw new Error("local import exposed a harness API key");
   }
+  await workspace.locator("[data-local-details] summary").click();
+  const localDetails = await workspace.locator("[data-local-details]").textContent();
+  if (
+    !localDetails?.includes("local-fixture") ||
+    !localDetails.includes("claude-fixture") ||
+    !localDetails.includes("fixture-mcp")
+  ) {
+    throw new Error(`local details are incomplete: ${localDetails}`);
+  }
+  await workspace.locator("[data-local-details] [data-thread-id]").click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local reply")
+    .waitFor({ timeout: 15000 });
   const harnessCount = await workspace.locator("[data-harness]").count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
   await workspace.locator('[data-harness="codex"]').click();

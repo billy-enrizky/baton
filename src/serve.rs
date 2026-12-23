@@ -1870,6 +1870,7 @@ fn handle_socket_line_with_pty(
                 let payload = json!({
                     "sessions_imported": report.sessions_imported,
                     "sessions_failed": report.sessions_failed.len(),
+                    "mcp_servers_found": report.mcp_servers_found,
                     "skills_found": report.skills_found,
                 });
                 if let Ok(event) = crate::audit::grant_event(

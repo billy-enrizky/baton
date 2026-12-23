@@ -44,6 +44,14 @@ export type Thread = {
   effort: string | null;
 };
 
+export type ThreadSummary = {
+  id: string;
+  title: string;
+  cwd: string;
+  provider: string;
+  running_turns: number;
+};
+
 export type Message = {
   id: number;
   turn: number;
@@ -86,6 +94,11 @@ export type LocalImportReport = {
   sessions_already_present: number;
   sessions_failed: { provider: string; session: string; error: string }[];
   threads: { id: string; provider: string; title: string }[];
+  mcp_servers_found: number;
+  mcp_servers: string[];
+  mcp_adopted: string[];
+  mcp_skipped: string[];
+  mcp_error: string | null;
   skills_found: number;
   skills: { name: string; source: string; path: string; description: string | null }[];
   settings: {

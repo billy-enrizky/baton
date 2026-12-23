@@ -88,6 +88,11 @@ pub struct LocalImportReport {
     pub sessions_already_present: usize,
     pub sessions_failed: Vec<ImportFailure>,
     pub threads: Vec<ImportedThread>,
+    pub mcp_servers_found: usize,
+    pub mcp_servers: Vec<String>,
+    pub mcp_adopted: Vec<String>,
+    pub mcp_skipped: Vec<String>,
+    pub mcp_error: Option<String>,
     pub skills_found: usize,
     pub skills: Vec<SkillSummary>,
     pub settings: Vec<HarnessSettingsSummary>,
@@ -189,6 +194,36 @@ fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportR
         .collect();
 }
 
+fn discover_mcp_servers(home: &Path, report: &mut LocalImportReport) {
+    match sync::adopt_harness_mcp_servers(home) {
+        Ok(adoption) => {
+            report.mcp_adopted = adoption
+                .adopted
+                .into_iter()
+                .take(MAX_REPORT_ROWS)
+                .map(|(name, source)| format!("{name} ({source})"))
+                .collect();
+            report.mcp_skipped = adoption
+                .skipped
+                .into_iter()
+                .take(MAX_REPORT_ROWS)
+                .map(|(name, reason)| format!("{name}: {reason}"))
+                .collect();
+        }
+        Err(error) => report.mcp_error = Some(error.to_string()),
+    }
+    let Ok(registry) = sync::load_mcp_registry(home) else {
+        return;
+    };
+    report.mcp_servers_found = registry.servers.len();
+    report.mcp_servers = registry
+        .servers
+        .keys()
+        .take(MAX_REPORT_ROWS)
+        .cloned()
+        .collect();
+}
+
 fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
     for provider in ProviderId::all() {
         let supported = matches!(
@@ -226,6 +261,7 @@ pub fn import_local(
     limit: usize,
 ) -> anyhow::Result<LocalImportReport> {
     let mut report = import_sessions(store, home, cwd, sources, limit)?;
+    discover_mcp_servers(home, &mut report);
     discover_skills(cwd, sources, &mut report);
     discover_settings(cwd, sources, &mut report);
     Ok(report)
@@ -288,10 +324,19 @@ mod tests {
             r#"{"model":"claude-fixture","permissions":{"defaultMode":"plan"},"env":{"ANTHROPIC_API_KEY":"fixture-secret"}}"#,
         );
 
+        write(
+            &temp.path().join(".codex/config.toml"),
+            "[mcp_servers.fixture-mcp]\ncommand = \"echo\"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = \"fixture-secret\"\n",
+        );
+
         let store = BatonStore::memory().unwrap();
         let report = import_local(&store, &home, &cwd, &sources, 50).unwrap();
         assert_eq!(report.sessions_found, 1);
         assert_eq!(report.sessions_imported, 1);
+        assert_eq!(report.mcp_servers_found, 1);
+        assert_eq!(report.mcp_servers, vec!["fixture-mcp"]);
+        assert_eq!(report.mcp_adopted, vec!["fixture-mcp (Codex)"]);
+        assert!(report.mcp_error.is_none());
         assert!(report
             .skills
             .iter()

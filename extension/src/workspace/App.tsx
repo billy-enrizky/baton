@@ -1581,6 +1581,78 @@ export function App() {
     }
   }, [paletteOpen]);
 
+  const slashCommands = [
+    {
+      id: "terminal",
+      label: "/terminal",
+      action: () => {
+        void chrome.storage.local.set({ terminalOpen: true });
+        setTerminalOpen(true);
+      },
+    },
+    {
+      id: "files",
+      label: "/files",
+      action: () => document.getElementById("files-heading")?.scrollIntoView(),
+    },
+    {
+      id: "activity",
+      label: "/activity",
+      action: () => document.getElementById("activity-heading")?.scrollIntoView(),
+    },
+    {
+      id: "changes",
+      label: "/changes",
+      action: () => document.getElementById("changes-heading")?.scrollIntoView(),
+    },
+    {
+      id: "usage",
+      label: "/usage",
+      action: () => document.getElementById("usage-heading")?.scrollIntoView(),
+    },
+    {
+      id: "settings",
+      label: "/settings",
+      action: () => document.getElementById("settings-heading")?.scrollIntoView(),
+    },
+    { id: "find", label: "/find", action: () => setFindOpen(true) },
+    { id: "new", label: "/new", action: startNewThread },
+  ];
+  const slashQuery = prompt.startsWith("/") && !prompt.includes(" ") ? prompt : "";
+  const slashMatches = slashQuery
+    ? slashCommands.filter((command) => command.label.startsWith(slashQuery))
+    : [];
+
+  function focusSlashSuggestion(index: number) {
+    const suggestions = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("[data-slash-command]"),
+    );
+    suggestions[index]?.focus();
+  }
+
+  function slashSuggestionKey(event: KeyboardEvent<HTMLButtonElement>) {
+    const suggestions = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("[data-slash-command]"),
+    );
+    const index = suggestions.indexOf(event.currentTarget);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      focusSlashSuggestion((index + 1) % suggestions.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (index <= 0) {
+        document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+      } else {
+        focusSlashSuggestion(index - 1);
+      }
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      setPrompt("");
+      clearDraft(thread?.id ?? "new");
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+    }
+  }
+
   const commands = [
     { id: "new-thread", label: "New thread", action: startNewThread },
     { id: "toggle-sidebar", label: "Toggle thread sidebar", action: toggleSidebar },
@@ -2151,8 +2223,47 @@ export function App() {
               setPrompt(text);
               saveDraft(thread?.id ?? "new", text);
             }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown" && slashMatches.length > 0) {
+                event.preventDefault();
+                focusSlashSuggestion(0);
+              } else if (event.key === "Escape" && slashMatches.length > 0) {
+                event.preventDefault();
+                setPrompt("");
+                clearDraft(thread?.id ?? "new");
+              }
+            }}
+            aria-expanded={slashMatches.length > 0}
+            aria-controls={slashMatches.length > 0 ? "slash-suggestions" : undefined}
           />
         </label>
+        {slashMatches.length > 0 ? (
+          <ul
+            id="slash-suggestions"
+            className="suggestions"
+            aria-label="Slash commands"
+            data-suggestions
+          >
+            {slashMatches.map((command) => (
+              <li key={command.id}>
+                <button
+                  type="button"
+                  data-action="slash-command"
+                  data-slash-command
+                  data-command={command.id}
+                  onKeyDown={slashSuggestionKey}
+                  onClick={() => {
+                    command.action();
+                    setPrompt("");
+                    clearDraft(thread?.id ?? "new");
+                  }}
+                >
+                  {command.label}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <button
           type="button"
           data-action="send"

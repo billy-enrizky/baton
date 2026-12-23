@@ -30494,7 +30494,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RolesPicker { roles, .. } => roles.len() + 6,
             Overlay::CopyPicker { replies, .. } => replies.len().min(8) + 4,
             Overlay::RunPicker { runs, .. } => runs.len().min(8) + 4,
-            Overlay::WorkerPicker { .. } => worker_choices(state).len().min(8) + 4,
+            Overlay::WorkerPicker { .. } => worker_choices(state).len().min(8) + 5,
             Overlay::ModePicker { .. } => 7,
             Overlay::AuthProviderPicker { .. } => 5,
             Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 4,
@@ -33574,17 +33574,12 @@ fn draw_worker_picker(
     selected: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            &format!(
-                "workers ({}) | enter opens the harness thread | esc close",
-                choices.len()
-            ),
-            &format!("workers ({}) | enter | esc", choices.len()),
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("Workers: {}", choices.len()),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     let (start, visible) = picker_window(choices.len(), selected, 8);
     for (index, choice) in choices.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
@@ -33598,8 +33593,8 @@ fn draw_worker_picker(
         let thread = choice
             .thread_id
             .as_deref()
-            .map(|thread_id| format!(" | thread {}", &thread_id[..8.min(thread_id.len())]))
-            .unwrap_or_else(|| " | thread pending".to_string());
+            .map(|thread_id| format!("  thread {}", &thread_id[..8.min(thread_id.len())]))
+            .unwrap_or_else(|| "  thread pending".to_string());
         let model = if choice.model.is_empty() {
             choice.provider.clone()
         } else {
@@ -33608,14 +33603,16 @@ fn draw_worker_picker(
         lines.push(fit_picker_row(
             Line::styled(
                 format!(
-                    "{cursor} {} [{}] {} | {}{thread}",
-                    choice.index, choice.status, choice.title, model
+                    "{cursor} {} [{}] {}  {model}{thread}",
+                    choice.index, choice.status, choice.title
                 ),
                 style,
             ),
             inner_width,
         ));
     }
+    let footer = fit_picker_header(&["enter open, esc close", "enter, esc"], inner_width);
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -90311,7 +90308,13 @@ exit 1
             Overlay::WorkerPicker { selected: 0 }
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("workers ("), "{text}");
+        assert!(text.contains("Workers: "), "{text}");
+        assert!(text.contains("enter open, esc close"), "{text}");
+        let row = text
+            .lines()
+            .find(|line| line.contains("❯ 1 [completed] worker one"))
+            .expect("the worker picker row");
+        assert!(!row.contains(" | "), "the worker row uses layout: {row}");
         let choices = worker_choices(&state);
         open_worker_choice(&mut state, &store, &choices, 0);
         assert_eq!(state.thread.id, worker.id);

@@ -29372,20 +29372,29 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
                 .position(|index| *index == review.selected)
                 .map(|position| position + 1)
                 .unwrap_or(0);
-            format!(" | /{} {position}/{}", search.query, search.matches.len())
+            format!("/{} {position}/{}", search.query, search.matches.len())
         })
         .unwrap_or_default();
+    let changed = review.rows.iter().filter(|row| row.added || row.removed).count();
+    let line_label = if changed == 1 {
+        "1 changed line".to_string()
+    } else {
+        format!("{changed} changed lines")
+    };
+    let title = if search.is_empty() {
+        format!("Review: turn {}, {line_label}", review.turn)
+    } else {
+        format!("Review: turn {}, {line_label}, {search}", review.turn)
+    };
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
-        format!(
-            "review turn {} | {} changed lines{search} | ↑↓ move | [ ] file | / find | n note | y copy | d delete | s send | esc close",
-            review.turn,
-            review.rows.iter().filter(|row| row.added || row.removed).count()
-        ),
-        Style::default().fg(COLORS.muted),
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     ));
 
-    let footer_rows = 1u16;
+    let footer_rows = 2u16;
     let available = inner.height.saturating_sub(1 + footer_rows) as usize;
     let start = if available == 0 || review.rows.len() <= available {
         0
@@ -29466,7 +29475,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             Span::styled(input.clone(), Style::default().fg(COLORS.text)),
             Span::styled("█", Style::default().fg(COLORS.accent)),
             Span::styled(
-                " | enter find | esc cancel",
+                "  enter find  esc cancel",
                 Style::default().fg(COLORS.muted),
             ),
         ]));
@@ -29498,18 +29507,26 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             .count();
         lines.push(Line::styled(
             format!(
-                "notes: {} | viewed: {viewed_files}/{} files | {}",
+                "notes {}  viewed {viewed_files}/{} files  {}",
                 review.notes.len(),
                 files.len(),
                 if review.notes.is_empty() {
-                    "n adds a note | v marks this file viewed"
+                    "n adds a note  v marks this file viewed"
                 } else {
-                    "s sends the notes | v marks this file viewed"
+                    "s sends the notes  v marks this file viewed"
                 }
             ),
             Style::default().fg(COLORS.muted),
         ));
     }
+    let keys = fit_picker_header(
+        &[
+            "↑↓ move  [ ] file  / find  n note  y copy  d delete  s send  esc close",
+            "↑↓  [ ]  /  n  y  d  s  esc",
+        ],
+        inner.width as usize,
+    );
+    lines.push(Line::styled(keys, Style::default().fg(COLORS.muted)));
 
     let _ = state;
     frame.render_widget(Paragraph::new(lines), inner);
@@ -61862,7 +61879,7 @@ JSON
             vec!["src/a.rs".to_string()]
         );
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("viewed: 1/2 files"), "{text}");
+        assert!(text.contains("viewed 1/2 files"), "{text}");
         assert!(text.contains("✓ src/a.rs"), "{text}");
         handle_key(
             &mut state,
@@ -61877,7 +61894,7 @@ JSON
             key(KeyCode::Char('v')),
         );
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("viewed: 2/2 files"), "{text}");
+        assert!(text.contains("viewed 2/2 files"), "{text}");
         assert!(text.contains("✓ src/b.rs"), "{text}");
         handle_key(
             &mut state,
@@ -61890,7 +61907,7 @@ JSON
         assert!(review.viewed.contains("src/a.rs"));
         assert!(!review.viewed.contains("src/b.rs"));
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("viewed: 1/2 files"), "{text}");
+        assert!(text.contains("viewed 1/2 files"), "{text}");
     }
 
     #[test]
@@ -62124,11 +62141,22 @@ JSON
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/review");
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("review turn 1"), "header: {text}");
+        assert!(text.contains("Review: turn 1"), "header: {text}");
         assert!(text.contains("src/lib.rs:2"), "anchored row: {text}");
         assert!(text.contains("new line"));
         assert!(text.contains("n adds a note"), "{text}");
-        assert!(text.contains("viewed: 0/1 files"), "{text}");
+        assert!(text.contains("viewed 0/1 files"), "{text}");
+        let narrow = buffer_lines(&render_state(&state, 60, 30)).join("\n");
+        assert!(narrow.contains("Review: turn 1"), "{narrow}");
+        assert!(
+            narrow.contains("↑↓ move") || narrow.contains("↑↓  [ ]"),
+            "{narrow}"
+        );
+        for line in narrow.lines() {
+            if line.contains("Review:") || line.contains("↑↓") || line.contains("notes ") {
+                assert!(!line.contains('|'), "{line}");
+            }
+        }
     }
 
     #[test]

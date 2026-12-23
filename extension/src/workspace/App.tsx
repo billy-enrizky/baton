@@ -158,6 +158,7 @@ export function App() {
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [worktreesBusy, setWorktreesBusy] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [pinnedThreads, setPinnedThreads] = useState<string[]>([]);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [quickCommands, setQuickCommands] = useState<
@@ -210,6 +211,35 @@ export function App() {
       value.toLowerCase().includes(query),
     );
   });
+  const pinned = visibleThreads.filter((entry) => pinnedThreads.includes(entry.id));
+  const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
+  const running = unpinned.filter((entry) => entry.running_turns > 0);
+  const idle = unpinned.filter((entry) => entry.running_turns === 0);
+  const renderThreadRow = (entry: ThreadSummary, index: number) => (
+    <li key={entry.id} className="thread-row-wrap">
+      <button
+        type="button"
+        className="thread-row"
+        data-thread-id={entry.id}
+        data-thread-index={index}
+        aria-current={thread?.id === entry.id ? "true" : undefined}
+        onClick={() => openThread(entry)}
+        onKeyDown={(event) => threadKey(event, index)}
+      >
+        <span className="thread-row__title">{entry.title}</span>
+        <span className="thread-row__provider">{entry.provider}</span>
+      </button>
+      <button
+        type="button"
+        className="thread-pin"
+        data-action="pin-thread"
+        data-thread-id={entry.id}
+        onClick={() => togglePin(entry.id)}
+      >
+        {pinnedThreads.includes(entry.id) ? "Unpin" : "Pin"}
+      </button>
+    </li>
+  );
 
   useEffect(() => {
     const root = document.documentElement;
@@ -236,7 +266,15 @@ export function App() {
           "theme",
           "notificationsEnabled",
           "defaultCwd",
+          "pinnedThreads",
         ]);
+        if (active && Array.isArray(stored.pinnedThreads)) {
+          setPinnedThreads(
+            stored.pinnedThreads.filter(
+              (entry): entry is string => typeof entry === "string",
+            ),
+          );
+        }
         if (active && typeof stored.theme === "string") setTheme(stored.theme);
         if (active && stored.notificationsEnabled === false) setNotificationsEnabled(false);
         const savedDefaultCwd = stored.defaultCwd;
@@ -957,6 +995,16 @@ export function App() {
     }
   }
 
+  function togglePin(threadId: string) {
+    setPinnedThreads((current) => {
+      const next = current.includes(threadId)
+        ? current.filter((id) => id !== threadId)
+        : [...current, threadId];
+      void chrome.storage.local.set({ pinnedThreads: next });
+      return next;
+    });
+  }
+
   function cycleThread(delta: number) {
     if (threads.length === 0) return;
     const index = threads.findIndex((entry) => entry.id === thread?.id);
@@ -1669,24 +1717,23 @@ export function App() {
         {threadsLoaded && visibleThreads.length === 0 ? (
           <p className="sidebar__empty">No threads found.</p>
         ) : null}
-        <ul className="thread-list">
-          {visibleThreads.map((entry, index) => (
-            <li key={entry.id}>
-              <button
-                type="button"
-                className="thread-row"
-                data-thread-id={entry.id}
-                data-thread-index={index}
-                aria-current={thread?.id === entry.id ? "true" : undefined}
-                onClick={() => openThread(entry)}
-                onKeyDown={(event) => threadKey(event, index)}
-              >
-                <span className="thread-row__title">{entry.title}</span>
-                <span className="thread-row__provider">{entry.provider}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
+        {pinned.length > 0 ? (
+          <section data-thread-section="pinned">
+            <h3>Pinned</h3>
+            <ul className="thread-list">
+              {pinned.map((entry, index) => renderThreadRow(entry, index))}
+            </ul>
+          </section>
+        ) : null}
+        <section data-thread-section={running.length > 0 ? "active" : "threads"}>
+          <h3>{running.length > 0 ? "Active" : "Threads"}</h3>
+          <ul className="thread-list">
+            {running.map((entry, index) => renderThreadRow(entry, index))}
+            {idle.map((entry, index) =>
+              renderThreadRow(entry, running.length + index),
+            )}
+          </ul>
+        </section>
         <div
           className="sidebar__resize"
           role="separator"

@@ -65,8 +65,20 @@ fn read_json_if_exists(path: &Path) -> Option<Value> {
 }
 
 fn read_toml_if_exists(path: &Path) -> Option<toml::Value> {
-    if !path.is_file() {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > SETTINGS_MAX_BYTES
+    {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let effective_uid = unsafe { libc::geteuid() };
+        if !settings_owner_allowed(metadata.uid(), effective_uid, false) {
+            return None;
+        }
     }
     crate::text_input::read(path)
         .ok()
@@ -580,6 +592,128 @@ pub fn read_opencode_harness_config(
     }
 }
 
+/// Cursor CLI stores its approval preset in `cli-config.json`. The setting
+/// values are the three names Cursor documents and writes itself; an unknown
+/// value stays unset so a schema change cannot silently widen permissions.
+pub fn read_cursor_harness_config(cursor_home: &Path) -> HarnessProviderConfig {
+    let Some(value) = read_json_if_exists(&cursor_home.join("cli-config.json")) else {
+        return HarnessProviderConfig::default();
+    };
+    let permission_mode = match value
+        .get("approvalMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        Some("unrestricted") => Some(PermissionMode::BypassPermissions),
+        Some("allowlist" | "auto-review") => Some(PermissionMode::Default),
+        _ => None,
+    };
+    HarnessProviderConfig {
+        permission_mode,
+        ..HarnessProviderConfig::default()
+    }
+}
+
+/// Grok stores the model used by new sessions under `[models] default`.
+pub fn read_grok_harness_config(grok_home: &Path) -> HarnessProviderConfig {
+    let Some(value) = read_toml_if_exists(&grok_home.join("config.toml")) else {
+        return HarnessProviderConfig::default();
+    };
+    let model = value
+        .get("models")
+        .and_then(toml::Value::as_table)
+        .and_then(|models| models.get("default"))
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    HarnessProviderConfig {
+        model,
+        ..HarnessProviderConfig::default()
+    }
+}
+
+fn antigravity_permission_mode(value: &Value) -> Option<PermissionMode> {
+    if value.get("toolPermission").and_then(Value::as_str) == Some("always-proceed") {
+        return Some(PermissionMode::BypassPermissions);
+    }
+    match value.get("agentMode").and_then(Value::as_str) {
+        Some("" | "default") => Some(PermissionMode::Default),
+        Some("accept-edits") => Some(PermissionMode::AcceptEdits),
+        Some("auto") => Some(PermissionMode::BypassPermissions),
+        Some("plan") => Some(PermissionMode::Plan),
+        _ => match value.get("toolPermission").and_then(Value::as_str) {
+            Some("request-review" | "proceed-in-sandbox" | "strict") => {
+                Some(PermissionMode::Default)
+            }
+            _ => None,
+        },
+    }
+}
+
+fn gemini_model(value: &Value) -> Option<String> {
+    value
+        .get("model")
+        .and_then(|model| {
+            model
+                .as_str()
+                .or_else(|| model.get("name").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+}
+
+fn gemini_permission_mode(value: &Value) -> Option<PermissionMode> {
+    match value
+        .get("general")
+        .and_then(|general| general.get("defaultApprovalMode"))
+        .and_then(Value::as_str)
+    {
+        Some("default") => Some(PermissionMode::Default),
+        Some("auto_edit") => Some(PermissionMode::AcceptEdits),
+        Some("plan") => Some(PermissionMode::Plan),
+        Some("yolo") => Some(PermissionMode::BypassPermissions),
+        _ => None,
+    }
+}
+
+fn read_gemini_harness_config(gemini_home: &Path) -> HarnessProviderConfig {
+    let Some(value) = read_json_if_exists(&gemini_home.join("settings.json")) else {
+        return HarnessProviderConfig::default();
+    };
+    HarnessProviderConfig {
+        model: gemini_model(&value),
+        permission_mode: gemini_permission_mode(&value),
+        ..HarnessProviderConfig::default()
+    }
+}
+
+/// Antigravity CLI keeps a sparse `settings.json`; a legacy Gemini CLI
+/// `settings.json` is the fallback when the CLI has not written one. The
+/// model, execution mode, and tool preset are the values both formats expose
+/// without loading credentials or account state.
+pub fn read_antigravity_harness_config(gemini_home: &Path) -> HarnessProviderConfig {
+    if let Some(value) = read_json_if_exists(&gemini_home.join("antigravity-cli/settings.json")) {
+        let auth_mode = match value.get("modelProvider").and_then(Value::as_str) {
+            Some("gemini") => Some(AuthMode::Api),
+            _ => None,
+        };
+        return HarnessProviderConfig {
+            model: value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string),
+            auth_mode,
+            permission_mode: antigravity_permission_mode(&value),
+            ..HarnessProviderConfig::default()
+        };
+    }
+    read_gemini_harness_config(gemini_home)
+}
+
 pub fn read_harness_config(
     provider: ProviderId,
     project_root: Option<&Path>,
@@ -657,6 +791,94 @@ mod tests {
         write_settings(&global, "opencode.json", r#"{"mcp":{}}"#);
         let config = read_opencode_harness_config(&global, None);
         assert_eq!(config.model, None);
+    }
+
+    #[test]
+    fn cursor_settings_read_each_documented_approval_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("cli-config.json");
+        for (value, expected) in [
+            ("unrestricted", PermissionMode::BypassPermissions),
+            ("allowlist", PermissionMode::Default),
+            ("auto-review", PermissionMode::Default),
+        ] {
+            std::fs::write(&path, format!(r#"{{"approvalMode":"{value}"}}"#)).unwrap();
+            let config = read_cursor_harness_config(root.path());
+            assert_eq!(config.permission_mode, Some(expected), "{value}");
+        }
+        std::fs::write(&path, r#"{"approvalMode":"future-mode"}"#).unwrap();
+        assert_eq!(
+            read_cursor_harness_config(root.path()).permission_mode,
+            None
+        );
+        std::fs::write(&path, "{not json").unwrap();
+        assert_eq!(
+            read_cursor_harness_config(root.path()).permission_mode,
+            None
+        );
+    }
+
+    #[test]
+    fn grok_settings_read_the_default_model_and_refuse_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("grok");
+        write_settings(
+            &config_dir,
+            "config.toml",
+            r#"[models]
+default = "grok-4.6"
+"#,
+        );
+        assert_eq!(
+            read_grok_harness_config(&config_dir).model.as_deref(),
+            Some("grok-4.6")
+        );
+
+        let target = root.path().join("outside.toml");
+        std::fs::write(&target, "[models]\ndefault = \"outside\"\n").unwrap();
+        std::fs::remove_file(config_dir.join("config.toml")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, config_dir.join("config.toml")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&target, config_dir.join("config.toml")).unwrap();
+        #[cfg(unix)]
+        assert_eq!(read_grok_harness_config(&config_dir).model, None);
+    }
+
+    #[test]
+    fn antigravity_settings_read_the_model_mode_and_tool_preset() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("gemini");
+        write_settings(
+            &config_dir,
+            "antigravity-cli/settings.json",
+            r#"{"model":"gemini-4","agentMode":"accept-edits","toolPermission":"request-review"}"#,
+        );
+        let config = read_antigravity_harness_config(&config_dir);
+        assert_eq!(config.model.as_deref(), Some("gemini-4"));
+        assert_eq!(config.permission_mode, Some(PermissionMode::AcceptEdits));
+
+        write_settings(
+            &config_dir,
+            "antigravity-cli/settings.json",
+            r#"{"agentMode":"plan","toolPermission":"always-proceed","modelProvider":"gemini"}"#,
+        );
+        let config = read_antigravity_harness_config(&config_dir);
+        assert_eq!(
+            config.permission_mode,
+            Some(PermissionMode::BypassPermissions)
+        );
+        assert_eq!(config.auth_mode, Some(AuthMode::Api));
+
+        std::fs::remove_file(config_dir.join("antigravity-cli/settings.json")).unwrap();
+        write_settings(
+            &config_dir,
+            "settings.json",
+            r#"{"model":{"name":"gemini-legacy"},"general":{"defaultApprovalMode":"auto_edit"}}"#,
+        );
+        let config = read_antigravity_harness_config(&config_dir);
+        assert_eq!(config.model.as_deref(), Some("gemini-legacy"));
+        assert_eq!(config.permission_mode, Some(PermissionMode::AcceptEdits));
     }
 
     #[test]

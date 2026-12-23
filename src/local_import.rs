@@ -226,24 +226,39 @@ fn discover_mcp_servers(home: &Path, report: &mut LocalImportReport) {
 
 fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
     for provider in ProviderId::all() {
-        let supported = matches!(
-            provider,
-            ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode
-        );
-        let config = harness_config::read_harness_config(
-            *provider,
-            Some(cwd),
-            Some(&sources.claude_config_dir),
-            Some(&sources.codex_home),
-            Some(&sources.opencode_config_dir),
-        );
+        let config = match provider {
+            ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => {
+                harness_config::read_harness_config(
+                    *provider,
+                    Some(cwd),
+                    Some(&sources.claude_config_dir),
+                    Some(&sources.codex_home),
+                    Some(&sources.opencode_config_dir),
+                )
+            }
+            ProviderId::Cursor => sources
+                .cursor_home
+                .as_deref()
+                .map(harness_config::read_cursor_harness_config)
+                .unwrap_or_default(),
+            ProviderId::Grok => sources
+                .grok_home
+                .as_deref()
+                .map(harness_config::read_grok_harness_config)
+                .unwrap_or_default(),
+            ProviderId::Antigravity => sources
+                .gemini_home
+                .as_deref()
+                .map(harness_config::read_antigravity_harness_config)
+                .unwrap_or_default(),
+        };
         let configured = config.model.is_some()
             || config.auth_mode.is_some()
             || config.permission_mode.is_some()
             || config.api_key.is_some();
         report.settings.push(HarnessSettingsSummary {
             provider: provider.to_string(),
-            supported,
+            supported: true,
             configured,
             model: config.model,
             auth_mode: config.auth_mode.map(|mode| mode.as_str().to_string()),
@@ -328,6 +343,26 @@ mod tests {
             &temp.path().join(".codex/config.toml"),
             "[mcp_servers.fixture-mcp]\ncommand = \"echo\"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = \"fixture-secret\"\n",
         );
+        write(
+            &sources
+                .cursor_home
+                .as_ref()
+                .unwrap()
+                .join("cli-config.json"),
+            r#"{"approvalMode":"unrestricted","apiKey":"cursor-fixture-secret"}"#,
+        );
+        write(
+            &sources.grok_home.as_ref().unwrap().join("config.toml"),
+            "[models]\ndefault = \"grok-fixture\"\n\n[model.private]\napi_key = \"grok-fixture-secret\"\n",
+        );
+        write(
+            &sources
+                .gemini_home
+                .as_ref()
+                .unwrap()
+                .join("antigravity-cli/settings.json"),
+            r#"{"model":"gemini-fixture","agentMode":"plan","modelProvider":"gemini","apiKey":"antigravity-fixture-secret"}"#,
+        );
 
         let store = BatonStore::memory().unwrap();
         let report = import_local(&store, &home, &cwd, &sources, 50).unwrap();
@@ -349,8 +384,38 @@ mod tests {
         assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
         assert_eq!(claude.permission_mode.as_deref(), Some("plan"));
         assert!(claude.api_key_present);
+        let cursor = report
+            .settings
+            .iter()
+            .find(|settings| settings.provider == "cursor")
+            .unwrap();
+        assert!(cursor.supported);
+        assert_eq!(cursor.permission_mode.as_deref(), Some("bypassPermissions"));
+        let grok = report
+            .settings
+            .iter()
+            .find(|settings| settings.provider == "grok")
+            .unwrap();
+        assert!(grok.supported);
+        assert_eq!(grok.model.as_deref(), Some("grok-fixture"));
+        let antigravity = report
+            .settings
+            .iter()
+            .find(|settings| settings.provider == "antigravity")
+            .unwrap();
+        assert!(antigravity.supported);
+        assert_eq!(antigravity.model.as_deref(), Some("gemini-fixture"));
+        assert_eq!(antigravity.auth_mode.as_deref(), Some("api"));
+        assert_eq!(antigravity.permission_mode.as_deref(), Some("plan"));
         let serialized = serde_json::to_string(&report).unwrap();
-        assert!(!serialized.contains("fixture-secret"));
+        for secret in [
+            "fixture-secret",
+            "cursor-fixture-secret",
+            "grok-fixture-secret",
+            "antigravity-fixture-secret",
+        ] {
+            assert!(!serialized.contains(secret), "{secret}");
+        }
 
         let second = import_local(&store, &home, &cwd, &sources, 50).unwrap();
         assert_eq!(second.sessions_imported, 0);

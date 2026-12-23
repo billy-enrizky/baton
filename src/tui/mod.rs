@@ -29570,20 +29570,24 @@ fn draw_multi(frame: &mut ratatui::Frame, area: Rect, multi: &MultiView) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let width = inner.width as usize;
-    let prompt: String = multi
-        .prompt
-        .chars()
-        .take(width.saturating_sub(14))
-        .collect();
+    let prompt: String = multi.prompt.chars().take(width.saturating_sub(9)).collect();
     let mut lines: Vec<Line> = vec![
         Line::styled(
-            format!("multi | {} provider(s) | {prompt}", multi.children.len()),
+            format!(
+                "Multi: {} {}",
+                multi.children.len(),
+                if multi.children.len() == 1 {
+                    "provider"
+                } else {
+                    "providers"
+                }
+            ),
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Line::styled(
-            "↑↓ select | enter opens the thread | esc closes this view",
+            format!("prompt: {prompt}"),
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -29619,10 +29623,18 @@ fn draw_multi(frame: &mut ratatui::Frame, area: Rect, multi: &MultiView) {
             Span::styled(preview, text_style),
         ]));
     }
-    let visible = inner.height.saturating_sub(2) as usize;
-    if lines.len() > visible {
-        lines.truncate(visible.max(1));
+    let footer = fit_picker_header(
+        &["↑↓ select, enter open, esc close", "↑↓, enter, esc"],
+        width,
+    );
+    let row_budget = (inner.height as usize).saturating_sub(3);
+    if lines.len() > 2 + row_budget {
+        lines.truncate((2 + row_budget).max(2));
     }
+    while lines.len() + 1 < inner.height as usize {
+        lines.push(Line::raw(""));
+    }
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -61430,7 +61442,10 @@ JSON
         assert_eq!(multi.children[0].status, MultiStatus::Done);
         assert_eq!(multi.children[0].reply, "final answer");
         let rendered = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(rendered.contains("multi"), "merged view: {rendered}");
+        assert!(
+            rendered.contains("Multi: 1 provider"),
+            "merged view: {rendered}"
+        );
         assert!(rendered.contains("codex"), "provider row: {rendered}");
         assert!(
             rendered.contains("final answer"),

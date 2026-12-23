@@ -109,7 +109,7 @@ const RIGHT_TABS = [
   { id: "agents", label: "Agents" },
 ] as const;
 
-type RightTab = (typeof RIGHT_TABS)[number]["id"];
+type RightTab = (typeof RIGHT_TABS)[number]["id"] | "side";
 
 const roleLabels: Record<string, string> = {
   user: "You",
@@ -163,6 +163,9 @@ export function App() {
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resumeBusy, setResumeBusy] = useState(false);
   const [agentQuery, setAgentQuery] = useState("");
+  const [sideThread, setSideThread] = useState<ThreadSummary | null>(null);
+  const [sideMessages, setSideMessages] = useState<Message[]>([]);
+  const [sideBusy, setSideBusy] = useState(false);
   const [handoff, setHandoff] = useState<{
     payload: string;
     unseen: number;
@@ -251,6 +254,9 @@ export function App() {
   const [openBrowserMessage, setOpenBrowserMessage] = useState<string | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const rightTabs = sideThread
+    ? [...RIGHT_TABS, { id: "side" as const, label: sideThread.title || "Side chat" }]
+    : RIGHT_TABS;
   const cursor = useRef(0);
   const draining = useRef(false);
   const drainGraceUntil = useRef(0);
@@ -1196,14 +1202,14 @@ export function App() {
 
   function rightTabKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     let next: number;
-    if (event.key === "ArrowRight") next = (index + 1) % RIGHT_TABS.length;
+    if (event.key === "ArrowRight") next = (index + 1) % rightTabs.length;
     else if (event.key === "ArrowLeft") {
-      next = (index - 1 + RIGHT_TABS.length) % RIGHT_TABS.length;
+      next = (index - 1 + rightTabs.length) % rightTabs.length;
     } else {
       return;
     }
     event.preventDefault();
-    const tab = RIGHT_TABS[next];
+    const tab = rightTabs[next];
     if (!tab) return;
     openRightPanel(tab.id);
     document
@@ -1338,6 +1344,32 @@ export function App() {
     } catch (caught) {
       setError(String(caught));
     }
+  }
+
+  async function openSideThread(summary: ThreadSummary) {
+    setSideThread(summary);
+    setSideMessages([]);
+    setSideBusy(true);
+    setRightPanelTab("side");
+    setRightPanelOpen(true);
+    void chrome.storage.local.set({ rightPanelOpen: true, rightPanelTab: "agents" });
+    try {
+      const page = await request<MessagesPage>("messages", {
+        thread: summary.id,
+        cursor: 0,
+      });
+      setSideMessages(page.messages);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSideBusy(false);
+    }
+  }
+
+  function closeSideThread() {
+    setSideThread(null);
+    setSideMessages([]);
+    openRightPanel("agents");
   }
 
   async function openImportedThread(threadId: string) {
@@ -2006,6 +2038,37 @@ export function App() {
 
   const surfaces = (
     <>
+      {rightPanelOpen && sideThread ? (
+        <section
+          className="side-thread"
+          aria-labelledby="side-thread-heading"
+          data-side-thread
+          data-surface="side"
+        >
+          <div className="section-header">
+            <h2 id="side-thread-heading">{sideThread.title || "Side chat"}</h2>
+            <button
+              type="button"
+              data-action="close-side-thread"
+              onClick={closeSideThread}
+            >
+              Close
+            </button>
+          </div>
+          {sideBusy ? (
+            <p className="workspace__detail">Loading messages...</p>
+          ) : sideMessages.length === 0 ? (
+            <p className="workspace__detail">No messages.</p>
+          ) : (
+            sideMessages.map((message) => (
+              <article key={message.id} data-role={message.role}>
+                <h3>{roleLabel(message.role)}</h3>
+                <MessageBody text={message.text} role={message.role} />
+              </article>
+            ))
+          )}
+        </section>
+      ) : null}
       {rightPanelOpen ? (
       <section className="agents" aria-labelledby="agents-heading" data-agents data-surface="agents">
         <div className="section-header">
@@ -2036,17 +2099,28 @@ export function App() {
           <ul className="thread-list" data-agent-threads>
             {agentThreads.map((entry) => (
               <li key={entry.id}>
-                <button
-                  type="button"
-                  className="thread-row"
-                  data-agent-thread={entry.id}
-                  onClick={() => openThread(entry)}
-                >
-                  <span className="thread-row__title">{entry.title}</span>
-                  <span className="thread-row__provider">
-                    {[entry.provider, entry.cwd].filter(Boolean).join(", ")}
-                  </span>
-                </button>
+                <div className="thread-row-wrap">
+                  <button
+                    type="button"
+                    className="thread-row"
+                    data-agent-thread={entry.id}
+                    onClick={() => openThread(entry)}
+                  >
+                    <span className="thread-row__title">{entry.title}</span>
+                    <span className="thread-row__provider">
+                      {[entry.provider, entry.cwd].filter(Boolean).join(", ")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="thread-pin"
+                    data-action="open-side-thread"
+                    data-side-thread={entry.id}
+                    onClick={() => void openSideThread(entry)}
+                  >
+                    Side
+                  </button>
+                </div>
               </li>
             ))}
           </ul>
@@ -3818,7 +3892,7 @@ export function App() {
         >
           <div className="right-panel__header">
             <div className="right-panel__tabs" role="tablist" aria-label="Surfaces">
-              {RIGHT_TABS.map((tab, index) => (
+              {rightTabs.map((tab, index) => (
                 <button
                   key={tab.id}
                   type="button"

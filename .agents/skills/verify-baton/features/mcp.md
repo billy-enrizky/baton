@@ -43,7 +43,10 @@ always wins. A Codex `bearer_token_env_var` becomes
 `${NAME}`. Grok stdio entries use `command`, `args`, and `env`, and its remote
 entries use `url` and `headers`. A malformed, symlinked, or
 oversized file is ignored so one harness cannot block the others. The first
-adoption reports `imported N MCP servers from local harnesses`.
+adoption reports `imported N MCP servers from local harnesses`. A background
+refresh repeats the adoption on every TUI launch, and `/import` runs it again
+with the session, skill, and settings pass; an entry Baton already owns always
+wins.
 
 ```sh
 cargo test --locked --lib adopting_mcp_servers_reads_every_local_harness_shape

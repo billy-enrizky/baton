@@ -10,9 +10,34 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+type WorkspaceSection =
+  | "threads"
+  | "activity"
+  | "changes"
+  | "files"
+  | "usage"
+  | "settings"
+  | "openbrowser"
+  | "browser";
+
 const TerminalPane = lazy(() =>
   import("./TerminalPane").then((module) => ({ default: module.TerminalPane })),
 );
+import {
+  ActivityLogIcon,
+  ChatBubbleIcon,
+  CodeIcon,
+  ColumnsIcon,
+  FileIcon,
+  GearIcon,
+  GlobeIcon,
+  HamburgerMenuIcon,
+  LayersIcon,
+  PaperPlaneIcon,
+  PlusIcon,
+  ReaderIcon,
+  RocketIcon,
+} from "@radix-ui/react-icons";
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
@@ -309,6 +334,8 @@ export function App() {
       return false;
     }
   });
+  const [workspaceSection, setWorkspaceSection] =
+    useState<WorkspaceSection>("threads");
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
   const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
@@ -1322,15 +1349,14 @@ export function App() {
     setProjectSaved(true);
   }
 
-  function openWorkspace(target?: string) {
+  function revealWorkspace(section: WorkspaceSection, target?: string) {
     setWorkspaceOpen(true);
-    setSidebarOpen(true);
+    setWorkspaceSection(section);
     try {
       sessionStorage.setItem("batonWorkspaceOpen", "1");
     } catch {
       // Session storage can be unavailable in a restricted extension context.
     }
-    void chrome.storage.local.set({ sidebarOpen: true });
     if (target) {
       requestAnimationFrame(() =>
         document.getElementById(target)?.scrollIntoView({ block: "start" }),
@@ -1338,8 +1364,21 @@ export function App() {
     }
   }
 
+  function openWorkspace(target?: string) {
+    revealWorkspace("threads", target);
+    setSidebarOpen(true);
+    void chrome.storage.local.set({ sidebarOpen: true });
+  }
+
+  function openThreads() {
+    revealWorkspace("threads");
+    setSidebarOpen(true);
+    void chrome.storage.local.set({ sidebarOpen: true });
+  }
+
   function startNewThread() {
     setWorkspaceOpen(true);
+    setWorkspaceSection("threads");
     try {
       sessionStorage.setItem("batonWorkspaceOpen", "1");
     } catch {
@@ -1481,6 +1520,7 @@ export function App() {
   }
 
   function openThread(summary: ThreadSummary, recordHistory = true) {
+    setWorkspaceSection("threads");
     const next: Thread = {
       id: summary.id,
       title: summary.title,
@@ -2065,6 +2105,7 @@ export function App() {
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
+        revealWorkspace("threads");
         setFindOpen(true);
       }
       if (event.altKey && event.key === "ArrowRight") {
@@ -2113,11 +2154,11 @@ export function App() {
       }
       if (event.altKey && event.key.toLowerCase() === "c") {
         event.preventDefault();
-        document.getElementById("changes-heading")?.scrollIntoView();
+        revealWorkspace("changes", "changes-heading");
       }
       if (event.altKey && event.key.toLowerCase() === "u") {
         event.preventDefault();
-        document.getElementById("usage-heading")?.scrollIntoView();
+        revealWorkspace("usage", "usage-heading");
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -2135,6 +2176,7 @@ export function App() {
       id: "terminal",
       label: "/terminal",
       action: () => {
+        revealWorkspace("threads");
         void chrome.storage.local.set({ terminalOpen: true });
         setTerminalOpen(true);
       },
@@ -2142,29 +2184,36 @@ export function App() {
     {
       id: "files",
       label: "/files",
-      action: () => document.getElementById("files-heading")?.scrollIntoView(),
+      action: () => revealWorkspace("files", "files-heading"),
     },
     {
       id: "activity",
       label: "/activity",
-      action: () => document.getElementById("activity-heading")?.scrollIntoView(),
+      action: () => revealWorkspace("activity", "activity-heading"),
     },
     {
       id: "changes",
       label: "/changes",
-      action: () => document.getElementById("changes-heading")?.scrollIntoView(),
+      action: () => revealWorkspace("changes", "changes-heading"),
     },
     {
       id: "usage",
       label: "/usage",
-      action: () => document.getElementById("usage-heading")?.scrollIntoView(),
+      action: () => revealWorkspace("usage", "usage-heading"),
     },
     {
       id: "settings",
       label: "/settings",
-      action: () => openWorkspace("settings-heading"),
+      action: () => revealWorkspace("settings", "settings-heading"),
     },
-    { id: "find", label: "/find", action: () => setFindOpen(true) },
+    {
+      id: "find",
+      label: "/find",
+      action: () => {
+        revealWorkspace("threads");
+        setFindOpen(true);
+      },
+    },
     { id: "new", label: "/new", action: startNewThread },
   ];
   const slashQuery = prompt.startsWith("/") && !prompt.includes(" ") ? prompt : "";
@@ -2214,6 +2263,7 @@ export function App() {
       id: "open-terminal",
       label: "Open terminal",
       action: () => {
+        revealWorkspace("threads");
         void chrome.storage.local.set({ terminalOpen: true });
         setTerminalOpen(true);
       },
@@ -2242,7 +2292,10 @@ export function App() {
     {
       id: "find",
       label: "Find in transcript",
-      action: () => setFindOpen(true),
+      action: () => {
+        revealWorkspace("threads");
+        setFindOpen(true);
+      },
     },
     { id: "next-thread", label: "Next thread", action: () => cycleThread(1) },
     { id: "previous-thread", label: "Previous thread", action: () => cycleThread(-1) },
@@ -2275,13 +2328,13 @@ export function App() {
     {
       id: "open-settings",
       label: "Open settings",
-      action: () => openWorkspace("settings-heading"),
+      action: () => revealWorkspace("settings", "settings-heading"),
     },
     {
       id: "switch-account",
       label: "Switch harness account",
       action: () => {
-        openWorkspace("settings-accounts");
+        revealWorkspace("settings", "settings-accounts");
         requestAnimationFrame(() =>
           document
             .querySelector<HTMLSelectElement>('select[name^="profile-"]')
@@ -2302,7 +2355,7 @@ export function App() {
     {
       id: "openbrowser",
       label: "Open OpenBrowser settings",
-      action: () => openWorkspace("openbrowser-heading"),
+      action: () => revealWorkspace("openbrowser", "openbrowser-heading"),
     },
   ];
 
@@ -2747,54 +2800,92 @@ export function App() {
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
       {!homeView ? (
-      <nav className="app-rail" aria-label="Workspace sections">
-        <button
-          type="button"
-          data-rail="workspaces"
-          aria-expanded={workspaceListOpen}
-          onClick={toggleWorkspaceList}
-        >
-          Workspaces
-        </button>
-        <button type="button" data-rail="threads" onClick={toggleSidebar}>
-          Threads
-        </button>
-        <button
-          type="button"
-          data-rail="activity"
-          onClick={() => document.getElementById("activity-heading")?.scrollIntoView()}
-        >
-          Activity
-        </button>
-        <button
-          type="button"
-          data-rail="changes"
-          onClick={() => document.getElementById("changes-heading")?.scrollIntoView()}
-        >
-          Changes
-        </button>
-        <button
-          type="button"
-          data-rail="files"
-          onClick={() => document.getElementById("files-heading")?.scrollIntoView()}
-        >
-          Files
-        </button>
-        <button
-          type="button"
-          data-rail="usage"
-          onClick={() => document.getElementById("usage-heading")?.scrollIntoView()}
-        >
-          Usage
-        </button>
-        <button
-          type="button"
-          data-rail="settings"
-          onClick={() => document.getElementById("settings-heading")?.scrollIntoView()}
-        >
-          Settings
-        </button>
-      </nav>
+        <nav className="app-rail" aria-label="Workspace sections">
+          <button
+            type="button"
+            data-rail="workspaces"
+            aria-expanded={workspaceListOpen}
+            onClick={() => {
+              openThreads();
+              toggleWorkspaceList();
+            }}
+          >
+            <LayersIcon aria-hidden width={16} height={16} />
+            Workspaces
+          </button>
+          <button
+            type="button"
+            data-rail="threads"
+            aria-current={workspaceSection === "threads" ? "page" : undefined}
+            onClick={openThreads}
+          >
+            <ChatBubbleIcon aria-hidden width={16} height={16} />
+            Threads
+          </button>
+          <button
+            type="button"
+            data-rail="activity"
+            aria-current={workspaceSection === "activity" ? "page" : undefined}
+            onClick={() => revealWorkspace("activity")}
+          >
+            <ActivityLogIcon aria-hidden width={16} height={16} />
+            Activity
+          </button>
+          <button
+            type="button"
+            data-rail="changes"
+            aria-current={workspaceSection === "changes" ? "page" : undefined}
+            onClick={() => revealWorkspace("changes")}
+          >
+            <CodeIcon aria-hidden width={16} height={16} />
+            Changes
+          </button>
+          <button
+            type="button"
+            data-rail="files"
+            aria-current={workspaceSection === "files" ? "page" : undefined}
+            onClick={() => revealWorkspace("files")}
+          >
+            <FileIcon aria-hidden width={16} height={16} />
+            Files
+          </button>
+          <button
+            type="button"
+            data-rail="usage"
+            aria-current={workspaceSection === "usage" ? "page" : undefined}
+            onClick={() => revealWorkspace("usage")}
+          >
+            <ReaderIcon aria-hidden width={16} height={16} />
+            Usage
+          </button>
+          <button
+            type="button"
+            data-rail="browser"
+            aria-current={workspaceSection === "browser" ? "page" : undefined}
+            onClick={() => revealWorkspace("browser")}
+          >
+            <GlobeIcon aria-hidden width={16} height={16} />
+            Browser
+          </button>
+          <button
+            type="button"
+            data-rail="openbrowser"
+            aria-current={workspaceSection === "openbrowser" ? "page" : undefined}
+            onClick={() => revealWorkspace("openbrowser")}
+          >
+            <RocketIcon aria-hidden width={16} height={16} />
+            OpenBrowser
+          </button>
+          <button
+            type="button"
+            data-rail="settings"
+            aria-current={workspaceSection === "settings" ? "page" : undefined}
+            onClick={() => revealWorkspace("settings")}
+          >
+            <GearIcon aria-hidden width={16} height={16} />
+            Settings
+          </button>
+        </nav>
       ) : null}
       <aside
         id="thread-sidebar"
@@ -2854,6 +2945,7 @@ export function App() {
               data-action="new-thread"
               onClick={startNewThread}
             >
+              <PlusIcon aria-hidden width={14} height={14} />
               New thread
             </button>
           </div>
@@ -3045,21 +3137,21 @@ export function App() {
           <button
             type="button"
             data-action="footer-activity"
-            onClick={() => openWorkspace("activity-heading")}
+            onClick={() => revealWorkspace("activity", "activity-heading")}
           >
             Activity
           </button>
           <button
             type="button"
             data-action="footer-usage"
-            onClick={() => openWorkspace("usage-heading")}
+            onClick={() => revealWorkspace("usage", "usage-heading")}
           >
             Usage
           </button>
           <button
             type="button"
             data-action="footer-settings"
-            onClick={() => openWorkspace("settings-heading")}
+            onClick={() => revealWorkspace("settings", "settings-heading")}
           >
             Settings
           </button>
@@ -3075,6 +3167,7 @@ export function App() {
             aria-controls="thread-sidebar"
             onClick={toggleSidebar}
           >
+            <HamburgerMenuIcon aria-hidden width={16} height={16} />
             Threads
           </button>
           <h1>Baton</h1>
@@ -3087,6 +3180,7 @@ export function App() {
                 aria-expanded={rightPanelOpen}
                 onClick={toggleRightPanel}
               >
+                <ColumnsIcon aria-hidden width={16} height={16} />
                 Panel
               </button>
               <button type="button" data-action="pop-out" onClick={popOut}>
@@ -3130,7 +3224,7 @@ export function App() {
           </p>
         ) : null}
       </section>
-      {!homeView && localImport ? (
+      {!homeView && workspaceSection === "threads" && localImport ? (
         <details className="local-import" data-local-details>
           <summary>Local details</summary>
           {localImport.threads.length > 0 ? (
@@ -3294,7 +3388,7 @@ export function App() {
           ))}
         </section>
       ) : null}
-      {!homeView ? (
+      {!homeView && workspaceSection === "threads" ? (
       <section className="catalog" aria-labelledby="harness-heading">
         <h2 id="harness-heading">Harness</h2>
         <ul className="harness-list">
@@ -3363,6 +3457,7 @@ export function App() {
         </div>
       </section>
       ) : null}
+      {!homeView && workspaceSection !== "threads" ? null : (
       <section
         className={homeView ? "composer composer--home" : "composer"}
         aria-labelledby="composer-heading"
@@ -3489,6 +3584,7 @@ export function App() {
           onClick={() => void send()}
           disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
         >
+          <PaperPlaneIcon aria-hidden width={14} height={14} />
           {handoffBusy
             ? "Checking handoff..."
             : sending
@@ -3541,7 +3637,8 @@ export function App() {
           </p>
         ) : null}
       </section>
-      {!homeView ? (
+      )}
+      {!homeView && workspaceSection === "threads" ? (
         <>
       {handoff ? (
         <section className="handoff" aria-label="Handoff preview" data-handoff>
@@ -3700,6 +3797,9 @@ export function App() {
           </ul>
         )}
       </section>
+        </>
+      ) : null}
+      {!homeView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
         <div className="section-header">
           <h2 id="settings-heading">Settings</h2>
@@ -4158,6 +4258,8 @@ export function App() {
           <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
         </ul>
       </section>
+      ) : null}
+      {!homeView && workspaceSection === "openbrowser" ? (
       <section className="openbrowser" aria-labelledby="openbrowser-heading">
         <div className="section-header">
           <h2 id="openbrowser-heading">OpenBrowser</h2>
@@ -4258,6 +4360,8 @@ export function App() {
           </p>
         ) : null}
       </section>
+      ) : null}
+      {!homeView && workspaceSection === "browser" ? (
       <section className="browser-tabs" aria-labelledby="tabs-heading">
         <div className="section-header">
           <h2 id="tabs-heading">Browser tabs</h2>
@@ -4465,6 +4569,8 @@ export function App() {
           </article>
         ) : null}
       </section>
+      ) : null}
+      {!homeView && workspaceSection === "threads" ? (
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading">Transcript</h2>
         {findOpen ? (
@@ -4517,8 +4623,16 @@ export function App() {
           </article>
         ) : null}
       </section>
-      {rightPanelOpen ? null : surfaces}
-        </>
+      ) : null}
+      {!homeView &&
+      !rightPanelOpen &&
+      (workspaceSection === "activity" ||
+        workspaceSection === "changes" ||
+        workspaceSection === "files" ||
+        workspaceSection === "usage") ? (
+        <div className="workspace-surfaces" data-section={workspaceSection}>
+          {surfaces}
+        </div>
       ) : null}
       </main>
       {rightPanelOpen ? (
@@ -4602,6 +4716,7 @@ export function App() {
       ) : null}
       {!homeView ? (
       <footer className="status-bar" data-status-bar>
+        <span>{workspaceSection}</span>
         <span>{status}</span>
         <span>{thread ? thread.title : "No thread"}</span>
         <span>{terminalOpen ? "Terminal open" : "Terminal closed"}</span>

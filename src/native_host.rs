@@ -185,10 +185,21 @@ fn connect_or_start(home: &Path, socket: &Path) -> Result<std::os::unix::net::Un
 
 #[cfg(unix)]
 pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
+    use std::os::unix::net::UnixStream;
+
     let path = socket
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::serve::socket_path(home));
-    let mut stream = connect_or_start(home, &path)?;
+    let no_autostart = matches!(
+        std::env::var("BATON_NATIVE_HOST_NO_AUTOSTART").as_deref(),
+        Ok("1") | Ok("true")
+    );
+    let mut stream = if no_autostart {
+        UnixStream::connect(&path)
+            .with_context(|| format!("connect native host to {}", path.display()))?
+    } else {
+        connect_or_start(home, &path)?
+    };
     let credentials = match read_credentials(home) {
         Some(credentials) => credentials,
         None => bootstrap(&mut stream, home)?,

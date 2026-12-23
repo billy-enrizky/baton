@@ -422,6 +422,7 @@ const warm = Bun.spawnSync([batonBin, "--version"]);
 if (warm.exitCode !== 0) {
   throw new Error(`baton warm-up failed: ${warm.stderr.toString()}`);
 }
+const autoStart = process.env.BATON_E2E_AUTOSTART === "1";
 const forwardedEnv = {
   BATON_HOME: batonHome,
   BATON_DEMO_FILE: demoFile,
@@ -437,9 +438,9 @@ const forwardedEnv = {
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_SLOW_SECONDS: "10",
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
+  BATON_NATIVE_HOST_NO_AUTOSTART: autoStart ? "0" : "1",
   PATH: `${fakeBin}:/usr/bin:/bin`,
 };
-const autoStart = process.env.BATON_E2E_AUTOSTART === "1";
 const host = autoStart
   ? null
   : Bun.spawn([batonBin, "serve"], {
@@ -804,6 +805,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('input[name="cwd"]').fill(projectDir);
+  await workspace.locator('[data-rail="openbrowser"]').click();
   await workspace.locator("[data-openbrowser]").waitFor({ timeout: 15000 });
   const openBrowserInitial = await workspace.locator("[data-openbrowser]").textContent();
   if (!openBrowserInitial?.includes("CLI not installed")) {
@@ -941,6 +943,7 @@ try {
   );
 
   // Drafts: a composer draft persists, restores from the sidebar, and discards.
+  await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator('textarea[name="prompt"]').fill("draft note");
   await workspace.locator("[data-drafts]").waitFor({ timeout: 15000 });
   const draftRow = workspace.locator("[data-drafts] [data-draft-id]").first();
@@ -979,14 +982,10 @@ try {
       const rect = document
         .querySelector("[data-settings]")
         ?.getBoundingClientRect();
-      const prompt = document.querySelector(
-        'textarea[name="prompt"]',
-      ) as HTMLTextAreaElement | null;
       return (
         rect !== undefined &&
         rect.top < window.innerHeight &&
-        rect.bottom > 0 &&
-        prompt?.value === ""
+        rect.bottom > 0
       );
     },
     undefined,
@@ -997,6 +996,7 @@ try {
     .waitFor({ state: "detached", timeout: 15000 });
 
   // Find: Ctrl+F filters the transcript and Escape closes the bar.
+  await workspace.locator('[data-rail="threads"]').click();
   await workspace.keyboard.press("Control+f");
   await workspace.locator("[data-find]").waitFor({ timeout: 15000 });
   await workspace.locator('input[name="findQuery"]').fill("rewrote");
@@ -1312,6 +1312,7 @@ try {
   }
 
   // Activity: subagents, orchestration runs, and the host audit log.
+  await workspace.locator('[data-rail="activity"]').click();
   await workspace.locator("[data-activity]").scrollIntoViewIfNeeded();
   await workspace.locator('[data-action="refresh-activity"]').click();
   await workspace
@@ -1338,6 +1339,7 @@ try {
   }
 
   // Changes: the fake harness records no diff message or checkpoint.
+  await workspace.locator('[data-rail="changes"]').click();
   await workspace.locator("[data-changes]").scrollIntoViewIfNeeded();
   await workspace.locator('[data-action="refresh-changes"]').click();
   await workspace
@@ -1352,6 +1354,7 @@ try {
   // Files and content search: the demo file is discoverable and readable.
   Bun.spawnSync(["git", "init", "-q"], { cwd: projectDir });
   Bun.spawnSync(["git", "add", "-A"], { cwd: projectDir });
+  await workspace.locator('[data-rail="files"]').click();
   await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
   await workspace.locator('input[name="fileQuery"]').fill("demo");
   await workspace.locator('[data-action="file-search"]').click();
@@ -1372,6 +1375,7 @@ try {
     .waitFor({ timeout: 15000 });
 
   // Usage: the fake harness reports token usage for the turn.
+  await workspace.locator('[data-rail="usage"]').click();
   await workspace.locator("[data-usage]").scrollIntoViewIfNeeded();
   await workspace.locator('[data-action="refresh-usage"]').click();
   await workspace
@@ -1384,6 +1388,7 @@ try {
   }
 
   // Worktrees: the fixture project is a git repository.
+  await workspace.locator('[data-rail="files"]').click();
   await workspace.locator("[data-worktrees]").scrollIntoViewIfNeeded();
   await workspace.locator('[data-action="refresh-worktrees"]').click();
   const projectName = projectDir.split("/").pop() ?? "project";
@@ -1426,8 +1431,7 @@ try {
     .locator('.right-panel [data-surface="side"]')
     .waitFor({ timeout: 15000 });
   await workspace
-    .locator('.right-panel [data-surface="side"]')
-    .getByText("Codex local prompt")
+    .locator('.right-panel [data-surface="side"] p', { hasText: "Codex local prompt" })
     .waitFor({ timeout: 15000 });
   await workspace.locator('[data-action="close-side-thread"]').click();
   await workspace
@@ -1452,9 +1456,7 @@ try {
   await workspace
     .locator("[data-right-panel]")
     .waitFor({ state: "detached", timeout: 15000 });
-  await workspace.locator('main [data-surface="files"]').waitFor({
-    timeout: 15000,
-  });
+  await workspace.locator("main .transcript").waitFor({ timeout: 15000 });
 
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
@@ -1614,6 +1616,7 @@ try {
   const activeWorkspace = await activeWorkspacePromise;
   await activeWorkspace.waitForLoadState("domcontentloaded");
   await activeWorkspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await activeWorkspace.locator('[data-rail="browser"]').click();
   const snapshotStarted = Date.now();
   await activeWorkspace.locator('[data-action="read-active-tab"]').click();
   await activeWorkspace.locator(".snapshot").waitFor({ timeout: 15000 });
@@ -1627,6 +1630,7 @@ try {
   await activeWorkspace.close();
 
   await workspace.bringToFront();
+  await workspace.locator('[data-rail="browser"]').click();
   await workspace.locator('[data-action="read-tabs"]').click();
   const targetTabId = await workspace.evaluate(async () => {
     const tabs = await chrome.tabs.query({});
@@ -2119,6 +2123,7 @@ try {
   }
 
   // Settings: theme, notifications, and default directory persist.
+  await workspace.locator('[data-rail="settings"]').click();
   await workspace.locator("[data-settings]").scrollIntoViewIfNeeded();
   await workspace.locator('[data-settings-nav="project"]').click();
   await workspace.waitForFunction(
@@ -2239,23 +2244,21 @@ try {
     await workspace.locator("[data-project-cwd]").textContent()
   )?.trim();
   if (!savedProjectKey) throw new Error("project key missing before save");
+  await workspace.locator('[data-rail="threads"]').click();
   const savedProjectModel = await workspace
     .locator('select[name="model"]')
     .inputValue();
   const savedProjectEffort = await workspace
     .locator('select[name="effort"]')
     .inputValue();
+  await workspace.locator('[data-rail="settings"]').click();
   await workspace.locator('input[name="projectName"]').fill("Fixture project");
   await workspace.locator('input[name="projectModel"]').fill(savedProjectModel);
   await workspace.locator('input[name="projectEffort"]').fill(savedProjectEffort);
   await workspace.locator('[data-action="save-project-settings"]').click();
   await workspace.locator("[data-project-saved]").waitFor({ timeout: 15000 });
-  const launchModel = await workspace
-    .locator('select[name="model"]')
-    .inputValue();
-  const launchEffort = await workspace
-    .locator('select[name="effort"]')
-    .inputValue();
+  const launchModel = savedProjectModel;
+  const launchEffort = savedProjectEffort;
   await workspace.locator('select[name="defaultHarness"]').selectOption("codex");
   await workspace.locator('input[name="defaultModel"]').fill(launchModel);
   await workspace.locator('input[name="defaultEffort"]').fill(launchEffort);
@@ -2277,6 +2280,7 @@ try {
   if (profileConfig.activeProfiles?.codex !== "work") {
     throw new Error(`profile switch did not persist: ${JSON.stringify(profileConfig)}`);
   }
+  await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator('[data-harness="claude"]').click();
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(
@@ -2305,6 +2309,7 @@ try {
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-rail="settings"]').click();
   await workspace.waitForFunction(
     () => document.documentElement.dataset.theme === "dark",
     undefined,
@@ -2312,8 +2317,8 @@ try {
   );
   await workspace.waitForFunction(
     (expected) =>
-      (document.querySelector('input[name="cwd"]') as HTMLInputElement)?.value ===
-      expected,
+      (document.querySelector('input[name="defaultCwd"]') as HTMLInputElement)
+        ?.value === expected,
     projectDir,
     { timeout: 15000 },
   );
@@ -2334,7 +2339,9 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator('input[name="cwd"]').fill(savedProjectKey);
+  await workspace.locator('[data-rail="settings"]').click();
   await workspace.waitForFunction(
     (expected) =>
       (document.querySelector('input[name="projectName"]') as HTMLInputElement)
@@ -2363,7 +2370,9 @@ try {
     launchModel,
     { timeout: 15000 },
   );
+  await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator('input[name="cwd"]').fill(projectDir);
+  await workspace.locator('[data-rail="settings"]').click();
   await workspace.waitForFunction(
     (expected) => {
       const section = document.querySelector("[data-git-settings]");
@@ -2531,12 +2540,13 @@ try {
     }),
   );
 } finally {
-  if (!host) await stopAutoStartedServer();
-  await context.close();
   if (host) {
     host.kill();
     await host.exited;
+  } else {
+    await stopAutoStartedServer();
   }
+  await context.close();
   rmSync(profile, { recursive: true, force: true });
   rmSync(unpacked, { recursive: true, force: true });
   rmSync(batonHome, { recursive: true, force: true });

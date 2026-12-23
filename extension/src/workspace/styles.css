@@ -1619,3 +1619,45 @@ textarea:focus-visible {
 .composer--home button[data-action="send"] {
   justify-self: end;
 }
+
+.app-rail button[aria-current="page"] {
+  background: color-mix(in srgb, var(--accent, #2dd4bf) 16%, transparent);
+  color: var(--accent, #2dd4bf);
+}
+
+.workspace-surfaces > [data-surface] {
+  display: none;
+}
+
+.workspace-surfaces[data-section="activity"] > [data-surface="activity"],
+.workspace-surfaces[data-section="changes"] > [data-surface="changes"],
+.workspace-surfaces[data-section="files"] > [data-surface="files"],
+.workspace-surfaces[data-section="files"] > [data-surface="worktrees"],
+.workspace-surfaces[data-section="usage"] > [data-surface="usage"] {
+  display: block;
+}
+
+.app-rail button {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+}
+
+.app-rail button svg {
+  width: 16px;
+  height: 16px;
+}
+
+.workspace__toggle,
+.workspace__header button,
+.sidebar__actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.composer button[data-action="send"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

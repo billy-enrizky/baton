@@ -44680,7 +44680,7 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
                 Style::default().fg(COLORS.muted),
             ),
             Span::styled(
-                format!(" | {}/{}", state.thread.provider_key, effective_model),
+                format!(", {}/{}", state.thread.provider_key, effective_model),
                 Style::default().fg(COLORS.muted),
             ),
         ]
@@ -44697,13 +44697,13 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
         let effort_suffix = if effort.is_empty() {
             String::new()
         } else {
-            format!(" | {effort}")
+            format!(", {effort}")
         };
         let full =
-            format!("{provider} | {effective_model} | {billing} | mode {mode}{effort_suffix}");
+            format!("{provider}, {effective_model}, {billing}, mode {mode}{effort_suffix}");
         if full.chars().count() > width.max(1) {
             // The long model word wraps onto its own row and leaves a lone
-            // `provider |` row above it. Put the provider and an elided model
+            // `provider,` row above it. Put the provider and an elided model
             // on one row, then billing and mode on the next, so every row
             // carries a label and a value.
             let model_budget = width.max(1).saturating_sub(provider.chars().count() + 3);
@@ -44718,12 +44718,12 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
             )];
             if !model.is_empty() {
                 first_spans.push(Span::styled(
-                    format!(" | {model}"),
+                    format!(", {model}"),
                     Style::default().fg(COLORS.muted),
                 ));
             }
             let mut lines = vec![Line::from(first_spans)];
-            let second = format!("{billing} | mode {mode}");
+            let second = format!("{billing}, mode {mode}");
             if second.chars().count() <= width.max(1) {
                 lines.push(Line::styled(second, Style::default().fg(COLORS.muted)));
             } else {
@@ -44744,7 +44744,7 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
         vec![
             Span::styled(provider, Style::default().fg(COLORS.secondary)),
             Span::styled(
-                format!(" | {effective_model} | {billing} | mode {mode}{effort_suffix}"),
+                format!(", {effective_model}, {billing}, mode {mode}{effort_suffix}"),
                 Style::default().fg(COLORS.muted),
             ),
         ]
@@ -46693,6 +46693,25 @@ mod tests {
     }
 
     #[test]
+    fn composer_meta_rows_avoid_separator_characters() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        for width in [120, 60, 30, 20] {
+            let lines = composer_meta_lines(&state, width);
+            let text: String = lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect();
+            assert!(
+                !text.contains('|') && !text.contains('·'),
+                "width {width}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn the_composer_repaints_the_meta_row_when_the_hint_goes_away() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -46714,7 +46733,7 @@ mod tests {
             !done_screen.contains("enter steers the live turn"),
             "the stale hint row must be repainted: {done_screen}"
         );
-        assert!(done_screen.contains(" | mode "), "{done_screen}");
+        assert!(done_screen.contains(", mode "), "{done_screen}");
     }
 
     #[test]
@@ -88149,13 +88168,13 @@ exit 1
             "the key name stays one word: {text}"
         );
         assert!(
-            !text.lines().any(|line| line.trim_end().ends_with("| api")),
+            !text.lines().any(|line| line.trim_end().ends_with(", api")),
             "the mode does not dangle: {text}"
         );
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            narrow.contains("codex | deepseek-ai/"),
+            narrow.contains("codex, deepseek-ai/"),
             "the provider and the model share one row: {narrow}"
         );
         assert!(
@@ -88165,7 +88184,7 @@ exit 1
         assert!(
             !narrow
                 .lines()
-                .any(|line| line.trim_end_matches('│').trim_end().ends_with("codex |")),
+                .any(|line| line.trim_end_matches('│').trim_end().ends_with("codex,")),
             "the provider never dangles above its model: {narrow}"
         );
     }
@@ -88185,7 +88204,7 @@ exit 1
         state.thread.session_mode = SessionMode::Single;
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("my-agent | m-1 | configured agent"),
+            text.contains("my-agent, m-1, configured agent"),
             "the composer names the agent and its billing: {text}"
         );
         assert!(

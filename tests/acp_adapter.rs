@@ -3622,7 +3622,7 @@ JSON
         .expect("quota snapshot");
     assert_eq!(info.plan_type.as_deref(), Some("subscription"));
     assert_eq!(info.windows.len(), 1);
-    assert_eq!(info.windows[0].label, "Gemini | 5-hour");
+    assert_eq!(info.windows[0].label, "Gemini 5-hour");
     assert_eq!(info.windows[0].used_percent, 10);
 }
 

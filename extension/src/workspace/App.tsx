@@ -163,6 +163,9 @@ export function App() {
   const [quickCommands, setQuickCommands] = useState<
     { id: string; label: string; command: string }[]
   >([]);
+  const [theme, setTheme] = useState("system");
+  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [defaultCwd, setDefaultCwd] = useState("");
   const [quickLabel, setQuickLabel] = useState("");
   const [quickCommand, setQuickCommand] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -209,6 +212,17 @@ export function App() {
   });
 
   useEffect(() => {
+    const root = document.documentElement;
+    if (theme === "system") {
+      root.removeAttribute("data-theme");
+      root.style.colorScheme = "";
+    } else {
+      root.dataset.theme = theme;
+      root.style.colorScheme = theme;
+    }
+  }, [theme]);
+
+  useEffect(() => {
     let active = true;
     const load = async () => {
       try {
@@ -219,7 +233,17 @@ export function App() {
           "sidebarWidth",
           "drafts",
           "quickCommands",
+          "theme",
+          "notificationsEnabled",
+          "defaultCwd",
         ]);
+        if (active && typeof stored.theme === "string") setTheme(stored.theme);
+        if (active && stored.notificationsEnabled === false) setNotificationsEnabled(false);
+        const savedDefaultCwd = stored.defaultCwd;
+        if (active && typeof savedDefaultCwd === "string") {
+          setDefaultCwd(savedDefaultCwd);
+          setCwd((current) => current || savedDefaultCwd);
+        }
         if (active && stored.drafts && typeof stored.drafts === "object") {
           setDrafts(stored.drafts as Record<string, string>);
         }
@@ -765,14 +789,16 @@ export function App() {
       setApprovals(approvalPage.approvals);
       setQuestions(questionPage.questions);
       const background = await workspaceInBackground(chrome.tabs, chrome.windows);
-      notifyNewInteractions(
-        chrome.notifications,
-        chrome.runtime.getURL("icons/icon-128.png"),
-        seenInteractions.current,
-        approvalPage.approvals,
-        questionPage.questions,
-        background,
-      );
+      if (notificationsEnabled) {
+        notifyNewInteractions(
+          chrome.notifications,
+          chrome.runtime.getURL("icons/icon-128.png"),
+          seenInteractions.current,
+          approvalPage.approvals,
+          questionPage.questions,
+          background,
+        );
+      }
     } catch (caught) {
       setError(String(caught));
     }
@@ -1507,6 +1533,11 @@ export function App() {
         document.querySelector<HTMLInputElement>('input[name="quickLabel"]')?.focus(),
     },
     {
+      id: "open-settings",
+      label: "Open settings",
+      action: () => document.getElementById("settings-heading")?.scrollIntoView(),
+    },
+    {
       id: "focus-search",
       label: "Search the web",
       action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
@@ -2159,6 +2190,72 @@ export function App() {
             ))}
           </ul>
         )}
+      </section>
+      <section className="settings" aria-labelledby="settings-heading" data-settings>
+        <div className="section-header">
+          <h2 id="settings-heading">Settings</h2>
+        </div>
+        <div className="picker-row">
+          <label>
+            Theme
+            <select
+              name="theme"
+              value={theme}
+              onChange={(event) => {
+                setTheme(event.target.value);
+                void chrome.storage.local.set({ theme: event.target.value });
+              }}
+            >
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+          <label className="settings__checkbox">
+            <input
+              name="notificationsEnabled"
+              type="checkbox"
+              checked={notificationsEnabled}
+              onChange={(event) => {
+                setNotificationsEnabled(event.target.checked);
+                void chrome.storage.local.set({
+                  notificationsEnabled: event.target.checked,
+                });
+              }}
+            />
+            Notifications
+          </label>
+        </div>
+        <div className="picker-row">
+          <label>
+            Default working directory
+            <input
+              name="defaultCwd"
+              type="text"
+              value={defaultCwd}
+              onChange={(event) => setDefaultCwd(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-action="save-default-cwd"
+            onClick={() => {
+              void chrome.storage.local.set({ defaultCwd });
+              setCwd(defaultCwd);
+            }}
+          >
+            Save directory
+          </button>
+        </div>
+        <h3>Keyboard shortcuts</h3>
+        <ul className="grant-list" data-shortcuts>
+          <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>
+          <li><span>Command palette</span><span className="tab-origin">Ctrl+K or Cmd+K</span></li>
+          <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
+          <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
+          <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
+          <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
+        </ul>
       </section>
       <section className="openbrowser" aria-labelledby="openbrowser-heading">
         <div className="section-header">

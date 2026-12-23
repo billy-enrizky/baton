@@ -223,6 +223,9 @@ export function App() {
   >([]);
   const [theme, setTheme] = useState("system");
   const [accent, setAccent] = useState("#2dd4bf");
+  const [customColors, setCustomColors] = useState(false);
+  const [themeBg, setThemeBg] = useState("#ffffff");
+  const [themeText, setThemeText] = useState("#000000");
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [defaultCwd, setDefaultCwd] = useState("");
   const [projectSettings, setProjectSettings] = useState<
@@ -352,6 +355,17 @@ export function App() {
   }, [accent]);
 
   useEffect(() => {
+    const root = document.documentElement;
+    if (customColors) {
+      root.style.setProperty("--canvas", themeBg);
+      root.style.setProperty("--canvas-text", themeText);
+    } else {
+      root.style.removeProperty("--canvas");
+      root.style.removeProperty("--canvas-text");
+    }
+  }, [customColors, themeBg, themeText]);
+
+  useEffect(() => {
     let active = true;
     const load = async () => {
       try {
@@ -364,6 +378,9 @@ export function App() {
           "quickCommands",
           "theme",
           "accent",
+          "customColors",
+          "themeBg",
+          "themeText",
           "notificationsEnabled",
           "defaultCwd",
           "projectSettings",
@@ -382,6 +399,11 @@ export function App() {
         }
         if (active && typeof stored.theme === "string") setTheme(stored.theme);
         if (active && typeof stored.accent === "string") setAccent(stored.accent);
+        if (active && stored.customColors === true) setCustomColors(true);
+        if (active && typeof stored.themeBg === "string") setThemeBg(stored.themeBg);
+        if (active && typeof stored.themeText === "string") {
+          setThemeText(stored.themeText);
+        }
         if (active && stored.notificationsEnabled === false) setNotificationsEnabled(false);
         const savedDefaultCwd = stored.defaultCwd;
         if (active && typeof savedDefaultCwd === "string") {
@@ -3509,6 +3531,48 @@ export function App() {
               }}
             />
           </label>
+          <label className="settings__checkbox">
+            <input
+              name="customColors"
+              type="checkbox"
+              checked={customColors}
+              onChange={(event) => {
+                setCustomColors(event.target.checked);
+                void chrome.storage.local.set({
+                  customColors: event.target.checked,
+                });
+              }}
+            />
+            Custom colors
+          </label>
+          {customColors ? (
+            <>
+              <label>
+                Background
+                <input
+                  name="themeBg"
+                  type="color"
+                  value={themeBg}
+                  onChange={(event) => {
+                    setThemeBg(event.target.value);
+                    void chrome.storage.local.set({ themeBg: event.target.value });
+                  }}
+                />
+              </label>
+              <label>
+                Text
+                <input
+                  name="themeText"
+                  type="color"
+                  value={themeText}
+                  onChange={(event) => {
+                    setThemeText(event.target.value);
+                    void chrome.storage.local.set({ themeText: event.target.value });
+                  }}
+                />
+              </label>
+            </>
+          ) : null}
           <label className="settings__checkbox">
             <input
               name="notificationsEnabled"

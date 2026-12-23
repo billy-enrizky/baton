@@ -2110,6 +2110,36 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await workspace.locator('input[name="customColors"]').check();
+  for (const [name, value] of [
+    ["themeBg", "#101010"],
+    ["themeText", "#f5f5f5"],
+  ]) {
+    await workspace.locator(`input[name="${name}"]`).evaluate(
+      (element, color) => {
+        const input = element as HTMLInputElement;
+        const setter = Object.getOwnPropertyDescriptor(
+          HTMLInputElement.prototype,
+          "value",
+        )?.set;
+        setter?.call(input, color);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      },
+      value,
+    );
+  }
+  await workspace.waitForFunction(
+    () => {
+      const style = getComputedStyle(document.body);
+      return (
+        style.backgroundColor === "rgb(16, 16, 16)" &&
+        style.color === "rgb(245, 245, 245)"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator('input[name="defaultCwd"]').fill(projectDir);
   await workspace.locator('[data-action="save-default-cwd"]').click();
   const projectCwd = await workspace.locator("[data-project-cwd]").textContent();
@@ -2189,6 +2219,20 @@ try {
   if (await workspace.locator('input[name="notificationsEnabled"]').isChecked()) {
     throw new Error("notification setting did not persist");
   }
+  if (!(await workspace.locator('input[name="customColors"]').isChecked())) {
+    throw new Error("custom color setting did not persist");
+  }
+  await workspace.waitForFunction(
+    () => {
+      const style = getComputedStyle(document.body);
+      return (
+        style.backgroundColor === "rgb(16, 16, 16)" &&
+        style.color === "rgb(245, 245, 245)"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator('input[name="cwd"]').fill(savedProjectKey);
   await workspace.waitForFunction(
     (expected) =>

@@ -42210,7 +42210,7 @@ fn draw_terminal_mode_welcome(frame: &mut ratatui::Frame, area: Rect, state: &Tu
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            "one command in this project | output stays in this thread | esc returns to chat",
+            "one command in this project, output stays in this thread, esc returns to chat",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -42365,10 +42365,6 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             let lines: Vec<Line> = LOGO_ROWS
                 .iter()
                 .map(|row| Line::styled(*row, Style::default().fg(COLORS.accent)))
-                .chain([Line::styled(
-                    "one thread | every harness | pass the baton",
-                    Style::default().fg(COLORS.muted),
-                )])
                 .collect();
             frame.render_widget(
                 Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center),
@@ -46255,7 +46251,7 @@ impl TuiState {
         let profile_suffix = provider_config
             .profile
             .as_deref()
-            .map(|name| format!(" | profile: {name}"))
+            .map(|name| format!(", profile: {name}"))
             .unwrap_or_default();
         let mut lines = vec![
             Line::from(vec![
@@ -46267,10 +46263,6 @@ impl TuiState {
                 ),
                 Span::styled(
                     format!(" v{}", env!("CARGO_PKG_VERSION")),
-                    Style::default().fg(COLORS.muted),
-                ),
-                Span::styled(
-                    "  one thread | every harness | pass the baton",
                     Style::default().fg(COLORS.muted),
                 ),
             ]),
@@ -46296,14 +46288,7 @@ impl TuiState {
                         .fg(COLORS.secondary)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(
-                    if self.thread.session_mode == SessionMode::Orchestrate {
-                        " | thread "
-                    } else {
-                        " | "
-                    },
-                    Style::default().fg(COLORS.muted),
-                ),
+                Span::styled(" thread, ", Style::default().fg(COLORS.muted)),
                 Span::styled(
                     format!(
                         "{provider_name}/{model}{}",
@@ -46331,7 +46316,7 @@ impl TuiState {
                 ),
                 Span::styled(
                     format!(
-                        " | billing: {}",
+                        ", billing: {}",
                         if builtin.is_some() {
                             format!("{auth}{profile_suffix}")
                         } else {
@@ -46344,7 +46329,7 @@ impl TuiState {
         ];
         if let Some(source) = &self.side_chat_of {
             lines.push(Line::styled(
-                format!("   side chat of {source} | the source thread is unchanged"),
+                format!("   side chat of {source}; the source thread is unchanged"),
                 Style::default().fg(COLORS.secondary),
             ));
         }
@@ -81579,7 +81564,7 @@ exit 1
             "{text}"
         );
         assert!(
-            text.contains("one command in this project | output stays in this thread"),
+            text.contains("one command in this project, output stays in this thread"),
             "{text}"
         );
         assert!(
@@ -88094,12 +88079,33 @@ exit 1
         });
         let text = buffer_lines(&render_state(&state, 80, 30)).join("\n");
         assert!(text.contains(">_ baton v"), "{text}");
-        assert!(text.contains("single |"), "{text}");
+        assert!(text.contains("single thread,"), "{text}");
         assert!(text.contains("permissions:"), "{text}");
         assert!(
             text.contains("You are a worker in an isolated git worktree."),
             "the handoff prompt opens the transcript: {text}"
         );
+    }
+
+    #[test]
+    fn banner_rows_avoid_separator_characters_and_slogans() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        for width in [40usize, 80, 120] {
+            let lines = compact_banner_lines(state.banner_lines(), width);
+            let text: String = lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !text.contains('|') && !text.contains('·'),
+                "width {width}: {text}"
+            );
+            assert!(!text.contains("pass the baton"), "width {width}: {text}");
+        }
     }
 
     #[test]
@@ -88168,7 +88174,7 @@ exit 1
         state.thread.current_model = Some("thread-model".to_string());
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("orchestrate | thread claude/thread-model"),
+            text.contains("orchestrate thread, claude/thread-model"),
             "{text}"
         );
         assert!(!text.contains("coordinator claude/thread-model"), "{text}");
@@ -88195,13 +88201,13 @@ exit 1
         state.thread.session_mode = SessionMode::Single;
         state.orchestration_pending = true;
         let active = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(active.contains("   orchestrating |"), "{active}");
-        assert!(!active.contains("   single |"), "{active}");
+        assert!(active.contains("   orchestrating thread,"), "{active}");
+        assert!(!active.contains("   single thread,"), "{active}");
 
         state.orchestration_pending = false;
         let idle = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(idle.contains("   single |"), "{idle}");
-        assert!(!idle.contains("   orchestrating |"), "{idle}");
+        assert!(idle.contains("   single thread,"), "{idle}");
+        assert!(!idle.contains("   orchestrating thread,"), "{idle}");
     }
 
     #[test]

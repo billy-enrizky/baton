@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 const TerminalPane = lazy(() =>
   import("./TerminalPane").then((module) => ({ default: module.TerminalPane })),
 );
+import { MessageBody } from "./MessageBody";
 import {
   request,
   type EffortCatalog,
@@ -699,13 +700,13 @@ export function App() {
         {messages.map((message) => (
           <article key={message.id} data-role={message.role}>
             <h3>{roleLabel(message.role)}</h3>
-            <pre>{message.text}</pre>
+            <MessageBody text={message.text} role={message.role} />
           </article>
         ))}
         {live ? (
           <article data-role="assistant" data-live="true">
             <h3>Assistant</h3>
-            <pre>{live}</pre>
+            <MessageBody text={live} role="assistant" live />
           </article>
         ) : null}
       </section>

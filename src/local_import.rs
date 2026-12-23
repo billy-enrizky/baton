@@ -1,0 +1,313 @@
+//! Read-only local harness discovery plus idempotent session import.
+//!
+//! The browser surface must not own a second scanner. This module composes the
+//! existing transcript scanner, harness config readers, and skill roots, and
+//! writes only to Baton's own store.
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::types::ProviderId;
+use crate::{config, harness_config, scanner, store::BatonStore, sync};
+
+#[derive(Debug, Clone)]
+pub struct LocalSources {
+    pub claude_config_dir: PathBuf,
+    pub codex_home: PathBuf,
+    pub opencode_config_dir: PathBuf,
+    pub cursor_home: Option<PathBuf>,
+    pub grok_home: Option<PathBuf>,
+    pub gemini_home: Option<PathBuf>,
+    pub opencode_bin: Option<String>,
+    pub claude_skills_root: PathBuf,
+    pub codex_skills_root: PathBuf,
+    pub extra_skill_roots: Vec<(PathBuf, String)>,
+}
+
+impl LocalSources {
+    pub fn from_environment() -> Self {
+        let claude_config_dir = crate::paths::claude_global_settings_dir();
+        let codex_home = crate::paths::codex_global_home();
+        let opencode_config_dir = crate::paths::opencode_global_config_dir();
+        Self {
+            claude_skills_root: claude_config_dir.join("skills"),
+            codex_skills_root: codex_home.join("skills"),
+            extra_skill_roots: sync::read_only_skill_roots()
+                .into_iter()
+                .map(|(path, source)| (path, source.to_string()))
+                .collect(),
+            claude_config_dir,
+            codex_home,
+            opencode_config_dir,
+            cursor_home: Some(crate::paths::cursor_global_home()),
+            grok_home: Some(crate::paths::grok_global_home()),
+            gemini_home: Some(crate::paths::gemini_global_home()),
+            opencode_bin: Some(scanner::opencode_binary()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImportFailure {
+    pub provider: String,
+    pub session: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImportedThread {
+    pub id: String,
+    pub provider: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SkillSummary {
+    pub name: String,
+    pub source: String,
+    pub path: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HarnessSettingsSummary {
+    pub provider: String,
+    pub supported: bool,
+    pub configured: bool,
+    pub model: Option<String>,
+    pub auth_mode: Option<String>,
+    pub permission_mode: Option<String>,
+    pub api_key_present: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LocalImportReport {
+    pub sessions_found: usize,
+    pub sessions_imported: usize,
+    pub sessions_already_present: usize,
+    pub sessions_failed: Vec<ImportFailure>,
+    pub threads: Vec<ImportedThread>,
+    pub skills_found: usize,
+    pub skills: Vec<SkillSummary>,
+    pub settings: Vec<HarnessSettingsSummary>,
+}
+
+const MAX_REPORT_ROWS: usize = 200;
+const MAX_FAILURES: usize = 50;
+
+fn import_sessions(
+    store: &BatonStore,
+    home: &Path,
+    cwd: &Path,
+    sources: &LocalSources,
+    limit: usize,
+) -> anyhow::Result<LocalImportReport> {
+    let mut report = LocalImportReport::default();
+    let imported = store.native_session_keys()?;
+    report.sessions_already_present = imported.len();
+    let claude_projects = sources.claude_config_dir.join("projects");
+    let codex_sessions = sources.codex_home.join("sessions");
+    let session_sources = scanner::SessionSources {
+        claude_projects: &claude_projects,
+        codex_sessions: &codex_sessions,
+        cursor_home: sources.cursor_home.as_deref(),
+        grok_home: sources.grok_home.as_deref(),
+        gemini_home: sources.gemini_home.as_deref(),
+        opencode_bin: sources.opencode_bin.as_deref(),
+    };
+    let sessions = scanner::recent_sessions_with_imported(
+        &imported,
+        session_sources,
+        None,
+        limit.min(scanner::SESSION_SCAN_LIMIT),
+    )?;
+    report.sessions_found = sessions.len();
+    let resolved = config::resolve_config(home, cwd);
+    let fallback_cwd = cwd.to_string_lossy().to_string();
+    for mut session in sessions {
+        if let Err(error) = scanner::hydrate_session(&mut session) {
+            if report.sessions_failed.len() < MAX_FAILURES {
+                report.sessions_failed.push(ImportFailure {
+                    provider: session.provider.to_string(),
+                    session: session.native_session_id.clone(),
+                    error: error.to_string(),
+                });
+            }
+            continue;
+        }
+        let fallback_model = resolved.for_provider(session.provider).model.clone();
+        match store.import_discovered_session(&session, &fallback_cwd, &fallback_model) {
+            Ok(thread) => {
+                report.sessions_imported += 1;
+                if report.threads.len() < MAX_REPORT_ROWS {
+                    report.threads.push(ImportedThread {
+                        id: thread.id,
+                        provider: thread.current_provider.to_string(),
+                        title: thread.title,
+                    });
+                }
+            }
+            Err(error) => {
+                if report.sessions_failed.len() < MAX_FAILURES {
+                    report.sessions_failed.push(ImportFailure {
+                        provider: session.provider.to_string(),
+                        session: session.native_session_id.clone(),
+                        error: error.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
+    let extras: Vec<(PathBuf, &str)> = sources
+        .extra_skill_roots
+        .iter()
+        .map(|(path, source)| (path.clone(), source.as_str()))
+        .collect();
+    let mut skills = sync::scan_skills_from_roots(
+        cwd,
+        &sources.claude_skills_root,
+        &sources.codex_skills_root,
+        &extras,
+        &sources.claude_config_dir,
+    );
+    skills.sort_by(|left, right| left.name.cmp(&right.name));
+    report.skills_found = skills.len();
+    report.skills = skills
+        .into_iter()
+        .take(MAX_REPORT_ROWS)
+        .map(|skill| SkillSummary {
+            name: skill.name,
+            source: skill.source,
+            path: skill.path.to_string_lossy().to_string(),
+            description: skill.description,
+        })
+        .collect();
+}
+
+fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
+    for provider in ProviderId::all() {
+        let supported = matches!(
+            provider,
+            ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode
+        );
+        let config = harness_config::read_harness_config(
+            *provider,
+            Some(cwd),
+            Some(&sources.claude_config_dir),
+            Some(&sources.codex_home),
+            Some(&sources.opencode_config_dir),
+        );
+        let configured = config.model.is_some()
+            || config.auth_mode.is_some()
+            || config.permission_mode.is_some()
+            || config.api_key.is_some();
+        report.settings.push(HarnessSettingsSummary {
+            provider: provider.to_string(),
+            supported,
+            configured,
+            model: config.model,
+            auth_mode: config.auth_mode.map(|mode| mode.as_str().to_string()),
+            permission_mode: config.permission_mode.map(|mode| mode.as_str().to_string()),
+            api_key_present: config.api_key.is_some(),
+        });
+    }
+}
+
+pub fn import_local(
+    store: &BatonStore,
+    home: &Path,
+    cwd: &Path,
+    sources: &LocalSources,
+    limit: usize,
+) -> anyhow::Result<LocalImportReport> {
+    let mut report = import_sessions(store, home, cwd, sources, limit)?;
+    discover_skills(cwd, sources, &mut report);
+    discover_settings(cwd, sources, &mut report);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn sources(root: &Path) -> LocalSources {
+        let claude = root.join("claude");
+        let codex = root.join("codex");
+        let opencode = root.join("opencode");
+        LocalSources {
+            claude_config_dir: claude.clone(),
+            codex_home: codex.clone(),
+            opencode_config_dir: opencode,
+            cursor_home: Some(root.join("cursor")),
+            grok_home: Some(root.join("grok")),
+            gemini_home: Some(root.join("gemini")),
+            opencode_bin: Some("/definitely/missing/opencode".to_string()),
+            claude_skills_root: claude.join("skills"),
+            codex_skills_root: codex.join("skills"),
+            extra_skill_roots: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_import_reuses_scanners_and_keeps_secrets_out_of_the_report() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources
+                .claude_config_dir
+                .join("projects/fixture/session.jsonl"),
+            &[
+                json!({"type":"user","sessionId":"local-session","cwd":"/work","message":{"content":"Imported prompt"}}).to_string(),
+                json!({"type":"assistant","message":{"content":"Imported reply"}}).to_string(),
+            ]
+            .join("\n"),
+        );
+        write(
+            &sources
+                .claude_config_dir
+                .join("skills/local-fixture/SKILL.md"),
+            "---\nname: local-fixture\ndescription: Local fixture skill\n---\n# Fixture\n",
+        );
+        write(
+            &sources.claude_config_dir.join("settings.json"),
+            r#"{"model":"claude-fixture","permissions":{"defaultMode":"plan"},"env":{"ANTHROPIC_API_KEY":"fixture-secret"}}"#,
+        );
+
+        let store = BatonStore::memory().unwrap();
+        let report = import_local(&store, &home, &cwd, &sources, 50).unwrap();
+        assert_eq!(report.sessions_found, 1);
+        assert_eq!(report.sessions_imported, 1);
+        assert!(report
+            .skills
+            .iter()
+            .any(|skill| skill.name == "local-fixture"));
+        let claude = report
+            .settings
+            .iter()
+            .find(|settings| settings.provider == "claude")
+            .unwrap();
+        assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
+        assert_eq!(claude.permission_mode.as_deref(), Some("plan"));
+        assert!(claude.api_key_present);
+        let serialized = serde_json::to_string(&report).unwrap();
+        assert!(!serialized.contains("fixture-secret"));
+
+        let second = import_local(&store, &home, &cwd, &sources, 50).unwrap();
+        assert_eq!(second.sessions_imported, 0);
+    }
+}

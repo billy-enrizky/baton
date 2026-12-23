@@ -1979,6 +1979,29 @@ try {
 
   // Settings: theme, notifications, and default directory persist.
   await workspace.locator("[data-settings]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-settings-nav="project"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const rect = document
+        .querySelector('input[name="projectName"]')
+        ?.getBoundingClientRect();
+      return rect !== undefined && rect.top < window.innerHeight && rect.bottom > 0;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-settings-nav="shortcuts"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const rect = document
+        .querySelector("[data-shortcuts]")
+        ?.getBoundingClientRect();
+      return rect !== undefined && rect.top < window.innerHeight && rect.bottom > 0;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-settings-nav="general"]').click();
   await workspace.locator('select[name="theme"]').selectOption("dark");
   await workspace.waitForFunction(
     () => document.documentElement.dataset.theme === "dark",

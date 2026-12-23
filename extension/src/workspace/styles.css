@@ -873,6 +873,24 @@ body {
   padding-top: 24px;
 }
 
+.settings-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 12px 0;
+}
+
+.settings-nav button {
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 999px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 .settings h3 {
   margin: 12px 0 8px;
   font-size: 13px;

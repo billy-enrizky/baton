@@ -2685,6 +2685,53 @@ export function App() {
         <div className="section-header">
           <h2 id="settings-heading">Settings</h2>
         </div>
+        <nav className="settings-nav" aria-label="Settings sections">
+          <button
+            type="button"
+            data-settings-nav="general"
+            onClick={() =>
+              document
+                .getElementById("settings-general")
+                ?.scrollIntoView({ block: "start" })
+            }
+          >
+            General
+          </button>
+          <button
+            type="button"
+            data-settings-nav="project"
+            onClick={() =>
+              document
+                .getElementById("settings-project")
+                ?.scrollIntoView({ block: "start" })
+            }
+          >
+            Project
+          </button>
+          <button
+            type="button"
+            data-settings-nav="openbrowser"
+            onClick={() =>
+              document
+                .getElementById("openbrowser-heading")
+                ?.scrollIntoView({ block: "start" })
+            }
+          >
+            OpenBrowser
+          </button>
+          <button
+            type="button"
+            data-settings-nav="shortcuts"
+            onClick={() =>
+              document
+                .getElementById("settings-shortcuts")
+                ?.scrollIntoView({ block: "start" })
+            }
+          >
+            Shortcuts
+          </button>
+        </nav>
+        <h3 id="settings-general">General</h3>
         <div className="picker-row">
           <label>
             Theme
@@ -2749,7 +2796,7 @@ export function App() {
             Save directory
           </button>
         </div>
-        <h3>Current project</h3>
+        <h3 id="settings-project">Current project</h3>
         <p className="workspace__detail" data-project-cwd>
           {thread?.cwd ?? "No thread selected"}
         </p>
@@ -2818,7 +2865,7 @@ export function App() {
             </span>
           ) : null}
         </div>
-        <h3>Keyboard shortcuts</h3>
+        <h3 id="settings-shortcuts">Keyboard shortcuts</h3>
         <ul className="grant-list" data-shortcuts>
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>
           <li><span>Command palette</span><span className="tab-origin">Ctrl+K or Cmd+K</span></li>

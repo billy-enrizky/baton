@@ -107,8 +107,8 @@ fn import_sessions(
     cwd: &Path,
     sources: &LocalSources,
     limit: usize,
-) -> anyhow::Result<LocalImportReport> {
-    let mut report = LocalImportReport::default();
+    report: &mut LocalImportReport,
+) -> anyhow::Result<()> {
     let imported = store.native_session_keys()?;
     report.sessions_already_present = imported.len();
     let claude_projects = sources.claude_config_dir.join("projects");
@@ -164,7 +164,7 @@ fn import_sessions(
             }
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
@@ -251,6 +251,17 @@ fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImpor
     }
 }
 
+/// Reads MCP servers, skills, and harness settings without importing sessions.
+/// The TUI runs this at startup so a new harness config is adopted even when
+/// no session is waiting, and `/import` combines it with a session pass.
+pub fn discover_local_state(home: &Path, cwd: &Path, sources: &LocalSources) -> LocalImportReport {
+    let mut report = LocalImportReport::default();
+    discover_mcp_servers(home, &mut report);
+    discover_skills(cwd, sources, &mut report);
+    discover_settings(cwd, sources, &mut report);
+    report
+}
+
 pub fn import_local(
     store: &BatonStore,
     home: &Path,
@@ -258,10 +269,8 @@ pub fn import_local(
     sources: &LocalSources,
     limit: usize,
 ) -> anyhow::Result<LocalImportReport> {
-    let mut report = import_sessions(store, home, cwd, sources, limit)?;
-    discover_mcp_servers(home, &mut report);
-    discover_skills(cwd, sources, &mut report);
-    discover_settings(cwd, sources, &mut report);
+    let mut report = discover_local_state(home, cwd, sources);
+    import_sessions(store, home, cwd, sources, limit, &mut report)?;
     Ok(report)
 }
 
@@ -291,6 +300,57 @@ mod tests {
             codex_skills_root: codex.join("skills"),
             extra_skill_roots: Vec::new(),
         }
+    }
+
+    #[test]
+    fn discovering_local_state_reports_each_source_without_a_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources.claude_config_dir.join("settings.json"),
+            r#"{"model":"claude-fixture"}"#,
+        );
+        write(
+            &sources.claude_config_dir.join("skills/fixture/SKILL.md"),
+            "---\nname: fixture\ndescription: Fixture skill\n---\n",
+        );
+        write(
+            &temp.path().join(".codex/config.toml"),
+            "[mcp_servers.fixture-mcp]\ncommand = \"echo\"\n",
+        );
+        write(
+            &sources
+                .gemini_home
+                .as_ref()
+                .unwrap()
+                .join("antigravity-cli/settings.json"),
+            r#"{"model":"gemini-fixture","agentMode":"plan"}"#,
+        );
+
+        let report = discover_local_state(&home, &cwd, &sources);
+        assert_eq!(report.sessions_found, 0);
+        assert_eq!(report.sessions_imported, 0);
+        assert_eq!(report.mcp_adopted, vec!["fixture-mcp (Codex)"]);
+        assert_eq!(report.skills_found, 1);
+        assert_eq!(report.skills[0].name, "fixture");
+        assert_eq!(report.settings.len(), ProviderId::all().len());
+        let claude = report
+            .settings
+            .iter()
+            .find(|settings| settings.provider == "claude")
+            .unwrap();
+        assert_eq!(claude.model.as_deref(), Some("claude-fixture"));
+        let antigravity = report
+            .settings
+            .iter()
+            .find(|settings| settings.provider == "antigravity")
+            .unwrap();
+        assert_eq!(antigravity.model.as_deref(), Some("gemini-fixture"));
+        assert_eq!(antigravity.permission_mode.as_deref(), Some("plan"));
     }
 
     #[test]

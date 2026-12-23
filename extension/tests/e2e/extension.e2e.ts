@@ -1364,6 +1364,18 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await workspace.locator('[data-action="open-side-thread"]').click();
+  await workspace
+    .locator('.right-panel [data-surface="side"]')
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.right-panel [data-surface="side"]')
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="close-side-thread"]').click();
+  await workspace
+    .locator('[data-right-tab="agents"][aria-selected="true"]')
+    .waitFor({ timeout: 15000 });
   await workspace
     .locator("[data-agent-thread]", { hasText: "Codex local prompt" })
     .click();

@@ -1091,7 +1091,8 @@ textarea:focus-visible {
 .right-panel[data-active="worktrees"] .right-panel__body > [data-surface="worktrees"],
 .right-panel[data-active="usage"] .right-panel__body > [data-surface="usage"],
 .right-panel[data-active="activity"] .right-panel__body > [data-surface="activity"],
-.right-panel[data-active="agents"] .right-panel__body > [data-surface="agents"] {
+.right-panel[data-active="agents"] .right-panel__body > [data-surface="agents"],
+.right-panel[data-active="side"] .right-panel__body > [data-surface="side"] {
   display: block;
 }
 

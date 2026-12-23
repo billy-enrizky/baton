@@ -77,6 +77,27 @@ import {
   type TabInfo,
 } from "./browser";
 
+type ProjectSettings = {
+  name: string;
+  model: string;
+  effort: string;
+};
+
+function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
+  if (!value || typeof value !== "object") return {};
+  const parsed: Record<string, ProjectSettings> = {};
+  for (const [key, entry] of Object.entries(value).slice(0, 200)) {
+    if (!key || !entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    parsed[key] = {
+      name: typeof record.name === "string" ? record.name : "",
+      model: typeof record.model === "string" ? record.model : "",
+      effort: typeof record.effort === "string" ? record.effort : "",
+    };
+  }
+  return parsed;
+}
+
 const roleLabels: Record<string, string> = {
   user: "You",
   assistant: "Assistant",
@@ -168,6 +189,15 @@ export function App() {
   const [accent, setAccent] = useState("#2dd4bf");
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [defaultCwd, setDefaultCwd] = useState("");
+  const [projectSettings, setProjectSettings] = useState<
+    Record<string, ProjectSettings>
+  >({});
+  const [projectForm, setProjectForm] = useState<ProjectSettings>({
+    name: "",
+    model: "",
+    effort: "",
+  });
+  const [projectSaved, setProjectSaved] = useState(false);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [selectedSubagent, setSelectedSubagent] = useState<Subagent | null>(null);
   const [quickLabel, setQuickLabel] = useState("");
@@ -277,6 +307,7 @@ export function App() {
           "accent",
           "notificationsEnabled",
           "defaultCwd",
+          "projectSettings",
           "pinnedThreads",
         ]);
         if (active && Array.isArray(stored.pinnedThreads)) {
@@ -293,6 +324,9 @@ export function App() {
         if (active && typeof savedDefaultCwd === "string") {
           setDefaultCwd(savedDefaultCwd);
           setCwd((current) => current || savedDefaultCwd);
+        }
+        if (active && stored.projectSettings) {
+          setProjectSettings(parseProjectSettings(stored.projectSettings));
         }
         if (active && stored.drafts && typeof stored.drafts === "object") {
           setDrafts(stored.drafts as Record<string, string>);
@@ -1056,8 +1090,29 @@ export function App() {
     setTurnRunning(false);
     setTurnNotice(null);
     setPolling(false);
+    const settings = projectSettings[projectKey];
+    if (settings?.model) setModel(settings.model);
+    if (settings?.effort) setEffort(settings.effort);
     void chrome.storage.local.remove("thread");
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+  }
+
+  async function saveProjectSettings() {
+    if (!projectKey) {
+      setError("Open a project thread or enter a working directory first");
+      return;
+    }
+    const next = {
+      ...projectSettings,
+      [projectKey]: {
+        name: projectForm.name.trim(),
+        model: projectForm.model.trim(),
+        effort: projectForm.effort.trim(),
+      },
+    };
+    setProjectSettings(next);
+    await chrome.storage.local.set({ projectSettings: next });
+    setProjectSaved(true);
   }
 
   function startNewThread() {
@@ -1546,6 +1601,22 @@ export function App() {
       setSending(false);
     }
   }
+
+  const projectKey = (thread?.cwd ?? cwd).trim();
+
+  useEffect(() => {
+    const settings = projectSettings[projectKey];
+    if (!settings) return;
+    if (settings.model) setModel(settings.model);
+    if (settings.effort) setEffort(settings.effort);
+  }, [projectKey, projectSettings]);
+
+  useEffect(() => {
+    setProjectForm(
+      projectSettings[projectKey] ?? { name: "", model: "", effort: "" },
+    );
+    setProjectSaved(false);
+  }, [projectKey, projectSettings]);
 
   useEffect(() => {
     const onPopState = (event: PopStateEvent) => {
@@ -2685,6 +2756,68 @@ export function App() {
         <p className="workspace__detail" data-project-provider>
           {thread ? `${thread.provider}${thread.model ? `, ${thread.model}` : ""}` : ""}
         </p>
+        <div className="picker-row">
+          <label>
+            Project name
+            <input
+              name="projectName"
+              type="text"
+              value={projectForm.name}
+              onChange={(event) => {
+                setProjectSaved(false);
+                setProjectForm((current) => ({
+                  ...current,
+                  name: event.target.value,
+                }));
+              }}
+              placeholder="Optional display name"
+            />
+          </label>
+          <label>
+            Default model
+            <input
+              name="projectModel"
+              type="text"
+              value={projectForm.model}
+              onChange={(event) => {
+                setProjectSaved(false);
+                setProjectForm((current) => ({
+                  ...current,
+                  model: event.target.value,
+                }));
+              }}
+              placeholder="Use harness default"
+            />
+          </label>
+          <label>
+            Default effort
+            <input
+              name="projectEffort"
+              type="text"
+              value={projectForm.effort}
+              onChange={(event) => {
+                setProjectSaved(false);
+                setProjectForm((current) => ({
+                  ...current,
+                  effort: event.target.value,
+                }));
+              }}
+              placeholder="Use harness default"
+            />
+          </label>
+          <button
+            type="button"
+            data-action="save-project-settings"
+            onClick={() => void saveProjectSettings()}
+          >
+            Save project
+          </button>
+          {projectSaved ? (
+            <span className="workspace__detail" data-project-saved>
+              Project settings saved
+            </span>
+          ) : null}
+        </div>
         <h3>Keyboard shortcuts</h3>
         <ul className="grant-list" data-shortcuts>
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>

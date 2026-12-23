@@ -724,3 +724,16 @@ body {
 .tab-row button.tab-title {
   text-align: left;
 }
+
+.openbrowser {
+  padding-top: 24px;
+}
+
+.openbrowser .section-header a {
+  margin-left: auto;
+  font-size: 13px;
+}
+
+.openbrowser .section-header__actions {
+  margin: 12px 0;
+}

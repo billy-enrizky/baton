@@ -1242,6 +1242,20 @@ fn sync_mcp_to_codex_at(
     Ok(server_names)
 }
 
+pub fn harness_mcp_server_present(name: &str) -> Vec<(&'static str, bool)> {
+    let claude = read_json_mcp_servers(&claude_global_state_path(), "mcpServers");
+    let codex = read_codex_mcp_servers(&crate::paths::codex_global_home().join("config.toml"));
+    let opencode = read_opencode_mcp_servers(&opencode_config_path());
+    vec![
+        ("claude", claude.iter().any(|(server, _)| server == name)),
+        ("codex", codex.iter().any(|(server, _)| server == name)),
+        (
+            "opencode",
+            opencode.iter().any(|(server, _)| server == name),
+        ),
+    ]
+}
+
 pub fn opencode_config_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         if !dir.trim().is_empty() {
@@ -1260,6 +1274,35 @@ pub fn sync_mcp_to_opencode(
     preserve: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     sync_mcp_to_opencode_at(&opencode_config_path(), registry, preserve)
+}
+
+/// Adds or replaces one OpenCode MCP server while preserving every other
+/// server and top-level setting in the file.
+pub fn upsert_opencode_mcp_server(name: &str, server: &McpServerConfig) -> Result<PathBuf> {
+    let path = opencode_config_path();
+    let mut config = read_json_file(&path).unwrap_or_else(|| serde_json::json!({}));
+    if !config.is_object() {
+        anyhow::bail!("{} is not a JSON object", path.display());
+    }
+    let mut mcp = config
+        .get("mcp")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut servers = mcp
+        .get("servers")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    servers.insert(name.to_string(), opencode_server_json(server));
+    mcp.insert("servers".to_string(), Value::Object(servers));
+    config["mcp"] = Value::Object(mcp);
+    let contents = format!("{}\n", serde_json::to_string_pretty(&config)?);
+    if backup_agent_config(&path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(path);
+    }
+    write_json_mode_0600(&path, &config)?;
+    Ok(path)
 }
 
 /// OpenCode reads a command as an argv array and the environment under

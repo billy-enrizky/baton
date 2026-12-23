@@ -1781,8 +1781,17 @@ fn handle_socket_line_with_pty(
             return error_response(id, "unauthenticated", "grant_id and secret are required");
         };
         let required = match command {
-            "submit" | "retry" | "queue-delete" | "trust-request" | "thread-create"
-            | "pty-open" | "pty-write" | "pty-close" | "pty-resize" | "local-import" => "operate",
+            "submit"
+            | "retry"
+            | "queue-delete"
+            | "trust-request"
+            | "thread-create"
+            | "pty-open"
+            | "pty-write"
+            | "pty-close"
+            | "pty-resize"
+            | "local-import"
+            | "openbrowser-install" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
             "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" => "settings",
@@ -1847,6 +1856,61 @@ fn handle_socket_line_with_pty(
             return error_response(id, "malformed_line", "efforts args.provider is required");
         };
         return response(id, crate::host_catalog::efforts(provider));
+    }
+    if command == "openbrowser-status" {
+        let args = value.get("args").and_then(Value::as_object);
+        let cwd = args
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        return response(id, crate::openbrowser::status(&cwd));
+    }
+    if command == "openbrowser-install" {
+        let grant = grant.expect("openbrowser-install requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let kind = args
+            .and_then(|args| args.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let cwd = args
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        let result = match kind {
+            "cli" => crate::openbrowser::install_cli(&cwd),
+            "mcp" => {
+                let target = args
+                    .and_then(|args| args.get("target"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("claude");
+                crate::openbrowser::install_mcp(&cwd, target)
+            }
+            "skills" => crate::openbrowser::install_skills(&cwd),
+            _ => return error_response(id, "malformed_line", "unknown OpenBrowser install kind"),
+        };
+        return match result {
+            Ok(value) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                let target = value.get("target").and_then(Value::as_str).unwrap_or("");
+                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    None,
+                    None,
+                    crate::audit::AuditAction::OpenBrowserInstall,
+                    &json!({"kind": kind, "target": target, "ok": ok}),
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(id, value)
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
     }
     if command == "local-import" {
         let grant = grant.expect("local-import requires a verified grant");

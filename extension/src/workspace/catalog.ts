@@ -111,3 +111,28 @@ export type LocalImportReport = {
     api_key_present: boolean;
   }[];
 };
+
+export type OpenBrowserStatus = {
+  cli: { installed: boolean; path: string | null; version: string | null };
+  installers: {
+    uv: boolean;
+    pipx: boolean;
+    pip: boolean;
+    python: string | null;
+    npx: boolean;
+  };
+  mcp: { target: string; configured: boolean }[];
+  skills_installed: boolean;
+  star_url: string;
+};
+
+export type OpenBrowserInstallResult = {
+  kind: string;
+  ok?: boolean;
+  output?: string;
+  verified?: boolean;
+  target?: string;
+  path?: string | null;
+  already_configured?: boolean;
+  status: OpenBrowserStatus;
+};

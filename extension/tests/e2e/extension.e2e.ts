@@ -589,6 +589,58 @@ try {
     { timeout: 15000 },
   );
 
+  // Retry and resume controls: a failed turn offers retry, and an
+  // unimported local session resumes as a new thread.
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await workspace.locator('textarea[name="prompt"]').fill("fail turn");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.locator('[data-action="retry-turn"]').waitFor({ timeout: 30000 });
+  const retryLabel = await workspace.locator('[data-action="retry-turn"]').textContent();
+  if (!retryLabel?.includes("Retry turn")) {
+    throw new Error(`unexpected retry label: ${retryLabel}`);
+  }
+  const usersBeforeRetry = await workspace
+    .locator('.transcript [data-role="user"]')
+    .count();
+  await workspace.locator('[data-action="retry-turn"]').click();
+  await workspace.waitForFunction(
+    (count) =>
+      document.querySelectorAll('.transcript [data-role="user"]').length > count,
+    usersBeforeRetry,
+    { timeout: 30000 },
+  );
+  await workspace
+    .locator('[data-action="retry-turn"]')
+    .waitFor({ state: "detached", timeout: 30000 });
+
+  writeFileSync(
+    join(claudeConfigDir, "projects", "fixture", "resume-session.jsonl"),
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: "resume-e2e",
+        cwd: projectDir,
+        message: { content: "Resume e2e prompt" },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        message: { content: "Resume e2e reply" },
+      }),
+    ].join("\n"),
+  );
+  await workspace.locator('.sidebar [data-action="resume-session"]').click();
+  const resumeRow = workspace.locator('[data-session-id="resume-e2e"]');
+  await resumeRow.waitFor({ timeout: 15000 });
+  await resumeRow.click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Resume e2e prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator(".transcript")
+    .getByText("Resume e2e reply")
+    .waitFor({ timeout: 15000 });
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
@@ -1137,6 +1189,7 @@ try {
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
   await workspace.locator('[data-harness="codex"]').click();
   await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.locator('textarea[name="prompt"]').fill("slow turn");
   await workspace.locator('[data-action="send"]').click();
   await workspace.waitForFunction(

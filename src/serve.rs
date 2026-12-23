@@ -1967,6 +1967,7 @@ fn handle_socket_line_with_pty(
             | "queue-drain"
             | "steer"
             | "interrupt"
+            | "session-import"
             | "trust-request"
             | "thread-create"
             | "pty-open"
@@ -2791,6 +2792,19 @@ fn handle_socket_line_with_pty(
     if command == "steer-status" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         return steer_status_request(store, engine, grant, id, &value);
+    }
+    if command == "retryable" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return retryable_request(store, grant, id, &value);
+    }
+    if command == "sessions" {
+        let sources = crate::local_import::LocalSources::from_environment();
+        return sessions_request(store, &sources, id, &value);
+    }
+    if command == "session-import" {
+        let grant = grant.expect("session-import requires a verified grant");
+        let sources = crate::local_import::LocalSources::from_environment();
+        return session_import_request(store, home, &sources, engine, &grant, id, &value);
     }
     if command == "interrupt" {
         let grant = grant.expect("interrupt requires a verified grant");
@@ -4465,6 +4479,228 @@ fn interrupt_request(
         Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
     }
     response(id, body)
+}
+
+fn retryable_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, _) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let turns = match store.list_retryable_turns(&thread.id) {
+        Ok(turns) => turns,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "turns": turns
+                .iter()
+                .map(|row| {
+                    json!({
+                        "turn": row.turn,
+                        "provider": row.provider.as_str(),
+                        "model": row.model,
+                        "phase": row.phase.as_str(),
+                        "error_preview": row.error_preview,
+                        "prompt_preview": row.prompt_preview,
+                        "prompt_len": row.prompt_len,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn sessions_request(
+    store: &BatonStore,
+    sources: &crate::local_import::LocalSources,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let provider = match args
+        .and_then(|args| args.get("provider"))
+        .and_then(Value::as_str)
+    {
+        Some(provider) => match crate::types::ProviderId::parse(provider) {
+            Some(provider) => Some(provider),
+            None => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "sessions args.provider must be a built-in harness",
+                )
+            }
+        },
+        None => None,
+    };
+    let imported = match store.native_session_keys() {
+        Ok(imported) => imported,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let claude_projects = sources.claude_config_dir.join("projects");
+    let codex_sessions = sources.codex_home.join("sessions");
+    let session_sources = crate::scanner::SessionSources {
+        claude_projects: &claude_projects,
+        codex_sessions: &codex_sessions,
+        cursor_home: sources.cursor_home.as_deref(),
+        grok_home: sources.grok_home.as_deref(),
+        gemini_home: sources.gemini_home.as_deref(),
+        opencode_bin: sources.opencode_bin.as_deref(),
+    };
+    let sessions = match crate::scanner::recent_sessions_with_imported(
+        &imported,
+        session_sources,
+        provider,
+        50,
+    ) {
+        Ok(sessions) => sessions,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "sessions": sessions
+                .iter()
+                .map(|session| {
+                    json!({
+                        "provider": session.provider.as_str(),
+                        "native_session_id": session.native_session_id,
+                        "title": session.title,
+                        "model": session.model,
+                        "cwd": session.cwd,
+                        "last_active_ms": session.last_active_ms,
+                        "messages": session.messages.len(),
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn session_import_request(
+    store: &BatonStore,
+    home: &Path,
+    sources: &crate::local_import::LocalSources,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match value.get("args").and_then(Value::as_object) {
+        Some(args) => args,
+        None => {
+            return error_response(
+                id,
+                "malformed_line",
+                "session-import args must be an object",
+            )
+        }
+    };
+    let provider = match args
+        .get("provider")
+        .and_then(Value::as_str)
+        .and_then(crate::types::ProviderId::parse)
+    {
+        Some(provider) => provider,
+        None => {
+            return error_response(
+                id,
+                "malformed_line",
+                "session-import args.provider must be a built-in harness",
+            )
+        }
+    };
+    let session_id = match args.get("session_id").and_then(Value::as_str) {
+        Some(session) if !session.is_empty() && session.len() <= 256 => session,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "session-import args.session_id must be a non-empty string",
+            )
+        }
+    };
+    let fallback_cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|cwd| cwd.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| home.to_string_lossy().to_string());
+    let imported = match store.native_session_keys() {
+        Ok(imported) => imported,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let claude_projects = sources.claude_config_dir.join("projects");
+    let codex_sessions = sources.codex_home.join("sessions");
+    let session_sources = crate::scanner::SessionSources {
+        claude_projects: &claude_projects,
+        codex_sessions: &codex_sessions,
+        cursor_home: sources.cursor_home.as_deref(),
+        grok_home: sources.grok_home.as_deref(),
+        gemini_home: sources.gemini_home.as_deref(),
+        opencode_bin: sources.opencode_bin.as_deref(),
+    };
+    let sessions = match crate::scanner::recent_sessions_with_imported(
+        &imported,
+        session_sources,
+        Some(provider),
+        crate::scanner::SESSION_SCAN_LIMIT,
+    ) {
+        Ok(sessions) => sessions,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let Some(mut session) = sessions
+        .into_iter()
+        .find(|session| session.native_session_id == session_id)
+    else {
+        return error_response(
+            id,
+            "not_found",
+            format!("no unimported {provider} session matches {session_id}"),
+        );
+    };
+    if let Err(error) = crate::scanner::hydrate_session(&mut session) {
+        return error_response(id, "internal", error.to_string());
+    }
+    let resolved = crate::config::resolve_config(home, Path::new(&fallback_cwd));
+    let fallback_model = resolved.for_provider(provider).model.clone();
+    let thread = match store.import_discovered_session(&session, &fallback_cwd, &fallback_model) {
+        Ok(thread) => thread,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::LocalImport,
+        &json!({
+            "provider": provider.as_str(),
+            "session": session_id,
+            "thread_id": thread.id,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(
+        id,
+        json!({ "thread": crate::host_commands::thread_json(&thread) }),
+    )
 }
 
 fn answer_request(
@@ -7749,6 +7985,130 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    fn local_sources(root: &std::path::Path) -> crate::local_import::LocalSources {
+        crate::local_import::LocalSources {
+            claude_config_dir: root.join("claude"),
+            codex_home: root.join("codex"),
+            opencode_config_dir: root.join("opencode"),
+            cursor_home: None,
+            grok_home: None,
+            gemini_home: None,
+            opencode_bin: None,
+            claude_skills_root: root.join("claude/skills"),
+            codex_skills_root: root.join("codex/skills"),
+            extra_skill_roots: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retryable_lists_failed_turns_and_sessions_import_one_thread() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let sources = local_sources(root.path());
+        std::fs::create_dir_all(sources.claude_config_dir.join("projects/fixture")).unwrap();
+        std::fs::write(
+            sources
+                .claude_config_dir
+                .join("projects/fixture/session.jsonl"),
+            [
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "resume-fixture",
+                    "cwd": root.path().to_string_lossy(),
+                    "message": {"content": "Resume fixture prompt"},
+                })
+                .to_string(),
+                serde_json::json!({
+                    "type": "assistant",
+                    "message": {"content": "Resume fixture reply"},
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+
+        let listed = sessions_request(&store, &sources, json!(1), &json!({"args": {}}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["sessions"][0]["provider"], "claude");
+        assert_eq!(
+            listed["result"]["sessions"][0]["native_session_id"],
+            "resume-fixture"
+        );
+
+        let imported = session_import_request(
+            &store,
+            home.path(),
+            &sources,
+            None,
+            &operate.summary,
+            json!(2),
+            &json!({"args": {
+                "provider": "claude",
+                "session_id": "resume-fixture",
+                "cwd": root.path().to_string_lossy(),
+            }}),
+        );
+        assert_eq!(imported["ok"], true, "{imported}");
+        let thread_id = imported["result"]["thread"]["id"].as_str().unwrap();
+        let messages = store.list_messages(thread_id).unwrap();
+        assert!(messages
+            .iter()
+            .any(|message| message.text == "Resume fixture prompt"));
+        assert!(messages
+            .iter()
+            .any(|message| message.text == "Resume fixture reply"));
+        let listed_again = sessions_request(&store, &sources, json!(3), &json!({"args": {}}));
+        assert_eq!(
+            listed_again["result"]["sessions"]
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "an imported session is no longer offered"
+        );
+        let audit: Vec<_> = store
+            .list_audit_events(10)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.action == "local.import")
+            .collect();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].actor, operate.summary.grant_id);
+
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        store
+            .set_turn_phase(&thread.id, 1, crate::types::TurnPhase::Failed)
+            .unwrap();
+        let retryable = retryable_request(
+            &store,
+            &read.summary,
+            json!(4),
+            &json!({"args": {"thread": thread.id}}),
+        );
+        assert_eq!(retryable["ok"], true, "{retryable}");
+        assert_eq!(retryable["result"]["turns"][0]["turn"], 1);
+        assert_eq!(retryable["result"]["turns"][0]["phase"], "failed");
+        assert_eq!(retryable["result"]["turns"][0]["prompt_preview"], "open");
     }
 
     #[cfg(unix)]

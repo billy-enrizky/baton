@@ -149,6 +149,7 @@ function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
 const RIGHT_TABS = [
   { id: "files", label: "Files" },
   { id: "changes", label: "Changes" },
+  { id: "terminal", label: "Terminal" },
   { id: "worktrees", label: "Worktrees" },
   { id: "usage", label: "Usage" },
   { id: "activity", label: "Activity" },
@@ -1460,6 +1461,32 @@ export function App() {
     void chrome.storage.local.set({ rightPanelTab: tab, rightPanelOpen: true });
   }
 
+  function openTerminalPanel() {
+    if (homeView) revealWorkspace("threads");
+    if (!terminalOpen) {
+      setTerminalOpen(true);
+      void chrome.storage.local.set({ terminalOpen: true });
+    }
+    openRightPanel("terminal");
+  }
+
+  function openRightTab(tab: RightTab) {
+    if (tab === "terminal") {
+      openTerminalPanel();
+      return;
+    }
+    openRightPanel(tab);
+  }
+
+  function toggleTerminalPanel() {
+    if (rightPanelOpen && rightPanelTab === "terminal") {
+      setRightPanelOpen(false);
+      void chrome.storage.local.set({ rightPanelOpen: false });
+      return;
+    }
+    openTerminalPanel();
+  }
+
   function rightTabKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
     let next: number;
     if (event.key === "ArrowRight") next = (index + 1) % rightTabs.length;
@@ -1471,7 +1498,7 @@ export function App() {
     event.preventDefault();
     const tab = rightTabs[next];
     if (!tab) return;
-    openRightPanel(tab.id);
+    openRightTab(tab.id);
     document
       .querySelector<HTMLButtonElement>(`[data-right-tab="${tab.id}"]`)
       ?.focus();
@@ -2117,7 +2144,11 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        event.key.toLowerCase() === "b"
+      ) {
         event.preventDefault();
         setSidebarOpen((current) => {
           const next = !current;
@@ -2129,7 +2160,8 @@ export function App() {
         event.preventDefault();
         setPaletteOpen((current) => !current);
       }
-      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === "b") {
+      // Option changes event.key on macOS, so Alt shortcuts match the physical key code.
+      if ((event.metaKey || event.ctrlKey) && event.altKey && event.code === "KeyB") {
         event.preventDefault();
         toggleRightPanel();
       }
@@ -2158,50 +2190,46 @@ export function App() {
         event.preventDefault();
         openThreadAt(Number(event.key) - 1);
       }
-      if (event.altKey && event.key.toLowerCase() === "t") {
+      if (event.altKey && event.code === "KeyT") {
         event.preventDefault();
-        setTerminalOpen((current) => {
-          const next = !current;
-          void chrome.storage.local.set({ terminalOpen: next });
-          return next;
-        });
+        toggleTerminalPanel();
       }
-      if (event.altKey && event.key.toLowerCase() === "n") {
+      if (event.altKey && event.code === "KeyN") {
         event.preventDefault();
         startNewThread();
       }
-      if (event.altKey && event.key.toLowerCase() === "f") {
+      if (event.altKey && event.code === "KeyF") {
         event.preventDefault();
         document.querySelector<HTMLInputElement>('input[name="fileQuery"]')?.focus();
       }
-      if (event.altKey && event.key.toLowerCase() === "g") {
+      if (event.altKey && event.code === "KeyG") {
         event.preventDefault();
         document.querySelector<HTMLInputElement>('input[name="grepQuery"]')?.focus();
       }
-      if (event.altKey && event.key.toLowerCase() === "m") {
+      if (event.altKey && event.code === "KeyM") {
         event.preventDefault();
         document.querySelector<HTMLSelectElement>('select[name="model"]')?.focus();
       }
-      if (event.altKey && event.key.toLowerCase() === "s") {
+      if (event.altKey && event.code === "KeyS") {
         event.preventDefault();
         document.getElementById("settings-heading")?.scrollIntoView();
       }
-      if (event.altKey && event.key.toLowerCase() === "a") {
+      if (event.altKey && event.code === "KeyA") {
         event.preventDefault();
         document.getElementById("activity-heading")?.scrollIntoView();
       }
-      if (event.altKey && event.key.toLowerCase() === "c") {
+      if (event.altKey && event.code === "KeyC") {
         event.preventDefault();
         revealWorkspace("changes", "changes-heading");
       }
-      if (event.altKey && event.key.toLowerCase() === "u") {
+      if (event.altKey && event.code === "KeyU") {
         event.preventDefault();
         revealWorkspace("usage", "usage-heading");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  });
 
   useEffect(() => {
     if (paletteOpen) {
@@ -2213,11 +2241,7 @@ export function App() {
     {
       id: "terminal",
       label: "/terminal",
-      action: () => {
-        revealWorkspace("threads");
-        void chrome.storage.local.set({ terminalOpen: true });
-        setTerminalOpen(true);
-      },
+      action: openTerminalPanel,
     },
     {
       id: "files",
@@ -2300,11 +2324,7 @@ export function App() {
     {
       id: "open-terminal",
       label: "Open terminal",
-      action: () => {
-        revealWorkspace("threads");
-        void chrome.storage.local.set({ terminalOpen: true });
-        setTerminalOpen(true);
-      },
+      action: openTerminalPanel,
     },
     { id: "read-active", label: "Read active page", action: () => void readActivePage() },
     { id: "read-tabs", label: "Read tabs", action: () => void readTabsNow() },
@@ -2454,6 +2474,43 @@ export function App() {
                 <MessageBody text={message.text} role={message.role} />
               </article>
             ))
+          )}
+        </section>
+      ) : null}
+      {rightPanelOpen ? (
+        <section
+          className="terminal-section"
+          aria-label="Terminal"
+          data-surface="terminal"
+        >
+          {terminalOpen ? (
+            <Suspense fallback={<p className="workspace__detail">Loading terminal...</p>}>
+              <TerminalPane
+                cwd={cwd}
+                onClose={() => {
+                  void chrome.storage.local.set({ terminalOpen: false });
+                  setTerminalOpen(false);
+                }}
+              />
+            </Suspense>
+          ) : (
+            <>
+              <div className="section-header">
+                <h2>Terminal</h2>
+                <div className="section-header__actions">
+                  <button
+                    type="button"
+                    data-action="start-terminal"
+                    onClick={openTerminalPanel}
+                  >
+                    Open terminal
+                  </button>
+                </div>
+              </div>
+              <p className="workspace__detail">
+                No terminal is open for this workspace.
+              </p>
+            </>
           )}
         </section>
       ) : null}
@@ -3232,8 +3289,17 @@ export function App() {
           </button>
           <h1>Baton</h1>
           {!homeView ? (
-            <>
+            <div className="workspace__actions">
               <span className="workspace__version">v{version}</span>
+              <button
+                type="button"
+                data-action="open-terminal"
+                aria-expanded={rightPanelOpen && rightPanelTab === "terminal"}
+                title="Open terminal (Alt+T)"
+                onClick={openTerminalPanel}
+              >
+                Terminal
+              </button>
               <button
                 type="button"
                 data-action="toggle-right-panel"
@@ -3246,7 +3312,7 @@ export function App() {
               <button type="button" data-action="pop-out" onClick={popOut}>
                 Pop out
               </button>
-            </>
+            </div>
           ) : null}
         </header>
       {homeView ? (
@@ -3762,34 +3828,6 @@ export function App() {
           )}
         </section>
       ) : null}
-      <section className="terminal-section" aria-label="Terminal">
-        <div className="terminal-header">
-          <h2>Terminal</h2>
-          {terminalOpen ? null : (
-            <button
-              type="button"
-              data-action="open-terminal"
-              onClick={() => {
-                void chrome.storage.local.set({ terminalOpen: true });
-                setTerminalOpen(true);
-              }}
-            >
-              Open terminal
-            </button>
-          )}
-        </div>
-        {terminalOpen ? (
-          <Suspense fallback={<p className="workspace__detail">Loading terminal...</p>}>
-            <TerminalPane
-              cwd={cwd}
-              onClose={() => {
-                void chrome.storage.local.set({ terminalOpen: false });
-                setTerminalOpen(false);
-              }}
-            />
-          </Suspense>
-        ) : null}
-      </section>
       <section className="quick-commands" aria-labelledby="quick-commands-heading" data-quick-commands>
         <div className="section-header">
           <h2 id="quick-commands-heading">Quick commands</h2>
@@ -4307,6 +4345,7 @@ export function App() {
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
+          <li><span>Toggle terminal</span><span className="tab-origin">Alt+T</span></li>
           <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
         </ul>
       </section>
@@ -4706,7 +4745,7 @@ export function App() {
                   role="tab"
                   aria-selected={rightPanelTab === tab.id}
                   data-right-tab={tab.id}
-                  onClick={() => openRightPanel(tab.id)}
+                  onClick={() => openRightTab(tab.id)}
                   onKeyDown={(event) => rightTabKey(event, index)}
                 >
                   {tab.label}

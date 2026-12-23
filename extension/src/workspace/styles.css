@@ -18,6 +18,8 @@ body {
 }
 
 .workspace {
+  width: 100%;
+  min-width: 0;
   max-width: 720px;
   margin: 0 auto;
   padding: 24px;
@@ -25,10 +27,21 @@ body {
 
 .workspace__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 12px;
+  row-gap: 8px;
   border-bottom: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   padding-bottom: 12px;
+}
+
+.workspace__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .workspace__header h1 {
@@ -785,6 +798,7 @@ body {
 
 .open-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: end;
   gap: 12px;
   margin-bottom: 12px;
@@ -792,8 +806,9 @@ body {
 
 .open-row label {
   display: grid;
-  flex: 1;
+  flex: 1 1 160px;
   gap: 4px;
+  min-width: 0;
   font-size: 12px;
 }
 
@@ -1123,6 +1138,31 @@ textarea:focus-visible {
 .right-panel[data-active="agents"] .right-panel__body > [data-surface="agents"],
 .right-panel[data-active="side"] .right-panel__body > [data-surface="side"] {
   display: block;
+}
+
+.right-panel[data-active="terminal"] .right-panel__body {
+  padding: 8px;
+  overflow: hidden;
+}
+
+.right-panel[data-active="terminal"] .right-panel__body > [data-surface="terminal"] {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding-top: 0;
+}
+
+.right-panel[data-active="terminal"] .terminal-pane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.right-panel[data-active="terminal"] .terminal-host {
+  flex: 1;
+  min-height: 120px;
 }
 
 .right-panel__resize {

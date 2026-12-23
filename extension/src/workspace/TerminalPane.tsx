@@ -69,6 +69,13 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    term.attachCustomKeyEventHandler((event) => {
+      // Alt+T is the workspace terminal toggle, not a terminal keystroke.
+      if (event.type === "keydown" && event.altKey && event.code === "KeyT") {
+        return false;
+      }
+      return true;
+    });
     termRef.current = term;
     fitRef.current = fit;
     if (hostRef.current) {

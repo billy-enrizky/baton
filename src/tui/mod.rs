@@ -10661,15 +10661,15 @@ fn rate_limit_outline(state: &TuiState) -> String {
     }
     if let Some(local) = info.local_usage.as_ref() {
         parts.push(format!(
-            "input {} | output {} | cost {}",
+            "input {}, output {}, cost {}",
             crate::usage::format_token_count(local.input_tokens as i64),
             crate::usage::format_token_count(local.output_tokens as i64),
             local.total_cost
         ));
     }
     format!(
-        "limits: {provider} | {} | cached; /limits refreshes",
-        parts.join(" | ")
+        "limits: {provider}, {}. Cached; /limits refreshes.",
+        parts.join(", ")
     )
 }
 
@@ -10698,13 +10698,13 @@ fn age_label(reported_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
 /// a read that will never return data.
 fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
     match provider {
-        ProviderId::Claude => Some("sign in with `claude auth login` to read subscription limits"),
+        ProviderId::Claude => Some("Sign in with `claude auth login` to read subscription limits"),
         ProviderId::Cursor => {
-            Some("sign in with `cursor-agent login` or the Cursor app to read plan usage")
+            Some("Sign in with `cursor-agent login` or the Cursor app to read plan usage")
         }
-        ProviderId::Grok => Some("sign in with `grok login` to read plan usage"),
+        ProviderId::Grok => Some("Sign in with `grok login` to read plan usage"),
         ProviderId::OpenCode => {
-            Some("read local opencode stats totals with /limits; no account quota is exposed")
+            Some("Read local opencode stats totals with /limits; no account quota is exposed")
         }
         ProviderId::Codex | ProviderId::Antigravity => None,
     }
@@ -10771,24 +10771,24 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
                 provider == state.thread.current_provider,
                 rate_limit_guidance(provider),
             ) {
-                (true, Some(guidance)) => format!("no rate-limit data yet | {guidance}"),
+                (true, Some(guidance)) => format!("no rate-limit data yet. {guidance}"),
                 (true, None) => {
-                    "no rate-limit data yet | run /limits again or start a turn".to_string()
+                    "no rate-limit data yet. Run /limits again or start a turn.".to_string()
                 }
                 (false, Some(guidance)) => {
-                    format!("no rate-limit data from this harness | {guidance}")
+                    format!("no rate-limit data from this harness. {guidance}")
                 }
                 (false, None) => {
-                    "no rate-limit data from this harness | /limits refreshes or start a turn"
+                    "no rate-limit data from this harness. /limits refreshes or start a turn."
                         .to_string()
                 }
             };
-            lines.push(format!("{} | {reason}", provider.as_str()));
+            lines.push(format!("{}: {reason}", provider.as_str()));
             continue;
         };
         seen = true;
         lines.push(format!(
-            "{} | {} | reported {}",
+            "{}: {}, reported {}",
             provider.as_str(),
             info.plan_type.as_deref().unwrap_or("unknown plan"),
             age_label(&info.reported_at, now)
@@ -10802,7 +10802,7 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
                 let length = rate_limit_length(window.window_duration_mins);
                 let reset = rate_limit_reset(window.resets_at, now);
                 lines.push(format!(
-                    "  {label} | {length} window | {}% used{reset}",
+                    "  {label}: {length} window, {}% used{reset}",
                     window.used_percent
                 ));
             }
@@ -10811,32 +10811,32 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
                 let length = rate_limit_length(window.window_duration_mins);
                 let reset = rate_limit_reset(window.resets_at, now);
                 lines.push(format!(
-                    "  {} | {length} | {}% used{reset}",
+                    "  {}: {length}, {}% used{reset}",
                     window.label, window.used_percent
                 ));
             }
         }
         if info.credits_unlimited {
-            lines.push("  credits | unlimited".into());
+            lines.push("  credits: unlimited".into());
         } else if let Some(balance) = info.credits_balance.as_deref() {
-            lines.push(format!("  credits | {balance}"));
+            lines.push(format!("  credits: {balance}"));
         }
         if let Some(spend) = info.spend.as_ref() {
             lines.push(format!("  {}", rate_limit_spend_line(spend, now)));
         }
         if let Some(local) = info.local_usage.as_ref() {
             lines.push(format!(
-                "  local totals | {} sessions | {} messages | {} days",
+                "  local totals: {} sessions, {} messages, {} days",
                 local.sessions, local.messages, local.days
             ));
             lines.push(format!(
-                "  tokens | input {} | output {} | cache read {} | cache write {}",
+                "  tokens: input {}, output {}, cache read {}, cache write {}",
                 crate::usage::format_token_count(local.input_tokens as i64),
                 crate::usage::format_token_count(local.output_tokens as i64),
                 crate::usage::format_token_count(local.cache_read_tokens as i64),
                 crate::usage::format_token_count(local.cache_write_tokens as i64)
             ));
-            lines.push(format!("  cost | {}", local.total_cost));
+            lines.push(format!("  cost: {}", local.total_cost));
         }
     }
     if !seen {
@@ -10844,7 +10844,7 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     }
     if let Some((provider, label, resets_at)) = earliest_rate_limit_reset(state, now) {
         lines.push(format!(
-            "next reset | {provider} {label}{}",
+            "next reset: {provider} {label}{}",
             rate_limit_reset(Some(resets_at), now)
         ));
     }
@@ -10852,7 +10852,7 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
         lines.push(format!("refreshing rate limits from {provider}"));
     }
     if let Some((provider, error)) = state.limits_error.as_ref() {
-        lines.push(format!("{provider} rate-limit refresh failed | {error}"));
+        lines.push(format!("{provider} rate-limit refresh failed: {error}"));
     }
     lines
 }
@@ -10908,14 +10908,14 @@ fn note_spend_warning(
     state.spend_warnings.insert(key, level);
     state.notice = Some(if used >= 100 {
         format!(
-            "monthly spend limit reached for {} | {} {}",
+            "monthly spend limit reached for {}: {} {}",
             provider.as_str(),
             spend.used,
             spend.limit
         )
     } else {
         format!(
-            "monthly spend is at {used}% of the limit | {}% left",
+            "monthly spend is at {used}% of the limit, {}% left",
             spend.remaining_percent.clamp(0, 100)
         )
     });
@@ -10932,15 +10932,15 @@ fn rate_limit_spend_unit(unit: &str) -> &str {
 fn rate_limit_spend_outline(spend: &crate::types::RateLimitSpend) -> String {
     let unit = rate_limit_spend_unit(&spend.unit);
     let mut line = if spend.limit == "unlimited" {
-        format!("spend {} {unit} used | unlimited", spend.used)
+        format!("spend {} {unit} used, unlimited", spend.used)
     } else {
         format!(
-            "spend {}/{} {unit} | {}% left",
+            "spend {}/{} {unit}, {}% left",
             spend.used, spend.limit, spend.remaining_percent
         )
     };
     if spend.reached == Some(true) {
-        line.push_str(" | reached");
+        line.push_str(", reached");
     }
     line
 }
@@ -10951,16 +10951,16 @@ fn rate_limit_spend_line(
 ) -> String {
     let unit = rate_limit_spend_unit(&spend.unit);
     let mut line = if spend.limit == "unlimited" {
-        format!("spend | {} {unit} used | unlimited", spend.used)
+        format!("spend: {} {unit} used, unlimited", spend.used)
     } else {
         format!(
-            "spend | {} / {} {unit} used | {}% remaining",
+            "spend: {} / {} {unit} used, {}% remaining",
             spend.used, spend.limit, spend.remaining_percent
         )
     };
     line.push_str(&rate_limit_reset(spend.resets_at, now));
     if spend.reached == Some(true) {
-        line.push_str(" | cap reached");
+        line.push_str(", cap reached");
     }
     line
 }
@@ -10972,7 +10972,7 @@ fn rate_limit_reset(resets_at: Option<i64>, now: chrono::DateTime<chrono::Utc>) 
     // A provider clock can trail the local one; never show a negative countdown.
     let countdown = rate_limit_countdown((stamp - now).num_seconds().max(0));
     format!(
-        " | resets {} ({countdown})",
+        ", resets {} ({countdown})",
         crate::snooze::wake_label(stamp, now)
     )
 }
@@ -63910,7 +63910,7 @@ JSON
         handle_command(&mut state, &store, &engine_command_sender, "/status");
         let notice = state.notice.clone().unwrap_or_default();
         assert!(
-            notice.contains("limits: claude | plus | primary 12% used | secondary 48% used | credits 12.50 | cached; /limits refreshes"),
+            notice.contains("limits: claude, plus, primary 12% used, secondary 48% used, credits 12.50. Cached; /limits refreshes."),
             "cached rate-limit plan missing from status: {notice}"
         );
     }
@@ -68174,7 +68174,7 @@ exit 1
             windows: vec![
                 crate::types::NamedRateLimitWindow {
                     id: "gemini-5h".into(),
-                    label: "Gemini | 5-hour".into(),
+                    label: "Gemini 5-hour".into(),
                     kind: "session".into(),
                     used_percent: 10,
                     window_duration_mins: Some(300),
@@ -68182,7 +68182,7 @@ exit 1
                 },
                 crate::types::NamedRateLimitWindow {
                     id: "3p-weekly".into(),
-                    label: "Claude & GPT | Weekly".into(),
+                    label: "Claude & GPT Weekly".into(),
                     kind: "weekly".into(),
                     used_percent: 60,
                     window_duration_mins: Some(10_080),
@@ -68229,19 +68229,19 @@ exit 1
             .rate_limits
             .insert(ProviderId::OpenCode, local_usage_rate_limits());
         let lines = rate_limit_lines(&state).join("\n");
-        assert!(lines.contains("opencode | local stats"), "{lines}");
+        assert!(lines.contains("opencode: local stats"), "{lines}");
         assert!(
-            lines.contains("local totals | 20 sessions | 4 messages | 13 days"),
+            lines.contains("local totals: 20 sessions, 4 messages, 13 days"),
             "{lines}"
         );
         assert!(
-            lines.contains("tokens | input 71.6k | output 23 | cache read 1.8k | cache write 0"),
+            lines.contains("tokens: input 71.6k, output 23, cache read 1.8k, cache write 0"),
             "{lines}"
         );
-        assert!(lines.contains("cost | $0.00"), "{lines}");
+        assert!(lines.contains("cost: $0.00"), "{lines}");
         let outline = rate_limit_outline(&state);
         assert!(
-            outline.contains("input 71.6k | output 23 | cost $0.00"),
+            outline.contains("input 71.6k, output 23, cost $0.00"),
             "{outline}"
         );
     }
@@ -68280,17 +68280,17 @@ exit 1
         assert!(text.contains("limits"), "{text}");
         assert!(
             text.contains(&format!(
-                "codex | plus | reported {}",
+                "codex: plus, reported {}",
                 age_label("2026-11-26T03:00:00Z", chrono::Utc::now())
             )),
             "{text}"
         );
-        assert!(text.contains("primary | 5h window | 12% used"), "{text}");
+        assert!(text.contains("primary: 5h window, 12% used"), "{text}");
         assert!(
-            text.contains("secondary | 168h window | 48% used"),
+            text.contains("secondary: 168h window, 48% used"),
             "{text}"
         );
-        assert!(text.contains("credits | 12.50"), "{text}");
+        assert!(text.contains("credits: 12.50"), "{text}");
         assert!(
             text.contains("no rate-limit data from this harness"),
             "{text}"
@@ -68330,7 +68330,7 @@ exit 1
             .rate_limits
             .insert(ProviderId::Codex, snapshot_with_reset(now + 3_600));
         let text = rate_limit_lines(&state).join("\n");
-        assert!(text.contains("next reset | codex 5h"), "{text}");
+        assert!(text.contains("next reset: codex 5h"), "{text}");
     }
 
     #[test]
@@ -68343,7 +68343,7 @@ exit 1
             .rate_limits
             .insert(ProviderId::Claude, snapshot_with_reset(now - 60));
         let text = rate_limit_lines(&state).join("\n");
-        assert!(!text.contains("next reset |"), "{text}");
+        assert!(!text.contains("next reset:"), "{text}");
     }
 
     #[test]
@@ -68690,21 +68690,21 @@ exit 1
             .insert(ProviderId::Antigravity, antigravity_rate_limits());
         let text = rate_limit_lines(&state).join("\n");
         assert!(
-            text.contains("antigravity | subscription | reported"),
+            text.contains("antigravity: subscription, reported"),
             "{text}"
         );
-        assert!(text.contains("Gemini | 5-hour | 5h | 10% used"), "{text}");
+        assert!(text.contains("Gemini 5-hour: 5h, 10% used"), "{text}");
         assert!(
-            text.contains("Claude & GPT | Weekly | 168h | 60% used"),
+            text.contains("Claude & GPT Weekly: 168h, 60% used"),
             "{text}"
         );
-        assert!(!text.contains("primary |"), "{text}");
+        assert!(!text.contains("primary:"), "{text}");
         state.thread.current_provider = ProviderId::Antigravity;
         state.thread.provider_key = ProviderId::Antigravity.into();
         let outline = rate_limit_outline(&state);
-        assert!(outline.contains("Gemini | 5-hour 10% used"), "{outline}");
+        assert!(outline.contains("Gemini 5-hour 10% used"), "{outline}");
         assert!(
-            outline.contains("Claude & GPT | Weekly 60% used"),
+            outline.contains("Claude & GPT Weekly 60% used"),
             "{outline}"
         );
     }
@@ -68720,14 +68720,14 @@ exit 1
         state.thread.current_provider = ProviderId::Codex;
         state.thread.provider_key = ProviderId::Codex.into();
         let text = rate_limit_lines(&state).join("\n");
-        assert!(text.contains("codex | Gateway | reported"), "{text}");
+        assert!(text.contains("codex: Gateway, reported"), "{text}");
         assert!(
-            text.contains("spend | 8000 / 25000 USD used | 68% remaining"),
+            text.contains("spend: 8000 / 25000 USD used, 68% remaining"),
             "{text}"
         );
         let outline = rate_limit_outline(&state);
         assert!(
-            outline.contains("spend 8000/25000 USD | 68% left"),
+            outline.contains("spend 8000/25000 USD, 68% left"),
             "{outline}"
         );
     }
@@ -68777,10 +68777,10 @@ exit 1
         state.thread.current_provider = ProviderId::Claude;
         state.thread.provider_key = ProviderId::Claude.into();
         let text = rate_limit_lines(&state).join("\n");
-        assert!(text.contains("claude | max_20x | reported"), "{text}");
-        assert!(text.contains("primary | 5h window | 42% used"), "{text}");
+        assert!(text.contains("claude: max_20x, reported"), "{text}");
+        assert!(text.contains("primary: 5h window, 42% used"), "{text}");
         assert!(
-            text.contains("secondary | 168h window | 17% used"),
+            text.contains("secondary: 168h window, 17% used"),
             "{text}"
         );
     }
@@ -68795,13 +68795,13 @@ exit 1
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
             text.contains(
-                "claude | no rate-limit data yet | sign in with `claude auth login` to read subscription limits"
+                "claude: no rate-limit data yet. Sign in with `claude auth login` to read subscription limits"
             ),
             "{text}"
         );
         assert!(
             text.contains(
-                "codex | no rate-limit data from this harness | /limits refreshes or start a turn"
+                "codex: no rate-limit data from this harness. /limits refreshes or start a turn."
             ),
             "{text}"
         );
@@ -68830,25 +68830,25 @@ exit 1
         let report = rate_limit_lines(&state).join("\n");
         assert!(
             report.contains(
-                "grok | no rate-limit data yet | sign in with `grok login` to read plan usage"
+                "grok: no rate-limit data yet. Sign in with `grok login` to read plan usage"
             ),
             "{report}"
         );
         assert!(
             report.contains(
-                "claude | no rate-limit data from this harness | sign in with `claude auth login` to read subscription limits"
+                "claude: no rate-limit data from this harness. Sign in with `claude auth login` to read subscription limits"
             ),
             "{report}"
         );
         assert!(
             report.contains(
-                "codex | no rate-limit data from this harness | /limits refreshes or start a turn"
+                "codex: no rate-limit data from this harness. /limits refreshes or start a turn."
             ),
             "{report}"
         );
         assert!(
             report.contains(
-                "opencode | no rate-limit data from this harness | read local opencode stats totals with /limits; no account quota is exposed"
+                "opencode: no rate-limit data from this harness. Read local opencode stats totals with /limits; no account quota is exposed"
             ),
             "{report}"
         );
@@ -68896,12 +68896,12 @@ exit 1
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(
             text.contains(&format!(
-                "codex | plus | reported {}",
+                "codex: plus, reported {}",
                 age_label("2026-11-26T03:00:00Z", chrono::Utc::now())
             )),
             "{text}"
         );
-        assert!(text.contains("primary | 5h window | 12% used"), "{text}");
+        assert!(text.contains("primary: 5h window, 12% used"), "{text}");
         assert!(!text.contains("refreshing rate limits"), "{text}");
         assert!(store
             .lock()
@@ -69049,7 +69049,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut reopened, &store, &engine_command_sender, "/limits");
         let text = buffer_lines(&render_state(&reopened, 100, 40)).join("\n");
-        assert!(text.contains("primary | 5h window | 12% used"), "{text}");
+        assert!(text.contains("primary: 5h window, 12% used"), "{text}");
     }
 
     #[test]

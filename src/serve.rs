@@ -591,6 +591,37 @@ impl EngineLink {
             .is_ok()
     }
 
+    /// Whether the engine command channel is still open. A drain checks this
+    /// before it removes the queue row, so a dead engine leaves the queue
+    /// intact instead of consuming a follow-up it cannot run.
+    pub fn is_running(&self) -> bool {
+        !self.sender.is_closed()
+    }
+
+    /// Sends the next queued follow-up. The caller removed the queue row
+    /// first, matching the TUI drain path, and `drain_queued` lets the engine
+    /// admit the turn while other queue rows remain.
+    pub fn submit_queued(
+        &self,
+        thread_id: &str,
+        text: &str,
+        permission_mode: crate::types::PermissionMode,
+    ) -> bool {
+        self.clear_live(thread_id);
+        self.sender
+            .send(crate::runtime::EngineCommand::Submit {
+                display_text: None,
+                thread_id: thread_id.to_string(),
+                text: text.to_string(),
+                permission_mode,
+                skip_handoff: false,
+                expected_provider: None,
+                retry: false,
+                drain_queued: true,
+            })
+            .is_ok()
+    }
+
     pub fn environment(&self) -> String {
         crate::claim::installation_id(&self.home).unwrap_or_else(|| "unclaimed".into())
     }
@@ -1783,7 +1814,10 @@ fn handle_socket_line_with_pty(
         let required = match command {
             "submit"
             | "retry"
+            | "queue-add"
+            | "queue-clear"
             | "queue-delete"
+            | "queue-drain"
             | "trust-request"
             | "thread-create"
             | "pty-open"
@@ -2585,9 +2619,21 @@ fn handle_socket_line_with_pty(
         let grant = grant.as_ref().expect("a read command verified its grant");
         return queue_request(store, grant, id, &value);
     }
+    if command == "queue-add" {
+        let grant = grant.expect("queue-add requires a verified grant");
+        return queue_add_request(store, engine, &grant, id, &value);
+    }
+    if command == "queue-clear" {
+        let grant = grant.expect("queue-clear requires a verified grant");
+        return queue_clear_request(store, engine, &grant, id, &value);
+    }
     if command == "queue-delete" {
         let grant = grant.expect("queue-delete requires a verified grant");
         return queue_delete_request(store, engine, &grant, id, &value);
+    }
+    if command == "queue-drain" {
+        let grant = grant.expect("queue-drain requires a verified grant");
+        return queue_drain_request(store, engine, &grant, id, &value);
     }
     if command == "threads" {
         let grant = grant.as_ref().expect("a read command verified its grant");
@@ -2626,7 +2672,10 @@ fn handle_socket_line_with_pty(
 const SUBMIT_OPERATION: &str = "submit";
 const RESPOND_OPERATION: &str = "respond";
 const ANSWER_OPERATION: &str = "answer";
+const QUEUE_ADD_OPERATION: &str = "queue-add";
+const QUEUE_CLEAR_OPERATION: &str = "queue-clear";
 const QUEUE_DELETE_OPERATION: &str = "queue-delete";
+const QUEUE_DRAIN_OPERATION: &str = "queue-drain";
 
 fn parse_question_answers(
     args: &Map<String, Value>,
@@ -3621,6 +3670,326 @@ fn queue_request(
                 .collect::<Vec<_>>(),
         }),
     )
+}
+
+fn queue_add_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let text = match args.get("text") {
+        Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= 64 * 1024 => {
+            text.as_str()
+        }
+        Some(Value::String(text)) if text.len() > 64 * 1024 => {
+            return error_response(
+                id,
+                "malformed_line",
+                "queue-add args.text is too long (max 65536 bytes)",
+            );
+        }
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "queue-add args.text must be a non-empty string",
+            );
+        }
+    };
+    let key = match request_key(&args, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let body = json!({
+        "thread_id": thread.id,
+        "queued": true,
+        "replayed": false,
+    });
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::QueueAdd,
+        &json!({ "thread_id": thread.id, "bytes": text.len() }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    match store.enqueue_message_with_audit_idempotent(
+        &thread.id,
+        text,
+        key,
+        QUEUE_ADD_OPERATION,
+        &body.to_string(),
+        &event,
+    ) {
+        Ok(crate::store::QueueAddOutcome::Added { id: queue_id, .. }) => {
+            let count = store
+                .list_queued_message_entries(&thread.id)
+                .map(|entries| entries.len())
+                .unwrap_or(0);
+            let mut body = body;
+            body["queue_id"] = json!(queue_id);
+            body["count"] = json!(count);
+            response(id, body)
+        }
+        Ok(crate::store::QueueAddOutcome::Replayed(stored)) => replay_response(id, &stored),
+        Ok(crate::store::QueueAddOutcome::Conflict(error)) => {
+            error_response(id, "idempotency_conflict", error)
+        }
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
+}
+
+fn queue_clear_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let key = match request_key(&args, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let body = json!({
+        "thread_id": thread.id,
+        "cleared": true,
+        "count": 0,
+        "replayed": false,
+    });
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::QueueClear,
+        &json!({ "thread_id": thread.id, "clear": true }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    match store.clear_queued_messages_with_audit_idempotent(
+        &thread.id,
+        key,
+        QUEUE_CLEAR_OPERATION,
+        &body.to_string(),
+        &event,
+    ) {
+        Ok(crate::store::QueueClearOutcome::Cleared { count, .. }) => {
+            let mut body = body;
+            body["cleared"] = json!(count > 0);
+            response(id, body)
+        }
+        Ok(crate::store::QueueClearOutcome::Replayed(stored)) => replay_response(id, &stored),
+        Ok(crate::store::QueueClearOutcome::Conflict(error)) => {
+            error_response(id, "idempotency_conflict", error)
+        }
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
+}
+
+/// Drains the oldest queued follow-up into the host engine. The queue row is
+/// deleted in the same transaction as the idempotency claim, so a retry cannot
+/// start the next queued message. The caller must have no running turn.
+fn queue_drain_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(engine) = engine else {
+        return error_response(
+            id,
+            "not_implemented",
+            "this host has no engine; start baton serve without --stdio",
+        );
+    };
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let key = match request_key(&args, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if thread.permission_mode == crate::types::PermissionMode::BypassPermissions {
+        return error_response(
+            id,
+            "ceiling",
+            "the thread runs with bypassPermissions; set a safe mode before draining remotely",
+        );
+    }
+    let ceiling = match crate::types::PermissionMode::parse(&grant.permission_ceiling) {
+        Some(ceiling) => ceiling,
+        None => {
+            return error_response(
+                id,
+                "ceiling",
+                "the grant carries an unknown permission ceiling",
+            );
+        }
+    };
+    if !thread.permission_mode.within_ceiling(ceiling) {
+        return error_response(
+            id,
+            "ceiling",
+            format!(
+                "thread {} runs with {} above the grant ceiling {ceiling}",
+                thread.id, thread.permission_mode
+            ),
+        );
+    }
+    let entries = match store.list_queued_message_entries(&thread.id) {
+        Ok(entries) => entries,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    match store.thread_open_work(&thread.id) {
+        Ok(None) | Ok(Some(crate::store::ThreadOpenWork::Queue)) => {}
+        Ok(Some(_)) => {
+            return response(
+                id,
+                json!({
+                    "thread_id": thread.id,
+                    "drained": false,
+                    "busy": true,
+                    "count": entries.len(),
+                }),
+            );
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    }
+    let Some(first) = entries.first() else {
+        return response(
+            id,
+            json!({
+                "thread_id": thread.id,
+                "drained": false,
+                "busy": false,
+                "count": 0,
+            }),
+        );
+    };
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    let engine = match engine.engine_for(&cwd) {
+        Ok(engine) => engine,
+        Err(error) => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("cannot use project {}: {error}", cwd.display()),
+            );
+        }
+    };
+    if !engine.is_running() {
+        return error_response(id, "internal", "the host engine is not running");
+    }
+    let body = json!({
+        "thread_id": thread.id,
+        "queue_id": first.id,
+        "text": first.text,
+        "drained": true,
+        "busy": false,
+        "replayed": false,
+    });
+    let environment = engine.environment();
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::QueueDelete,
+        &json!({ "thread_id": thread.id, "queue_id": first.id, "drain": true }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    match store.delete_queued_message_with_audit(
+        &thread.id,
+        first.id,
+        key,
+        QUEUE_DRAIN_OPERATION,
+        &body.to_string(),
+        &event,
+    ) {
+        Ok(crate::store::QueueDeleteOutcome::Deleted { message, .. }) => {
+            if !engine.submit_queued(&thread.id, &message.text, thread.permission_mode) {
+                let remaining = store.list_queued_messages(&thread.id).unwrap_or_default();
+                let mut restored = vec![message.text.clone()];
+                restored.extend(remaining.iter().cloned());
+                let _ = store.replace_queued_messages(&thread.id, &restored, remaining.len());
+                let _ = store.forget_idempotent_request(key, QUEUE_DRAIN_OPERATION);
+                if let Ok(restore) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    Some(&thread.id),
+                    Some(&thread.id),
+                    crate::audit::AuditAction::QueueAdd,
+                    &json!({
+                        "thread_id": thread.id,
+                        "queue_id": message.id,
+                        "restored": true,
+                    }),
+                ) {
+                    let _ = store.append_audit_event(&restore);
+                }
+                return error_response(id, "internal", "the host engine is not running");
+            }
+            if let Ok(audit) = crate::audit::grant_event(
+                &grant.grant_id,
+                &environment,
+                Some(&thread.id),
+                Some(&thread.id),
+                crate::audit::AuditAction::TurnSubmitRequest,
+                &json!({
+                    "thread_id": thread.id,
+                    "queue_id": message.id,
+                    "drain": true,
+                    "text_len": message.text.chars().count(),
+                }),
+            ) {
+                let _ = store.append_audit_event(&audit);
+            }
+            let count = store
+                .list_queued_message_entries(&thread.id)
+                .map(|entries| entries.len())
+                .unwrap_or(0);
+            let mut body = body;
+            body["count"] = json!(count);
+            response(id, body)
+        }
+        Ok(crate::store::QueueDeleteOutcome::Replayed(stored)) => replay_response(id, &stored),
+        Ok(crate::store::QueueDeleteOutcome::Missing) => error_response(
+            id,
+            "not_found",
+            format!(
+                "no queued message {} matches thread {}",
+                first.id, thread.id
+            ),
+        ),
+        Ok(crate::store::QueueDeleteOutcome::Conflict(error)) => {
+            error_response(id, "idempotency_conflict", error)
+        }
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
 }
 
 fn queue_delete_request(
@@ -6379,6 +6748,348 @@ mod tests {
             store.list_queued_messages(&thread.id).unwrap(),
             vec!["first", "third"],
             "a reused key cannot delete another queue row"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_add_clear_and_drain_require_scope_and_audit_once() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let seeded = store.list_threads(None).unwrap().remove(0);
+        let thread = store
+            .create_thread(NewThread {
+                title: "queue controls".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        assert_ne!(thread.id, seeded.id);
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let engine = EnginePool::from_link(link);
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let denied = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                1,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"first","idempotency_key":"queue-add-read"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+
+        let malformed = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                2,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"  ","idempotency_key":"queue-add-empty"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(malformed["error"]["code"], "malformed_line");
+
+        let added = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                3,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"first","idempotency_key":"queue-add-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["result"]["queued"], true);
+        assert_eq!(added["result"]["count"], 1);
+        let queue_id = added["result"]["queue_id"].as_i64().unwrap();
+        assert!(queue_id > 0);
+
+        let replay = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                4,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"first","idempotency_key":"queue-add-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(replay["ok"], true, "{replay}");
+        assert_eq!(replay["result"]["replayed"], true);
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["first".to_string()],
+            "a replay cannot enqueue twice"
+        );
+
+        let second = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                5,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"second","idempotency_key":"queue-add-2"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(second["result"]["count"], 2, "{second}");
+
+        let denied_drain = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                6,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-drain-read"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(denied_drain["error"]["code"], "not_permitted");
+
+        let drained = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                7,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-drain-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(drained["ok"], true, "{drained}");
+        assert_eq!(drained["result"]["drained"], true);
+        assert_eq!(drained["result"]["queue_id"], queue_id);
+        assert_eq!(drained["result"]["text"], "first");
+        assert_eq!(drained["result"]["count"], 1);
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit {
+                text, drain_queued, ..
+            }) => {
+                assert_eq!(text, "first");
+                assert!(drain_queued, "a drained turn bypasses its own queue row");
+            }
+            other => panic!(
+                "expected a queued submit, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
+
+        let drain_replay = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                8,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-drain-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(drain_replay["ok"], true, "{drain_replay}");
+        assert_eq!(drain_replay["result"]["replayed"], true);
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["second".to_string()],
+            "a drain replay cannot consume the next row"
+        );
+        assert!(receiver.try_recv().is_err(), "a replay starts no turn");
+
+        let drained_second = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                9,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-drain-2"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(
+            drained_second["result"]["text"], "second",
+            "{drained_second}"
+        );
+        assert_eq!(drained_second["result"]["count"], 0);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::runtime::EngineCommand::Submit { .. })
+        ));
+
+        let empty = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                10,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-drain-3"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(empty["ok"], true, "{empty}");
+        assert_eq!(empty["result"]["drained"], false);
+        assert_eq!(empty["result"]["count"], 0);
+
+        let third = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                11,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"third","idempotency_key":"queue-add-3"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(third["result"]["count"], 1, "{third}");
+        let cleared = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                12,
+                "queue-clear",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-clear-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert_eq!(cleared["result"]["cleared"], true);
+        assert_eq!(cleared["result"]["count"], 0);
+        assert!(store.list_queued_messages(&thread.id).unwrap().is_empty());
+
+        store
+            .submit_turn(&thread.id, ProviderId::Codex, None, "running", false)
+            .unwrap();
+        let busy = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                13,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"queue-drain-busy"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(busy["ok"], true, "{busy}");
+        assert_eq!(busy["result"]["drained"], false);
+        assert_eq!(busy["result"]["busy"], true);
+        assert_eq!(busy["result"]["count"], 0);
+
+        let actions: Vec<String> = store
+            .list_audit_events(30)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "queue.add")
+                .count(),
+            3
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "queue.delete")
+                .count(),
+            2,
+            "two drains record queue.delete rows"
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "queue.clear")
+                .count(),
+            1
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "turn.submit_request")
+                .count(),
+            2
         );
     }
 

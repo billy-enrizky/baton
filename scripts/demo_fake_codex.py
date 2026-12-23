@@ -50,7 +50,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": data, "nextCursor": None}})
     elif method == "turn/start":
         if "slow" in json.dumps(frame.get("params", {})).lower():
-            time.sleep(5)
+            time.sleep(float(os.environ.get("BATON_DEMO_SLOW_SECONDS", "5")))
         send({
             "jsonrpc": "2.0",
             "id": request_id,

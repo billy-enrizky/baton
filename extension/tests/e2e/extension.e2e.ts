@@ -185,6 +185,7 @@ const host = Bun.spawn([batonBin, "serve"], {
     BATON_OPENCODE_BIN: "/definitely/missing/opencode",
     BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
     BATON_DEMO_STREAM: "1",
+    BATON_DEMO_SLOW_SECONDS: "10",
     PATH: `${fakeBin}:/usr/bin:/bin`,
   },
   stdin: "pipe",
@@ -434,6 +435,7 @@ try {
   if (!openBrowserMcp.includes("openbrowser-ai")) {
     throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
   }
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.locator('textarea[name="prompt"]').fill("Write the demo file");
   const turnStarted = Date.now();
   await workspace.locator('[data-action="send"]').click();
@@ -447,6 +449,97 @@ try {
     .waitFor({ timeout: 30000 });
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
+
+  // Queue controls: a running turn accepts follow-ups, one can be removed,
+  // and the remaining follow-up drains into its own turn.
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("slow queue target");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("remove me");
+  await workspace.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-action="send"]',
+      );
+      return (
+        button !== null &&
+        !button.disabled &&
+        button.textContent?.includes("Queue prompt") === true
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="send"]').click();
+  const removeRow = workspace.locator("[data-queue-id]", { hasText: "remove me" });
+  await removeRow.waitFor({ timeout: 15000 });
+  const queueHeading = await workspace.locator("#queue-heading").textContent();
+  if (!queueHeading?.includes("Queue (1)")) {
+    throw new Error(`queue count did not update: ${queueHeading}`);
+  }
+  await removeRow.locator('[data-action="delete-queued"]').click();
+  await removeRow.waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("queued follow-up");
+  await workspace.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-action="send"]',
+      );
+      return (
+        button !== null &&
+        !button.disabled &&
+        button.textContent?.includes("Queue prompt") === true
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="send"]').click();
+  const queuedRow = workspace.locator("[data-queue-id]", {
+    hasText: "queued follow-up",
+  });
+  await queuedRow.waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.transcript [data-role="user"]')
+    .getByText("queued follow-up")
+    .waitFor({ timeout: 30000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-queue]")?.textContent?.includes(
+        "No queued follow-ups.",
+      ) === true,
+    undefined,
+    { timeout: 30000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll('.transcript [data-role="assistant"]').length >= 2,
+    undefined,
+    { timeout: 30000 },
+  );
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
@@ -1062,6 +1155,7 @@ try {
   await workspace
     .locator(".transcript")
     .getByText("rewrote the file")
+    .first()
     .waitFor({ timeout: 30000 });
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator(".xterm").scrollIntoViewIfNeeded();

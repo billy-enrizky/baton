@@ -448,6 +448,16 @@ body {
   outline-offset: 2px;
 }
 
+.queue {
+  padding-top: 24px;
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
 .terminal-section {
   padding-top: 24px;
 }

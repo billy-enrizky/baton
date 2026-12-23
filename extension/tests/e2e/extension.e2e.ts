@@ -1661,6 +1661,36 @@ try {
   await workspace.locator("main .transcript").waitFor({ timeout: 15000 });
 
   await workspace.locator('[data-action="open-terminal"]').click();
+  await workspace
+    .locator('[data-right-panel][data-active="terminal"]')
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-right-tab="terminal"][aria-selected="true"]')
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.right-panel [data-surface="terminal"]')
+    .waitFor({ timeout: 15000 });
+  if (await workspace.locator("main .terminal-section").count()) {
+    throw new Error("terminal leaked into the transcript column");
+  }
+  await workspace.locator(".xterm").waitFor({ timeout: 15000 });
+  await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
+  const dockLayout = await workspace.evaluate(() => {
+    const main = document.querySelector("main")?.getBoundingClientRect();
+    const panel = document.querySelector("[data-right-panel]")?.getBoundingClientRect();
+    return main && panel ? { mainRight: main.right, panelLeft: panel.left } : null;
+  });
+  if (!dockLayout || dockLayout.mainRight > dockLayout.panelLeft + 1) {
+    throw new Error(`docked right panel overlaps the workspace: ${JSON.stringify(dockLayout)}`);
+  }
+  await workspace.keyboard.press("Alt+t");
+  await workspace
+    .locator("[data-right-panel]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.keyboard.press("Alt+t");
+  await workspace
+    .locator('[data-right-panel][data-active="terminal"]')
+    .waitFor({ timeout: 15000 });
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
   await workspace.keyboard.press("Control+b");

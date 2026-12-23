@@ -113,7 +113,7 @@ def main() -> int:
             time.sleep(0.002)
         sent = time.time()
         os.write(master, b"\r")
-        if not wait_for("model | choose harness", args.max_menu_ms / 1000):
+        if not wait_for("Model: choose a harness", args.max_menu_ms / 1000):
             raise RuntimeError("/model did not open the harness picker")
         # The picker and the slash suggestions are separate widgets. Wait for
         # the settled frame: every harness row drawn and the suggestion hint

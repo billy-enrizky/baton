@@ -166,7 +166,7 @@ def run_release_path(binary: Path, root: Path, width: int, height: int) -> dict:
         driver.pump(0.2)
         started = time.time()
         os.write(master, ENTER_PRESS)
-        if not driver.wait_for("model | choose harness", 2.0):
+        if not driver.wait_for("Model: choose a harness", 2.0):
             raise RuntimeError("the press did not open the harness picker")
         if not driver.wait_settled_picker(2.0):
             raise RuntimeError("the harness picker did not settle")
@@ -193,12 +193,12 @@ def run_press_only_path(binary: Path, root: Path, width: int, height: int) -> di
         driver.type_text("/model")
         driver.pump(0.2)
         os.write(master, b"\r")
-        if not driver.wait_for("model | choose harness", 2.0):
+        if not driver.wait_for("Model: choose a harness", 2.0):
             raise RuntimeError("the press did not open the harness picker")
         os.write(master, b"\r")
         driver.pump(0.3)
         result["held_enter_blocked"] = "ignored while the view changes" in driver.text()
-        result["picker_still_open"] = "model | choose harness" in driver.text()
+        result["picker_still_open"] = "Model: choose a harness" in driver.text()
         if not result["held_enter_blocked"] or not result["picker_still_open"]:
             raise RuntimeError("a press-only held Enter confirmed the picker")
         # A navigation key ends the guard, and the next Enter opens the list.
@@ -226,7 +226,7 @@ def run_repeat_guard(binary: Path, root: Path, width: int, height: int) -> dict:
         driver.type_text("/model")
         driver.pump(0.2)
         os.write(master, ENTER_PRESS)
-        if not driver.wait_for("model | choose harness", 2.0):
+        if not driver.wait_for("Model: choose a harness", 2.0):
             raise RuntimeError("the press did not open the harness picker")
         if not driver.wait_settled_picker(2.0):
             raise RuntimeError("the harness picker did not settle")
@@ -234,7 +234,7 @@ def run_repeat_guard(binary: Path, root: Path, width: int, height: int) -> dict:
         driver.pump(0.3)
         settled = driver.text()
         result["repeat_notice"] = "ignored while the view changes" in settled
-        result["picker_still_open"] = "model | choose harness" in settled
+        result["picker_still_open"] = "Model: choose a harness" in settled
         result["repeat_blocked"] = (
             result["picker_still_open"] and "claude models |" not in settled
         )

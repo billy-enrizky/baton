@@ -90,7 +90,7 @@ def run(binary: Path, evidence: Path, timeout: float, width: int, height: int) -
         )
         os.write(first_master, b"/switch\r")
         checks["switch picker"] = wait_for(
-            first_master, "switch harness | a add", timeout, first_transcript, width, height
+            first_master, "Switch harness", timeout, first_transcript, width, height
         )
         os.write(first_master, b"a")
         checks["add form"] = wait_for(

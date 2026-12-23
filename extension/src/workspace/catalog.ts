@@ -131,6 +131,41 @@ export type HandoffPreview = {
   payload?: string;
   unseen: number;
 };
+export type ApprovalChoice = {
+  id: string;
+  label: string;
+  kind: string;
+};
+
+export type Approval = {
+  request_id: string;
+  thread_id: string;
+  kind: string;
+  summary: string;
+  choices: ApprovalChoice[];
+};
+
+export type QuestionOption = {
+  id: string;
+  label: string;
+  description: string;
+};
+
+export type QuestionPrompt = {
+  id: string;
+  header: string;
+  question: string;
+  options: QuestionOption[];
+  allow_custom: boolean;
+  multi_select: boolean;
+  secret: boolean;
+};
+
+export type QuestionRequest = {
+  request_id: string;
+  thread_id: string;
+  questions: QuestionPrompt[];
+};
 
 export type InterruptResult = {
   thread_id: string;

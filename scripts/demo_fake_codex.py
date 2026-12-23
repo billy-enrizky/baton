@@ -26,6 +26,30 @@ def edit():
         handle.write(body)
 
 
+def wait_for_response(target_id, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.time()))
+        if not ready:
+            return None
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if frame.get("id") == target_id:
+            return frame
+        if frame.get("method") == "turn/interrupt":
+            if frame.get("id") is not None:
+                send({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
+            return "interrupted"
+        if frame.get("id") is not None:
+            send({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
+    return None
+
+
 def steer_window(seconds):
     """Answers steer and interrupt requests while the turn stays open."""
     deadline = time.time() + seconds
@@ -78,14 +102,19 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": data, "nextCursor": None}})
     elif method == "turn/start":
         params_text = json.dumps(frame.get("params", {})).lower()
-        if "slow" in params_text:
+        prompt_text = " ".join(
+            item.get("text", "")
+            for item in frame.get("params", {}).get("input", [])
+            if item.get("type") == "text"
+        ).lower()
+        if "slow" in prompt_text:
             time.sleep(float(os.environ.get("BATON_DEMO_SLOW_SECONDS", "5")))
         send({
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {"turn": {"id": "demo-turn", "status": "inProgress"}},
         })
-        if "fail" in params_text and not failed_once:
+        if "fail" in prompt_text and not failed_once:
             failed_once = True
             send({
                 "jsonrpc": "2.0",
@@ -101,8 +130,42 @@ for line in sys.stdin:
                 },
             })
             continue
+        if "approval" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": 9001,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "approvalId": "approval-1",
+                    "itemId": "item-1",
+                    "reason": "Run the demo command?",
+                },
+            })
+            wait_for_response(9001)
+        if "question" in prompt_text:
+            send({
+                "jsonrpc": "2.0",
+                "id": 9002,
+                "method": "item/tool/requestUserInput",
+                "params": {
+                    "itemId": "question-1",
+                    "questions": [
+                        {
+                            "id": "q1",
+                            "header": "Choice",
+                            "question": "Pick a path",
+                            "options": [
+                                {"label": "Alpha", "description": "First"},
+                                {"label": "Beta", "description": "Second"},
+                            ],
+                            "isOther": False,
+                        }
+                    ],
+                },
+            })
+            wait_for_response(9002)
         interrupted = None
-        if "steer" in params_text:
+        if "steer" in prompt_text:
             interrupted = steer_window(
                 float(os.environ.get("BATON_DEMO_STEER_WINDOW_SECONDS", "5"))
             )

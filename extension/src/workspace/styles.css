@@ -454,6 +454,39 @@ body {
   outline-offset: 2px;
 }
 
+.interactions {
+  padding-top: 24px;
+}
+
+.interactions article {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  padding: 12px 0;
+}
+
+.interactions h3,
+.interactions p {
+  margin: 0;
+}
+
+.interactions fieldset {
+  display: grid;
+  gap: 8px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.interactions legend {
+  font-weight: 600;
+}
+
+.interactions label {
+  display: grid;
+  gap: 4px;
+}
+
 .handoff {
   padding-top: 24px;
 }

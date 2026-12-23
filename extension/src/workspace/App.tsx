@@ -15,6 +15,7 @@ import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import {
   request,
+  type Approval,
   type EffortCatalog,
   type Harness,
   type LocalImportReport,
@@ -28,6 +29,7 @@ import {
   type QueueEntry,
   type HandoffPreview,
   type QueuePage,
+  type QuestionRequest,
   type RetryableTurn,
   type SessionSummary,
   type SteerResult,
@@ -120,6 +122,10 @@ export function App() {
     prompt: string;
   } | null>(null);
   const [handoffBusy, setHandoffBusy] = useState(false);
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [questions, setQuestions] = useState<QuestionRequest[]>([]);
+  const [answers, setAnswers] = useState<Record<string, Record<string, string>>>({});
+  const [interactionBusy, setInteractionBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -280,6 +286,7 @@ export function App() {
           setMessages((current) => [...current, ...page.messages]);
           cursor.current = page.cursor;
         }
+        void refreshInteractions(thread.id);
         const running = page.running_turns > 0 || Boolean(page.live);
         setTurnRunning(running);
         if (running) sawActivity = true;
@@ -477,6 +484,72 @@ export function App() {
       setError(String(caught));
     } finally {
       setSteerBusy(false);
+    }
+  }
+
+  async function refreshInteractions(threadId: string) {
+    try {
+      const [approvalPage, questionPage] = await Promise.all([
+        request<{ approvals: Approval[] }>("approvals", { thread: threadId }),
+        request<{ questions: QuestionRequest[] }>("questions", { thread: threadId }),
+      ]);
+      setApprovals(approvalPage.approvals);
+      setQuestions(questionPage.questions);
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
+  async function respondApproval(requestId: string, choice: string) {
+    setInteractionBusy(true);
+    setError(null);
+    try {
+      await request("respond", {
+        request: requestId,
+        choice,
+        idempotency_key: crypto.randomUUID(),
+      });
+      if (thread) await refreshInteractions(thread.id);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setInteractionBusy(false);
+    }
+  }
+
+  function setQuestionAnswer(requestId: string, promptId: string, value: string) {
+    setAnswers((current) => ({
+      ...current,
+      [requestId]: { ...current[requestId], [promptId]: value },
+    }));
+  }
+
+  async function submitAnswers(question: QuestionRequest) {
+    const provided = answers[question.request_id] ?? {};
+    const payload: Record<string, string | string[]> = {};
+    for (const prompt of question.questions) {
+      const value = provided[prompt.id];
+      if (value === undefined || value === "") return;
+      payload[prompt.id] = prompt.multi_select ? [value] : value;
+    }
+    setInteractionBusy(true);
+    setError(null);
+    try {
+      await request("answer", {
+        request: question.request_id,
+        answers: payload,
+        idempotency_key: crypto.randomUUID(),
+      });
+      setAnswers((current) => {
+        const next = { ...current };
+        delete next[question.request_id];
+        return next;
+      });
+      if (thread) await refreshInteractions(thread.id);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setInteractionBusy(false);
     }
   }
 
@@ -688,6 +761,7 @@ export function App() {
     void chrome.storage.local.set({ thread: next });
     void refreshQueue(summary.id);
     void refreshRetryable(summary.id);
+    void refreshInteractions(summary.id);
   }
 
   async function loadHarness(harness: Harness) {
@@ -1323,6 +1397,96 @@ export function App() {
         <p className="catalog__error" role="alert">
           {error}
         </p>
+      ) : null}
+      {approvals.length > 0 ? (
+        <section className="interactions" aria-labelledby="approvals-heading" data-approvals>
+          <h2 id="approvals-heading">Approvals</h2>
+          {approvals.map((approval) => (
+            <article key={approval.request_id} data-approval-id={approval.request_id}>
+              <h3>{approval.kind}</h3>
+              <p>{approval.summary}</p>
+              <div className="section-header__actions">
+                {approval.choices.map((choice) => (
+                  <button
+                    key={choice.id}
+                    type="button"
+                    data-action="approval-choice"
+                    data-choice={choice.id}
+                    disabled={interactionBusy}
+                    onClick={() => void respondApproval(approval.request_id, choice.id)}
+                  >
+                    {choice.label}
+                  </button>
+                ))}
+              </div>
+            </article>
+          ))}
+        </section>
+      ) : null}
+      {questions.length > 0 ? (
+        <section className="interactions" aria-labelledby="questions-heading" data-questions>
+          <h2 id="questions-heading">Questions</h2>
+          {questions.map((question) => (
+            <article key={question.request_id} data-question-id={question.request_id}>
+              {question.questions.map((prompt) => (
+                <fieldset key={prompt.id}>
+                  <legend>{prompt.header}</legend>
+                  <p>{prompt.question}</p>
+                  <div className="section-header__actions">
+                    {prompt.options.map((option) => (
+                      <button
+                        key={option.id}
+                        type="button"
+                        data-action="question-option"
+                        data-prompt={prompt.id}
+                        data-option={option.id}
+                        aria-pressed={
+                          answers[question.request_id]?.[prompt.id] === option.id
+                        }
+                        onClick={() =>
+                          setQuestionAnswer(question.request_id, prompt.id, option.id)
+                        }
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                  {prompt.allow_custom ? (
+                    <label>
+                      Custom answer
+                      <input
+                        type={prompt.secret ? "password" : "text"}
+                        data-action="question-custom"
+                        data-prompt={prompt.id}
+                        value={answers[question.request_id]?.[prompt.id] ?? ""}
+                        onChange={(event) =>
+                          setQuestionAnswer(
+                            question.request_id,
+                            prompt.id,
+                            event.target.value,
+                          )
+                        }
+                      />
+                    </label>
+                  ) : null}
+                </fieldset>
+              ))}
+              <button
+                type="button"
+                data-action="answer-question"
+                disabled={
+                  interactionBusy ||
+                  question.questions.some(
+                    (prompt) => !answers[question.request_id]?.[prompt.id],
+                  )
+                }
+                onClick={() => void submitAnswers(question)}
+              >
+                Submit answers
+              </button>
+            </article>
+          ))}
+        </section>
       ) : null}
       <section className="catalog" aria-labelledby="harness-heading">
         <h2 id="harness-heading">Harness</h2>

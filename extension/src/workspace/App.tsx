@@ -17,6 +17,8 @@ import {
   request,
   type Approval,
   type AuditEvent,
+  type Checkpoint,
+  type CheckpointDiff,
   type EffortCatalog,
   type Harness,
   type LocalImportReport,
@@ -30,6 +32,7 @@ import {
   type QueueDrainResult,
   type QueueEntry,
   type HandoffPreview,
+  type LatestDiff,
   type QueuePage,
   type QuestionRequest,
   type RetryableTurn,
@@ -133,6 +136,10 @@ export function App() {
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [activityBusy, setActivityBusy] = useState(false);
+  const [latestDiff, setLatestDiff] = useState<LatestDiff | null>(null);
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
+  const [changesBusy, setChangesBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -317,12 +324,14 @@ export function App() {
               setTurnRunning(false);
               setPolling(false);
               void refreshRetryable(thread.id);
+              void refreshChanges(thread.id);
               return;
             }
           } else if (sawActivity) {
             setTurnRunning(false);
             setPolling(false);
             void refreshRetryable(thread.id);
+            void refreshChanges(thread.id);
             return;
           }
         }
@@ -491,6 +500,41 @@ export function App() {
       setError(String(caught));
     } finally {
       setSteerBusy(false);
+    }
+  }
+
+  async function refreshChanges(threadId = thread?.id) {
+    if (!threadId) return;
+    setChangesBusy(true);
+    try {
+      const [diff, checkpointPage] = await Promise.all([
+        request<LatestDiff>("latest-diff", { thread: threadId }),
+        request<{ checkpoints: Checkpoint[] }>("checkpoints", { thread: threadId }),
+      ]);
+      setLatestDiff(diff);
+      setCheckpoints(checkpointPage.checkpoints);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setChangesBusy(false);
+    }
+  }
+
+  async function viewCheckpoint(turn: number) {
+    if (!thread) return;
+    setChangesBusy(true);
+    setError(null);
+    try {
+      setCheckpointDiff(
+        await request<CheckpointDiff>("checkpoint-diff", {
+          thread: thread.id,
+          turn,
+        }),
+      );
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setChangesBusy(false);
     }
   }
 
@@ -788,6 +832,7 @@ export function App() {
     void refreshQueue(summary.id);
     void refreshRetryable(summary.id);
     void refreshInteractions(summary.id);
+    void refreshChanges(summary.id);
   }
 
   async function loadHarness(harness: Harness) {
@@ -2078,6 +2123,48 @@ export function App() {
             <h3>Assistant</h3>
             <MessageBody text={live} role="assistant" live />
           </article>
+        ) : null}
+      </section>
+      <section className="changes" aria-labelledby="changes-heading" data-changes>
+        <div className="section-header">
+          <h2 id="changes-heading">Changes</h2>
+          <button
+            type="button"
+            data-action="refresh-changes"
+            onClick={() => void refreshChanges()}
+            disabled={changesBusy}
+          >
+            {changesBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        <h3>Latest diff</h3>
+        {latestDiff?.diff ? (
+          <pre data-latest-diff>{latestDiff.diff}</pre>
+        ) : (
+          <p className="workspace__detail">No diff recorded.</p>
+        )}
+        <h3>Checkpoints</h3>
+        {checkpoints.length === 0 ? (
+          <p className="workspace__detail">No checkpoints recorded.</p>
+        ) : (
+          <ul className="grant-list" data-checkpoints>
+            {checkpoints.map((checkpoint) => (
+              <li key={checkpoint.turn}>
+                <span>Turn {checkpoint.turn}</span>
+                <button
+                  type="button"
+                  data-action="view-checkpoint"
+                  data-turn={checkpoint.turn}
+                  onClick={() => void viewCheckpoint(checkpoint.turn)}
+                >
+                  View diff
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {checkpointDiff ? (
+          <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
         ) : null}
       </section>
       <section className="activity" aria-labelledby="activity-heading" data-activity>

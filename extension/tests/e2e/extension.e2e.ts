@@ -729,6 +729,18 @@ try {
     throw new Error(`activity empty states missing: ${activityText}`);
   }
 
+  // Changes: the fake harness records no diff message or checkpoint.
+  await workspace.locator("[data-changes]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-changes"]').click();
+  await workspace
+    .locator("[data-changes]")
+    .getByText("No diff recorded.")
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator("[data-changes]")
+    .getByText("No checkpoints recorded.")
+    .waitFor({ timeout: 15000 });
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

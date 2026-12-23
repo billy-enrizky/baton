@@ -548,24 +548,14 @@ async function stopAutoStartedServer() {
     cleanupDb.close();
     const pid = claims[0]?.pid;
     if (!pid) return;
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      return;
-    }
+    const signal = (name: string) =>
+      Bun.spawnSync(["kill", `-${name}`, String(pid)]).exitCode === 0;
+    if (!signal("TERM")) return;
     for (let attempt = 0; attempt < 100; attempt++) {
-      try {
-        process.kill(pid, 0);
-      } catch {
-        return;
-      }
+      if (!signal("0")) return;
       await Bun.sleep(25);
     }
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // The auto-started host already exited.
-    }
+    signal("KILL");
   } catch {
     // No auto-started store exists when startup failed early.
   }
@@ -611,6 +601,21 @@ try {
   const heading = await workspace.locator("h1").textContent();
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const openWorkspace = workspace.locator('[data-action="open-workspace"]');
+  if ((await openWorkspace.count()) > 0) {
+    if ((await workspace.locator('[data-home="true"]').count()) !== 1) {
+      throw new Error("the empty workspace did not start in the home composer");
+    }
+    if (await workspace.locator(".catalog").count()) {
+      throw new Error("the home composer exposed the full harness catalog");
+    }
+    if (await workspace.locator(".sidebar").isVisible()) {
+      throw new Error("the home sidebar did not start collapsed");
+    }
+    await openWorkspace.click();
+    await workspace.locator(".catalog").waitFor({ timeout: 15000 });
+    await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
+  }
   budgets.startupMs = Date.now() - startupStarted;
   const firstStatus = await workspace.locator(".workspace__status").textContent();
   if (!existsSync(join(batonHome, "native-host", "credentials.json"))) {

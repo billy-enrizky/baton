@@ -43,6 +43,8 @@ Set `BATON_HEADFUL=1` to run headful and `BATON_CHROME_EXECUTABLE=/path/to/chrom
 
 No separate `baton serve` terminal is needed. The native host starts the local server on first use and leaves it running for later connections.
 
+The first open shows a centered composer and a collapsed sidebar. Use `Open workspace` to reveal the harness, terminal, files, browser, and settings surfaces. Sending a prompt or opening a thread switches to the normal transcript view.
+
 ## Native host
 
 The extension talks to `baton native-host` over Chrome native messaging. The host translates Chrome's length-prefixed frames to the Baton host socket and owns no state.

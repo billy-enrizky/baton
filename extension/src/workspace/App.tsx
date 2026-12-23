@@ -223,6 +223,7 @@ export function App() {
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [threadQuery, setThreadQuery] = useState("");
   const [projectScope, setProjectScope] = useState("");
+  const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(280);
@@ -1079,6 +1080,11 @@ export function App() {
     });
   }
 
+  function toggleWorkspaceList() {
+    setSidebarOpen(true);
+    setWorkspaceListOpen((current) => !current);
+  }
+
   function resetThread() {
     setThread(null);
     setMessages([]);
@@ -1877,6 +1883,14 @@ export function App() {
   return (
     <div className="workspace-shell">
       <nav className="app-rail" aria-label="Workspace sections">
+        <button
+          type="button"
+          data-rail="workspaces"
+          aria-expanded={workspaceListOpen}
+          onClick={toggleWorkspaceList}
+        >
+          Workspaces
+        </button>
         <button type="button" data-rail="threads" onClick={toggleSidebar}>
           Threads
         </button>
@@ -2045,6 +2059,60 @@ export function App() {
             ))}
           </select>
         </label>
+        {workspaceListOpen ? (
+          <section
+            className="workspace-list"
+            aria-label="Workspaces"
+            data-workspace-list
+          >
+            <h3>Workspaces</h3>
+            {projects.length === 0 ? (
+              <p className="sidebar__empty">No workspaces yet.</p>
+            ) : (
+              <ul className="thread-list">
+                <li>
+                  <button
+                    type="button"
+                    className="thread-row"
+                    data-workspace=""
+                    aria-current={projectScope === ""}
+                    onClick={() => {
+                      setProjectScope("");
+                      setWorkspaceListOpen(false);
+                    }}
+                  >
+                    <span className="thread-row__title">All projects</span>
+                    <span className="thread-row__provider">
+                      {countLabel(threads.length, "thread")}
+                    </span>
+                  </button>
+                </li>
+                {projects.map((cwd) => (
+                  <li key={cwd}>
+                    <button
+                      type="button"
+                      className="thread-row"
+                      data-workspace={cwd}
+                      aria-current={projectScope === cwd}
+                      onClick={() => {
+                        setProjectScope(cwd);
+                        setWorkspaceListOpen(false);
+                      }}
+                    >
+                      <span className="thread-row__title">{cwd}</span>
+                      <span className="thread-row__provider">
+                        {countLabel(
+                          threads.filter((entry) => entry.cwd === cwd).length,
+                          "thread",
+                        )}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        ) : null}
         {Object.keys(drafts).length > 0 ? (
           <section className="drafts" aria-label="Drafts" data-drafts>
             <h3>Drafts</h3>

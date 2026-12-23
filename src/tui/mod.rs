@@ -2832,6 +2832,9 @@ pub struct TuiState {
     model_request_id: u64,
     handoff_request: u64,
     banner_cache: std::cell::RefCell<Option<(String, Vec<Line<'static>>)>>,
+    /// Provider defaults resolved for the open thread's working directory.
+    /// Cleared with the banner cache on every config write and thread switch.
+    config_cache: std::cell::RefCell<ConfigCache>,
     orchestration_pending: bool,
     /// The thread that started the current orchestration and the run
     /// generation. Worker tabs are inserted next to it in plan order, and a
@@ -3321,6 +3324,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         model_request_id: 0,
         handoff_request: 0,
         banner_cache: std::cell::RefCell::new(None),
+        config_cache: std::cell::RefCell::new(ConfigCache::default()),
         orchestration_pending: false,
         orchestration_source: None,
         orchestration_generation: 0,
@@ -3895,7 +3899,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                     };
                     resume_tui(&mut terminal)?;
                     state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
-                    state.banner_cache.borrow_mut().take();
+                    state.invalidate_config();
                     state.notice = Some(notice);
                 }
                 Err(error) => {
@@ -9744,8 +9748,8 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     );
                 }
             }
-            if let Ok(agents) = crate::config::configured_agents(&state.home) {
-                for (key, agent) in agents {
+            {
+                for (key, agent) in state.configured_agents() {
                     let model = agent.model.unwrap_or_else(|| "default".to_string());
                     push_suggestion(
                         &mut suggestions,
@@ -15246,6 +15250,7 @@ fn handle_key(
                         });
                         match result {
                             Ok((name, command)) => {
+                                state.invalidate_config();
                                 if let Some(key) = crate::types::ProviderKey::parse(&name) {
                                     state.new_agents.insert(key);
                                 }
@@ -15390,7 +15395,7 @@ fn handle_key(
                                 model_opt,
                             ) {
                                 Ok(()) => {
-                                    state.banner_cache.borrow_mut().take();
+                                    state.invalidate_config();
                                     let key = crate::types::ProviderKey::parse(&name).unwrap();
                                     state.new_agents.insert(key);
                                     state.notice = Some(format!(
@@ -18737,7 +18742,7 @@ fn handle_key(
                         }
                         if state.thread.id == thread_id {
                             state.thread.title = title.clone();
-                            state.banner_cache.borrow_mut().take();
+                            state.invalidate_config();
                         }
                         if let Some(tab) =
                             state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id)
@@ -22001,7 +22006,7 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
     state.shell_output = None;
     state.scroll_offset = 0;
     state.overlay = Overlay::None;
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     state.restore_composer();
     state.restore_run_state();
     let cwd = state.thread.cwd.clone();
@@ -26297,6 +26302,7 @@ fn handle_command(
         }
         "/multi" => {
             if args.is_empty() {
+                state.invalidate_config();
                 state.overlay = Overlay::MultiPicker {
                     selected: 0,
                     chosen: Vec::new(),
@@ -26311,6 +26317,7 @@ fn handle_command(
                 Err(message) => {
                     let split = split_multi_args(&args);
                     if split.providers.is_empty() && !split.prompt.trim().is_empty() {
+                        state.invalidate_config();
                         state.overlay = Overlay::MultiPicker {
                             selected: 0,
                             chosen: Vec::new(),
@@ -27460,7 +27467,10 @@ fn handle_command(
         "/switch" => {
             let target = args.first().map(String::as_str);
             match target {
-                None => state.overlay = Overlay::SwitchPicker { selected: 0 },
+                None => {
+                    state.invalidate_config();
+                    state.overlay = Overlay::SwitchPicker { selected: 0 };
+                }
                 Some(value) => match ProviderId::parse(value) {
                     Some(provider) => perform_switch(state, store, provider, args.get(1).cloned()),
                     None => {
@@ -27473,6 +27483,7 @@ fn handle_command(
                         match (key, configured) {
                             (Some(key), true) => apply_switch_agent(state, store, &key),
                             _ => {
+                                state.invalidate_config();
                                 state.overlay = Overlay::SwitchPicker { selected: 0 };
                                 state.notice = Some(format!(
                                     "no harness or configured agent named {value}; pick a target"
@@ -27596,7 +27607,7 @@ fn handle_command(
                 match result {
                     Ok(()) => {
                         state.thread.reasoning_effort = None;
-                        state.banner_cache.borrow_mut().take();
+                        state.invalidate_config();
                         state.notice = Some("reasoning effort cleared".into());
                     }
                     Err(error) => state.notice = Some(format!("cannot clear effort: {error}")),
@@ -27636,7 +27647,7 @@ fn handle_command(
                     match result {
                         Ok(()) => {
                             state.thread.reasoning_effort = Some(effort.clone());
-                            state.banner_cache.borrow_mut().take();
+                            state.invalidate_config();
                             state.notice = Some(format!("reasoning effort set to {effort}"));
                         }
                         Err(error) => state.notice = Some(format!("cannot set effort: {error}")),
@@ -27671,6 +27682,7 @@ fn handle_command(
                 state.notice = Some(format!("usage: /{}", auth_usage()));
                 return;
             }
+            state.invalidate_config();
             let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
             match (
                 args.first().map(String::as_str),
@@ -27882,7 +27894,7 @@ fn handle_command(
             state.thread.title = title.clone();
             let thread = state.thread.clone();
             remember_open_thread(state, &thread);
-            state.banner_cache.borrow_mut().take();
+            state.invalidate_config();
             state.notice = Some(format!("renamed to {title}"));
         }
         "/worktrees" => {
@@ -31528,7 +31540,7 @@ fn refresh_cwd_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, cwd: 
         .unwrap_or_default();
     state.prompt_history_index = None;
     state.custom_commands = discover_custom_commands(&state.home, cwd);
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
 }
 
 /// Loads user and project commands into one sorted list. Later directories win
@@ -31993,6 +32005,7 @@ fn open_model_picker(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     provider: ProviderId,
 ) {
+    state.invalidate_config();
     // The live catalog request targets this thread, so it has to exist first.
     // A new thread is only persisted on submit.
     let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
@@ -32036,6 +32049,7 @@ fn open_model_picker(
 /// `/model` starts at the harness list so every built-in catalog is one
 /// keypress away, then uses the existing model picker for that harness.
 fn open_model_provider_picker(state: &mut TuiState) {
+    state.invalidate_config();
     let targets = switch_targets(state);
     let selected = targets
         .iter()
@@ -32126,7 +32140,7 @@ fn apply_switch_agent(
             state.thread.reasoning_effort = None;
             state.context_windows.remove(&state.thread.id);
             state.context_used.remove(&state.thread.id);
-            state.banner_cache.borrow_mut().take();
+            state.invalidate_config();
             state.set_session_mode(store, SessionMode::Single);
             state.permission_mode = PermissionMode::Default;
             state.notice = Some(format!("switched to agent {key}"));
@@ -32157,7 +32171,7 @@ fn perform_switch(
         state.notice = Some(hint);
         return;
     }
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let resolved = state.resolved_config();
     let default_model = resolved.for_provider(provider).model.clone();
     let display_model = model.clone().unwrap_or(default_model);
     let result = {
@@ -32180,12 +32194,12 @@ fn perform_switch(
             if !provider.supports_effort() {
                 state.thread.reasoning_effort = None;
             }
-            state.banner_cache.borrow_mut().take();
+            state.invalidate_config();
             state.set_session_mode(store, SessionMode::Single);
-            state.permission_mode =
-                resolve_config(&state.home, std::path::Path::new(&state.thread.cwd))
-                    .for_provider(provider)
-                    .permission_mode;
+            state.permission_mode = state
+                .resolved_config()
+                .for_provider(provider)
+                .permission_mode;
             let existing = store
                 .lock()
                 .unwrap()
@@ -32227,9 +32241,7 @@ fn switch_targets(state: &TuiState) -> Vec<crate::types::ProviderKey> {
         .iter()
         .map(|provider| (*provider).into())
         .collect();
-    if let Ok(agents) = crate::config::configured_agents(&state.home) {
-        targets.extend(agents.into_keys());
-    }
+    targets.extend(state.configured_agents().into_keys());
     targets
 }
 
@@ -32319,9 +32331,9 @@ fn fit_header_rows(
 }
 
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let resolved = state.resolved_config();
     let current_config = thread_provider_config(state, state.thread.current_provider);
-    let agents = crate::config::configured_agents(&state.home).unwrap_or_default();
+    let agents = state.configured_agents();
     let mut lines = Vec::new();
     for (index, target) in switch_targets(state).into_iter().enumerate() {
         let denial = state
@@ -32725,7 +32737,7 @@ fn draw_multi_picker(
     worktrees: bool,
     prompt: &str,
 ) {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let resolved = state.resolved_config();
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
@@ -36111,7 +36123,7 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId, target: &Aut
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     state.overlay = Overlay::None;
     state.notice = Some(format!(
         "{} {}",
@@ -36234,7 +36246,7 @@ fn apply_api_source(
             let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
         }
     }
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     let mut notice = format!(
         "{} api credentials saved ({})",
         provider_label(provider),
@@ -36287,7 +36299,7 @@ fn apply_auth_mode(
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     state.notice = Some(format!("{provider} billing set to {}", mode.as_str()));
     // Each harness owns its subscription sign-in and opens the browser
     // itself; switching to the mode starts that flow.
@@ -36310,15 +36322,7 @@ fn thread_provider_config(
     provider: ProviderId,
 ) -> crate::config::EffectiveProviderConfig {
     let profile = thread_profile(state, provider);
-    crate::config::resolve_provider_config_pinned(
-        provider,
-        &state.home,
-        std::path::Path::new(&state.thread.cwd),
-        None,
-        None,
-        None,
-        profile.as_deref(),
-    )
+    state.provider_config(provider, profile.as_deref())
 }
 
 fn profile_usage() -> String {
@@ -36524,7 +36528,7 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
     } else {
         None
     };
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     let after = selection.map(str::to_string);
     let existing = state
         .store
@@ -36601,6 +36605,7 @@ fn create_profile_from(
     transaction
         .commit()
         .map_err(|error| format!("cannot save config: {error}"))?;
+    state.invalidate_config();
     state.notice = Some(format!("{provider} profile {name} created from {template}"));
     Ok(name.to_string())
 }
@@ -36837,7 +36842,7 @@ fn edit_profile_field(
             }
         }
     }
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     state.notice = Some(format!("{} {notice}", profile_target_label(provider, name)));
     Ok(())
 }
@@ -36900,7 +36905,7 @@ fn set_profile_mode(
     transaction
         .commit()
         .map_err(|error| format!("cannot save config: {error}"))?;
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     state.notice = Some(format!(
         "{} mode set to {}",
         profile_target_label(provider, name),
@@ -36962,7 +36967,7 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
         .as_deref()
         .and_then(|account| crate::keychain::delete_account(state.keychain.as_ref(), account).err())
         .map(|error| error.to_string());
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     if state.thread.current_provider == provider {
         state.context_windows.remove(&state.thread.id);
         state.context_used.remove(&state.thread.id);
@@ -37017,7 +37022,7 @@ fn rename_profile_action(
     let cache_error = crate::models::rename_cached_catalog_for(&state.home, provider, from, to)
         .err()
         .map(|error| error.to_string());
-    state.banner_cache.borrow_mut().take();
+    state.invalidate_config();
     let mut notice = format!(
         "{provider} profile {from} renamed to {to}; {pins} thread pin(s) and {sessions} native session(s) moved"
     );
@@ -37059,7 +37064,7 @@ fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
 }
 
 fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let resolved = state.resolved_config();
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let count = PROVIDERS.len() * 2;
     let selected = selected.min(count.saturating_sub(1));
@@ -37744,9 +37749,7 @@ fn draw_auth_provider_picker(
     let config = if provider == state.thread.current_provider {
         thread_provider_config(state, provider)
     } else {
-        resolve_config(&state.home, std::path::Path::new(&state.thread.cwd))
-            .for_provider(provider)
-            .clone()
+        state.resolved_config().for_provider(provider).clone()
     };
     let profile = config
         .profile
@@ -44386,7 +44389,7 @@ fn draw_orchestration_preview(
     state: &TuiState,
     preview: &OrchestrationPreview,
 ) {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let resolved = state.resolved_config();
     let mut lines = vec![
         Line::styled(
             "plan preview | enter run | esc edit",
@@ -44767,7 +44770,7 @@ fn composer_visual_rows(
 /// The provider, model, and billing row under the composer. It wraps at the
 /// inner width so a long model identifier never runs under the border.
 fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let resolved = state.resolved_config();
     let provider_config = resolved.for_provider(state.thread.current_provider);
     let effective_model = state
         .thread
@@ -45844,7 +45847,131 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     );
 }
 
+/// One working directory's resolved provider defaults. A picker redraw reads
+/// the harness settings files once, not once per frame.
+#[derive(Default)]
+struct ConfigCache {
+    cwd: String,
+    resolved: Option<Arc<crate::config::EffectiveConfig>>,
+    agents: Option<
+        std::collections::BTreeMap<crate::types::ProviderKey, crate::config::ConfiguredAgent>,
+    >,
+    providers: Vec<(
+        (ProviderId, Option<String>),
+        crate::config::EffectiveProviderConfig,
+    )>,
+}
+
+impl ConfigCache {
+    fn resolved_for(&self, cwd: &str) -> Option<Arc<crate::config::EffectiveConfig>> {
+        if self.cwd == cwd {
+            self.resolved.clone()
+        } else {
+            None
+        }
+    }
+
+    fn provider_for(
+        &self,
+        cwd: &str,
+        provider: ProviderId,
+        profile: Option<&str>,
+    ) -> Option<crate::config::EffectiveProviderConfig> {
+        if self.cwd != cwd {
+            return None;
+        }
+        self.providers
+            .iter()
+            .find(|((cached, name), _)| *cached == provider && name.as_deref() == profile)
+            .map(|(_, config)| config.clone())
+    }
+
+    fn store_resolved(&mut self, cwd: &str, resolved: &Arc<crate::config::EffectiveConfig>) {
+        self.reset(cwd);
+        self.resolved = Some(Arc::clone(resolved));
+    }
+
+    fn store_provider(
+        &mut self,
+        cwd: &str,
+        provider: ProviderId,
+        profile: Option<&str>,
+        config: &crate::config::EffectiveProviderConfig,
+    ) {
+        self.reset(cwd);
+        self.providers
+            .push(((provider, profile.map(str::to_string)), config.clone()));
+    }
+
+    fn reset(&mut self, cwd: &str) {
+        if self.cwd != cwd {
+            self.cwd = cwd.to_string();
+            self.resolved = None;
+            self.providers.clear();
+        }
+    }
+}
+
 impl TuiState {
+    fn configured_agents(
+        &self,
+    ) -> std::collections::BTreeMap<crate::types::ProviderKey, crate::config::ConfiguredAgent> {
+        if let Some(agents) = &self.config_cache.borrow().agents {
+            return agents.clone();
+        }
+        let agents = crate::config::configured_agents(&self.home).unwrap_or_default();
+        self.config_cache.borrow_mut().agents = Some(agents.clone());
+        agents
+    }
+
+    fn resolved_config(&self) -> Arc<crate::config::EffectiveConfig> {
+        let cwd = self.thread.cwd.clone();
+        if let Some(resolved) = self.config_cache.borrow().resolved_for(&cwd) {
+            return resolved;
+        }
+        let resolved = Arc::new(resolve_config(&self.home, std::path::Path::new(&cwd)));
+        self.config_cache
+            .borrow_mut()
+            .store_resolved(&cwd, &resolved);
+        resolved
+    }
+
+    fn provider_config(
+        &self,
+        provider: ProviderId,
+        profile: Option<&str>,
+    ) -> crate::config::EffectiveProviderConfig {
+        let cwd = self.thread.cwd.clone();
+        if let Some(config) = self
+            .config_cache
+            .borrow()
+            .provider_for(&cwd, provider, profile)
+        {
+            return config;
+        }
+        let config = crate::config::resolve_provider_config_pinned(
+            provider,
+            &self.home,
+            std::path::Path::new(&cwd),
+            None,
+            None,
+            None,
+            profile,
+        );
+        self.config_cache
+            .borrow_mut()
+            .store_provider(&cwd, provider, profile, &config);
+        config
+    }
+
+    /// Drop cached provider defaults together with the banner. Every config
+    /// write and thread switch already clears the banner, so the same points
+    /// keep both caches honest.
+    fn invalidate_config(&self) {
+        self.banner_cache.borrow_mut().take();
+        *self.config_cache.borrow_mut() = ConfigCache::default();
+    }
+
     /// A current turn, background turn, orchestration, or loading picker needs
     /// continuous frame ticks for its spinner. A PTY redraws on output instead.
     fn needs_animation(&self) -> bool {
@@ -47378,6 +47505,7 @@ mod tests {
             model_request_id: 0,
             handoff_request: 0,
             banner_cache: std::cell::RefCell::new(None),
+            config_cache: std::cell::RefCell::new(ConfigCache::default()),
             orchestration_pending: false,
             orchestration_source: None,
             orchestration_generation: 0,
@@ -54777,6 +54905,39 @@ mod tests {
             .find(|line| line.contains("claude subscription"))
             .expect("claude subscription row");
         assert!(claude_row.contains('…'), "{claude_row}");
+    }
+
+    #[test]
+    fn switch_picker_rereads_harness_settings_after_invalidation() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"claude":"model-before"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SwitchPicker { selected: 0 };
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("model-before"), "{text}");
+
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"claude":"model-after"}}"#,
+        )
+        .unwrap();
+        let cached = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            cached.contains("model-before") && !cached.contains("model-after"),
+            "a redraw reuses the snapshot: {cached}"
+        );
+
+        state.invalidate_config();
+        let fresh = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            fresh.contains("model-after"),
+            "the config write clears the snapshot: {fresh}"
+        );
     }
 
     #[test]

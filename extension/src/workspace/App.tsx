@@ -301,7 +301,14 @@ export function App() {
   const [paletteFiles, setPaletteFiles] = useState<string[]>([]);
   const [paletteGrep, setPaletteGrep] = useState<GrepMatch[]>([]);
   const [paletteSearching, setPaletteSearching] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [workspaceOpen, setWorkspaceOpen] = useState(() => {
+    try {
+      return sessionStorage.getItem("batonWorkspaceOpen") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
   const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
@@ -319,6 +326,7 @@ export function App() {
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const projects = Array.from(new Set(threads.map((entry) => entry.cwd))).sort();
+  const homeView = !workspaceOpen && !thread && messages.length === 0;
   const visibleThreads = threads.filter((entry) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
@@ -463,8 +471,9 @@ export function App() {
         }
         if (active && stored.terminalOpen === true) setTerminalOpen(true);
         if (active) {
-          if (stored.sidebarOpen === false) setSidebarOpen(false);
-          if (stored.sidebarOpen === undefined && window.matchMedia("(max-width: 800px)").matches) {
+          if (typeof stored.sidebarOpen === "boolean") {
+            setSidebarOpen(stored.sidebarOpen);
+          } else if (window.matchMedia("(max-width: 800px)").matches) {
             setSidebarOpen(false);
           }
           if (typeof stored.sidebarWidth === "number") {
@@ -1313,7 +1322,29 @@ export function App() {
     setProjectSaved(true);
   }
 
+  function openWorkspace(target?: string) {
+    setWorkspaceOpen(true);
+    setSidebarOpen(true);
+    try {
+      sessionStorage.setItem("batonWorkspaceOpen", "1");
+    } catch {
+      // Session storage can be unavailable in a restricted extension context.
+    }
+    void chrome.storage.local.set({ sidebarOpen: true });
+    if (target) {
+      requestAnimationFrame(() =>
+        document.getElementById(target)?.scrollIntoView({ block: "start" }),
+      );
+    }
+  }
+
   function startNewThread() {
+    setWorkspaceOpen(true);
+    try {
+      sessionStorage.setItem("batonWorkspaceOpen", "1");
+    } catch {
+      // Session storage can be unavailable in a restricted extension context.
+    }
     resetThread();
     window.history.pushState({ batonThread: null }, "");
   }
@@ -2131,7 +2162,7 @@ export function App() {
     {
       id: "settings",
       label: "/settings",
-      action: () => document.getElementById("settings-heading")?.scrollIntoView(),
+      action: () => openWorkspace("settings-heading"),
     },
     { id: "find", label: "/find", action: () => setFindOpen(true) },
     { id: "new", label: "/new", action: startNewThread },
@@ -2219,38 +2250,59 @@ export function App() {
     {
       id: "focus-open-url",
       label: "Open URL",
-      action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+      action: () => {
+        openWorkspace();
+        requestAnimationFrame(() =>
+          document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+        );
+      },
     },
     {
       id: "add-quick-command",
       label: "Add quick command",
-      action: () =>
-        document.querySelector<HTMLInputElement>('input[name="quickLabel"]')?.focus(),
+      action: () => {
+        openWorkspace();
+        requestAnimationFrame(() =>
+          document.querySelector<HTMLInputElement>('input[name="quickLabel"]')?.focus(),
+        );
+      },
+    },
+    {
+      id: "open-workspace",
+      label: "Open workspace",
+      action: () => openWorkspace(),
     },
     {
       id: "open-settings",
       label: "Open settings",
-      action: () => document.getElementById("settings-heading")?.scrollIntoView(),
+      action: () => openWorkspace("settings-heading"),
     },
     {
       id: "switch-account",
       label: "Switch harness account",
       action: () => {
-        document.getElementById("settings-accounts")?.scrollIntoView();
-        document
-          .querySelector<HTMLSelectElement>('select[name^="profile-"]')
-          ?.focus();
+        openWorkspace("settings-accounts");
+        requestAnimationFrame(() =>
+          document
+            .querySelector<HTMLSelectElement>('select[name^="profile-"]')
+            ?.focus(),
+        );
       },
     },
     {
       id: "focus-search",
       label: "Search the web",
-      action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+      action: () => {
+        openWorkspace();
+        requestAnimationFrame(() =>
+          document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+        );
+      },
     },
     {
       id: "openbrowser",
       label: "Open OpenBrowser settings",
-      action: () => document.getElementById("openbrowser-heading")?.scrollIntoView(),
+      action: () => openWorkspace("openbrowser-heading"),
     },
   ];
 
@@ -2690,9 +2742,11 @@ export function App() {
   return (
     <div
       className="workspace-shell"
+      data-home={homeView ? "true" : "false"}
       data-panel={rightPanelOpen ? "open" : "closed"}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
+      {!homeView ? (
       <nav className="app-rail" aria-label="Workspace sections">
         <button
           type="button"
@@ -2741,6 +2795,7 @@ export function App() {
           Settings
         </button>
       </nav>
+      ) : null}
       <aside
         id="thread-sidebar"
         className="sidebar"
@@ -2990,21 +3045,21 @@ export function App() {
           <button
             type="button"
             data-action="footer-activity"
-            onClick={() => document.getElementById("activity-heading")?.scrollIntoView()}
+            onClick={() => openWorkspace("activity-heading")}
           >
             Activity
           </button>
           <button
             type="button"
             data-action="footer-usage"
-            onClick={() => document.getElementById("usage-heading")?.scrollIntoView()}
+            onClick={() => openWorkspace("usage-heading")}
           >
             Usage
           </button>
           <button
             type="button"
             data-action="footer-settings"
-            onClick={() => document.getElementById("settings-heading")?.scrollIntoView()}
+            onClick={() => openWorkspace("settings-heading")}
           >
             Settings
           </button>
@@ -3023,25 +3078,42 @@ export function App() {
             Threads
           </button>
           <h1>Baton</h1>
-          <span className="workspace__version">v{version}</span>
+          {!homeView ? (
+            <>
+              <span className="workspace__version">v{version}</span>
+              <button
+                type="button"
+                data-action="toggle-right-panel"
+                aria-expanded={rightPanelOpen}
+                onClick={toggleRightPanel}
+              >
+                Panel
+              </button>
+              <button type="button" data-action="pop-out" onClick={popOut}>
+                Pop out
+              </button>
+            </>
+          ) : null}
+        </header>
+      {homeView ? (
+        <section className="home-hero" aria-labelledby="home-heading">
+          <h2 id="home-heading">What should we work on?</h2>
           <button
             type="button"
-            data-action="toggle-right-panel"
-            aria-expanded={rightPanelOpen}
-            onClick={toggleRightPanel}
+            data-action="open-workspace"
+            onClick={() => openWorkspace()}
           >
-            Panel
+            Open workspace
           </button>
-          <button type="button" data-action="pop-out" onClick={popOut}>
-            Pop out
-          </button>
-        </header>
+        </section>
+      ) : null}
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
         {bridge.kind === "unavailable" ? (
           <p className="workspace__detail">{bridge.detail}</p>
         ) : null}
-        {localImport &&
+        {!homeView &&
+        localImport &&
         (localImport.sessions_found > 0 ||
           localImport.mcp_servers_found > 0 ||
           localImport.skills_found > 0 ||
@@ -3058,7 +3130,7 @@ export function App() {
           </p>
         ) : null}
       </section>
-      {localImport ? (
+      {!homeView && localImport ? (
         <details className="local-import" data-local-details>
           <summary>Local details</summary>
           {localImport.threads.length > 0 ? (
@@ -3222,6 +3294,7 @@ export function App() {
           ))}
         </section>
       ) : null}
+      {!homeView ? (
       <section className="catalog" aria-labelledby="harness-heading">
         <h2 id="harness-heading">Harness</h2>
         <ul className="harness-list">
@@ -3289,7 +3362,11 @@ export function App() {
           </button>
         </div>
       </section>
-      <section className="composer" aria-labelledby="composer-heading">
+      ) : null}
+      <section
+        className={homeView ? "composer composer--home" : "composer"}
+        aria-labelledby="composer-heading"
+      >
         <h2 id="composer-heading">New turn</h2>
         <label>
           Working directory
@@ -3353,6 +3430,59 @@ export function App() {
             ))}
           </ul>
         ) : null}
+        {homeView ? (
+          <div className="composer__home-controls">
+            <label>
+              Harness
+              <select
+                name="homeHarness"
+                value={selected}
+                onChange={(event) => {
+                  const harness = harnesses.find(
+                    (entry) => entry.id === event.target.value,
+                  );
+                  if (!harness) return;
+                  setSelected(harness.id);
+                  void loadHarness(harness);
+                }}
+              >
+                {harnesses.map((harness) => (
+                  <option key={harness.id} value={harness.id}>
+                    {harness.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Model
+              <select
+                name="homeModel"
+                value={model}
+                onChange={(event) => setModel(event.target.value)}
+              >
+                {models.map((entry) => (
+                  <option key={entry} value={entry}>
+                    {entry}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Effort
+              <select
+                name="homeEffort"
+                value={effort}
+                onChange={(event) => setEffort(event.target.value)}
+              >
+                {efforts.map((entry) => (
+                  <option key={entry} value={entry}>
+                    {entry}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        ) : null}
         <button
           type="button"
           data-action="send"
@@ -3411,6 +3541,8 @@ export function App() {
           </p>
         ) : null}
       </section>
+      {!homeView ? (
+        <>
       {handoff ? (
         <section className="handoff" aria-label="Handoff preview" data-handoff>
           <div className="section-header">
@@ -4386,6 +4518,8 @@ export function App() {
         ) : null}
       </section>
       {rightPanelOpen ? null : surfaces}
+        </>
+      ) : null}
       </main>
       {rightPanelOpen ? (
         <aside
@@ -4466,12 +4600,14 @@ export function App() {
           </ul>
         </aside>
       ) : null}
+      {!homeView ? (
       <footer className="status-bar" data-status-bar>
         <span>{status}</span>
         <span>{thread ? thread.title : "No thread"}</span>
         <span>{terminalOpen ? "Terminal open" : "Terminal closed"}</span>
         <span>{queue.length > 0 ? `${queue.length} queued` : "Queue empty"}</span>
       </footer>
+      ) : null}
       {paletteOpen ? (
         <div
           className="command-backdrop"

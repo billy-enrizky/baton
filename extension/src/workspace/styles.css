@@ -1508,3 +1508,114 @@ textarea:focus-visible {
   font-size: 13px;
   opacity: 0.7;
 }
+
+.workspace-shell[data-home="true"] {
+  grid-template-areas: "main";
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 960px;
+}
+
+.workspace-shell[data-home="true"] .sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 20;
+  background: var(--canvas);
+}
+
+.workspace-shell[data-home="true"] .workspace {
+  max-width: 820px;
+  padding: 12vh 24px 24px;
+}
+
+.workspace-shell[data-home="true"] .workspace__header {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.workspace-shell[data-home="true"] .workspace__status {
+  padding-top: 12px;
+  text-align: center;
+}
+
+.workspace-shell[data-home="true"] .workspace__status p {
+  margin-inline: auto;
+}
+
+.workspace-shell[data-home="true"] .local-import {
+  max-width: 640px;
+  margin: 12px auto 0;
+}
+
+.home-hero {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.home-hero h2 {
+  margin: 0;
+  font-size: clamp(26px, 4vw, 36px);
+  font-weight: 400;
+  letter-spacing: -0.03em;
+}
+
+.home-hero button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.home-hero button:hover,
+.home-hero button:focus-visible {
+  opacity: 1;
+}
+
+.composer--home {
+  padding-top: 0;
+}
+
+.composer--home > h2,
+.composer--home > label:first-of-type {
+  display: none;
+}
+
+.composer--home textarea {
+  min-height: 140px;
+  padding: 14px;
+  border-radius: 12px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.composer__home-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.composer__home-controls label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.composer__home-controls select {
+  min-width: 140px;
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 6px 8px;
+  font: inherit;
+}
+
+.composer--home button[data-action="send"] {
+  justify-self: end;
+}

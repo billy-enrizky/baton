@@ -23,9 +23,12 @@ import {
   type ModelCatalog,
   type OpenBrowserInstallResult,
   type OpenBrowserStatus,
+  type InterruptResult,
   type QueueDrainResult,
   type QueueEntry,
   type QueuePage,
+  type SteerResult,
+  type SteerStatus,
   type Thread,
   type ThreadSummary,
 } from "./catalog";
@@ -101,6 +104,8 @@ export function App() {
   const [polling, setPolling] = useState(false);
   const [turnRunning, setTurnRunning] = useState(false);
   const [sending, setSending] = useState(false);
+  const [steerBusy, setSteerBusy] = useState(false);
+  const [turnNotice, setTurnNotice] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
@@ -133,6 +138,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
   const draining = useRef(false);
+  const drainGraceUntil = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const visibleThreads = threads.filter((entry) => {
@@ -264,7 +270,8 @@ export function App() {
         setTurnRunning(running);
         if (running) sawActivity = true;
         setLive(page.live?.text ?? "");
-        if (sawActivity && !running) {
+        const inDrainGrace = Date.now() < drainGraceUntil.current;
+        if (!running && (sawActivity || inDrainGrace)) {
           const queued = await request<QueuePage>("queue", { thread: thread.id });
           if (!active) return;
           setQueue(queued.queue);
@@ -283,7 +290,7 @@ export function App() {
               setPolling(false);
               return;
             }
-          } else {
+          } else if (sawActivity) {
             setTurnRunning(false);
             setPolling(false);
             return;
@@ -374,6 +381,7 @@ export function App() {
       });
       await refreshQueue(threadId);
       if (result.drained) {
+        drainGraceUntil.current = Date.now() + 5000;
         setTurnRunning(true);
         setPolling(true);
         return "drained";
@@ -388,6 +396,71 @@ export function App() {
       return "error";
     } finally {
       draining.current = false;
+    }
+  }
+
+  async function steerRunning() {
+    if (!thread || !prompt.trim() || steerBusy) return;
+    const text = prompt;
+    setSteerBusy(true);
+    setError(null);
+    setTurnNotice(null);
+    try {
+      let result: SteerResult | SteerStatus = await request<SteerResult>("steer", {
+        thread: thread.id,
+        text,
+        idempotency_key: crypto.randomUUID(),
+      });
+      const deadline = Date.now() + 12000;
+      while (result.pending && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        result = await request<SteerStatus>("steer-status", {
+          thread: thread.id,
+          text,
+        });
+      }
+      if (result.delivered) {
+        setPrompt("");
+        setTurnNotice("Steer delivered to the running turn.");
+      } else if (result.rejected) {
+        await request("queue-add", {
+          thread: thread.id,
+          text,
+          idempotency_key: crypto.randomUUID(),
+        });
+        setPrompt("");
+        await refreshQueue(thread.id);
+        setTurnNotice(
+          `Steer not delivered (${result.reason ?? "unknown"}); queued for after this turn.`,
+        );
+      } else {
+        setTurnNotice("Steer sent; the harness has not confirmed delivery.");
+      }
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSteerBusy(false);
+    }
+  }
+
+  async function interruptRunning() {
+    if (!thread || steerBusy) return;
+    setSteerBusy(true);
+    setError(null);
+    setTurnNotice(null);
+    try {
+      const result = await request<InterruptResult>("interrupt", {
+        thread: thread.id,
+        idempotency_key: crypto.randomUUID(),
+      });
+      setTurnNotice(
+        result.accepted ? "Interrupt requested." : "The host did not accept the interrupt.",
+      );
+      setPolling(true);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSteerBusy(false);
     }
   }
 
@@ -435,6 +508,7 @@ export function App() {
     setPrompt("");
     setQueue([]);
     setTurnRunning(false);
+    setTurnNotice(null);
     setPolling(false);
     void chrome.storage.local.remove("thread");
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
@@ -518,6 +592,7 @@ export function App() {
     setLive("");
     setQueue([]);
     setTurnRunning(summary.running_turns > 0);
+    setTurnNotice(null);
     setThread(next);
     setPolling(true);
     void chrome.storage.local.set({ thread: next });
@@ -800,6 +875,7 @@ export function App() {
         void chrome.storage.local.set({ thread: target });
       }
       const text = prompt;
+      setTurnNotice(null);
       if (turnRunning || polling || queue.length > 0) {
         await request("queue-add", {
           thread: target.id,
@@ -867,6 +943,12 @@ export function App() {
     },
     { id: "read-active", label: "Read active page", action: () => void readActivePage() },
     { id: "read-tabs", label: "Read tabs", action: () => void readTabsNow() },
+    { id: "steer", label: "Steer running turn", action: () => void steerRunning() },
+    {
+      id: "interrupt",
+      label: "Interrupt running turn",
+      action: () => void interruptRunning(),
+    },
     {
       id: "focus-open-url",
       label: "Open URL",
@@ -1158,6 +1240,31 @@ export function App() {
                 ? "Queue prompt"
                 : "Send prompt"}
         </button>
+        {turnRunning ? (
+          <div className="composer__turn-actions">
+            <button
+              type="button"
+              data-action="steer"
+              onClick={() => void steerRunning()}
+              disabled={!prompt.trim() || steerBusy}
+            >
+              Steer running turn
+            </button>
+            <button
+              type="button"
+              data-action="interrupt"
+              onClick={() => void interruptRunning()}
+              disabled={steerBusy}
+            >
+              Interrupt
+            </button>
+          </div>
+        ) : null}
+        {turnNotice ? (
+          <p className="workspace__detail" role="status" data-turn-notice>
+            {turnNotice}
+          </p>
+        ) : null}
       </section>
       {thread ? (
         <section className="queue" aria-labelledby="queue-heading" data-queue>

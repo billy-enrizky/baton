@@ -54,6 +54,8 @@ pub enum AuditAction {
     SnippetAdd,
     SnippetRemove,
     TurnSubmitRequest,
+    TurnSteer,
+    TurnInterrupt,
     QueueAdd,
     QueueClear,
     QueueDelete,
@@ -114,6 +116,8 @@ impl AuditAction {
             AuditAction::SnippetAdd => "snippet.add",
             AuditAction::SnippetRemove => "snippet.remove",
             AuditAction::TurnSubmitRequest => "turn.submit_request",
+            AuditAction::TurnSteer => "turn.steer",
+            AuditAction::TurnInterrupt => "turn.interrupt",
             AuditAction::QueueAdd => "queue.add",
             AuditAction::QueueClear => "queue.clear",
             AuditAction::QueueDelete => "queue.delete",
@@ -193,9 +197,11 @@ impl AuditAction {
             | AuditAction::MemoryRemove
             | AuditAction::MemoryClear
             | AuditAction::SkillToggle => SETTINGS_SCOPE,
-            AuditAction::TurnSubmitRequest | AuditAction::QueueAdd | AuditAction::QueueDelete => {
-                OPERATE_SCOPE
-            }
+            AuditAction::TurnSubmitRequest
+            | AuditAction::TurnSteer
+            | AuditAction::TurnInterrupt
+            | AuditAction::QueueAdd
+            | AuditAction::QueueDelete => OPERATE_SCOPE,
             AuditAction::ThreadCreate
             | AuditAction::PtyOpen
             | AuditAction::PtyWrite

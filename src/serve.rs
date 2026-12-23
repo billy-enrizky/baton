@@ -438,6 +438,18 @@ impl LiveReplies {
 }
 
 /// The handle a socket client uses to submit work to the host engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SteerOutcomeRecord {
+    thread_id: String,
+    text: String,
+    delivered: bool,
+    reason: Option<String>,
+}
+
+type SteerOutcomes = Arc<Mutex<Vec<SteerOutcomeRecord>>>;
+
+type PendingDrains = Arc<Mutex<std::collections::HashSet<(String, String)>>>;
+
 #[derive(Clone)]
 pub struct EngineLink {
     sender: tokio::sync::mpsc::UnboundedSender<crate::runtime::EngineCommand>,
@@ -449,6 +461,8 @@ pub struct EngineLink {
     /// Incremented on every clear. A publication captured before the clear
     /// must not restore the text after it.
     live_generation: Arc<AtomicU64>,
+    steer_outcomes: SteerOutcomes,
+    pending_drains: PendingDrains,
 }
 
 impl EngineLink {
@@ -488,6 +502,8 @@ impl EngineLink {
             questions,
             live,
             live_generation,
+            steer_outcomes: SteerOutcomes::default(),
+            pending_drains: PendingDrains::default(),
         }
     }
 
@@ -598,6 +614,47 @@ impl EngineLink {
         !self.sender.is_closed()
     }
 
+    /// Delivers a steer to the running turn. The result arrives as an engine
+    /// event, so the caller polls `take_steer_outcome` for the verdict.
+    pub fn steer(&self, thread_id: &str, text: &str) -> bool {
+        self.sender
+            .send(crate::runtime::EngineCommand::Steer {
+                thread_id: thread_id.to_string(),
+                text: text.to_string(),
+            })
+            .is_ok()
+    }
+
+    pub fn interrupt(&self, thread_id: &str) -> bool {
+        self.sender
+            .send(crate::runtime::EngineCommand::Interrupt {
+                thread_id: thread_id.to_string(),
+            })
+            .is_ok()
+    }
+
+    fn cancel_pending_drain(&self, thread_id: &str, text: &str) {
+        if let Ok(mut pending) = self.pending_drains.lock() {
+            pending.remove(&(thread_id.to_string(), text.to_string()));
+        }
+    }
+
+    /// Removes and returns the verdict for one steer. Matching includes the
+    /// text so a stale verdict for an earlier identical steer is consumed
+    /// first, in order.
+    pub fn take_steer_outcome(
+        &self,
+        thread_id: &str,
+        text: &str,
+    ) -> Option<(bool, Option<String>)> {
+        let mut outcomes = self.steer_outcomes.lock().ok()?;
+        let index = outcomes
+            .iter()
+            .position(|row| row.thread_id == thread_id && row.text == text)?;
+        let row = outcomes.remove(index);
+        Some((row.delivered, row.reason))
+    }
+
     /// Sends the next queued follow-up. The caller removed the queue row
     /// first, matching the TUI drain path, and `drain_queued` lets the engine
     /// admit the turn while other queue rows remain.
@@ -608,6 +665,9 @@ impl EngineLink {
         permission_mode: crate::types::PermissionMode,
     ) -> bool {
         self.clear_live(thread_id);
+        if let Ok(mut pending) = self.pending_drains.lock() {
+            pending.insert((thread_id.to_string(), text.to_string()));
+        }
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
                 display_text: None,
@@ -874,9 +934,6 @@ fn start_engine(
     let live = Arc::new(Mutex::new(LiveReplies::default()));
     let live_generation = Arc::new(AtomicU64::new(0));
     let event_secrets = event_secrets(home, root);
-    // The host has no UI to consume engine events. Turn events are read to
-    // keep remote interactions alive and to drop them when their turn ends.
-    std::thread::spawn(move || for _ in engine_event_receiver {});
     let approval_sink = approvals.clone();
     let question_sink = questions.clone();
     let live_sink = live.clone();
@@ -1020,13 +1077,17 @@ fn start_engine(
                 return;
             }
         };
-        let interrupts = runtime.block_on(async {
-            let mut handles = Vec::new();
+        let (interrupts, steers) = runtime.block_on(async {
+            let mut interrupts = Vec::new();
+            let mut steers = Vec::new();
             for adapter in &adapters {
                 let adapter = adapter.lock().await;
-                handles.push((adapter.id(), adapter.interrupt_handle()));
+                interrupts.push((adapter.id(), adapter.interrupt_handle()));
+                if let Some(steer) = adapter.steer_handle() {
+                    steers.push((adapter.id(), steer));
+                }
             }
-            handles
+            (interrupts, steers)
         });
         if let Err(error) = runtime.block_on(crate::runtime::run_engine(
             engine_store,
@@ -1034,7 +1095,7 @@ fn start_engine(
                 home: engine_home,
                 adapters,
                 interrupt_handles: interrupts,
-                steer_handles: Vec::new(),
+                steer_handles: steers,
                 command_receiver,
                 engine_event_sender,
                 turn_event_sender,
@@ -1043,18 +1104,104 @@ fn start_engine(
             eprintln!("baton: engine stopped: {error}");
         }
     });
-    (
-        EngineLink::with_live(
-            command_sender,
-            home.to_path_buf(),
-            root.to_path_buf(),
-            approvals,
-            questions,
-            live,
-            live_generation,
-        ),
-        thread,
-    )
+    let link = EngineLink::with_live(
+        command_sender,
+        home.to_path_buf(),
+        root.to_path_buf(),
+        approvals,
+        questions,
+        live,
+        live_generation,
+    );
+    let steer_outcomes = link.steer_outcomes.clone();
+    let pending_drains = link.pending_drains.clone();
+    let event_store = store.clone();
+    let event_home = home.to_path_buf();
+    // The host has no UI to consume engine events. Turn events are read to
+    // keep remote interactions alive and to drop them when their turn ends.
+    // Steer verdicts are kept for the request waiting on them. A queued
+    // follow-up whose submit is rejected goes back to the queue here, because
+    // the store can report the previous turn settled just before the engine
+    // releases its in-memory active-thread claim.
+    std::thread::spawn(move || {
+        for event in engine_event_receiver {
+            match event {
+                crate::runtime::EngineEvent::SteerDelivered { thread_id, text } => {
+                    if let Ok(mut outcomes) = steer_outcomes.lock() {
+                        outcomes.push(SteerOutcomeRecord {
+                            thread_id,
+                            text,
+                            delivered: true,
+                            reason: None,
+                        });
+                        if outcomes.len() > 64 {
+                            let excess = outcomes.len() - 64;
+                            outcomes.drain(0..excess);
+                        }
+                    }
+                }
+                crate::runtime::EngineEvent::SteerRejected {
+                    thread_id,
+                    text,
+                    reason,
+                } => {
+                    if let Ok(mut outcomes) = steer_outcomes.lock() {
+                        outcomes.push(SteerOutcomeRecord {
+                            thread_id,
+                            text,
+                            delivered: false,
+                            reason: Some(reason),
+                        });
+                        if outcomes.len() > 64 {
+                            let excess = outcomes.len() - 64;
+                            outcomes.drain(0..excess);
+                        }
+                    }
+                }
+                crate::runtime::EngineEvent::UserEcho {
+                    thread_id, text, ..
+                } => {
+                    if let Ok(mut pending) = pending_drains.lock() {
+                        pending.remove(&(thread_id, text));
+                    }
+                }
+                crate::runtime::EngineEvent::TurnRejected {
+                    thread_id,
+                    text,
+                    reason,
+                    ..
+                } => {
+                    let was_pending = pending_drains
+                        .lock()
+                        .map(|mut pending| pending.remove(&(thread_id.clone(), text.clone())))
+                        .unwrap_or(false);
+                    if was_pending {
+                        if let Ok(store) = event_store.lock() {
+                            let _ = store.enqueue_message(&thread_id, &text);
+                            let installation = crate::claim::installation_id(&event_home)
+                                .unwrap_or_else(|| "unclaimed".into());
+                            if let Ok(event) = crate::audit::event(
+                                crate::audit::HOST_ENGINE_ACTOR,
+                                &installation,
+                                Some(&thread_id),
+                                Some(&thread_id),
+                                crate::audit::AuditAction::QueueAdd,
+                                &json!({
+                                    "thread_id": thread_id,
+                                    "restored": true,
+                                    "reason": reason,
+                                }),
+                            ) {
+                                let _ = store.append_audit_event(&event);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    (link, thread)
 }
 
 /// The host's provider engines, one per project.
@@ -1818,6 +1965,8 @@ fn handle_socket_line_with_pty(
             | "queue-clear"
             | "queue-delete"
             | "queue-drain"
+            | "steer"
+            | "interrupt"
             | "trust-request"
             | "thread-create"
             | "pty-open"
@@ -2635,6 +2784,18 @@ fn handle_socket_line_with_pty(
         let grant = grant.expect("queue-drain requires a verified grant");
         return queue_drain_request(store, engine, &grant, id, &value);
     }
+    if command == "steer" {
+        let grant = grant.expect("steer requires a verified grant");
+        return steer_request(store, engine, &grant, id, &value);
+    }
+    if command == "steer-status" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return steer_status_request(store, engine, grant, id, &value);
+    }
+    if command == "interrupt" {
+        let grant = grant.expect("interrupt requires a verified grant");
+        return interrupt_request(store, engine, &grant, id, &value);
+    }
     if command == "threads" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         return match threads(store, grant) {
@@ -2676,6 +2837,8 @@ const QUEUE_ADD_OPERATION: &str = "queue-add";
 const QUEUE_CLEAR_OPERATION: &str = "queue-clear";
 const QUEUE_DELETE_OPERATION: &str = "queue-delete";
 const QUEUE_DRAIN_OPERATION: &str = "queue-drain";
+const STEER_OPERATION: &str = "steer";
+const INTERRUPT_OPERATION: &str = "interrupt";
 
 fn parse_question_answers(
     args: &Map<String, Value>,
@@ -3932,6 +4095,7 @@ fn queue_drain_request(
     ) {
         Ok(crate::store::QueueDeleteOutcome::Deleted { message, .. }) => {
             if !engine.submit_queued(&thread.id, &message.text, thread.permission_mode) {
+                engine.cancel_pending_drain(&thread.id, &message.text);
                 let remaining = store.list_queued_messages(&thread.id).unwrap_or_default();
                 let mut restored = vec![message.text.clone()];
                 restored.extend(remaining.iter().cloned());
@@ -4060,6 +4224,247 @@ fn queue_delete_request(
         }
         Err(error) => error_response(id, "internal", error.to_string()),
     }
+}
+
+fn steer_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(engine) = engine else {
+        return error_response(
+            id,
+            "not_implemented",
+            "this host has no engine; start baton serve without --stdio",
+        );
+    };
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let text = match args.get("text") {
+        Some(Value::String(text)) if !text.trim().is_empty() && text.len() <= 64 * 1024 => {
+            text.as_str()
+        }
+        Some(Value::String(text)) if text.len() > 64 * 1024 => {
+            return error_response(
+                id,
+                "malformed_line",
+                "steer args.text is too long (max 65536 bytes)",
+            )
+        }
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "steer args.text must be a non-empty string",
+            )
+        }
+    };
+    let key = match request_key(&args, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    match store.replay_idempotent_request(key, STEER_OPERATION) {
+        Ok(Some(stored)) => return replay_response(id, &stored),
+        Ok(None) => {}
+        Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
+    }
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    let engine = match engine.engine_for(&cwd) {
+        Ok(engine) => engine,
+        Err(error) => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("cannot use project {}: {error}", cwd.display()),
+            )
+        }
+    };
+    if !engine.is_running() {
+        return error_response(id, "internal", "the host engine is not running");
+    }
+    if !engine.steer(&thread.id, text) {
+        return error_response(id, "internal", "the host engine is not running");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    let mut verdict = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(found) = engine.take_steer_outcome(&thread.id, text) {
+            verdict = Some(found);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let (delivered, rejected, reason) = match verdict {
+        Some((true, _)) => (true, false, None),
+        Some((false, reason)) => (false, true, reason),
+        None => (false, false, None),
+    };
+    let body = json!({
+        "thread_id": thread.id,
+        "accepted": true,
+        "delivered": delivered,
+        "rejected": rejected,
+        "pending": !delivered && !rejected,
+        "reason": reason,
+        "replayed": false,
+    });
+    let environment = engine.environment();
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::TurnSteer,
+        &json!({
+            "thread_id": thread.id,
+            "text_len": text.chars().count(),
+            "delivered": delivered,
+            "rejected": rejected,
+            "reason": reason,
+        }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    if let Err(error) = store.append_audit_event(&event) {
+        return error_response(id, "internal", error.to_string());
+    }
+    match store.claim_idempotent_request(key, STEER_OPERATION, &thread.id, &body.to_string()) {
+        Ok(Some(stored)) => return replay_response(id, &stored),
+        Ok(None) => {}
+        Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
+    }
+    response(id, body)
+}
+
+fn steer_status_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(engine) = engine else {
+        return error_response(
+            id,
+            "not_implemented",
+            "this host has no engine; start baton serve without --stdio",
+        );
+    };
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let text = match args.get("text") {
+        Some(Value::String(text)) if !text.is_empty() && text.len() <= 64 * 1024 => text.as_str(),
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "steer-status args.text must be a non-empty string",
+            )
+        }
+    };
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    let engine = match engine.engine_for(&cwd) {
+        Ok(engine) => engine,
+        Err(error) => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("cannot use project {}: {error}", cwd.display()),
+            )
+        }
+    };
+    let (pending, delivered, rejected, reason) = match engine.take_steer_outcome(&thread.id, text) {
+        Some((true, _)) => (false, true, false, None),
+        Some((false, reason)) => (false, false, true, reason),
+        None => (true, false, false, None),
+    };
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "pending": pending,
+            "delivered": delivered,
+            "rejected": rejected,
+            "reason": reason,
+        }),
+    )
+}
+
+fn interrupt_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(engine) = engine else {
+        return error_response(
+            id,
+            "not_implemented",
+            "this host has no engine; start baton serve without --stdio",
+        );
+    };
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let key = match request_key(&args, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    match store.replay_idempotent_request(key, INTERRUPT_OPERATION) {
+        Ok(Some(stored)) => return replay_response(id, &stored),
+        Ok(None) => {}
+        Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
+    }
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    let engine = match engine.engine_for(&cwd) {
+        Ok(engine) => engine,
+        Err(error) => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("cannot use project {}: {error}", cwd.display()),
+            )
+        }
+    };
+    if !engine.is_running() {
+        return error_response(id, "internal", "the host engine is not running");
+    }
+    let accepted = engine.interrupt(&thread.id);
+    let body = json!({
+        "thread_id": thread.id,
+        "accepted": accepted,
+        "replayed": false,
+    });
+    let environment = engine.environment();
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::TurnInterrupt,
+        &json!({ "thread_id": thread.id, "accepted": accepted }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    if let Err(error) = store.append_audit_event(&event) {
+        return error_response(id, "internal", error.to_string());
+    }
+    match store.claim_idempotent_request(key, INTERRUPT_OPERATION, &thread.id, &body.to_string()) {
+        Ok(Some(stored)) => return replay_response(id, &stored),
+        Ok(None) => {}
+        Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
+    }
+    response(id, body)
 }
 
 fn answer_request(
@@ -7090,6 +7495,259 @@ mod tests {
                 .filter(|action| *action == "turn.submit_request")
                 .count(),
             2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steer_and_interrupt_require_scope_and_record_audit() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "steer controls".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let outcomes = link.steer_outcomes.clone();
+        let engine = EnginePool::from_link(link);
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let denied = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                1,
+                "steer",
+                &format!(
+                    r#"{{"thread":"{}","text":"focus","idempotency_key":"steer-read"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+
+        outcomes.lock().unwrap().push(SteerOutcomeRecord {
+            thread_id: thread.id.clone(),
+            text: "focus".into(),
+            delivered: true,
+            reason: None,
+        });
+        let steered = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                2,
+                "steer",
+                &format!(
+                    r#"{{"thread":"{}","text":"focus","idempotency_key":"steer-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(steered["ok"], true, "{steered}");
+        assert_eq!(steered["result"]["accepted"], true);
+        assert_eq!(steered["result"]["delivered"], true);
+        assert_eq!(steered["result"]["rejected"], false);
+        assert_eq!(steered["result"]["pending"], false);
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Steer { thread_id, text }) => {
+                assert_eq!(thread_id, thread.id);
+                assert_eq!(text, "focus");
+            }
+            other => panic!(
+                "expected a steer command, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
+
+        let replay = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                3,
+                "steer",
+                &format!(
+                    r#"{{"thread":"{}","text":"focus","idempotency_key":"steer-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(replay["ok"], true, "{replay}");
+        assert_eq!(replay["result"]["replayed"], true);
+        assert!(receiver.try_recv().is_err(), "a replay steers nothing");
+
+        let pending = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                4,
+                "steer",
+                &format!(
+                    r#"{{"thread":"{}","text":"later","idempotency_key":"steer-2"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(pending["ok"], true, "{pending}");
+        assert_eq!(pending["result"]["pending"], true);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::runtime::EngineCommand::Steer { .. })
+        ));
+        outcomes.lock().unwrap().push(SteerOutcomeRecord {
+            thread_id: thread.id.clone(),
+            text: "later".into(),
+            delivered: true,
+            reason: None,
+        });
+        let status = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                5,
+                "steer-status",
+                &format!(r#"{{"thread":"{}","text":"later"}}"#, thread.id),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["result"]["pending"], false);
+        assert_eq!(status["result"]["delivered"], true);
+        let consumed = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                6,
+                "steer-status",
+                &format!(r#"{{"thread":"{}","text":"later"}}"#, thread.id),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(consumed["result"]["pending"], true);
+
+        let denied_interrupt = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                7,
+                "interrupt",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"interrupt-read"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(denied_interrupt["error"]["code"], "not_permitted");
+
+        let interrupted = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                8,
+                "interrupt",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"interrupt-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(interrupted["ok"], true, "{interrupted}");
+        assert_eq!(interrupted["result"]["accepted"], true);
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Interrupt { thread_id }) => {
+                assert_eq!(thread_id, thread.id);
+            }
+            other => panic!(
+                "expected an interrupt command, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
+        let interrupt_replay = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                9,
+                "interrupt",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"interrupt-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(interrupt_replay["ok"], true, "{interrupt_replay}");
+        assert_eq!(interrupt_replay["result"]["replayed"], true);
+        assert!(receiver.try_recv().is_err(), "a replay interrupts nothing");
+
+        let actions: Vec<String> = store
+            .list_audit_events(10)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "turn.steer")
+                .count(),
+            2
+        );
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|action| *action == "turn.interrupt")
+                .count(),
+            1
         );
     }
 

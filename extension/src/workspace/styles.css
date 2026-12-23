@@ -489,6 +489,10 @@ body {
   font-size: 12px;
 }
 
+.usage {
+  padding-top: 24px;
+}
+
 .activity {
   padding-top: 24px;
 }

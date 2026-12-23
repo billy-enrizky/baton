@@ -253,6 +253,29 @@ export type FilePreview = {
   text: string;
   truncated: boolean;
 };
+export type UsageRow = {
+  turn: number;
+  provider: string;
+  model: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cost_usd: number | null;
+  created_at: string;
+};
+
+export type UsageReport = {
+  thread_id: string;
+  totals: {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+    cost_usd: number;
+  };
+  rows: UsageRow[];
+};
 
 export type InterruptResult = {
   thread_id: string;

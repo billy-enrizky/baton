@@ -46,6 +46,7 @@ import {
   type Subagent,
   type Thread,
   type ThreadSummary,
+  type UsageReport,
 } from "./catalog";
 import {
   auditTabs,
@@ -151,6 +152,8 @@ export function App() {
   const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
   const [filesBusy, setFilesBusy] = useState(false);
+  const [usage, setUsage] = useState<UsageReport | null>(null);
+  const [usageBusy, setUsageBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -334,8 +337,11 @@ export function App() {
             } else {
               setTurnRunning(false);
               setPolling(false);
+              setTurnRunning(false);
+              setPolling(false);
               void refreshRetryable(thread.id);
               void refreshChanges(thread.id);
+              void refreshUsage(thread.id);
               return;
             }
           } else if (sawActivity) {
@@ -343,6 +349,7 @@ export function App() {
             setPolling(false);
             void refreshRetryable(thread.id);
             void refreshChanges(thread.id);
+            void refreshUsage(thread.id);
             return;
           }
         }
@@ -560,6 +567,18 @@ export function App() {
       setError(String(caught));
     } finally {
       setFilesBusy(false);
+    }
+  }
+
+  async function refreshUsage(threadId = thread?.id) {
+    if (!threadId) return;
+    setUsageBusy(true);
+    try {
+      setUsage(await request<UsageReport>("usage", { thread: threadId }));
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setUsageBusy(false);
     }
   }
 
@@ -902,6 +921,7 @@ export function App() {
     void refreshRetryable(summary.id);
     void refreshInteractions(summary.id);
     void refreshChanges(summary.id);
+    void refreshUsage(summary.id);
   }
 
   async function loadHarness(harness: Harness) {
@@ -2311,6 +2331,55 @@ export function App() {
         {checkpointDiff ? (
           <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
         ) : null}
+      </section>
+      <section className="usage" aria-labelledby="usage-heading" data-usage>
+        <div className="section-header">
+          <h2 id="usage-heading">Usage</h2>
+          <button
+            type="button"
+            data-action="refresh-usage"
+            onClick={() => void refreshUsage()}
+            disabled={usageBusy}
+          >
+            {usageBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        {!usage || usage.rows.length === 0 ? (
+          <p className="workspace__detail">No usage recorded.</p>
+        ) : (
+          <ul className="grant-list" data-usage-rows>
+            <li>
+              <span>Input tokens</span>
+              <span>{usage.totals.input_tokens}</span>
+            </li>
+            <li>
+              <span>Output tokens</span>
+              <span>{usage.totals.output_tokens}</span>
+            </li>
+            <li>
+              <span>Cache read</span>
+              <span>{usage.totals.cache_read_tokens}</span>
+            </li>
+            <li>
+              <span>Cache creation</span>
+              <span>{usage.totals.cache_creation_tokens}</span>
+            </li>
+            <li>
+              <span>Cost (USD)</span>
+              <span>{usage.totals.cost_usd.toFixed(4)}</span>
+            </li>
+            {usage.rows.map((row) => (
+              <li key={`${row.turn}:${row.created_at}`}>
+                <span>Turn {row.turn}</span>
+                <span className="tab-origin">
+                  {[row.provider, row.model, `${row.input_tokens} in`, `${row.output_tokens} out`]
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       <section className="activity" aria-labelledby="activity-heading" data-activity>
         <div className="section-header">

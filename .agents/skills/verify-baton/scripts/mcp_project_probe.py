@@ -186,7 +186,7 @@ def main() -> int:
         os.write(master, b"\r")
         checks["remove picker"] = wait_for(
             master,
-            "remove MCP server |",
+            "Remove MCP server:",
             args.timeout,
             transcript,
             args.width,

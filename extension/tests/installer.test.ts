@@ -30,7 +30,10 @@ describe.skipIf(process.platform === "win32")("native host installer", () => {
       expect(manifest.allowed_origins).toEqual(["chrome-extension://abcdefghijklmnop/"]);
       expect(manifest.path).toBe(join(root, "install", "baton-native-host"));
       expect(statSync(manifest.path).mode & 0o111).toBeTruthy();
-      expect(readFileSync(manifest.path, "utf8")).toContain("native-host");
+      const wrapper = readFileSync(manifest.path, "utf8");
+      expect(wrapper).toContain("native-host");
+      expect(wrapper).toContain("PATH=");
+      expect(wrapper).toContain("export BATON_HOME PATH");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

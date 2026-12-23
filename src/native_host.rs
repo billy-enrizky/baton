@@ -2,8 +2,9 @@
 //!
 //! Chrome launches this process and frames each JSON message with a 32-bit
 //! native-endian length. Baton's host speaks newline-delimited JSON over a
-//! Unix socket. This module is only the framing and credential bridge; it
-//! owns no turn, terminal, or transcript state.
+//! Unix socket. This module is the framing, credential, and on-demand startup
+//! bridge. It starts `baton serve` when the socket is not live, then leaves
+//! turns, terminals, and durable state to that server.
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -113,14 +114,81 @@ fn bootstrap(stream: &mut std::os::unix::net::UnixStream, home: &Path) -> Result
 }
 
 #[cfg(unix)]
-pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
-    use std::os::unix::net::UnixStream;
+fn start_server(home: &Path, socket: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
 
+    let executable = std::env::current_exe().context("locate the baton executable")?;
+    let log_dir = home.join("native-host");
+    crate::claim::create_private_dir(&log_dir)?;
+    let log_path = log_dir.join("serve.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("open {}", log_path.display()))?;
+    let mut command = Command::new(executable);
+    command
+        .arg("serve")
+        .arg("--socket")
+        .arg(socket)
+        .env("BATON_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log));
+    // Detach into a new session so Chrome does not wait on the server when the
+    // native messaging port closes.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .with_context(|| format!("start baton serve; log {}", log_path.display()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn connect_or_start(home: &Path, socket: &Path) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    if let Ok(stream) = UnixStream::connect(socket) {
+        return Ok(stream);
+    }
+    start_server(home, socket)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let log = home.join("native-host").join("serve.log");
+    Err(anyhow::anyhow!(
+        "Baton host did not start at {} within 15s ({}); see {}",
+        socket.display(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "no socket".to_string()),
+        log.display()
+    ))
+}
+
+#[cfg(unix)]
+pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
     let path = socket
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::serve::socket_path(home));
-    let mut stream = UnixStream::connect(&path)
-        .with_context(|| format!("connect native host to {}", path.display()))?;
+    let mut stream = connect_or_start(home, &path)?;
     let credentials = match read_credentials(home) {
         Some(credentials) => credentials,
         None => bootstrap(&mut stream, home)?,
@@ -175,6 +243,10 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
         socket_writer.write_all(b"\n")?;
         socket_writer.flush()?;
     }
+    // Chrome closed the native port. Shut down the server side so the reader
+    // thread can finish even when the auto-started server stays alive.
+    let _ = socket_writer.shutdown(std::net::Shutdown::Both);
+    drop(socket_writer);
     let _ = reader_thread.join();
     Ok(())
 }

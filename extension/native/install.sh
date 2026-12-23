@@ -72,13 +72,26 @@ if [ -z "$BATON_BIN" ] || [ ! -x "$BATON_BIN" ]; then
   exit 1
 fi
 
+quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 INSTALL_DIR="${INSTALL_DIR:-$BATON_HOME_DIR/native-host}"
 mkdir -p "$INSTALL_DIR"
 WRAPPER="$INSTALL_DIR/baton-native-host"
 cat > "$WRAPPER" <<WRAPPER_EOF
 #!/bin/sh
-BATON_HOME='$BATON_HOME_DIR' exec '$BATON_BIN' native-host
+BATON_HOME=$(quote "$BATON_HOME_DIR")
+PATH=$(quote "${PATH:-/usr/bin:/bin}")
+export BATON_HOME PATH
+exec $(quote "$BATON_BIN") native-host
 WRAPPER_EOF
+for name in CLAUDE_CONFIG_DIR CODEX_HOME CURSOR_HOME GROK_HOME GEMINI_HOME XDG_CONFIG_HOME OPENCODE_BIN BATON_OPENCODE_BIN; do
+  eval "value=\${$name-}"
+  if [ -n "$value" ]; then
+    printf '%s=%s\nexport %s\n' "$name" "$(quote "$value")" "$name" >> "$WRAPPER"
+  fi
+done
 chmod 755 "$WRAPPER"
 
 if [ -z "$BROWSER_DIRS" ]; then

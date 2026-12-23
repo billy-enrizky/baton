@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { transcriptBlocks } from "./markdown";
 
 export const COLLAPSED_ROWS = 12;
 const COLLAPSED_HEIGHT_PX = 320;
@@ -23,7 +24,7 @@ type MessageBodyProps = {
 
 export function MessageBody({ text, role, live = false }: MessageBodyProps) {
   const id = useId();
-  const bodyRef = useRef<HTMLPreElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(() => shouldStartCollapsed(text, role));
   const [expanded, setExpanded] = useState(live);
 
@@ -38,17 +39,57 @@ export function MessageBody({ text, role, live = false }: MessageBodyProps) {
   }, [text]);
 
   const collapsed = overflowing && !expanded;
+  const blocks = transcriptBlocks(text);
 
   return (
     <div className="message-body">
-      <pre
+      <div
         id={id}
         ref={bodyRef}
-        className="message-body__text"
+        className="message-body__content"
         data-collapsed={collapsed ? "true" : undefined}
       >
-        {text}
-      </pre>
+        {blocks.map((block, blockIndex) =>
+          block.kind === "table" ? (
+            <div className="message-body__table" key={blockIndex}>
+              <table>
+                <thead>
+                  <tr>
+                    {block.header.map((cell, cellIndex) => (
+                      <th
+                        key={cellIndex}
+                        scope="col"
+                        data-align={block.aligns[cellIndex] ?? undefined}
+                      >
+                        {cell}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {block.rows.map((row, rowIndex) => (
+                    <tr key={rowIndex}>
+                      {row.map((cell, cellIndex) => (
+                        <td
+                          key={cellIndex}
+                          data-label={block.header[cellIndex] ?? ""}
+                          data-align={block.aligns[cellIndex] ?? undefined}
+                        >
+                          {cell}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <pre className="message-body__text" key={blockIndex}>
+              {block.text}
+            </pre>
+          ),
+        )}
+      </div>
       {overflowing ? (
         <button
           type="button"

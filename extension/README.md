@@ -47,7 +47,7 @@ sh native/install.sh --extension-id <id>
 
 The installer writes an executable wrapper under `~/.baton/native-host` and a `com.baton.host.json` manifest into the Chrome, Chrome for Testing, and Chromium native messaging directories. Pass `--baton-bin`, `--home`, `--install-dir`, or repeated `--browser-dir` options for custom setups. On Windows, run `native/install.ps1 -ExtensionId <id>`; it writes the wrapper and registers the manifest under HKCU.
 
-The workspace sends requests through the service worker, shows whether the local host is reachable, lists harnesses and models, saves an API key through the host, and streams a turn. Long assistant and tool text starts collapsed at 320px and opens from a full-width Show more row; user prompts and the live stream stay open. It does not read pages yet.
+The workspace sends requests through the service worker, shows whether the local host is reachable, lists harnesses and models, saves an API key through the host, and streams a turn. Long assistant and tool text starts collapsed at 320px and opens from a full-width Show more row; user prompts and the live stream stay open. A Markdown pipe table becomes a real table with the header repeated per cell below 560px. It does not read pages yet.
 
 ## Permissions
 

@@ -154,6 +154,7 @@ MODEL_HARNESSES = [
 # COMMANDS, so a new command cannot be added silently.
 UNSWEPT = {
     "/quit": "every fresh run ends by typing /quit, and /exit covers the alias",
+    "/import": "imports host sessions into the store; the unit test a_bulk_import_stores_each_recent_session_once covers the importer",
 }
 
 

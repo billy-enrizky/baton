@@ -1298,6 +1298,70 @@ pub fn recent_sessions_with_imported(
     Ok(unimported)
 }
 
+/// The result of one bulk import pass. `skipped` counts a session whose
+/// transcript could not be read or whose row could not be written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionImportReport {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+impl SessionImportReport {
+    pub fn notice(&self) -> String {
+        let sessions = if self.imported == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+        let threads = if self.imported == 1 {
+            "a thread"
+        } else {
+            "threads"
+        };
+        match (self.imported, self.skipped) {
+            (0, 0) => "no new local sessions".to_string(),
+            (0, skipped) => format!("no new local sessions; {skipped} could not be read"),
+            (imported, 0) => format!("imported {imported} local {sessions} as {threads}"),
+            (imported, skipped) => {
+                format!("imported {imported} local {sessions} as {threads}; {skipped} could not be read")
+            }
+        }
+    }
+}
+
+/// Discovers recent native sessions, hydrates each transcript, and stores it as
+/// a Baton thread. The scan runs without the store lock; each write takes it
+/// only for the duration of one import.
+pub fn import_recent_sessions(
+    store: &std::sync::Arc<std::sync::Mutex<crate::store::BatonStore>>,
+    sources: SessionSources<'_>,
+    provider: Option<ProviderId>,
+    limit: usize,
+    baton_home: &Path,
+    fallback_cwd: &str,
+) -> anyhow::Result<SessionImportReport> {
+    let imported = store.lock().unwrap().native_session_keys()?;
+    let sessions = recent_sessions_with_imported(&imported, sources, provider, limit)?;
+    let resolved = crate::config::resolve_config(baton_home, Path::new(fallback_cwd));
+    let mut report = SessionImportReport::default();
+    for mut session in sessions {
+        if hydrate_session(&mut session).is_err() {
+            report.skipped += 1;
+            continue;
+        }
+        let model = resolved.for_provider(session.provider).model.clone();
+        match store
+            .lock()
+            .unwrap()
+            .import_discovered_session(&session, fallback_cwd, &model)
+        {
+            Ok(_) => report.imported += 1,
+            Err(_) => report.skipped += 1,
+        }
+    }
+    Ok(report)
+}
+
 /// Like `recent_sessions_with_native`, without Cursor or Grok discovery.
 pub fn recent_sessions_with_opencode(
     store: &crate::store::BatonStore,
@@ -1899,6 +1963,59 @@ fi
         assert_eq!(sessions.len(), 2, "{sessions:?}");
         assert_eq!(sessions[0].native_session_id, "newer-activity");
         assert_eq!(sessions[1].native_session_id, "older-activity");
+    }
+
+    #[test]
+    fn a_bulk_import_stores_each_recent_session_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_cursor_session(
+            dir.path(),
+            "bulk-one",
+            &cwd,
+            "bulk question",
+            "bulk answer",
+            1_700_000_001_000,
+        );
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(BatonStore::memory().unwrap()));
+        let sources = || SessionSources {
+            claude_projects: &claude,
+            codex_sessions: &codex,
+            cursor_home: Some(dir.path()),
+            grok_home: None,
+            gemini_home: None,
+            opencode_bin: None,
+        };
+
+        let first = import_recent_sessions(
+            &store,
+            sources(),
+            Some(ProviderId::Cursor),
+            10,
+            dir.path(),
+            cwd.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first.imported, 1, "{first:?}");
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.notice(), "imported 1 local session as a thread");
+
+        let second = import_recent_sessions(
+            &store,
+            sources(),
+            Some(ProviderId::Cursor),
+            10,
+            dir.path(),
+            cwd.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.notice(), "no new local sessions");
     }
 
     #[test]

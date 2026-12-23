@@ -184,7 +184,7 @@ def main() -> int:
             master, "question: Which features?", 15, transcript, 120, 36
         )
         checks["view lists the options"] = wait_for(
-            master, "options: 1 CI | 2 Installer", 5, transcript, 120, 36
+            master, "options: 1 CI, 2 Installer", 5, transcript, 120, 36
         )
         os.write(master, b"2")
         checks["answer is reported"] = wait_for(

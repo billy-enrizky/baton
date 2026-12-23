@@ -1336,6 +1336,42 @@ try {
     .first()
     .waitFor({ timeout: 15000 });
 
+  // Right panel: dock the existing surfaces, switch tabs, resize, and close.
+  await workspace.locator('[data-action="toggle-right-panel"]').click();
+  await workspace.locator("[data-right-panel]").waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.right-panel [data-surface="files"]')
+    .waitFor({ timeout: 15000 });
+  if (await workspace.locator('.right-panel [data-surface="activity"]').isVisible()) {
+    throw new Error("inactive right-panel surface is visible");
+  }
+  const storedPanel = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get(["rightPanelOpen", "rightPanelTab"]);
+    return { open: stored.rightPanelOpen, tab: stored.rightPanelTab };
+  });
+  if (storedPanel.open !== true || storedPanel.tab !== "files") {
+    throw new Error(`right panel state was not persisted: ${JSON.stringify(storedPanel)}`);
+  }
+  await workspace.locator('[data-right-tab="activity"]').click();
+  await workspace
+    .locator('.right-panel [data-surface="activity"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator(".right-panel__resize").focus();
+  await workspace.keyboard.press("ArrowLeft");
+  const resized = await workspace
+    .locator(".right-panel__resize")
+    .getAttribute("aria-valuenow");
+  if (resized !== "496") {
+    throw new Error(`right panel did not resize: ${resized}`);
+  }
+  await workspace.locator('[data-action="close-right-panel"]').click();
+  await workspace
+    .locator("[data-right-panel]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.locator('main [data-surface="files"]').waitFor({
+    timeout: 15000,
+  });
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

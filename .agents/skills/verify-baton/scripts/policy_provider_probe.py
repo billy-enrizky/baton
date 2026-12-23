@@ -113,7 +113,7 @@ def main() -> int:
         os.write(master, b"/switch\r")
         if not wait_for_screen(
             master,
-            "managed policy denies",
+            "policy denies",
             args.timeout,
             args.width,
             args.height,
@@ -122,7 +122,7 @@ def main() -> int:
             raise RuntimeError("the switch picker does not mark the denied provider")
         text = screen_text(args.width, args.height, transcript)
         (evidence / "screen-switch.txt").write_text(text + "\n")
-        if "claude" not in text or "managed policy denies" not in text:
+        if "claude" not in text or "policy denies" not in text:
             raise RuntimeError("the denied Claude row is missing")
 
         os.write(master, b"\r")
@@ -145,7 +145,7 @@ def main() -> int:
         os.write(master, b"/multi\r")
         if not wait_for_screen(
             master,
-            "multi harness",
+            "Multi harness",
             args.timeout,
             args.width,
             args.height,
@@ -154,7 +154,7 @@ def main() -> int:
             raise RuntimeError("the multi picker did not open")
         text = screen_text(args.width, args.height, transcript)
         (evidence / "screen-multi.txt").write_text(text + "\n")
-        if "claude" not in text or "managed policy denies" not in text:
+        if "claude" not in text or "policy denies" not in text:
             raise RuntimeError("the multi picker does not mark the denied provider")
 
         os.write(master, b" ")

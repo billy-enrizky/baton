@@ -30387,7 +30387,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RegistryPicker { filtered, .. } => filtered.len().min(8) + 6,
             Overlay::RegistryInstalling { error, .. } => 6 + usize::from(error.is_some()),
             Overlay::MultiPicker { prompt, .. } => {
-                PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
+                PROVIDERS.len() + 6 + usize::from(!prompt.trim().is_empty())
             }
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
             Overlay::LogoutPicker { .. } => PROVIDERS.len() + 4,
@@ -32351,7 +32351,7 @@ fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> 
                     resolved.for_provider(provider)
                 };
                 format!(
-                    "{} | {} | {}",
+                    "{}  {}  {}",
                     provider_label(provider),
                     provider_config.model,
                     describe_auth_with_profile(provider_config)
@@ -32363,15 +32363,15 @@ fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> 
                     .and_then(|agent| agent.model.clone())
                     .unwrap_or_else(|| "default".to_string());
                 let restart = if state.new_agents.contains(&target) {
-                    " | restart to load"
+                    "  restart to load"
                 } else {
                     ""
                 };
-                format!("{} | {model} | configured agent{restart}", target)
+                format!("{}  {model}  configured agent{restart}", target)
             }
         };
         let suffix = if denial.is_some() {
-            " | managed policy denies"
+            "  policy denies"
         } else {
             ""
         };
@@ -32728,15 +32728,12 @@ fn draw_multi_picker(
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            "multi harness | space pick | w worktrees | enter continue | esc cancel",
-            "multi | space pick | w worktrees | enter | esc",
-            "multi | space | w | enter | esc",
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "Multi harness",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     for (index, provider) in PROVIDERS.iter().enumerate() {
         let provider_config = if *provider == state.thread.current_provider {
             &current_config
@@ -32763,13 +32760,13 @@ fn draw_multi_picker(
         };
         let cursor = if index == selected { "❯" } else { " " };
         let suffix = if denial.is_some() {
-            " | managed policy denies"
+            "  policy denies"
         } else {
             ""
         };
         lines.push(Line::styled(
             format!(
-                "{cursor} {marker} {} | {} | {}{suffix}",
+                "{cursor} {marker} {}  {}  {}{suffix}",
                 provider_label(*provider),
                 provider_config.model,
                 describe_auth_with_profile(provider_config)
@@ -32780,7 +32777,7 @@ fn draw_multi_picker(
     let count = chosen.len();
     lines.push(Line::styled(
         format!(
-            "{} selected | worktrees {}",
+            "{} selected  worktrees {}",
             count,
             if worktrees { "on" } else { "off" }
         ),
@@ -32789,10 +32786,19 @@ fn draw_multi_picker(
     let trimmed = prompt.trim();
     if !trimmed.is_empty() {
         lines.push(Line::styled(
-            format!("prompt | {trimmed}"),
+            format!("prompt: {trimmed}"),
             Style::default().fg(COLORS.muted),
         ));
     }
+    let footer = fit_picker_header(
+        &[
+            "space pick, w worktrees, enter continue, esc cancel",
+            "space pick, w worktrees, enter, esc",
+            "space, w, enter, esc",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -54731,8 +54737,16 @@ mod tests {
 
         handle_command(&mut state, &store, &sender, "/switch");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("claude |"), "{text}");
-        assert!(text.contains("managed policy denies"), "{text}");
+        let denied_row = text
+            .lines()
+            .find(|line| line.contains("policy denies"))
+            .expect("the denied claude row");
+        assert!(denied_row.contains("claude  claude-sonnet"), "{denied_row}");
+        assert!(
+            !denied_row.contains(" | "),
+            "the switch row uses layout, not pipes: {denied_row}"
+        );
+        assert!(text.contains("Switch harness"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(state
@@ -57435,9 +57449,22 @@ mod tests {
             } if chosen.is_empty()
         ));
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
-        assert!(text.contains("multi harness"), "{text}");
+        assert!(text.contains("Multi harness"), "{text}");
         assert!(text.contains("space pick"), "{text}");
         assert!(text.contains("worktrees off"), "{text}");
+        let harness_row = text
+            .lines()
+            .find(|line| line.contains("[ ] claude"))
+            .expect("the claude harness row");
+        assert!(
+            harness_row.contains("claude  claude-sonnet") && !harness_row.contains(" | "),
+            "the harness row uses layout, not pipes: {harness_row}"
+        );
+        assert!(text.contains("0 selected  worktrees off"), "{text}");
+        assert!(
+            !text.contains("multi |") && !text.contains("prompt |"),
+            "{text}"
+        );
         for provider in PROVIDERS {
             let label = provider_label(provider);
             assert!(text.contains(label.as_str()), "{text}");
@@ -57445,8 +57472,8 @@ mod tests {
 
         let narrow = buffer_lines(&render_state(&state, 50, 34)).join("\n");
         assert!(
-            narrow.contains("multi | space pick | w worktrees | enter | esc"),
-            "the compact header keeps pick, worktrees, continue, and close: {narrow}"
+            narrow.contains("space pick, w worktrees, enter, esc"),
+            "the compact footer keeps pick, worktrees, continue, and close: {narrow}"
         );
         assert!(
             narrow.lines().all(|line| line.chars().count() <= 50),
@@ -57475,7 +57502,7 @@ mod tests {
             } if prompt == "fix the flaky test" && chosen.is_empty()
         ));
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
-        assert!(text.contains("prompt | fix the flaky test"), "{text}");
+        assert!(text.contains("prompt: fix the flaky test"), "{text}");
         handle_key(
             &mut state,
             &store,

@@ -183,7 +183,20 @@ jobs:
       - name: Recompute gates and guard commands
         run: |
           set -euo pipefail
-          actual=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/classify-paths.sh" --event '${{ github.event_name }}' . base)
+          event='${{ github.event_name }}'
+          if [ "$event" = "pull_request" ]; then
+            pair="$RUNNER_TEMP/event-pair"
+            rm -rf "$pair"
+            git init --quiet "$pair"
+            git -C "$pair" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+            base_sha='${{ github.event.pull_request.base.sha }}'
+            head_sha='${{ github.event.pull_request.head.sha }}'
+            git -C "$pair" fetch --no-tags --quiet --depth=1 origin "$base_sha" "$head_sha"
+            git -C "$pair" diff --name-only --no-renames --diff-filter=ACDMRT "$base_sha" "$head_sha" > "$RUNNER_TEMP/event-files.txt"
+            actual=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/classify-paths.sh" --files "$RUNNER_TEMP/event-files.txt" . base)
+          else
+            actual=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/classify-paths.sh" --event "$event" . base)
+          fi
           expected=$(printf '%s\n' \
             "build_needed=${{ needs.changes.outputs.build_needed }}" \
             "check_needed=${{ needs.changes.outputs.check_needed }}" \
@@ -217,10 +230,7 @@ jobs:
           set -euo pipefail
           event='${{ github.event_name }}'
           if [ "$event" = "pull_request" ]; then
-            head='${{ github.event.pull_request.head.sha }}'
-            git fetch --no-tags --quiet --depth=1 origin "$head"
-            git diff --name-only --no-renames --diff-filter=ACDMRT '${{ steps.base.outputs.ref }}' "$head" > "$RUNNER_TEMP/plan-files.txt"
-            plan=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/select-tests.sh" --files "$RUNNER_TEMP/plan-files.txt")
+            plan=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/select-tests.sh" --files "$RUNNER_TEMP/event-files.txt")
           else
             plan=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/select-tests.sh" --event "$event")
           fi

@@ -35,11 +35,13 @@
 
 On TUI startup Baton reads the MCP tables from `~/.codex/config.toml`,
 `~/.claude.json`, `~/.gemini/config/mcp_config.json`,
-`~/.gemini/settings.json`, `~/.cursor/mcp.json`, and
-`~/.config/opencode/opencode.json`. A name Baton does not already own is added
-to `~/.baton/mcp.json`; an existing Baton entry always wins. A Codex
-`bearer_token_env_var` becomes `Authorization: Bearer ${NAME}`, and an
-`env_http_headers` value becomes `${NAME}`. A malformed, symlinked, or
+`~/.gemini/settings.json`, `~/.cursor/mcp.json`,
+`~/.config/opencode/opencode.json`, and `~/.grok/config.toml`. A name Baton
+does not already own is added to `~/.baton/mcp.json`; an existing Baton entry
+always wins. A Codex `bearer_token_env_var` becomes
+`Authorization: Bearer ${NAME}`, and an `env_http_headers` value becomes
+`${NAME}`. Grok stdio entries use `command`, `args`, and `env`, and its remote
+entries use `url` and `headers`. A malformed, symlinked, or
 oversized file is ignored so one harness cannot block the others. The first
 adoption reports `imported N MCP servers from local harnesses`.
 

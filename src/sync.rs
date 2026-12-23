@@ -362,6 +362,7 @@ pub struct HarnessMcpSources {
     pub gemini_settings: PathBuf,
     pub opencode_config: PathBuf,
     pub cursor_mcp: PathBuf,
+    pub grok_config: PathBuf,
 }
 
 impl HarnessMcpSources {
@@ -374,6 +375,7 @@ impl HarnessMcpSources {
             gemini_settings: user_home.join(".gemini/settings.json"),
             opencode_config: user_home.join(".config/opencode/opencode.json"),
             cursor_mcp: user_home.join(".cursor/mcp.json"),
+            grok_config: user_home.join(".grok/config.toml"),
         }
     }
 }
@@ -432,6 +434,7 @@ pub fn adopt_harness_mcp_servers_at(
             "OpenCode",
             read_opencode_mcp_servers(&sources.opencode_config),
         ),
+        ("Grok", read_grok_mcp_servers(&sources.grok_config)),
     ];
     for (source, servers) in discovered {
         for (name, server) in servers {
@@ -599,6 +602,66 @@ fn opencode_mcp_server(value: &Value) -> Option<McpServerConfig> {
         command,
         args,
         env: string_map(value.get("environment").or_else(|| value.get("env"))),
+        url: None,
+        headers: BTreeMap::new(),
+        enabled,
+    })
+}
+
+fn read_grok_mcp_servers(path: &Path) -> Vec<(String, McpServerConfig)> {
+    let Some(value) = read_harness_mcp_file(path)
+        .and_then(|contents| toml::from_str::<toml::Value>(&contents).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    servers
+        .iter()
+        .filter_map(|(name, value)| grok_mcp_server(value).map(|server| (name.clone(), server)))
+        .collect()
+}
+
+fn grok_mcp_server(value: &toml::Value) -> Option<McpServerConfig> {
+    let table = value.as_table()?;
+    let enabled = table
+        .get("enabled")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+    if let Some(url) = table
+        .get("url")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        return Some(McpServerConfig {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.to_string()),
+            headers: toml_string_map(table.get("headers")),
+            enabled,
+        });
+    }
+    let command = table.get("command").and_then(toml::Value::as_str)?.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let args = table
+        .get("args")
+        .and_then(toml::Value::as_array)
+        .map(|args| {
+            args.iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(McpServerConfig {
+        command: command.to_string(),
+        args,
+        env: toml_string_map(table.get("env")),
         url: None,
         headers: BTreeMap::new(),
         enabled,
@@ -3754,7 +3817,13 @@ mod tests {
     fn adopting_mcp_servers_reads_every_local_harness_shape() {
         let root = tempfile::tempdir().unwrap();
         let baton = root.path().join(".baton");
-        for dir in [".codex", ".gemini/config", ".config/opencode", ".cursor"] {
+        for dir in [
+            ".codex",
+            ".gemini/config",
+            ".config/opencode",
+            ".cursor",
+            ".grok",
+        ] {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
         }
         std::fs::write(
@@ -3801,9 +3870,23 @@ enabled = false
             r#"{"mcp":{"opencode-local":{"type":"local","command":["oc","--serve"],"environment":{"A":"B"}},"opencode-remote":{"type":"remote","url":"https://opencode.example/mcp"}}}"#,
         )
         .unwrap();
+        std::fs::write(
+            root.path().join(".grok/config.toml"),
+            r#"
+[mcp_servers.grok-local]
+command = "grok-mcp"
+args = ["--serve"]
+env = { TOKEN = "grok-secret" }
+
+[mcp_servers.grok-remote]
+url = "https://grok.example/mcp"
+headers = { "X-Key" = "grok-header" }
+"#,
+        )
+        .unwrap();
 
         let report = adopt_harness_mcp_servers(&baton).unwrap();
-        assert_eq!(report.adopted.len(), 9, "{report:?}");
+        assert_eq!(report.adopted.len(), 11, "{report:?}");
         let registry = load_mcp_registry(&baton).unwrap();
         assert_eq!(registry.servers["codex-stdio"].command, "codex-mcp");
         assert_eq!(registry.servers["codex-stdio"].args, vec!["--serve"]);
@@ -3832,9 +3915,20 @@ enabled = false
             registry.servers["opencode-remote"].url.as_deref(),
             Some("https://opencode.example/mcp")
         );
+        assert_eq!(registry.servers["grok-local"].command, "grok-mcp");
+        assert_eq!(registry.servers["grok-local"].args, vec!["--serve"]);
+        assert_eq!(registry.servers["grok-local"].env["TOKEN"], "grok-secret");
+        assert_eq!(
+            registry.servers["grok-remote"].url.as_deref(),
+            Some("https://grok.example/mcp")
+        );
+        assert_eq!(
+            registry.servers["grok-remote"].headers["X-Key"],
+            "grok-header"
+        );
         assert_eq!(
             report.notice().as_deref(),
-            Some("imported 9 MCP servers from local harnesses")
+            Some("imported 11 MCP servers from local harnesses")
         );
     }
 

@@ -205,7 +205,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         drive.pump(3.0)
 
         drive.write(b"/auth codex api\r", 0.6)
-        if not drive.wait_for("api credentials | codex", timeout):
+        if not drive.wait_for("Credentials: codex", timeout):
             raise RuntimeError("the API source picker did not open")
         picker = drive.screen()
         for row in [
@@ -289,7 +289,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
 
         azure_endpoint = "https://probe.openai.azure.com"
         drive.write(b"/auth codex api\r", 0.6)
-        if not drive.wait_for("api credentials | codex", timeout):
+        if not drive.wait_for("Credentials: codex", timeout):
             raise RuntimeError("the picker did not reopen for azure")
         drive.select("Azure OpenAI")
         drive.write(b"\r", 0.4)
@@ -351,7 +351,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         drive.write(b"\r", 0.3)
         drive.write(b"\x1b[B", 0.2)
         drive.write(b"\r", 0.4)
-        if not drive.wait_for("api credentials | codex", timeout):
+        if not drive.wait_for("Credentials: codex", timeout):
             raise RuntimeError("the profile API source picker did not open")
         drive.select("direct API key")
         drive.write(b"\r", 0.3)

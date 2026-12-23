@@ -9656,7 +9656,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         &mut suggestions,
                         command,
                         key.as_str(),
-                        format!("configured agent: {key} | {model}"),
+                        format!("configured agent {key} with {model}"),
                     );
                 }
             }
@@ -9688,7 +9688,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         &mut suggestions,
                         command,
                         &format!("add {}", thread.full_id),
-                        format!("schedule | {}", thread.title),
+                        format!("add a schedule for {}", thread.title),
                     );
                 }
             }
@@ -9813,8 +9813,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     command,
                     provider.as_str(),
                     format!(
-                        "{} profile | {}",
-                        provider,
+                        "use the {} profile for {provider}",
                         active.as_deref().unwrap_or("default")
                     ),
                 );
@@ -10068,7 +10067,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     &choice.index.to_string(),
-                    format!("{} | {} | {}", choice.title, model, choice.status),
+                    format!("{}, {model}, {}", choice.title, choice.status),
                 );
             }
         }
@@ -10127,7 +10126,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     &number.to_string(),
-                    format!("task {number} | {title}"),
+                    format!("task {number}: {title}"),
                 );
             }
         }
@@ -10315,7 +10314,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     &choice.turn.to_string(),
-                    format!("{} | {preview}", choice.phase.as_str()),
+                    format!("{}: {preview}", choice.phase.as_str()),
                 );
             }
         }
@@ -47645,8 +47644,8 @@ mod tests {
             match composer_hint(&state) {
                 None => unshown.push(*command),
                 Some(hint) => assert!(
-                    !hint.contains('|'),
-                    "{command} hint keeps a pipe separator: {hint}"
+                    !hint.contains('|') && !hint.contains('·'),
+                    "{command} hint keeps a separator: {hint}"
                 ),
             }
         }
@@ -47742,6 +47741,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn completion_rows_state_facts_without_separator_characters() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.queued_messages.push("later".into());
+        state.known_issues = vec![(7, "Fix the parser".into())];
+        let mut second = state.thread.clone();
+        second.id = "second-tab".into();
+        second.title = "second".into();
+        state.open_tabs.push(OpenThreadTab {
+            thread: second,
+            worker_slot: None,
+            scroll: 0,
+        });
+
+        let suffixes = [
+            "",
+            "add ",
+            "merge ",
+            "review ",
+            "remove ",
+            "update ",
+            "move ",
+            "1 ",
+        ];
+        let mut offenders = Vec::new();
+        for (command, _) in SLASH_COMMANDS {
+            for suffix in suffixes {
+                state.input = format!("{command} {suffix}");
+                state.input_cursor = state.input.chars().count();
+                state.suggestion_index = 0;
+                for suggestion in argument_suggestions(&state, command) {
+                    for value in [&suggestion.insert, &suggestion.description] {
+                        if value.contains('|') || value.contains('·') {
+                            offenders.push(format!("{command} {suffix}: {value}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "completion rows keep separator characters: {offenders:#?}"
+        );
     }
 
     #[test]
@@ -93457,7 +93503,7 @@ exit 1
         assert!(
             suggestions
                 .iter()
-                .any(|suggestion| suggestion.description.starts_with("schedule |")),
+                .any(|suggestion| suggestion.description.starts_with("add a schedule for")),
             "{suggestions:?}"
         );
     }

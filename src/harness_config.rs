@@ -640,7 +640,7 @@ fn antigravity_permission_mode(value: &Value) -> Option<PermissionMode> {
     match value.get("agentMode").and_then(Value::as_str) {
         Some("" | "default") => Some(PermissionMode::Default),
         Some("accept-edits") => Some(PermissionMode::AcceptEdits),
-        Some("auto") => Some(PermissionMode::BypassPermissions),
+        Some("auto") => Some(PermissionMode::AcceptEdits),
         Some("plan") => Some(PermissionMode::Plan),
         _ => match value.get("toolPermission").and_then(Value::as_str) {
             Some("request-review" | "proceed-in-sandbox" | "strict") => {
@@ -714,29 +714,50 @@ pub fn read_antigravity_harness_config(gemini_home: &Path) -> HarnessProviderCon
     read_gemini_harness_config(gemini_home)
 }
 
+/// Optional per-harness roots. `None` reads the platform default for that
+/// harness, so callers that need an isolated test tree can pass every root and
+/// production keeps the same discovery paths.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HarnessConfigHomes<'a> {
+    pub claude: Option<&'a Path>,
+    pub codex: Option<&'a Path>,
+    pub opencode: Option<&'a Path>,
+    pub cursor: Option<&'a Path>,
+    pub grok: Option<&'a Path>,
+    pub gemini: Option<&'a Path>,
+}
+
 pub fn read_harness_config(
     provider: ProviderId,
     project_root: Option<&Path>,
-    claude_dir: Option<&Path>,
-    codex_home: Option<&Path>,
-    opencode_dir: Option<&Path>,
+    homes: HarnessConfigHomes<'_>,
 ) -> HarnessProviderConfig {
     match provider {
         ProviderId::Claude => read_claude_harness_config(
-            claude_dir.unwrap_or(&crate::paths::claude_global_settings_dir()),
+            homes
+                .claude
+                .unwrap_or(&crate::paths::claude_global_settings_dir()),
             project_root,
         ),
         ProviderId::Codex => read_codex_harness_config(
-            codex_home.unwrap_or(&crate::paths::codex_global_home()),
+            homes.codex.unwrap_or(&crate::paths::codex_global_home()),
             project_root,
         ),
         ProviderId::OpenCode => read_opencode_harness_config(
-            opencode_dir.unwrap_or(&crate::paths::opencode_global_config_dir()),
+            homes
+                .opencode
+                .unwrap_or(&crate::paths::opencode_global_config_dir()),
             project_root,
         ),
-        ProviderId::Cursor | ProviderId::Grok | ProviderId::Antigravity => {
-            HarnessProviderConfig::default()
+        ProviderId::Cursor => {
+            read_cursor_harness_config(homes.cursor.unwrap_or(&crate::paths::cursor_global_home()))
         }
+        ProviderId::Grok => {
+            read_grok_harness_config(homes.grok.unwrap_or(&crate::paths::grok_global_home()))
+        }
+        ProviderId::Antigravity => read_antigravity_harness_config(
+            homes.gemini.unwrap_or(&crate::paths::gemini_global_home()),
+        ),
     }
 }
 
@@ -870,6 +891,14 @@ default = "grok-4.6"
         );
         assert_eq!(config.auth_mode, Some(AuthMode::Api));
 
+        write_settings(
+            &config_dir,
+            "antigravity-cli/settings.json",
+            r#"{"agentMode":"auto"}"#,
+        );
+        let config = read_antigravity_harness_config(&config_dir);
+        assert_eq!(config.permission_mode, Some(PermissionMode::AcceptEdits));
+
         std::fs::remove_file(config_dir.join("antigravity-cli/settings.json")).unwrap();
         write_settings(
             &config_dir,
@@ -879,6 +908,51 @@ default = "grok-4.6"
         let config = read_antigravity_harness_config(&config_dir);
         assert_eq!(config.model.as_deref(), Some("gemini-legacy"));
         assert_eq!(config.permission_mode, Some(PermissionMode::AcceptEdits));
+    }
+
+    #[test]
+    fn read_harness_config_uses_every_configured_home() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude-empty");
+        let codex = root.path().join("codex-empty");
+        let opencode = root.path().join("opencode-empty");
+        for dir in [&claude, &codex, &opencode] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_settings(
+            root.path(),
+            "cursor/cli-config.json",
+            r#"{"approvalMode":"unrestricted"}"#,
+        );
+        write_settings(
+            root.path(),
+            "grok/config.toml",
+            "[models]\ndefault = \"grok-runtime\"\n",
+        );
+        write_settings(
+            root.path(),
+            "gemini/antigravity-cli/settings.json",
+            r#"{"model":"gemini-runtime","agentMode":"plan"}"#,
+        );
+        let homes = HarnessConfigHomes {
+            claude: Some(&claude),
+            codex: Some(&codex),
+            opencode: Some(&opencode),
+            cursor: Some(&root.path().join("cursor")),
+            grok: Some(&root.path().join("grok")),
+            gemini: Some(&root.path().join("gemini")),
+        };
+
+        let cursor = read_harness_config(ProviderId::Cursor, None, homes);
+        assert_eq!(
+            cursor.permission_mode,
+            Some(PermissionMode::BypassPermissions)
+        );
+        let grok = read_harness_config(ProviderId::Grok, None, homes);
+        assert_eq!(grok.model.as_deref(), Some("grok-runtime"));
+        let antigravity = read_harness_config(ProviderId::Antigravity, None, homes);
+        assert_eq!(antigravity.model.as_deref(), Some("gemini-runtime"));
+        assert_eq!(antigravity.permission_mode, Some(PermissionMode::Plan));
     }
 
     #[test]

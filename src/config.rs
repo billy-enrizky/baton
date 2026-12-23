@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::harness_config::read_harness_config;
+use crate::harness_config::{read_harness_config, HarnessConfigHomes};
 use crate::types::{PermissionMode, ProviderId};
 
 pub use crate::types::AuthMode;
@@ -1523,7 +1523,16 @@ fn resolve_provider_config_with_source_and_profile(
     profile_override: Option<&str>,
 ) -> (EffectiveProviderConfig, ApiKeySource) {
     let file = load_config_file(home);
-    let harness = read_harness_config(provider, Some(cwd), claude_dir, codex_home, opencode_dir);
+    let harness = read_harness_config(
+        provider,
+        Some(cwd),
+        HarnessConfigHomes {
+            claude: claude_dir,
+            codex: codex_home,
+            opencode: opencode_dir,
+            ..HarnessConfigHomes::default()
+        },
+    );
     let active = match profile_override {
         Some("") => None,
         Some(name) => file

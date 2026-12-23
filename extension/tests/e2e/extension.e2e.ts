@@ -715,6 +715,11 @@ try {
         await chrome.windows.update(current.id, { state: "minimized" });
       }
     });
+    await workspace.waitForFunction(
+      async () => (await chrome.windows.getCurrent()).state === "minimized",
+      undefined,
+      { timeout: 15000 },
+    );
     await workspace.evaluate(() => {
       document.querySelector<HTMLButtonElement>('[data-action="send"]')?.click();
     });

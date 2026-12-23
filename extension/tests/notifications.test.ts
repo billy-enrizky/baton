@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { notifyNewInteractions } from "../src/workspace/notifications";
+import {
+  notifyNewInteractions,
+  workspaceInBackground,
+} from "../src/workspace/notifications";
 
 describe("interaction notifications", () => {
   test("notifies once for new approvals and questions only while hidden", () => {
@@ -22,5 +25,22 @@ describe("interaction notifications", () => {
     expect(notifyNewInteractions(api, "icon.png", seen, next, [], false)).toBe(0);
     expect(calls).toHaveLength(2);
     expect(notifyNewInteractions(api, "icon.png", seen, next, [], true)).toBe(0);
+    expect(notifyNewInteractions(api, "icon.png", seen, [], [], true)).toBe(0);
+    expect(notifyNewInteractions(api, "icon.png", seen, approvals, [], true)).toBe(1);
+    expect(calls).toHaveLength(3);
+  });
+
+  test("treats a minimized or unfocused workspace window as background", async () => {
+    const active = {
+      getCurrent: async () => ({ active: true, windowId: 7 }),
+    } as unknown as typeof chrome.tabs;
+    const focused = {
+      get: async () => ({ focused: true, state: "normal" }),
+    } as unknown as typeof chrome.windows;
+    const minimized = {
+      get: async () => ({ focused: false, state: "minimized" }),
+    } as unknown as typeof chrome.windows;
+    expect(await workspaceInBackground(active, focused)).toBe(false);
+    expect(await workspaceInBackground(active, minimized)).toBe(true);
   });
 });

@@ -160,6 +160,14 @@ const context = await chromium.launchPersistentContext(profile, {
   ignoreDefaultArgs: ["--disable-extensions"],
 });
 
+async function waitForUndoClear(page: import("playwright").Page) {
+  await page.waitForFunction(
+    () => document.querySelectorAll(".undo-bar").length === 0,
+    undefined,
+    { timeout: 15000 },
+  );
+}
+
 function watch(page: import("playwright").Page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -233,7 +241,6 @@ try {
     .waitFor({ timeout: 30000 });
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
-
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
@@ -246,7 +253,7 @@ try {
     { timeout: 15000 },
   );
   const ptyId = await workspace.evaluate(async () => {
-    const stored = await chrome.storage.session.get("ptyId");
+    const stored = await chrome.storage.local.get("ptyId");
     return stored.ptyId as string;
   });
 
@@ -264,7 +271,7 @@ try {
     { timeout: 15000 },
   );
   const reloadedPtyId = await workspace.evaluate(async () => {
-    const stored = await chrome.storage.session.get("ptyId");
+    const stored = await chrome.storage.local.get("ptyId");
     return stored.ptyId as string;
   });
   if (reloadedPtyId !== ptyId) throw new Error("pty session did not survive reload");
@@ -355,6 +362,7 @@ try {
   }, openedUrl);
   if (openedTabId === null) throw new Error("open URL did not create a tab");
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (id) => {
       try {
@@ -395,6 +403,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (url) => {
       const tabs = await chrome.tabs.query({});
@@ -416,8 +425,12 @@ try {
   if (goneTabId === null) throw new Error("disappearing fixture was not listed");
   const goneRow = workspace.locator(`[data-tab-id="${goneTabId}"]`);
   await goneRow.locator('[data-action="close-tab"]').click();
-  await goneTarget.close();
-  await goneRow.locator('[data-action="confirm-close"]').dispatchEvent("click");
+  await workspace.evaluate(async (id) => {
+    await chrome.tabs.remove(id);
+  }, goneTabId);
+  await workspace
+    .locator(`[data-tab-id="${goneTabId}"] [data-action="confirm-close"]`)
+    .dispatchEvent("click");
   await workspace.locator(".catalog__error").waitFor({ timeout: 15000 });
   if ((await workspace.locator(".undo-bar").count()) > 0) {
     throw new Error("a vanished tab produced an undo action");
@@ -443,6 +456,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (id) => !(await chrome.tabs.get(id)).pinned,
     organizeId,
@@ -456,6 +470,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (id) => (await chrome.tabs.get(id)).mutedInfo?.muted === false,
     organizeId,
@@ -472,6 +487,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (url) => {
       const tabs = await chrome.tabs.query({});
@@ -492,6 +508,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async ({ id, original }) => (await chrome.tabs.get(id)).windowId === original,
     { id: organizeId, original: originalWindowId },
@@ -526,6 +543,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (url) => {
       const tabs = await chrome.tabs.query({});
@@ -560,6 +578,7 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
   await workspace.waitForFunction(
     async (urls) => {
       const tabs = await chrome.tabs.query({});
@@ -568,6 +587,97 @@ try {
     [matchUrlOne, matchUrlTwo],
     { timeout: 15000 },
   );
+
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.bringToFront();
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator(".xterm").waitFor({ timeout: 15000 });
+  await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-harness="codex"]').click();
+  await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').fill("slow turn");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector('[data-action="send"]')?.textContent?.includes("Turn running"),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.bringToFront();
+  await workspace.locator(".xterm").scrollIntoViewIfNeeded();
+  const ptyBeforeCrash = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("ptyId");
+    return stored.ptyId as string;
+  });
+  await workspace.evaluate(async (id) => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 990,
+        command: "pty-write",
+        args: { id, data: btoa("sleep 5; echo survived-$((6*7))\n") },
+      },
+    });
+    if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+  }, ptyBeforeCrash);
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("survived-$((6*7))"),
+    undefined,
+    { timeout: 15000 },
+  );
+
+  const { targetInfos: crashTargets } = await cdp.send("Target.getTargets", { filter: [{}] });
+  const workerTarget = crashTargets.find(
+    (target) =>
+      target.type === "service_worker" &&
+      target.url.startsWith(`chrome-extension://${extensionId}/`),
+  );
+  if (!workerTarget) throw new Error("service worker target was not found");
+  await cdp.send("Target.attachToTarget", {
+    targetId: workerTarget.targetId,
+    flatten: false,
+  });
+  let workerCrashed = false;
+  cdp.on("Target.receivedMessageFromTarget", (event: { message: string }) => {
+    try {
+      const message = JSON.parse(event.message);
+      if (message.method === "Inspector.targetCrashed") workerCrashed = true;
+    } catch {
+      // Ignore non-JSON protocol payloads.
+    }
+  });
+  const closeResult = await cdp.send("Target.closeTarget", {
+    targetId: workerTarget.targetId,
+  });
+  if (!closeResult.success) throw new Error("service worker target did not close");
+  const crashDeadline = Date.now() + 5000;
+  while (!workerCrashed && Date.now() < crashDeadline) await Bun.sleep(25);
+  if (!workerCrashed) throw new Error("service worker did not report a crash");
+
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.bringToFront();
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace
+    .locator(".transcript")
+    .getByText("rewrote the file")
+    .waitFor({ timeout: 30000 });
+  await workspace.locator(".xterm").waitFor({ timeout: 15000 });
+  await workspace.locator(".xterm").scrollIntoViewIfNeeded();
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("survived-42"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const ptyAfterCrash = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("ptyId");
+    return stored.ptyId as string;
+  });
+  if (ptyAfterCrash !== ptyBeforeCrash) {
+    throw new Error("PTY session did not survive the service worker crash");
+  }
 
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db

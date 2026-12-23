@@ -52,15 +52,23 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
 
     const start = async () => {
       try {
-        const stored = await chrome.storage.session.get("ptyId");
+        const stored = await chrome.storage.local.get("ptyId");
         let id = typeof stored.ptyId === "string" ? stored.ptyId : null;
         if (id) {
-          try {
-            const snapshot = await request<PtySnapshot>("pty-attach", { id });
-            if (snapshot.output) term.write(decode(snapshot.output));
-          } catch {
+          let attached = false;
+          for (let attempt = 0; attempt < 5 && active; attempt++) {
+            try {
+              const snapshot = await request<PtySnapshot>("pty-attach", { id });
+              if (snapshot.output) term.write(decode(snapshot.output));
+              attached = true;
+              break;
+            } catch {
+              await new Promise((resolve) => setTimeout(resolve, 200));
+            }
+          }
+          if (!attached) {
             id = null;
-            await chrome.storage.session.remove("ptyId");
+            await chrome.storage.local.remove("ptyId");
           }
         }
         if (!id) {
@@ -70,7 +78,7 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
             rows: term.rows,
           });
           id = opened.id;
-          await chrome.storage.session.set({ ptyId: id });
+          await chrome.storage.local.set({ ptyId: id });
           const snapshot = await request<PtySnapshot>("pty-attach", { id });
           if (snapshot.output) term.write(decode(snapshot.output));
         }
@@ -138,7 +146,7 @@ export function TerminalPane({ cwd, onClose }: { cwd: string; onClose: () => voi
         // The host may already have reaped the child.
       }
     }
-    await chrome.storage.session.remove("ptyId");
+    await chrome.storage.local.remove("ptyId");
     idRef.current = null;
     onClose();
   }

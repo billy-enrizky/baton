@@ -928,6 +928,35 @@ body {
   background: color-mix(in srgb, CanvasText 10%, transparent);
 }
 
+.subagent-sheet {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 40;
+  width: min(420px, 90vw);
+  padding: 16px;
+  background: Canvas;
+  border-left: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  overflow: auto;
+}
+
+.subagent-sheet .section-header {
+  position: sticky;
+  top: 0;
+  background: Canvas;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-color: var(--accent, #2dd4bf);
+}
+
+.app-rail button:hover,
+.app-rail button:focus-visible {
+  color: var(--accent, #2dd4bf);
+}
+
 .status-bar {
   grid-column: 1 / -1;
   display: flex;

@@ -1584,8 +1584,33 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator('input[name="notificationsEnabled"]').uncheck();
+  await workspace.locator('input[name="accent"]').evaluate((element) => {
+    const input = element as HTMLInputElement;
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    setter?.call(input, "#ff0000");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await workspace.waitForFunction(
+    () =>
+      document.documentElement.style.getPropertyValue("--accent") ===
+      "#ff0000",
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator('input[name="defaultCwd"]').fill(projectDir);
   await workspace.locator('[data-action="save-default-cwd"]').click();
+  const projectCwd = await workspace.locator("[data-project-cwd]").textContent();
+  const storedThreadCwd = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("thread");
+    return (stored.thread as { cwd?: string } | undefined)?.cwd ?? "";
+  });
+  if (!storedThreadCwd || !projectCwd?.includes(storedThreadCwd)) {
+    throw new Error(`project settings cwd missing: ${projectCwd} vs ${storedThreadCwd}`);
+  }
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });

@@ -30411,14 +30411,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 model_filter_indices(models, filter).len().min(8) + 5 + MODEL_PICKER_ACTIONS
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
-            Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
+            Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 5,
             Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 6,
             Overlay::McpTogglePicker {
                 servers, project, ..
-            } => (servers.len() + project.len()).min(8) + 4,
+            } => (servers.len() + project.len()).min(8) + 5,
             Overlay::McpRemovePicker { rows, .. } => rows.len().min(8) + 4,
             Overlay::McpSecretsPicker { rows, .. } => rows.len().min(8) + 4,
-            Overlay::McpSecretInput { .. } => 5,
+            Overlay::McpSecretInput { .. } => 6,
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
@@ -33268,9 +33268,12 @@ fn draw_keymap_picker(frame: &mut ratatui::Frame, area: Rect, view: KeymapPicker
 }
 
 fn draw_mcp_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
-        "MCP servers | enter select | esc close",
-        Style::default().fg(COLORS.muted),
+        "MCP servers",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     for (index, action) in MCP_PICKER_ACTIONS.iter().enumerate() {
         let style = if index == selected {
@@ -33283,6 +33286,8 @@ fn draw_mcp_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(format!("{cursor} {action}"), style));
     }
+    let footer = fit_picker_header(&["enter select, esc close", "enter, esc"], inner_width);
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -33296,9 +33301,12 @@ fn draw_mcp_toggle_picker(
     project: &[String],
     selected: usize,
 ) {
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
-        "toggle MCP server | enter flip | esc close",
-        Style::default().fg(COLORS.muted),
+        "MCP servers",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     for (index, (name, enabled)) in servers.iter().enumerate() {
         let style = if index == selected {
@@ -33312,7 +33320,7 @@ fn draw_mcp_toggle_picker(
         let state = if *enabled { "enabled" } else { "disabled" };
         lines.push(Line::styled(
             format!(
-                "{cursor} {} | {state}",
+                "{cursor} {}  {state}",
                 crate::sanitize::sanitize_single_line(name)
             ),
             style,
@@ -33321,12 +33329,18 @@ fn draw_mcp_toggle_picker(
     for name in project {
         lines.push(Line::styled(
             format!(
-                "  {} | project .mcp.json",
+                "  {}  project .mcp.json",
                 crate::sanitize::sanitize_single_line(name)
             ),
             Style::default().fg(COLORS.muted),
         ));
     }
+    let footer = fit_picker_header(&["enter flip, esc close", "enter, esc"], inner_width);
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -33437,10 +33451,13 @@ fn draw_mcp_secrets_picker(
 
 fn draw_mcp_secret_input(frame: &mut ratatui::Frame, area: Rect, name: &str, value: &str) {
     let masked = "*".repeat(value.chars().count().min(48));
-    let lines = vec![
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let mut lines = vec![
         Line::styled(
-            format!("set MCP secret {name} | enter save | esc cancel"),
-            Style::default().fg(COLORS.muted),
+            format!("MCP secret: {name}"),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
         ),
         Line::styled(
             format!(
@@ -33455,6 +33472,12 @@ fn draw_mcp_secret_input(frame: &mut ratatui::Frame, area: Rect, name: &str, val
             Style::default().fg(COLORS.muted),
         ),
     ];
+    let footer = fit_picker_header(&["enter save, esc cancel", "enter, esc"], inner_width);
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -50918,7 +50941,8 @@ mod tests {
             value: "sk-secret".into(),
         };
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
-        assert!(text.contains("set MCP secret TOKEN"), "{text}");
+        assert!(text.contains("MCP secret: TOKEN"), "{text}");
+        assert!(text.contains("enter save, esc cancel"), "{text}");
         assert!(text.contains("*********"), "{text}");
         assert!(!text.contains("sk-secret"), "{text}");
     }

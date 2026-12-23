@@ -512,6 +512,7 @@ const headful = process.env.BATON_HEADFUL === "1";
 const context = await chromium.launchPersistentContext(profile, {
   ...(executablePath ? { executablePath } : { channel: "chromium" }),
   headless: !headful,
+  permissions: ["clipboard-read", "clipboard-write"],
   args: [
     `--disable-extensions-except=${unpacked}`,
     `--load-extension=${unpacked}`,
@@ -612,6 +613,37 @@ try {
     }
     if (await workspace.locator(".sidebar").isVisible()) {
       throw new Error("the home sidebar did not start collapsed");
+    }
+    const homePrompt = workspace.locator('textarea[name="prompt"]');
+    await homePrompt.evaluate((element) => (element as HTMLTextAreaElement).blur());
+    await workspace.waitForFunction(
+      () =>
+        document
+          .querySelector("[data-composer-input]")
+          ?.getAttribute("data-expanded") === "false",
+      undefined,
+      { timeout: 5000 },
+    );
+    const homeCompactHeight = await homePrompt.evaluate(
+      (element) => element.getBoundingClientRect().height,
+    );
+    if (homeCompactHeight > 40) {
+      throw new Error(`home composer is not compact: ${homeCompactHeight}px`);
+    }
+    await homePrompt.click();
+    await workspace.waitForFunction(
+      () =>
+        document
+          .querySelector("[data-composer-input]")
+          ?.getAttribute("data-expanded") === "true",
+      undefined,
+      { timeout: 5000 },
+    );
+    const homeExpandedHeight = await homePrompt.evaluate(
+      (element) => element.getBoundingClientRect().height,
+    );
+    if (homeExpandedHeight < 100) {
+      throw new Error(`home composer did not expand: ${homeExpandedHeight}px`);
     }
     await openWorkspace.click();
     await workspace.locator(".catalog").waitFor({ timeout: 15000 });
@@ -851,9 +883,61 @@ try {
     throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
   }
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
-  await workspace.locator('textarea[name="prompt"]').fill("Write the demo file");
+  const promptInput = workspace.locator('textarea[name="prompt"]');
+  await promptInput.evaluate((element) => (element as HTMLTextAreaElement).blur());
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
+  const compactRows = await promptInput.getAttribute("rows");
+  if (compactRows !== "1") {
+    throw new Error(`composer should collapse to one row, got ${compactRows}`);
+  }
+  await promptInput.click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "true",
+    undefined,
+    { timeout: 5000 },
+  );
+  const expandedRows = await promptInput.getAttribute("rows");
+  if (expandedRows !== "8") {
+    throw new Error(`composer should expand to eight rows, got ${expandedRows}`);
+  }
+  await promptInput.fill("Write the demo file");
+  await workspace.locator("h1").click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "true",
+    undefined,
+    { timeout: 5000 },
+  );
+  const nonEmptyBlurRows = await promptInput.getAttribute("rows");
+  if (nonEmptyBlurRows !== "8") {
+    throw new Error(`a non-empty draft should stay expanded, got ${nonEmptyBlurRows}`);
+  }
   const turnStarted = Date.now();
   await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
+  const sentRows = await promptInput.getAttribute("rows");
+  if (sentRows !== "1") {
+    throw new Error(`send should collapse the composer, got ${sentRows}`);
+  }
   await workspace
     .locator('.transcript [data-live="true"]')
     .waitFor({ timeout: 30000 });
@@ -864,6 +948,83 @@ try {
     .waitFor({ timeout: 30000 });
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
+
+  // Codex-style output: the fenced reply has a language header and a Copy
+  // control that works by pointer and keyboard and writes the code.
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Send prompt") === true,
+    undefined,
+    { timeout: 30000 },
+  );
+  await promptInput.fill("show a code sample");
+  await workspace.locator('[data-action="send"]').click();
+  const codeBlock = workspace
+    .locator('.transcript .code-block__language:text-is("rust")')
+    .last()
+    .locator("..")
+    .locator("..");
+  await codeBlock.waitFor({ timeout: 30000 });
+  const codeLanguage = await codeBlock.locator(".code-block__language").textContent();
+  if (codeLanguage !== "rust") {
+    throw new Error(`code block language missing: ${codeLanguage}`);
+  }
+  const forgedControl = workspace.locator(".transcript .code-block__copy", {
+    hasText: "Fake",
+  });
+  if ((await forgedControl.getAttribute("data-copy-code")) !== null) {
+    throw new Error("the sanitizer kept a model-authored control attribute");
+  }
+  await forgedControl.click();
+  const forgedLabel = await forgedControl.textContent();
+  if (forgedLabel !== "Fake") {
+    throw new Error(`a forged class-based control became active: ${forgedLabel}`);
+  }
+  const copyControl = codeBlock.locator("[data-copy-code]");
+  await copyControl.click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".transcript [data-copy-code]")[0]?.textContent ===
+      "Copied",
+    undefined,
+    { timeout: 5000 },
+  );
+  const clipboard = await workspace.evaluate(() => navigator.clipboard.readText());
+  if (!clipboard.includes("fn main")) {
+    throw new Error(`copy did not write the code block: ${clipboard}`);
+  }
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".transcript [data-copy-code]")[0]?.textContent ===
+      "Copy",
+    undefined,
+    { timeout: 5000 },
+  );
+  await copyControl.focus();
+  await copyControl.press("Enter");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".transcript [data-copy-code]")[0]?.textContent ===
+      "Copied",
+    undefined,
+    { timeout: 5000 },
+  );
+  await workspace.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, "writeText", {
+      configurable: true,
+      value: () => Promise.reject(new Error("denied")),
+    });
+  });
+  await copyControl.click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll(".transcript [data-copy-code]")[0]?.textContent ===
+      "Copy failed",
+    undefined,
+    { timeout: 5000 },
+  );
 
   // Workspace rail, status bar, and thread switcher.
   await workspace.locator('[data-rail="activity"]').click();

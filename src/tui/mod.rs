@@ -2980,6 +2980,12 @@ pub struct TuiState {
     /// The composer's inner width from the last frame, so the pre-draw height
     /// calculation can count soft-wrapped rows.
     composer_width: std::cell::Cell<usize>,
+    /// A click in the input box expands it into a tall rectangle. Escape or a
+    /// click outside returns it to the compact one-row box.
+    composer_expanded: bool,
+    /// The input box rectangle from the last frame, used for click-to-expand
+    /// and outside-click collapse.
+    composer_input_area: std::cell::Cell<Rect>,
     transcript_view: std::cell::RefCell<Option<TranscriptViewport>>,
     transcript_selection: std::cell::Cell<Option<(TranscriptPoint, TranscriptPoint)>>,
     transcript_anchor: std::cell::Cell<Option<TranscriptPoint>>,
@@ -3465,6 +3471,8 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         selection: None,
         input_origin: std::cell::Cell::new((0, 0)),
         composer_width: std::cell::Cell::new(80),
+        composer_expanded: false,
+        composer_input_area: std::cell::Cell::new(Rect::default()),
         transcript_view: std::cell::RefCell::new(None),
         transcript_selection: std::cell::Cell::new(None),
         transcript_anchor: std::cell::Cell::new(None),
@@ -4467,6 +4475,34 @@ fn handle_mouse_with_store(
     use crossterm::event::{MouseButton, MouseEventKind};
     if state.transcript_select.get().is_some() {
         return;
+    }
+    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+        if matches!(state.overlay, Overlay::None)
+            && state.review.is_none()
+            && state.activity.is_none()
+            && state.file_preview.is_none()
+            && state.multi.is_none()
+            && state.orchestration_report.is_none()
+            && !state.terminal_focus
+        {
+            let area = state.composer_input_area.get();
+            let inside = area.width > 0
+                && area.height > 0
+                && mouse.column >= area.x
+                && mouse.column < area.x.saturating_add(area.width)
+                && mouse.row >= area.y
+                && mouse.row < area.y.saturating_add(area.height);
+            if inside {
+                if !state.composer_expanded {
+                    state.composer_expanded = true;
+                    // The expanding click belongs to the state change. The
+                    // next click uses the new layout for cursor placement.
+                    return;
+                }
+            } else if state.composer_expanded {
+                state.composer_expanded = false;
+            }
+        }
     }
     if let (Some(store), MouseEventKind::Down(MouseButton::Left)) = (store, mouse.kind) {
         let hit = state
@@ -24380,6 +24416,9 @@ fn handle_composer_key_inner(
                 } else {
                     "interrupting...".into()
                 });
+            } else if state.composer_expanded && suggestions.is_empty() {
+                state.composer_expanded = false;
+                state.esc_primed = false;
             } else if state.input.is_empty() {
                 if state.esc_primed {
                     state.esc_primed = false;
@@ -30623,7 +30662,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     let meta_lines = composer_meta_lines(state, composer_width);
     let hint_lines = composer_hint_lines(state, composer_width);
     let composer_rows = 2u16
-        + state.visible_input_lines() as u16
+        + state.composer_input_rows() as u16
         + meta_lines.len() as u16
         + hint_lines.len() as u16
         + if suggestions.is_empty() {
@@ -45568,7 +45607,8 @@ fn draw_composer(
     let token_classes = composer_token_classes(&state.input);
     let cursor = state.input_cursor.min(chars.len());
     let (visual_rows, cursor_row) = composer_visual_rows(&chars, input_width, Some(cursor));
-    let visible_count = visual_rows.len().min(8);
+    let input_target = state.composer_input_rows();
+    let visible_count = visual_rows.len().min(input_target);
     let first_line = if visual_rows.len() > visible_count {
         cursor_row
             .saturating_sub(visible_count.saturating_sub(1))
@@ -45576,7 +45616,9 @@ fn draw_composer(
     } else {
         0
     };
+    let padding = input_target.saturating_sub(visible_count);
     let mut layout: Vec<InputRow> = Vec::new();
+    let mut input_lines: Vec<Line> = Vec::new();
     for (index, row) in visual_rows
         .iter()
         .enumerate()
@@ -45638,22 +45680,28 @@ fn draw_composer(
         if spans.is_empty() {
             spans.push(Span::raw(""));
         }
-        rows.push(Line::from(spans));
+        input_lines.push(Line::from(spans));
         layout.push(InputRow {
-            screen_y: area.y + 1 + (input_row_index + (index - first_line)) as u16,
+            screen_y: area.y + 1 + (input_row_index + padding + (index - first_line)) as u16,
             screen_x_start: area.x + 1,
             char_start: row.char_start,
             line_len: row.len,
         });
     }
+    // A clicked composer is a long rectangle even when the draft is short.
+    // Padding goes above the draft so the box grows upward and the text row
+    // under the pointer does not move. Padding rows are visual only; mouse
+    // mapping stays on real text rows.
+    for _ in 0..padding {
+        rows.push(Line::from(""));
+    }
+    rows.extend(input_lines);
     if let Some(first) = layout.first() {
         state
             .input_origin
             .set((first.screen_x_start, first.screen_y));
     }
     state.input_layout.replace(layout);
-    rows.extend(meta_lines.iter().cloned());
-    rows.extend(hint_lines.iter().cloned());
     let border_color = if shell_mode {
         COLORS.warning
     } else if state.running {
@@ -45674,11 +45722,28 @@ fn draw_composer(
     } else {
         block
     };
-    let composer_area = Rect {
-        height: (rows.len() as u16 + 2).min(area.height),
+    let input_box_height = (rows.len() as u16 + 2).min(area.height);
+    let input_area = Rect {
+        height: input_box_height,
         ..area
     };
-    frame.render_widget(Paragraph::new(rows).block(block), composer_area);
+    state.composer_input_area.set(input_area);
+    frame.render_widget(Paragraph::new(rows).block(block), input_area);
+    // The provider/model/billing line and hints belong to the status area,
+    // not to the input box. Keeping them outside the border makes the input a
+    // separate text box, like Codex.
+    let footer_height = area.height.saturating_sub(input_box_height);
+    if footer_height > 0 {
+        let mut footer_rows: Vec<Line> = Vec::new();
+        footer_rows.extend(meta_lines.iter().cloned());
+        footer_rows.extend(hint_lines.iter().cloned());
+        let footer_area = Rect {
+            y: area.y + input_box_height,
+            height: footer_height,
+            ..area
+        };
+        frame.render_widget(Paragraph::new(footer_rows), footer_area);
+    }
 }
 
 const MAX_VISIBLE_TABS: usize = 9;
@@ -47510,6 +47575,17 @@ impl TuiState {
             .clamp(1, 8)
     }
 
+    /// Rows the input box reserves. A clicked composer keeps a tall rectangle
+    /// even when the draft is short; a compact composer follows its content.
+    fn composer_input_rows(&self) -> usize {
+        let visible = self.visible_input_lines();
+        if self.composer_expanded {
+            visible.max(6)
+        } else {
+            visible
+        }
+    }
+
     fn store_rows(&self) -> Option<Vec<crate::store::UsageRow>> {
         self.store
             .lock()
@@ -48112,6 +48188,8 @@ mod tests {
             selection: None,
             input_origin: std::cell::Cell::new((0, 0)),
             composer_width: std::cell::Cell::new(80),
+            composer_expanded: false,
+            composer_input_area: std::cell::Cell::new(Rect::default()),
             transcript_view: std::cell::RefCell::new(None),
             transcript_selection: std::cell::Cell::new(None),
             transcript_anchor: std::cell::Cell::new(None),
@@ -56104,6 +56182,14 @@ mod tests {
                 origin_x,
             ),
         );
+        assert!(state.composer_expanded, "the first click expands");
+        handle_mouse(
+            &mut state,
+            mouse(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                origin_x,
+            ),
+        );
         handle_mouse(
             &mut state,
             mouse(
@@ -62573,6 +62659,15 @@ JSON
                 second.screen_y,
             ),
         );
+        assert!(state.composer_expanded, "the first click expands");
+        handle_mouse(
+            &mut state,
+            mouse(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                second.screen_x_start,
+                second.screen_y,
+            ),
+        );
         handle_mouse(
             &mut state,
             mouse(
@@ -62586,6 +62681,188 @@ JSON
             Some((9, 13)),
             "the second line maps to the absolute char range"
         );
+    }
+
+    #[test]
+    fn clicking_the_input_box_expands_a_separate_long_rectangle() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("hello".into());
+        let mouse = |kind: crossterm::event::MouseEventKind, column: u16, row: u16| {
+            crossterm::event::MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::empty(),
+            }
+        };
+
+        let collapsed_buffer = render_state(&state, 100, 30);
+        let collapsed = state.composer_input_area.get();
+        let collapsed_origin = state.input_origin.get();
+        assert_eq!(collapsed.height, 3, "one input row plus its border");
+        let collapsed_lines = buffer_lines(&collapsed_buffer);
+        let meta_row = collapsed_lines
+            .iter()
+            .position(|line| line.contains("mode "))
+            .expect("composer meta line");
+        assert!(
+            meta_row >= (collapsed.y + collapsed.height) as usize,
+            "the meta line sits outside the input box"
+        );
+
+        handle_mouse(
+            &mut state,
+            mouse(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                collapsed.x + 1,
+                collapsed.y + 1,
+            ),
+        );
+        assert!(state.composer_expanded);
+        assert_eq!(
+            state.selection, None,
+            "the expanding click is consumed, not a stale-layout selection"
+        );
+
+        let expanded_buffer = render_state(&state, 100, 30);
+        let expanded = state.composer_input_area.get();
+        let expanded_origin = state.input_origin.get();
+        assert_eq!(expanded.height, 8, "six input rows plus the border");
+        assert_eq!(
+            expanded_origin, collapsed_origin,
+            "the draft row does not move when the box grows"
+        );
+        let expanded_lines = buffer_lines(&expanded_buffer);
+        let expanded_meta_row = expanded_lines
+            .iter()
+            .position(|line| line.contains("mode "))
+            .expect("composer meta line");
+        assert_eq!(
+            expanded_meta_row, meta_row,
+            "the meta row does not move either"
+        );
+        assert!(
+            expanded_meta_row >= (expanded.y + expanded.height) as usize,
+            "the meta line stays outside the expanded input box"
+        );
+
+        handle_mouse(
+            &mut state,
+            mouse(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                expanded.x + 1,
+                expanded_origin.1,
+            ),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(
+                crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                expanded.x + 6,
+                expanded_origin.1,
+            ),
+        );
+        assert_eq!(
+            state.selection,
+            Some((0, 5)),
+            "the next click and drag map through the expanded layout"
+        );
+
+        handle_mouse(
+            &mut state,
+            mouse(
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                0,
+                0,
+            ),
+        );
+        assert!(!state.composer_expanded, "an outside click collapses it");
+    }
+
+    #[test]
+    fn expanded_composer_uses_a_six_row_minimum_and_keeps_multiline_rows_stable() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("one\ntwo".into());
+        render_state(&state, 100, 30);
+        let compact = state.composer_input_area.get();
+        let compact_origin = state.input_origin.get();
+        assert_eq!(compact.height, 4, "two draft rows plus the border");
+
+        state.composer_expanded = true;
+        render_state(&state, 100, 30);
+        let expanded = state.composer_input_area.get();
+        assert_eq!(expanded.height, 8, "six-row minimum plus the border");
+        assert_eq!(
+            state.input_origin.get(),
+            compact_origin,
+            "the first draft row stays on the same screen row"
+        );
+
+        state.set_input("1\n2\n3\n4\n5\n6\n7\n8".into());
+        render_state(&state, 100, 30);
+        let tall = state.composer_input_area.get();
+        assert_eq!(tall.height, 10, "eight draft rows plus the border");
+    }
+
+    #[test]
+    fn escape_with_suggestions_clears_the_input_before_collapsing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("/".into());
+        assert!(!suggestions_for(&state).is_empty());
+        state.composer_expanded = true;
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Esc, KeyModifiers::empty()),
+        );
+        assert_eq!(state.input, "", "the first Escape clears the draft");
+        assert!(state.composer_expanded, "the box stays expanded");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Esc, KeyModifiers::empty()),
+        );
+        assert!(!state.composer_expanded, "the second Escape collapses");
+
+        state.set_input("/".into());
+        state.composer_expanded = true;
+        state.running = true;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Esc, KeyModifiers::empty()),
+        );
+        assert_eq!(state.input, "/", "a running Escape interrupts first");
+        assert!(state.composer_expanded);
+    }
+
+    #[test]
+    fn escape_collapses_the_expanded_composer_before_other_escape_actions() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.composer_expanded = true;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Esc, KeyModifiers::empty()),
+        );
+        assert!(!state.composer_expanded);
+        assert!(!state.esc_primed, "the first Escape only collapses");
     }
 
     fn review_diff_message(thread_id: &str) -> MessageRow {

@@ -34,6 +34,8 @@ export function MessageBody({
   const bodyRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(() => shouldStartCollapsed(text, role));
   const [expanded, setExpanded] = useState(live);
+  const generatedControls = useRef<WeakSet<Element>>(new WeakSet());
+  const generatedWrappers = useRef<WeakSet<Element>>(new WeakSet());
 
   useEffect(() => {
     const element = bodyRef.current;
@@ -50,6 +52,83 @@ export function MessageBody({
     () => (live ? "" : renderMarkdown(text, sanitize)),
     [live, sanitize, text],
   );
+
+  useEffect(() => {
+    const element = bodyRef.current;
+    if (!element) return;
+    const controls = generatedControls.current;
+    const wrappers = generatedWrappers.current;
+    for (const code of Array.from(element.querySelectorAll("pre > code"))) {
+      const pre = code.parentElement;
+      if (!pre) continue;
+      const parent = pre.parentElement;
+      if (parent?.classList.contains("code-block") && wrappers.has(parent)) continue;
+      const language =
+        Array.from(code.classList)
+          .find((name) => name.startsWith("language-"))
+          ?.slice("language-".length) || "text";
+      const wrapper = document.createElement("div");
+      wrapper.className = "code-block";
+      wrappers.add(wrapper);
+      const header = document.createElement("div");
+      header.className = "code-block__header";
+      const label = document.createElement("span");
+      label.className = "code-block__language";
+      label.textContent = language;
+      const copy = document.createElement("span");
+      copy.className = "code-block__copy";
+      copy.dataset.copyCode = "";
+      copy.setAttribute("role", "button");
+      copy.setAttribute("tabindex", "0");
+      copy.setAttribute("aria-live", "polite");
+      copy.setAttribute("aria-label", `Copy ${language} code`);
+      copy.textContent = "Copy";
+      controls.add(copy);
+      header.append(label, copy);
+      pre.before(wrapper);
+      wrapper.append(header, pre);
+    }
+    const copy = (target: EventTarget | null) => {
+      const trigger = (target as HTMLElement | null)?.closest?.(".code-block__copy");
+      if (!trigger || !controls.has(trigger)) return;
+      const code = trigger.closest(".code-block")?.querySelector("code")?.textContent ?? "";
+      if (!code) return;
+      const restore = () => {
+        window.setTimeout(() => {
+          trigger.textContent = "Copy";
+        }, 1500);
+      };
+      if (!navigator.clipboard) {
+        trigger.textContent = "Copy unavailable";
+        restore();
+        return;
+      }
+      void navigator.clipboard.writeText(code).then(
+        () => {
+          trigger.textContent = "Copied";
+          restore();
+        },
+        () => {
+          trigger.textContent = "Copy failed";
+          restore();
+        },
+      );
+    };
+    const onClick = (event: MouseEvent) => copy(event.target);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const trigger = (event.target as HTMLElement | null)?.closest?.(".code-block__copy");
+      if (!trigger || !controls.has(trigger)) return;
+      event.preventDefault();
+      copy(trigger);
+    };
+    element.addEventListener("click", onClick);
+    element.addEventListener("keydown", onKeyDown);
+    return () => {
+      element.removeEventListener("click", onClick);
+      element.removeEventListener("keydown", onKeyDown);
+    };
+  }, [html]);
 
   return (
     <div className="message-body">

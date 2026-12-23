@@ -145,8 +145,7 @@ body {
 }
 
 .picker-row input,
-.composer input,
-.composer textarea {
+.composer input {
   min-width: 220px;
   border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 6px;
@@ -231,8 +230,34 @@ body {
   font-size: 12px;
 }
 
-.composer textarea {
-  resize: vertical;
+.composer__field {
+  display: grid;
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
+  border-radius: 8px;
+  background: var(--canvas);
+  padding: 8px 10px;
+}
+
+.composer__field:focus-within {
+  border-color: color-mix(in srgb, var(--canvas-text) 55%, transparent);
+}
+
+.composer__field textarea {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--canvas-text);
+  padding: 0;
+  font: inherit;
+  line-height: 1.5;
+  resize: none;
+  outline: none;
+}
+
+.composer__field textarea:focus-visible {
+  outline: none;
 }
 
 .transcript {
@@ -327,6 +352,43 @@ body {
   background: transparent;
   padding: 0;
   font-size: 12px;
+}
+
+.message-body__markdown .code-block {
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
+  border-radius: 6px;
+  margin: 8px 0;
+  overflow: hidden;
+}
+
+.message-body__markdown .code-block pre {
+  border-radius: 0;
+  margin: 0;
+}
+
+.code-block__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 10px;
+  background: color-mix(in srgb, var(--canvas-text) 6%, transparent);
+  font-size: 12px;
+}
+
+.code-block__language {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  opacity: 0.75;
+}
+
+.code-block__copy {
+  cursor: pointer;
+  opacity: 0.8;
+}
+
+.code-block__copy:hover,
+.code-block__copy:focus-visible {
+  opacity: 1;
 }
 
 .message-body__markdown a {
@@ -1592,6 +1654,16 @@ textarea:focus-visible {
   border-radius: 12px;
   font-size: 16px;
   line-height: 1.5;
+}
+
+.composer--home .composer__field textarea {
+  min-height: 0;
+  padding: 0;
+  border-radius: 0;
+}
+
+.composer--home .composer__field[data-expanded="true"] textarea {
+  min-height: 140px;
 }
 
 .composer__home-controls {

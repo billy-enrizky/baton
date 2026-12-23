@@ -819,6 +819,16 @@ try {
     throw new Error(`usage totals are empty: ${usageText}`);
   }
 
+  // Worktrees: the fixture project is a git repository.
+  await workspace.locator("[data-worktrees]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-worktrees"]').click();
+  const projectName = projectDir.split("/").pop() ?? "project";
+  await workspace
+    .locator("[data-worktree-rows]")
+    .getByText(new RegExp(projectName))
+    .first()
+    .waitFor({ timeout: 15000 });
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

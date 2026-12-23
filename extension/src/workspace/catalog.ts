@@ -276,6 +276,13 @@ export type UsageReport = {
   };
   rows: UsageRow[];
 };
+export type Worktree = {
+  path: string;
+  head?: string;
+  branch?: string;
+  bare?: boolean;
+  detached?: boolean;
+};
 
 export type InterruptResult = {
   thread_id: string;

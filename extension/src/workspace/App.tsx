@@ -47,6 +47,7 @@ import {
   type Thread,
   type ThreadSummary,
   type UsageReport,
+  type Worktree,
 } from "./catalog";
 import {
   auditTabs,
@@ -154,6 +155,8 @@ export function App() {
   const [filesBusy, setFilesBusy] = useState(false);
   const [usage, setUsage] = useState<UsageReport | null>(null);
   const [usageBusy, setUsageBusy] = useState(false);
+  const [worktrees, setWorktrees] = useState<Worktree[]>([]);
+  const [worktreesBusy, setWorktreesBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -342,6 +345,7 @@ export function App() {
               void refreshRetryable(thread.id);
               void refreshChanges(thread.id);
               void refreshUsage(thread.id);
+              void refreshWorktrees(thread.id);
               return;
             }
           } else if (sawActivity) {
@@ -350,6 +354,7 @@ export function App() {
             void refreshRetryable(thread.id);
             void refreshChanges(thread.id);
             void refreshUsage(thread.id);
+            void refreshWorktrees(thread.id);
             return;
           }
         }
@@ -567,6 +572,21 @@ export function App() {
       setError(String(caught));
     } finally {
       setFilesBusy(false);
+    }
+  }
+
+  async function refreshWorktrees(threadId = thread?.id) {
+    if (!threadId) return;
+    setWorktreesBusy(true);
+    try {
+      const result = await request<{ worktrees: Worktree[] }>("worktrees", {
+        thread: threadId,
+      });
+      setWorktrees(result.worktrees);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setWorktreesBusy(false);
     }
   }
 
@@ -922,6 +942,7 @@ export function App() {
     void refreshInteractions(summary.id);
     void refreshChanges(summary.id);
     void refreshUsage(summary.id);
+    void refreshWorktrees(summary.id);
   }
 
   async function loadHarness(harness: Harness) {
@@ -2331,6 +2352,35 @@ export function App() {
         {checkpointDiff ? (
           <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
         ) : null}
+      </section>
+      <section className="worktrees" aria-labelledby="worktrees-heading" data-worktrees>
+        <div className="section-header">
+          <h2 id="worktrees-heading">Worktrees</h2>
+          <button
+            type="button"
+            data-action="refresh-worktrees"
+            onClick={() => void refreshWorktrees()}
+            disabled={worktreesBusy}
+          >
+            {worktreesBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        {worktrees.length === 0 ? (
+          <p className="workspace__detail">No worktrees found.</p>
+        ) : (
+          <ul className="grant-list" data-worktree-rows>
+            {worktrees.map((worktree) => (
+              <li key={worktree.path}>
+                <span>{worktree.path}</span>
+                <span className="tab-origin">
+                  {[worktree.branch, worktree.detached ? "detached" : null]
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       <section className="usage" aria-labelledby="usage-heading" data-usage>
         <div className="section-header">

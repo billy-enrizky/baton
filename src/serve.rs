@@ -2849,6 +2849,10 @@ fn handle_socket_line_with_pty(
         let grant = grant.as_ref().expect("a read command verified its grant");
         return usage_request(store, grant, id, &value);
     }
+    if command == "worktrees" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return worktrees_request(store, grant, id, &value);
+    }
     if command == "sessions" {
         let sources = crate::local_import::LocalSources::from_environment();
         return sessions_request(store, &sources, id, &value);
@@ -5309,6 +5313,56 @@ fn usage_request(
                 .collect::<Vec<_>>(),
         }),
     )
+}
+
+fn worktrees_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (_thread, cwd, _args) = match project_root(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&cwd)
+        .args(["worktree", "list", "--porcelain"])
+        .output();
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        _ => return response(id, json!({ "worktrees": [] })),
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut worktrees = Vec::new();
+    let mut current = serde_json::Map::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            if !current.is_empty() {
+                worktrees.push(Value::Object(std::mem::take(&mut current)));
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current.insert("path".into(), json!(path));
+        } else if let Some(head) = line.strip_prefix("HEAD ") {
+            current.insert("head".into(), json!(head));
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            current.insert(
+                "branch".into(),
+                json!(branch.strip_prefix("refs/heads/").unwrap_or(branch)),
+            );
+        } else if line == "bare" {
+            current.insert("bare".into(), json!(true));
+        } else if line == "detached" {
+            current.insert("detached".into(), json!(true));
+        }
+    }
+    if !current.is_empty() {
+        worktrees.push(Value::Object(current));
+    }
+    response(id, json!({ "worktrees": worktrees }))
 }
 
 fn answer_request(
@@ -9046,6 +9100,62 @@ mod tests {
         assert_eq!(usage["result"]["totals"]["cache_creation_tokens"], 5);
         assert_eq!(usage["result"]["totals"]["cost_usd"], 0.25);
         assert_eq!(usage["result"]["rows"][0]["model"], "gpt-test");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktrees_list_the_project_worktrees() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("README.md"), "worktree fixture\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "fixture"]);
+        let linked = dir.path().join("linked");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            linked.to_str().unwrap(),
+        ]);
+        let listed = worktrees_request(
+            &store,
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id}}),
+        );
+        assert_eq!(listed["ok"], true, "{listed}");
+        let worktrees = listed["result"]["worktrees"].as_array().unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees
+            .iter()
+            .any(|worktree| worktree["branch"] == "feature"));
+        let canonical = dir.path().canonicalize().unwrap();
+        assert!(worktrees.iter().any(|worktree| {
+            worktree["path"].as_str() == Some(canonical.to_string_lossy().as_ref())
+        }));
     }
 
     #[cfg(unix)]

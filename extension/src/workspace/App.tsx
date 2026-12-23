@@ -1,4 +1,12 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 
 const TerminalPane = lazy(() =>
   import("./TerminalPane").then((module) => ({ default: module.TerminalPane })),
@@ -105,6 +113,11 @@ export function App() {
   const [sessionsGranted, setSessionsGranted] = useState(false);
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [threadsLoaded, setThreadsLoaded] = useState(false);
+  const [threadsError, setThreadsError] = useState<string | null>(null);
+  const [threadQuery, setThreadQuery] = useState("");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(280);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
   const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
   const [openBrowserBusy, setOpenBrowserBusy] = useState(false);
@@ -112,13 +125,35 @@ export function App() {
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const visibleThreads = threads.filter((entry) => {
+    const query = threadQuery.trim().toLowerCase();
+    if (!query) return true;
+    return [entry.title, entry.provider, entry.cwd].some((value) =>
+      value.toLowerCase().includes(query),
+    );
+  });
 
   useEffect(() => {
     let active = true;
     const load = async () => {
       try {
-        const stored = await chrome.storage.local.get(["terminalOpen", "thread"]);
+        const stored = await chrome.storage.local.get([
+          "terminalOpen",
+          "thread",
+          "sidebarOpen",
+          "sidebarWidth",
+        ]);
         if (active && stored.terminalOpen === true) setTerminalOpen(true);
+        if (active) {
+          if (stored.sidebarOpen === false) setSidebarOpen(false);
+          if (stored.sidebarOpen === undefined && window.matchMedia("(max-width: 800px)").matches) {
+            setSidebarOpen(false);
+          }
+          if (typeof stored.sidebarWidth === "number") {
+            setSidebarWidth(Math.min(480, Math.max(220, stored.sidebarWidth)));
+          }
+        }
         const savedThread = stored.thread as Thread | undefined;
         if (active && savedThread?.id) {
           setThread(savedThread);
@@ -145,6 +180,7 @@ export function App() {
         if (!active) return;
         if (reply?.ok && reply.response?.ok) {
           setBridge({ kind: "connected" });
+          void refreshThreads();
         } else {
           setBridge({
             kind: "unavailable",
@@ -163,8 +199,7 @@ export function App() {
           .then(async (report) => {
             if (!active) return;
             setLocalImport(report);
-            const listed = await request<{ threads: ThreadSummary[] }>("threads");
-            if (active) setThreads(listed.threads);
+            await refreshThreads();
           })
           .catch((caught) => {
             if (active) setError(String(caught));
@@ -262,6 +297,77 @@ export function App() {
       setOpenBrowserMessage(String(caught));
     } finally {
       setOpenBrowserBusy(false);
+    }
+  }
+
+  async function refreshThreads() {
+    try {
+      const listed = await request<{ threads: ThreadSummary[] }>("threads");
+      setThreads(listed.threads);
+      setThreadsError(null);
+    } catch (caught) {
+      setThreadsError(String(caught));
+    } finally {
+      setThreadsLoaded(true);
+    }
+  }
+
+  function toggleSidebar() {
+    setSidebarOpen((current) => {
+      const next = !current;
+      void chrome.storage.local.set({ sidebarOpen: next });
+      return next;
+    });
+  }
+
+  function clampWidth(value: number) {
+    return Math.min(480, Math.max(220, Math.round(value)));
+  }
+
+  function persistWidth(width: number) {
+    void chrome.storage.local.set({ sidebarWidth: width });
+  }
+
+  function beginResize(event: PointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = sidebarWidth;
+    let latest = startWidth;
+    const move = (moveEvent: globalThis.PointerEvent) => {
+      latest = clampWidth(startWidth + moveEvent.clientX - startX);
+      setSidebarWidth(latest);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      persistWidth(latest);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function resizeWithKey(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const next = clampWidth(sidebarWidth + (event.key === "ArrowLeft" ? -16 : 16));
+    setSidebarWidth(next);
+    persistWidth(next);
+  }
+
+  function focusThreadAt(index: number) {
+    const row = document.querySelector<HTMLButtonElement>(
+      `[data-thread-index="${index}"]`,
+    );
+    row?.focus();
+  }
+
+  function threadKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      focusThreadAt(Math.min(index + 1, visibleThreads.length - 1));
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      focusThreadAt(Math.max(index - 1, 0));
     }
   }
 
@@ -560,12 +666,28 @@ export function App() {
       void chrome.storage.local.set({ thread: created.thread });
       setPrompt("");
       setPolling(true);
+      void refreshThreads();
     } catch (caught) {
       setError(String(caught));
     } finally {
       setSending(false);
     }
   }
+
+  useEffect(() => {
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        setSidebarOpen((current) => {
+          const next = !current;
+          void chrome.storage.local.set({ sidebarOpen: next });
+          return next;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const status =
     bridge.kind === "connecting"
@@ -575,11 +697,98 @@ export function App() {
         : "Baton host not reachable";
 
   return (
-    <main className="workspace">
-      <header className="workspace__header">
-        <h1>Baton</h1>
-        <span className="workspace__version">v{version}</span>
-      </header>
+    <div className="workspace-shell">
+      <aside
+        id="thread-sidebar"
+        className="sidebar"
+        aria-label="Threads"
+        hidden={!sidebarOpen}
+        style={{ width: sidebarWidth }}
+      >
+        <div className="sidebar__header">
+          <h2>Threads</h2>
+          <button
+            type="button"
+            data-action="new-thread"
+            onClick={() => {
+              setThread(null);
+              setMessages([]);
+              setLive("");
+              setPrompt("");
+              document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+            }}
+          >
+            New thread
+          </button>
+        </div>
+        <label className="sidebar__search">
+          Search threads
+          <input
+            ref={searchRef}
+            type="search"
+            value={threadQuery}
+            onChange={(event) => setThreadQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                focusThreadAt(0);
+              } else if (event.key === "Escape") {
+                setThreadQuery("");
+              }
+            }}
+          />
+        </label>
+        {threadsError ? <p className="sidebar__error">{threadsError}</p> : null}
+        {!threadsLoaded ? <div className="sidebar__skeleton" aria-hidden="true" /> : null}
+        {threadsLoaded && visibleThreads.length === 0 ? (
+          <p className="sidebar__empty">No threads found.</p>
+        ) : null}
+        <ul className="thread-list">
+          {visibleThreads.map((entry, index) => (
+            <li key={entry.id}>
+              <button
+                type="button"
+                className="thread-row"
+                data-thread-id={entry.id}
+                data-thread-index={index}
+                aria-current={thread?.id === entry.id ? "true" : undefined}
+                onClick={() => openThread(entry)}
+                onKeyDown={(event) => threadKey(event, index)}
+              >
+                <span className="thread-row__title">{entry.title}</span>
+                <span className="thread-row__provider">{entry.provider}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+        <div
+          className="sidebar__resize"
+          role="separator"
+          aria-label="Resize sidebar"
+          aria-orientation="vertical"
+          aria-valuemin={220}
+          aria-valuemax={480}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          onPointerDown={beginResize}
+          onKeyDown={resizeWithKey}
+        />
+      </aside>
+      <main className="workspace">
+        <header className="workspace__header">
+          <button
+            type="button"
+            className="workspace__toggle"
+            data-action="toggle-sidebar"
+            aria-expanded={sidebarOpen}
+            aria-controls="thread-sidebar"
+            onClick={toggleSidebar}
+          >
+            Threads
+          </button>
+          <h1>Baton</h1>
+          <span className="workspace__version">v{version}</span>
+        </header>
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
         {bridge.kind === "unavailable" ? (
@@ -605,26 +814,6 @@ export function App() {
       {localImport ? (
         <details className="local-import" data-local-details>
           <summary>Local details</summary>
-          {threads.length > 0 ? (
-            <section aria-labelledby="local-threads-heading">
-              <h3 id="local-threads-heading">Threads</h3>
-              <ul className="tab-list">
-                {threads.map((entry) => (
-                  <li key={entry.id} className="tab-row">
-                    <button
-                      type="button"
-                      className="tab-title"
-                      data-thread-id={entry.id}
-                      onClick={() => openThread(entry)}
-                    >
-                      {entry.title}
-                    </button>
-                    <span className="tab-origin">{entry.provider}</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
           {localImport.skills.length > 0 ? (
             <section aria-labelledby="local-skills-heading">
               <h3 id="local-skills-heading">Skills</h3>
@@ -1123,6 +1312,7 @@ export function App() {
           </article>
         ) : null}
       </section>
-    </main>
+      </main>
+    </div>
   );
 }

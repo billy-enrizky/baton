@@ -360,7 +360,14 @@ try {
   ) {
     throw new Error(`local details are incomplete: ${localDetails}`);
   }
-  await workspace.locator("[data-local-details] [data-thread-id]").click();
+  await workspace.locator(".sidebar__search input").fill("no such thread");
+  await workspace.waitForFunction(
+    () => document.querySelectorAll(".thread-row").length === 0,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator(".sidebar__search input").fill("");
+  await workspace.locator(".sidebar [data-thread-id]").first().click();
   await workspace
     .locator(".transcript")
     .getByText("Imported local prompt")
@@ -443,6 +450,25 @@ try {
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Control+b");
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.keyboard.press("Control+b");
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === false,
+    undefined,
+    { timeout: 15000 },
+  );
+  const resizeHandle = workspace.locator(".sidebar__resize");
+  await resizeHandle.focus();
+  await resizeHandle.press("ArrowRight");
+  const resizedWidth = await workspace.locator("#thread-sidebar").evaluate(
+    (element) => Math.round(element.getBoundingClientRect().width),
+  );
+  if (resizedWidth <= 280) throw new Error(`sidebar did not resize: ${resizedWidth}`);
   await workspace.locator(".xterm").click();
   await workspace.keyboard.type("echo baton-pty-$((6*7))");
   await workspace.keyboard.press("Enter");
@@ -480,6 +506,12 @@ try {
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
   const reloadedStatus = await workspace.locator(".workspace__status").textContent();
+  const persistedWidth = await workspace.locator("#thread-sidebar").evaluate(
+    (element) => Math.round(element.getBoundingClientRect().width),
+  );
+  if (persistedWidth !== resizedWidth) {
+    throw new Error(`sidebar width did not persist: ${persistedWidth}`);
+  }
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   // xterm pauses its DOM renderer while the terminal is off-screen.
   await workspace.locator(".xterm").scrollIntoViewIfNeeded();
@@ -834,11 +866,13 @@ try {
   );
 
   await workspace.evaluate(async () => {
+    const current = await chrome.tabs.getCurrent();
+    if (current?.id === undefined) throw new Error("workspace tab not found");
     const tabs = await chrome.tabs.query({});
-    const fixtureIds = tabs.flatMap((tab) =>
-      tab.id !== undefined && tab.url?.startsWith("http://127.0.0.1:") ? [tab.id] : [],
+    const otherIds = tabs.flatMap((tab) =>
+      tab.id !== undefined && tab.id !== current.id ? [tab.id] : [],
     );
-    if (fixtureIds.length > 0) await chrome.tabs.remove(fixtureIds);
+    if (otherIds.length > 0) await chrome.tabs.remove(otherIds);
   });
   const groupUrls = [`${tabUrl}?group=1`, `${tabUrl}?group=2`];
   const groupWindowId = await workspace.evaluate(async () => {

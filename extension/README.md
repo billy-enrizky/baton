@@ -25,6 +25,8 @@ bun run e2e       # build, pack, and drive the extension in headless Chrome
 
 The first e2e run may need `bunx playwright install chromium`.
 
+Icons live in `public/icons` and are generated from `icon.svg` at 16, 32, 48, and 128 px. The manifest declares them for the extension and the toolbar action. See `local_docs/Web Store Checklist.md` for the permission review, privacy posture, and publish steps.
+
 `bun run e2e` unpacks `baton-extension.zip` into a clean profile, loads it into headless Chrome for Testing through Playwright's `chromium` channel, triggers the toolbar action through the Chrome DevTools `Extensions.triggerAction` command, and verifies the workspace opens with no console errors. It also enforces startup, first streamed output, PTY latency, tab snapshot, and JS heap budgets. It runs headless so it does not take over the screen.
 
 ## Load unpacked

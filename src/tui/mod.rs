@@ -30405,7 +30405,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::LogoutPicker { .. } => PROVIDERS.len() + 5,
             Overlay::AuthSourcePicker {
                 provider, target, ..
-            } => auth_source_rows(state, *provider, target).len() + 4,
+            } => auth_source_rows(state, *provider, target).len() + 5,
             Overlay::AuthValue { .. } => 8,
             Overlay::ModelPicker { models, filter, .. } => {
                 model_filter_indices(models, filter).len().min(8) + 5 + MODEL_PICKER_ACTIONS
@@ -37251,14 +37251,17 @@ fn draw_auth_source_picker(
         .as_ref()
         .and_then(|entry| entry.api_source.as_deref())
         .and_then(ApiSource::parse);
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
         format!(
-            "api credentials | {} | ↑↓ select | enter choose | esc close | {}/{}",
+            "Credentials: {}, {}/{}",
             provider_label(provider),
             selected + 1,
             rows.len()
         ),
-        Style::default().fg(COLORS.muted),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     for (index, row) in rows.iter().enumerate() {
         let (marker, label, detail, enabled) = match row {
@@ -37296,10 +37299,19 @@ fn draw_auth_source_picker(
             Style::default().fg(COLORS.warning)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {label} | {detail}"),
+            format!("{cursor} {marker} {label}  {detail}"),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter choose, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -76846,7 +76858,7 @@ exit 1
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("choose a source"), "{notice}");
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("direct API key | key XAI_API_KEY"), "{text}");
+        assert!(text.contains("direct API key  key XAI_API_KEY"), "{text}");
         assert!(
             text.contains("unavailable: Vercel needs Claude Code or Codex"),
             "{text}"
@@ -77450,8 +77462,8 @@ exit 1
             }
         ));
         let picker = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(picker.contains("api credentials | codex"), "{picker}");
-        assert!(picker.contains("1/5"), "{picker}");
+        assert!(picker.contains("Credentials: codex, 1/5"), "{picker}");
+        assert!(picker.contains("↑↓ select, enter choose, esc close"), "{picker}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
             Overlay::AuthValue {

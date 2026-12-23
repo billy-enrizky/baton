@@ -469,6 +469,30 @@ try {
     (element) => Math.round(element.getBoundingClientRect().width),
   );
   if (resizedWidth <= 280) throw new Error(`sidebar did not resize: ${resizedWidth}`);
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("toggle thread");
+  await workspace.keyboard.press("Enter");
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("toggle thread");
+  await workspace.keyboard.press("Enter");
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === false,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("no such command");
+  await workspace.locator("[cmdk-empty]").waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Escape");
+  await workspace.locator(".command-palette").waitFor({ state: "detached", timeout: 15000 });
   await workspace.locator(".xterm").click();
   await workspace.keyboard.type("echo baton-pty-$((6*7))");
   await workspace.keyboard.press("Enter");

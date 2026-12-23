@@ -56,14 +56,6 @@ impl Issue {
         }
         prompt
     }
-
-    pub fn label_summary(&self) -> String {
-        if self.labels.is_empty() {
-            String::new()
-        } else {
-            format!(" | {}", self.labels.join(", "))
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

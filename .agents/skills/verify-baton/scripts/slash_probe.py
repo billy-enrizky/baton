@@ -349,7 +349,7 @@ def main() -> int:
         os.write(master, b"/model\r")
         if not wait_for_screen(
             master,
-            "model | choose harness",
+            "Model: choose a harness",
             1.5,
             transcript,
             args.width,
@@ -569,7 +569,7 @@ def main() -> int:
         os.write(master, b"/model \r")
         if not wait_for_screen(
             master,
-            "model | choose harness",
+            "Model: choose a harness",
             3.0,
             transcript,
             args.width,

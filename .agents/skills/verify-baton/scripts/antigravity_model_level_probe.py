@@ -153,7 +153,7 @@ def main() -> int:
                 "harness picker",
                 wait_for_screen(
                     master,
-                    "model | choose harness",
+                    "Model: choose a harness",
                     20,
                     transcript,
                     args.width,

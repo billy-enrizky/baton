@@ -183,7 +183,7 @@ def stop(master, pid, transcript) -> int:
 
 def open_registry(master, transcript, width, height, timeout) -> bool:
     os.write(master, b"/switch\r")
-    if not wait_for(master, "switch harness | a add | s registry", timeout, transcript, width, height):
+    if not wait_for(master, "Switch harness", timeout, transcript, width, height):
         return False
     os.write(master, b"s")
     return wait_for(master, "ACP Registry:", timeout, transcript, width, height)
@@ -226,7 +226,7 @@ def main() -> int:
         )
         os.write(master, b"/switch\r")
         checks["switch picker"] = wait_for(
-            master, "switch harness | a add | s registry", args.timeout, transcript, args.width, args.height
+            master, "Switch harness", args.timeout, transcript, args.width, args.height
         )
         os.write(master, b"s")
         checks["registry picker"] = wait_for(

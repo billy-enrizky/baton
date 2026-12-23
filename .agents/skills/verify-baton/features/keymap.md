@@ -61,7 +61,7 @@ The navigation bindings have their own real-TUI runs. Each one starts from a see
   --command /status --key $'\x10' --after-escape --expect "models |"
 .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton --home "$home" --cwd "$cwd" \
-  --command /status --key $'\x05' --after-escape --expect "switch harness |"
+  --command /status --key $'\x05' --after-escape --expect "Switch harness"
 .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton --home "$home" --cwd "$cwd" \
   --command /status --key $'\x12' --after-escape --expect "threads | enter open"

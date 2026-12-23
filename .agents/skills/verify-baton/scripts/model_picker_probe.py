@@ -128,7 +128,7 @@ def main() -> int:
         os.write(master, b"/model\r")
         if not wait_for_screen(
             master,
-            "model | choose harness",
+            "Model: choose a harness",
             args.timeout,
             args.width,
             args.height,

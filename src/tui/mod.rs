@@ -32385,16 +32385,22 @@ fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> 
 
 fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "Switch harness",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    lines.extend(switch_target_lines(state, selected));
+    let footer = fit_picker_header(
         &[
-            "switch harness | a add | s registry | enter select | esc cancel",
-            "switch | a add | s registry | enter | esc",
-            "switch | a add | enter | esc",
+            "a add, s registry, enter select, esc cancel",
+            "a add, s registry, enter, esc",
+            "a add, enter, esc",
         ],
         inner_width,
     );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
-    lines.extend(switch_target_lines(state, selected));
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -32412,15 +32418,15 @@ fn draw_model_provider_picker(
     selected: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            "model | choose harness | enter next | esc cancel",
-            "model | harness | enter | esc",
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "Model: choose a harness",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     lines.extend(switch_target_lines(state, selected));
+    let footer = fit_picker_header(&["enter next, esc cancel", "enter, esc"], inner_width);
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -53704,7 +53710,8 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/model");
         let text = buffer_lines(&render_state(&state, 120, 32)).join("\n");
-        assert!(text.contains("model | choose harness"), "{text}");
+        assert!(text.contains("Model: choose a harness"), "{text}");
+        assert!(text.contains("enter next, esc cancel"), "{text}");
         for provider in PROVIDERS {
             assert!(
                 text.contains(&provider_label(provider)),
@@ -70179,22 +70186,44 @@ exit 1
                 !header.contains('…'),
                 "{label} narrow header clipped mid-word: {header}"
             );
+            let keys = text
+                .lines()
+                .find(|line| line.contains("esc"))
+                .unwrap_or_default();
             assert!(
-                header.contains("esc"),
-                "{label} narrow header hides the close key: {header}"
+                !keys.contains('…'),
+                "{label} narrow keys clipped mid-word: {keys}"
             );
         };
 
         state.overlay = Overlay::SwitchPicker { selected: 1 };
-        check(
-            &mut state,
-            "switch",
-            "switch harness | a add | s registry | enter select",
+        check(&mut state, "switch", "Switch harness");
+        let switch = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(
+            switch.contains("a add, s registry, enter select, esc cancel"),
+            "{switch}"
         );
-        check_narrow_header(&mut state, "switch", 50, "switch | a add");
+        assert!(
+            switch
+                .lines()
+                .filter(|line| line.contains("Switch harness") || line.contains("a add"))
+                .all(|line| !line.contains('|')),
+            "switch header rows keep pipes: {switch}"
+        );
+        check_narrow_header(&mut state, "switch", 50, "Switch harness");
 
         state.overlay = Overlay::ModelProviderPicker { selected: 1 };
-        check_narrow_header(&mut state, "model harness", 46, "model | harness");
+        check(&mut state, "model harness", "Model: choose a harness");
+        let model = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(model.contains("enter next, esc cancel"), "{model}");
+        assert!(
+            model
+                .lines()
+                .filter(|line| line.contains("Model:") || line.contains("enter next"))
+                .all(|line| !line.contains('|')),
+            "model header rows keep pipes: {model}"
+        );
+        check_narrow_header(&mut state, "model harness", 46, "Model: choose a harness");
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
         check(&mut state, "profiles", "profiles | 2/6");

@@ -2684,6 +2684,53 @@ try {
   await workspace
     .locator("[data-right-panel]")
     .waitFor({ state: "detached", timeout: 15000 });
+  // Archived threads stay out of the default sidebar and return through the
+  // status filter, including after a reload.
+  const archiveDb = new Database(join(batonHome, "baton.sqlite"));
+  const archiveTarget = archiveDb
+    .query("select id from threads where archived_at is null limit 1")
+    .get() as { id: string } | null;
+  if (!archiveTarget) throw new Error("no thread available to archive");
+  archiveDb
+    .query("update threads set archived_at = ? where id = ?")
+    .run(new Date().toISOString(), archiveTarget.id);
+  archiveDb.close();
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const archivedRow = workspace.locator(
+    `.thread-row[data-thread-id="${archiveTarget.id}"]`,
+  );
+  if ((await archivedRow.count()) > 0) {
+    throw new Error("an archived thread appeared in the default sidebar");
+  }
+  const statusSelect = workspace.locator('select[name="threadStatus"]');
+  await statusSelect.selectOption("archived");
+  await archivedRow.waitFor({ timeout: 15000 });
+  const archivedLabel = await archivedRow
+    .locator(".thread-row__provider")
+    .textContent();
+  if (!archivedLabel?.includes("archived")) {
+    throw new Error(`archived row is not labelled: ${archivedLabel}`);
+  }
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const persistedStatus = await statusSelect.inputValue();
+  if (persistedStatus !== "archived") {
+    throw new Error(`thread status did not persist: ${persistedStatus}`);
+  }
+  await archivedRow.waitFor({ timeout: 15000 });
+  await archivedRow.click();
+  await workspace
+    .locator(".transcript article[data-role]")
+    .first()
+    .waitFor({ timeout: 15000 });
+  await statusSelect.selectOption("active");
+  if ((await archivedRow.count()) > 0) {
+    throw new Error("an archived thread stayed in the active filter");
+  }
+
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")

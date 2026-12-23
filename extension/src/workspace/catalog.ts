@@ -231,6 +231,28 @@ export type CheckpointDiff = {
   diff: string;
   truncated: boolean;
 };
+export type FileListing = {
+  files: string[];
+  truncated: boolean;
+  capped: boolean;
+};
+
+export type GrepMatch = {
+  path: string;
+  line: number;
+  text: string;
+};
+
+export type GrepListing = {
+  matches: GrepMatch[];
+  truncated: boolean;
+};
+
+export type FilePreview = {
+  path: string;
+  text: string;
+  truncated: boolean;
+};
 
 export type InterruptResult = {
   thread_id: string;

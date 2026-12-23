@@ -2833,6 +2833,18 @@ fn handle_socket_line_with_pty(
         let grant = grant.as_ref().expect("a read command verified its grant");
         return checkpoint_diff_request(store, grant, id, &value);
     }
+    if command == "files" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return files_request(store, grant, id, &value);
+    }
+    if command == "grep" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return grep_request(store, grant, id, &value);
+    }
+    if command == "file-read" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return file_read_request(store, grant, id, &value);
+    }
     if command == "sessions" {
         let sources = crate::local_import::LocalSources::from_environment();
         return sessions_request(store, &sources, id, &value);
@@ -5059,6 +5071,180 @@ fn checkpoint_diff_request(
             "turn": turn,
             "git_ref": checkpoint.git_ref,
             "diff": text,
+            "truncated": truncated,
+        }),
+    )
+}
+
+fn project_root(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> std::result::Result<
+    (
+        crate::store::ThreadRow,
+        std::path::PathBuf,
+        Map<String, Value>,
+    ),
+    Value,
+> {
+    let (thread, args) = queue_target(store, grant, id.clone(), value)?;
+    let cwd = match std::fs::canonicalize(&thread.cwd) {
+        Ok(cwd) if cwd.is_dir() => cwd,
+        _ => {
+            return Err(error_response(
+                id,
+                "not_found",
+                format!("thread {} has no project directory", thread.id),
+            ))
+        }
+    };
+    Ok((thread, cwd, args))
+}
+
+fn files_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (_thread, cwd, args) = match project_root(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let include_ignored = args
+        .get("include_ignored")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let listing = match crate::files::list_files(
+        &cwd,
+        crate::files::FileOptions {
+            query: Some(query),
+            limit,
+            include_ignored,
+            recent: &[],
+        },
+    ) {
+        Ok(listing) => listing,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "files": listing.files,
+            "truncated": listing.truncated,
+            "capped": listing.capped,
+        }),
+    )
+}
+
+fn grep_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (_thread, cwd, args) = match project_root(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let query = match args.get("query").and_then(Value::as_str) {
+        Some(query) if !query.trim().is_empty() => query,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "grep args.query must be a non-empty string",
+            )
+        }
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let listing = match crate::grep::search(
+        &cwd,
+        crate::grep::ContentOptions {
+            query,
+            limit,
+            case_sensitive: args
+                .get("case_sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            word: args.get("word").and_then(Value::as_bool).unwrap_or(false),
+            regex: args.get("regex").and_then(Value::as_bool).unwrap_or(false),
+        },
+    ) {
+        Ok(listing) => listing,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "matches": listing
+                .matches
+                .iter()
+                .map(|found| {
+                    json!({
+                        "path": found.path,
+                        "line": found.line,
+                        "text": found.text,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "truncated": listing.truncated,
+        }),
+    )
+}
+
+fn file_read_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (_thread, cwd, args) = match project_root(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let path = match args.get("path").and_then(Value::as_str) {
+        Some(path) if !path.is_empty() && path.len() <= 4096 => path,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "file-read args.path must be a non-empty string",
+            )
+        }
+    };
+    let target = match crate::files::resolve_project_file(&cwd, std::path::Path::new(path)) {
+        Ok(target) => target,
+        Err(error) => return error_response(id, "not_found", error.to_string()),
+    };
+    let bytes = match std::fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let limit = 256 * 1024;
+    let truncated = bytes.len() > limit;
+    let slice = &bytes[..bytes.len().min(limit)];
+    if slice.contains(&0) {
+        return error_response(id, "malformed_line", "binary files cannot be previewed");
+    }
+    let text = String::from_utf8_lossy(slice).to_string();
+    response(
+        id,
+        json!({
+            "path": path,
+            "text": text,
             "truncated": truncated,
         }),
     )
@@ -8680,6 +8866,81 @@ mod tests {
             &json!({"args": {"thread": thread.id, "turn": 99}}),
         );
         assert_eq!(missing["error"]["code"], "not_found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_search_and_read_stay_inside_the_project() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            "fn main() { println!(\"hello project\"); }\n",
+        )
+        .unwrap();
+        let read_file = file_read_request(
+            &store,
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id, "path": "src/main.rs"}}),
+        );
+        assert_eq!(read_file["ok"], true, "{read_file}");
+        assert!(read_file["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello project"));
+        let escaped = file_read_request(
+            &store,
+            &read.summary,
+            json!(2),
+            &json!({"args": {"thread": thread.id, "path": "../outside"}}),
+        );
+        assert_eq!(escaped["error"]["code"], "not_found");
+        std::fs::write(dir.path().join("binary.dat"), [0u8, 1, 2]).unwrap();
+        let binary = file_read_request(
+            &store,
+            &read.summary,
+            json!(3),
+            &json!({"args": {"thread": thread.id, "path": "binary.dat"}}),
+        );
+        assert_eq!(binary["error"]["code"], "malformed_line");
+
+        if crate::doctor::find_executable("rg").is_some() {
+            let files = files_request(
+                &store,
+                &read.summary,
+                json!(4),
+                &json!({"args": {"thread": thread.id, "query": "main"}}),
+            );
+            assert_eq!(files["ok"], true, "{files}");
+            assert!(files["result"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == "src/main.rs"));
+            let grep = grep_request(
+                &store,
+                &read.summary,
+                json!(5),
+                &json!({"args": {"thread": thread.id, "query": "hello project"}}),
+            );
+            assert_eq!(grep["ok"], true, "{grep}");
+            assert!(grep["result"]["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|found| found["path"] == "src/main.rs" && found["line"] == 1));
+        }
     }
 
     #[cfg(unix)]

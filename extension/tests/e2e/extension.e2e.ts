@@ -1533,6 +1533,36 @@ try {
     throw new Error("PTY session did not survive the service worker crash");
   }
 
+  // Settings: theme, notifications, and default directory persist.
+  await workspace.locator("[data-settings]").scrollIntoViewIfNeeded();
+  await workspace.locator('select[name="theme"]').selectOption("dark");
+  await workspace.waitForFunction(
+    () => document.documentElement.dataset.theme === "dark",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('input[name="notificationsEnabled"]').uncheck();
+  await workspace.locator('input[name="defaultCwd"]').fill(projectDir);
+  await workspace.locator('[data-action="save-default-cwd"]').click();
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.documentElement.dataset.theme === "dark",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('input[name="cwd"]') as HTMLInputElement)?.value ===
+      expected,
+    projectDir,
+    { timeout: 15000 },
+  );
+  if (await workspace.locator('input[name="notificationsEnabled"]').isChecked()) {
+    throw new Error("notification setting did not persist");
+  }
+
   const pageCdp = await context.newCDPSession(workspace);
   await pageCdp.send("Performance.enable");
   const metrics = await pageCdp.send("Performance.getMetrics");

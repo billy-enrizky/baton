@@ -743,6 +743,28 @@ try {
     .getByText("No checkpoints recorded.")
     .waitFor({ timeout: 15000 });
 
+  // Files and content search: the demo file is discoverable and readable.
+  Bun.spawnSync(["git", "init", "-q"], { cwd: projectDir });
+  Bun.spawnSync(["git", "add", "-A"], { cwd: projectDir });
+  await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
+  await workspace.locator('input[name="fileQuery"]').fill("demo");
+  await workspace.locator('[data-action="file-search"]').click();
+  const fileRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "demo.txt" });
+  await fileRow.waitFor({ timeout: 15000 });
+  await fileRow.click();
+  await workspace
+    .locator("[data-file-preview]")
+    .getByText("probe line 001")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('input[name="grepQuery"]').fill("probe line 002");
+  await workspace.locator('[data-action="grep-search"]').click();
+  await workspace
+    .locator("[data-grep-results]")
+    .getByText("demo.txt:2")
+    .waitFor({ timeout: 15000 });
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

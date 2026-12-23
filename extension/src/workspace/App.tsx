@@ -20,6 +20,9 @@ import {
   type Checkpoint,
   type CheckpointDiff,
   type EffortCatalog,
+  type FileListing,
+  type FilePreview,
+  type GrepListing,
   type Harness,
   type LocalImportReport,
   type Message,
@@ -140,6 +143,12 @@ export function App() {
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
   const [changesBusy, setChangesBusy] = useState(false);
+  const [fileQuery, setFileQuery] = useState("");
+  const [fileResults, setFileResults] = useState<string[]>([]);
+  const [grepQuery, setGrepQuery] = useState("");
+  const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
+  const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
+  const [filesBusy, setFilesBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -500,6 +509,55 @@ export function App() {
       setError(String(caught));
     } finally {
       setSteerBusy(false);
+    }
+  }
+
+  async function searchFiles() {
+    if (!thread) return;
+    setFilesBusy(true);
+    setError(null);
+    try {
+      const result = await request<FileListing>("files", {
+        thread: thread.id,
+        query: fileQuery,
+        limit: 100,
+      });
+      setFileResults(result.files);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setFilesBusy(false);
+    }
+  }
+
+  async function openFile(path: string) {
+    if (!thread) return;
+    setFilesBusy(true);
+    setError(null);
+    try {
+      setFilePreview(await request<FilePreview>("file-read", { thread: thread.id, path }));
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setFilesBusy(false);
+    }
+  }
+
+  async function searchGrep() {
+    if (!thread || !grepQuery.trim()) return;
+    setFilesBusy(true);
+    setError(null);
+    try {
+      const result = await request<GrepListing>("grep", {
+        thread: thread.id,
+        query: grepQuery,
+        limit: 100,
+      });
+      setGrepResults(result.matches);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setFilesBusy(false);
     }
   }
 
@@ -2123,6 +2181,82 @@ export function App() {
             <h3>Assistant</h3>
             <MessageBody text={live} role="assistant" live />
           </article>
+        ) : null}
+      </section>
+      <section className="files" aria-labelledby="files-heading" data-files>
+        <div className="section-header">
+          <h2 id="files-heading">Files</h2>
+        </div>
+        <div className="open-row">
+          <label>
+            File name
+            <input
+              name="fileQuery"
+              type="text"
+              value={fileQuery}
+              onChange={(event) => setFileQuery(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-action="file-search"
+            onClick={() => void searchFiles()}
+            disabled={filesBusy}
+          >
+            Find files
+          </button>
+        </div>
+        {fileResults.length === 0 ? (
+          <p className="workspace__detail">No files loaded.</p>
+        ) : (
+          <ul className="grant-list" data-file-results>
+            {fileResults.map((path) => (
+              <li key={path}>
+                <button
+                  type="button"
+                  data-action="file-open"
+                  data-path={path}
+                  onClick={() => void openFile(path)}
+                >
+                  {path}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="open-row">
+          <label>
+            Content search
+            <input
+              name="grepQuery"
+              type="text"
+              value={grepQuery}
+              onChange={(event) => setGrepQuery(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-action="grep-search"
+            onClick={() => void searchGrep()}
+            disabled={filesBusy || !grepQuery.trim()}
+          >
+            Search contents
+          </button>
+        </div>
+        {grepResults.length > 0 ? (
+          <ul className="grant-list" data-grep-results>
+            {grepResults.map((match) => (
+              <li key={`${match.path}:${match.line}`}>
+                <span>
+                  {match.path}:{match.line}
+                </span>
+                <span className="tab-origin">{match.text}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {filePreview ? (
+          <pre data-file-preview>{filePreview.text || "Empty file."}</pre>
         ) : null}
       </section>
       <section className="changes" aria-labelledby="changes-heading" data-changes>

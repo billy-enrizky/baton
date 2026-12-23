@@ -26,6 +26,7 @@ import {
   type InterruptResult,
   type QueueDrainResult,
   type QueueEntry,
+  type HandoffPreview,
   type QueuePage,
   type RetryableTurn,
   type SessionSummary,
@@ -113,6 +114,12 @@ export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resumeBusy, setResumeBusy] = useState(false);
+  const [handoff, setHandoff] = useState<{
+    payload: string;
+    unseen: number;
+    prompt: string;
+  } | null>(null);
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -588,6 +595,7 @@ export function App() {
     setPrompt("");
     setQueue([]);
     setRetryable([]);
+    setHandoff(null);
     setTurnRunning(false);
     setTurnNotice(null);
     setPolling(false);
@@ -672,6 +680,7 @@ export function App() {
     setMessages([]);
     setLive("");
     setQueue([]);
+    setHandoff(null);
     setTurnRunning(summary.running_turns > 0);
     setTurnNotice(null);
     setThread(next);
@@ -935,52 +944,91 @@ export function App() {
     }
   }
 
-  async function send() {
-    if (!selected || !prompt.trim() || sending) return;
+  async function deliver(text: string, skipHandoff: boolean) {
+    let target = thread;
+    if (!target) {
+      const created = await request<{ thread: Thread }>("thread-create", {
+        cwd: cwd || undefined,
+        provider: selected,
+        model: model || undefined,
+        effort: effort || undefined,
+        title: "Browser thread",
+      });
+      target = created.thread;
+      cursor.current = 0;
+      setMessages([]);
+      setLive("");
+      setThread(target);
+      void chrome.storage.local.set({ thread: target });
+    }
+    setTurnNotice(null);
+    setRetryable([]);
+    if (turnRunning || polling || queue.length > 0) {
+      await request("queue-add", {
+        thread: target.id,
+        text,
+        idempotency_key: crypto.randomUUID(),
+      });
+      setPrompt("");
+      const entries = await refreshQueue(target.id);
+      if (entries.length > 0) {
+        await drainNext(target.id);
+      }
+    } else {
+      await request("submit", {
+        thread: target.id,
+        text,
+        skip_handoff: skipHandoff,
+        idempotency_key: crypto.randomUUID(),
+      });
+      setPrompt("");
+      setTurnRunning(true);
+      setPolling(true);
+    }
+    void refreshThreads();
+  }
+
+  async function deliverHandoff(skipHandoff: boolean) {
+    const pending = handoff;
+    if (!pending) return;
+    setHandoff(null);
     setSending(true);
     setError(null);
     try {
-      let target = thread;
-      if (!target) {
-        const created = await request<{ thread: Thread }>("thread-create", {
-          cwd: cwd || undefined,
-          provider: selected,
-          model: model || undefined,
-          effort: effort || undefined,
-          title: "Browser thread",
-        });
-        target = created.thread;
-        cursor.current = 0;
-        setMessages([]);
-        setLive("");
-        setThread(target);
-        void chrome.storage.local.set({ thread: target });
-      }
-      const text = prompt;
-      setTurnNotice(null);
-      setRetryable([]);
-      if (turnRunning || polling || queue.length > 0) {
-        await request("queue-add", {
-          thread: target.id,
-          text,
-          idempotency_key: crypto.randomUUID(),
-        });
-        setPrompt("");
-        const entries = await refreshQueue(target.id);
-        if (entries.length > 0) {
-          await drainNext(target.id);
+      await deliver(pending.prompt, skipHandoff);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function send() {
+    if (!selected || !prompt.trim() || sending || handoffBusy) return;
+    setSending(true);
+    setError(null);
+    try {
+      const direct = !(turnRunning || polling || queue.length > 0);
+      if (thread && messages.length > 0 && direct) {
+        setHandoffBusy(true);
+        try {
+          const preview = await request<HandoffPreview>("handoff-preview", {
+            thread: thread.id,
+            prompt,
+          });
+          if (preview.needed) {
+            setHandoff({
+              payload: preview.payload ?? "",
+              unseen: preview.unseen,
+              prompt,
+            });
+            return;
+          }
+        } finally {
+          setHandoffBusy(false);
         }
-      } else {
-        await request("submit", {
-          thread: target.id,
-          text,
-          idempotency_key: crypto.randomUUID(),
-        });
-        setPrompt("");
-        setTurnRunning(true);
-        setPolling(true);
       }
-      void refreshThreads();
+      await deliver(prompt, false);
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -1368,11 +1416,13 @@ export function App() {
           type="button"
           data-action="send"
           onClick={() => void send()}
-          disabled={!prompt.trim() || sending}
+          disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
         >
-          {sending
-            ? "Starting..."
-            : turnRunning
+          {handoffBusy
+            ? "Checking handoff..."
+            : sending
+              ? "Starting..."
+              : turnRunning
               ? prompt.trim()
                 ? "Queue prompt"
                 : "Turn running..."
@@ -1420,6 +1470,40 @@ export function App() {
           </p>
         ) : null}
       </section>
+      {handoff ? (
+        <section className="handoff" aria-label="Handoff preview" data-handoff>
+          <div className="section-header">
+            <h2>Handoff preview</h2>
+          </div>
+          <p className="workspace__detail">
+            {handoff.unseen} unseen turn(s) will be sent to {thread?.provider ?? "the harness"}.
+          </p>
+          <pre>{handoff.payload}</pre>
+          <div className="section-header__actions">
+            <button
+              type="button"
+              data-action="handoff-send"
+              onClick={() => void deliverHandoff(false)}
+            >
+              Send with handoff
+            </button>
+            <button
+              type="button"
+              data-action="handoff-skip"
+              onClick={() => void deliverHandoff(true)}
+            >
+              Send without handoff
+            </button>
+            <button
+              type="button"
+              data-action="handoff-cancel"
+              onClick={() => setHandoff(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </section>
+      ) : null}
       {thread ? (
         <section className="queue" aria-labelledby="queue-heading" data-queue>
           <div className="section-header">

@@ -568,6 +568,16 @@ impl EngineLink {
         text: &str,
         permission_mode: crate::types::PermissionMode,
     ) -> bool {
+        self.submit_with_handoff(thread_id, text, permission_mode, false)
+    }
+
+    pub fn submit_with_handoff(
+        &self,
+        thread_id: &str,
+        text: &str,
+        permission_mode: crate::types::PermissionMode,
+        skip_handoff: bool,
+    ) -> bool {
         self.clear_live(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
@@ -575,7 +585,7 @@ impl EngineLink {
                 thread_id: thread_id.to_string(),
                 text: text.to_string(),
                 permission_mode,
-                skip_handoff: false,
+                skip_handoff,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -2797,6 +2807,10 @@ fn handle_socket_line_with_pty(
         let grant = grant.as_ref().expect("a read command verified its grant");
         return retryable_request(store, grant, id, &value);
     }
+    if command == "handoff-preview" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return handoff_preview_request(store, home, grant, id, &value);
+    }
     if command == "sessions" {
         let sources = crate::local_import::LocalSources::from_environment();
         return sessions_request(store, &sources, id, &value);
@@ -3127,6 +3141,10 @@ fn submit_request(
             )
         }
     };
+    let skip_handoff = args
+        .get("skip_handoff")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let key = match request_key(args, &id) {
         Ok(key) => key,
         Err(error) => return error,
@@ -3324,6 +3342,7 @@ fn submit_request(
         &json!({
             "thread_id": thread_id,
             "text_len": text.chars().count(),
+            "skip_handoff": skip_handoff,
         }),
     ) {
         Ok(audit) => audit,
@@ -3336,7 +3355,8 @@ fn submit_request(
         let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
         return error_response(id, "internal", error.to_string());
     }
-    let accepted = engine.submit(thread_id, text, thread.permission_mode);
+    let accepted =
+        engine.submit_with_handoff(thread_id, text, thread.permission_mode, skip_handoff);
     // The submit bumped the live generation before this clear, so a
     // publication captured earlier cannot restore the row.
     let _ = store.clear_live_reply(thread_id);
@@ -4701,6 +4721,42 @@ fn session_import_request(
         id,
         json!({ "thread": crate::host_commands::thread_json(&thread) }),
     )
+}
+
+fn handoff_preview_request(
+    store: &BatonStore,
+    home: &Path,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+    let Some(provider) = thread.provider_key.builtin() else {
+        return response(
+            id,
+            json!({ "thread_id": thread.id, "needed": false, "unseen": 0 }),
+        );
+    };
+    match crate::handoff::preview_from_store(store, &thread, provider, home, prompt) {
+        Ok(Some(preview)) => response(
+            id,
+            json!({
+                "thread_id": thread.id,
+                "needed": true,
+                "payload": preview.payload,
+                "unseen": preview.unseen,
+            }),
+        ),
+        Ok(None) => response(
+            id,
+            json!({ "thread_id": thread.id, "needed": false, "unseen": 0 }),
+        ),
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
 }
 
 fn answer_request(
@@ -8109,6 +8165,88 @@ mod tests {
         assert_eq!(retryable["result"]["turns"][0]["turn"], 1);
         assert_eq!(retryable["result"]["turns"][0]["phase"], "failed");
         assert_eq!(retryable["result"]["turns"][0]["prompt_preview"], "open");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_preview_and_skip_submit_use_the_existing_path() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        let preview = handoff_preview_request(
+            &store,
+            home.path(),
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id, "prompt": "next step"}}),
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["result"]["needed"], true);
+        assert!(preview["result"]["unseen"].as_u64().unwrap() >= 1);
+        assert!(preview["result"]["payload"]
+            .as_str()
+            .unwrap()
+            .contains("next step"));
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let engine = EnginePool::from_link(link);
+        let submit_thread = store
+            .create_thread(NewThread {
+                title: "handoff submit".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":2,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"continue","skip_handoff":true,"idempotency_key":"handoff-skip-1"}}}}"#,
+            operate.summary.grant_id, operate.secret, submit_thread.id
+        );
+        let submitted = handle_socket_line(&store, home.path(), &request, Some(&engine));
+        assert_eq!(submitted["ok"], true, "{submitted}");
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit {
+                skip_handoff, text, ..
+            }) => {
+                assert!(skip_handoff);
+                assert_eq!(text, "continue");
+            }
+            other => panic!(
+                "expected a submit command, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
+        let audit = store.list_audit_events(10).unwrap();
+        assert!(audit
+            .iter()
+            .any(|event| event.action == "turn.submit_request"));
     }
 
     #[cfg(unix)]

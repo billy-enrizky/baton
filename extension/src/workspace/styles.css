@@ -454,6 +454,21 @@ body {
   outline-offset: 2px;
 }
 
+.handoff {
+  padding-top: 24px;
+}
+
+.handoff pre {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 12px;
+}
+
 .queue {
   padding-top: 24px;
 }

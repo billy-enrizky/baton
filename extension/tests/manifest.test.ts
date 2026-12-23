@@ -12,5 +12,12 @@ describe("extension manifest", () => {
     expect(manifest.optional_permissions ?? []).toEqual(["sessions", "tabGroups"]);
     expect(manifest.host_permissions ?? []).toEqual([]);
     expect(manifest.background?.service_worker).toBe("service-worker.js");
+    expect(manifest.icons).toEqual({
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png",
+    });
+    expect(manifest.action?.default_icon).toEqual(manifest.icons);
   });
 });

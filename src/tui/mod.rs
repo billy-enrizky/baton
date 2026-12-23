@@ -30496,7 +30496,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RunPicker { runs, .. } => runs.len().min(8) + 4,
             Overlay::WorkerPicker { .. } => worker_choices(state).len().min(8) + 5,
             Overlay::ModePicker { .. } => 7,
-            Overlay::AuthProviderPicker { .. } => 5,
+            Overlay::AuthProviderPicker { .. } => 6,
             Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 4,
             Overlay::ProfilePicker { provider, .. } => {
                 let file = crate::config::load_config_file(&state.home).unwrap_or_default();
@@ -30513,7 +30513,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
             Overlay::AuthPicker { .. } => {
-                let wanted = PROVIDERS.len() * 2 + 3;
+                let wanted = PROVIDERS.len() * 2 + 4;
                 let reserved = 3 + notice_rows + composer_rows as usize + 1;
                 wanted.min((area.height as usize).saturating_sub(reserved).max(4))
             }
@@ -35864,12 +35864,12 @@ fn logout_usage() -> String {
 fn login_handoff(provider: ProviderId) -> String {
     match crate::cli::login_command(provider) {
         Some(command) => format!(
-            "{} | {}",
+            "{}, {}",
             command.join(" "),
             crate::cli::login_browser_note(provider)
         ),
         None => format!(
-            "ACP Google sign-in | {}",
+            "ACP Google sign-in, {}",
             crate::cli::login_browser_note(provider)
         ),
     }
@@ -35879,11 +35879,11 @@ fn login_handoff(provider: ProviderId) -> String {
 fn logout_handoff(provider: ProviderId) -> String {
     match crate::cli::logout_command(provider) {
         Some(command) => format!(
-            "{} | {}",
+            "{}, {}",
             command.join(" "),
             crate::cli::logout_note(provider)
         ),
-        None => format!("isolated profile | {}", crate::cli::logout_note(provider)),
+        None => format!("isolated profile, {}", crate::cli::logout_note(provider)),
     }
 }
 
@@ -37074,16 +37074,13 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let position = format!(" | {}/{}", selected + 1, count);
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            &format!("billing mode{position} | ↑↓ select | enter apply | esc close"),
-            &format!("billing mode{position} | ↑↓ | enter | esc"),
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("Billing mode: {}/{}", selected + 1, count),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     for (index, (provider, mode)) in auth_choices().enumerate().skip(start).take(visible) {
         let config = if provider == state.thread.current_provider {
             &current_config
@@ -37113,12 +37110,17 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         };
         lines.push(Line::styled(
             format!(
-                "{cursor} {marker} {} {mode_label} | {detail}",
+                "{cursor} {marker} {} {mode_label}  {detail}",
                 provider_label(provider)
             ),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter apply, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -37754,14 +37756,14 @@ fn draw_auth_provider_picker(
     let profile = config
         .profile
         .as_deref()
-        .map(|name| format!(" | profile {name}"))
+        .map(|name| format!(", profile {name}"))
         .unwrap_or_default();
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
-        format!(
-            "{} billing{profile} | ↑↓ select | enter apply | esc close",
-            provider_label(provider)
-        ),
-        Style::default().fg(COLORS.muted),
+        format!("Billing: {provider}{profile}"),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     let modes = [
         crate::config::AuthMode::Subscription,
@@ -37790,10 +37792,19 @@ fn draw_auth_provider_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {label} | {detail}"),
+            format!("{cursor} {marker} {label}  {detail}"),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter apply, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -54910,7 +54921,7 @@ mod tests {
         );
 
         state.overlay = Overlay::AuthPicker { selected: 0 };
-        let auth = buffer_lines(&render_state(&state, 70, 34)).join("\n");
+        let auth = buffer_lines(&render_state(&state, 60, 34)).join("\n");
         let claude_row = auth
             .lines()
             .find(|line| line.contains("claude subscription"))
@@ -73851,10 +73862,10 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::AuthPicker { selected: 0 };
         let first = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(first.contains("billing mode | 1/12"), "{first}");
+        assert!(first.contains("Billing mode: 1/12"), "{first}");
         assert!(first.contains("claude subscription"), "{first}");
         assert!(
-            first.contains("claude subscription | claude auth login --claudeai | opens browser"),
+            first.contains("claude subscription  claude auth login --claudeai, opens browser"),
             "{first}"
         );
         assert!(first.contains("cursor api"), "{first}");
@@ -73866,15 +73877,16 @@ exit 1
         let selected = first
             .lines()
             .filter(|line| {
-                line.contains('❯') && (line.contains(" subscription") || line.contains(" api |"))
+                line.contains('❯') && (line.contains(" subscription") || line.contains(" api  "))
             })
             .count();
         assert_eq!(selected, 1, "{first}");
 
         let narrow = buffer_lines(&render_state(&state, 50, 40)).join("\n");
         assert!(
-            narrow.contains("billing mode | 1/12 | ↑↓ | enter | esc"),
-            "the compact auth header keeps select, apply, and close: {narrow}"
+            narrow.contains("Billing mode: 1/12")
+                && narrow.contains("↑↓ select, enter apply, esc close"),
+            "the title and footer keep select, apply, and close: {narrow}"
         );
         assert!(
             !narrow.contains("↑… enter"),
@@ -73883,12 +73895,12 @@ exit 1
 
         state.overlay = Overlay::AuthPicker { selected: 11 };
         let last = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(last.contains("billing mode | 12/12"), "{last}");
+        assert!(last.contains("Billing mode: 12/12"), "{last}");
         assert!(last.contains("antigravity api"), "{last}");
         let selected = last
             .lines()
             .filter(|line| {
-                line.contains('❯') && (line.contains(" subscription") || line.contains(" api |"))
+                line.contains('❯') && (line.contains(" subscription") || line.contains(" api  "))
             })
             .count();
         assert_eq!(selected, 1, "{last}");
@@ -73901,13 +73913,13 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::AuthPicker { selected: 11 };
         let text = buffer_lines(&render_state(&state, 120, 16)).join("\n");
-        assert!(text.contains("billing mode | 12/12"), "{text}");
+        assert!(text.contains("Billing mode: 12/12"), "{text}");
         assert!(text.contains("antigravity api"), "{text}");
         assert!(!text.contains("claude subscription"), "{text}");
         let selected = text
             .lines()
             .filter(|line| {
-                line.contains('❯') && (line.contains(" subscription") || line.contains(" api |"))
+                line.contains('❯') && (line.contains(" subscription") || line.contains(" api  "))
             })
             .count();
         assert_eq!(selected, 1, "{text}");
@@ -73942,7 +73954,7 @@ exit 1
             }
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("codex billing"), "{text}");
+        assert!(text.contains("Billing: codex"), "{text}");
         assert!(text.contains("subscription"), "{text}");
         assert!(text.contains("api"), "{text}");
         assert!(text.contains("● subscription"), "{text}");
@@ -76874,16 +76886,16 @@ exit 1
             );
         }
         for command in [
-            "run claude auth login --claudeai | opens browser",
-            "run codex login | opens browser",
-            "run cursor-agent login | opens browser",
-            "run grok login --oauth | opens browser (loopback)",
-            "run opencode auth login | provider picker, then browser",
+            "run claude auth login --claudeai, opens browser",
+            "run codex login, opens browser",
+            "run cursor-agent login, opens browser",
+            "run grok login --oauth, opens browser (loopback)",
+            "run opencode auth login, provider picker, then browser",
         ] {
             assert!(text.contains(command), "{command} missing: {text}");
         }
         assert!(
-            text.contains("antigravity | ACP Google sign-in | opens browser"),
+            text.contains("antigravity | ACP Google sign-in, opens browser"),
             "{text}"
         );
         assert!(text.contains("enter run"), "{text}");
@@ -76979,16 +76991,16 @@ exit 1
             );
         }
         for command in [
-            "run claude auth logout | clears stored credentials",
-            "run codex logout | clears stored credentials",
-            "run cursor-agent logout | clears stored credentials",
-            "run grok logout | clears stored credentials",
-            "run opencode auth logout | provider picker",
+            "run claude auth logout, clears stored credentials",
+            "run codex logout, clears stored credentials",
+            "run cursor-agent logout, clears stored credentials",
+            "run grok logout, clears stored credentials",
+            "run opencode auth logout, provider picker",
         ] {
             assert!(text.contains(command), "{command} missing: {text}");
         }
         assert!(
-            text.contains("antigravity | isolated profile | removes the isolated sign-in"),
+            text.contains("antigravity | isolated profile, removes the isolated sign-in"),
             "{text}"
         );
         assert!(text.contains("enter run"), "{text}");

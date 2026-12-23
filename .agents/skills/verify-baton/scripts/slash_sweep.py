@@ -65,7 +65,7 @@ COMMANDS = [
     # with the Esc it already sends after every command.
     ("/file zzz", ["file attachments are supported on a Codex, Claude, or OpenCode 2 single-harness thread"]),
     ("/image zzz", ["image attachments are supported on a Codex, Claude, Grok, Cursor, OpenCode, Antigravity, or configured ACP"]),
-    ("/logout", ["sign out |", "isolated profile | removes the isolated sign-in"]),
+    ("/logout", ["sign out |", "isolated profile, removes the isolated sign-in"]),
     ("/move", ["use /move <path>"]),
     ("/preview", ["select a file, then press ctrl+p to preview"]),
     ("/profile", ["profiles |", "codex | default"]),

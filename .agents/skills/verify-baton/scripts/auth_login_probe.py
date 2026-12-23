@@ -214,10 +214,10 @@ def run(
                 wait_screen("sign in |")
                 target = provider_row
             elif surface == "picker-auth":
-                wait_screen("billing mode |")
+                wait_screen("Billing mode:")
                 target = provider_row * 2
             else:
-                wait_screen("billing mode |")
+                wait_screen("Billing mode:")
                 target = provider_row * 2 + 1
             for _ in range(target):
                 os.write(master, b"\x1b[B")

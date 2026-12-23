@@ -997,9 +997,9 @@ def main() -> int:
         pump(master, 0.8, transcript)
         keymap_picker = screen_text(transcript, args.width, args.height)
         keymap_required = [
-            "keymap |",
-            "expand or collapse long diffs | ctrl+t",
-            "open the command palette | ctrl+k",
+            "Keymap:",
+            "expand or collapse long diffs  ctrl+t",
+            "open the command palette  ctrl+k",
             "open or focus the terminal pane | ctrl+b",
             "open the model picker | ctrl+p",
             "open the harness switch picker | ctrl+e",

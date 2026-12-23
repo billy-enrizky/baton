@@ -30517,7 +30517,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 5,
-            Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 6,
+            Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 9,
             Overlay::McpTogglePicker {
                 servers, project, ..
             } => (servers.len() + project.len()).min(8) + 5,
@@ -33281,34 +33281,9 @@ fn draw_keymap_picker(frame: &mut ratatui::Frame, area: Rect, view: KeymapPicker
         locked_by,
         held,
     } = view;
+    let inner_width = area.width.saturating_sub(2) as usize;
     let count = KEYMAP_ACTIONS.len();
     let selected = selected.min(count.saturating_sub(1));
-    let visible = count.min((area.height as usize).saturating_sub(4)).max(1);
-    let start = if count <= visible {
-        0
-    } else {
-        selected.saturating_sub(visible / 2).min(count - visible)
-    };
-    let header = if let Some(organization) = locked_by {
-        format!(
-            "keymap | {}/{} | locked by {organization} | esc close",
-            selected + 1,
-            count
-        )
-    } else if capturing {
-        format!(
-            "keymap | {}/{} | press ctrl+<letter> to bind | esc cancels",
-            selected + 1,
-            count
-        )
-    } else {
-        format!(
-            "keymap | {}/{} | enter rebind | esc close",
-            selected + 1,
-            count
-        )
-    };
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let held_label = modifier_label(held);
     let matching = if held.is_empty() {
         0
@@ -33322,17 +33297,88 @@ fn draw_keymap_picker(frame: &mut ratatui::Frame, area: Rect, view: KeymapPicker
             })
             .count()
     };
+
+    let mut title = format!("Keymap: {}/{}", selected + 1, count);
+    if let Some(organization) = locked_by {
+        title.push_str(&format!(", locked by {organization}"));
+    } else if capturing {
+        title.push_str(", capturing");
+    }
+
+    let mut lines: Vec<Line> = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     if !held.is_empty() {
         let summary = if matching == 0 {
-            format!("holding {held_label} | no action bindings use {held_label}")
+            format!("holding {held_label}, no action bindings use {held_label}")
         } else {
-            format!(
-                "holding {held_label} | {matching} of {} action bindings",
-                KEYMAP_ACTIONS.len()
-            )
+            format!("holding {held_label}, {matching} of {count} action bindings")
         };
         lines.push(Line::styled(summary, Style::default().fg(COLORS.secondary)));
     }
+
+    let composer = fit_picker_header(
+        &[
+            "composer: ctrl+a line start, ctrl+w delete word, ctrl+u clear, alt+b/f word",
+            "composer: ctrl+a start, ctrl+w word, ctrl+u clear, alt+b/f word",
+            "composer: ctrl+a, ctrl+w, ctrl+u, alt+b/f",
+        ],
+        inner_width,
+    );
+    let mut tail: Vec<Line> = vec![Line::styled(composer, Style::default().fg(COLORS.muted))];
+    if held.contains(KeyModifiers::CONTROL) {
+        tail.push(Line::styled(
+            fit_picker_header(
+                &[
+                    "also: ctrl+tab cycle tabs, ctrl+c interrupt, ctrl+j newline",
+                    "also: ctrl+tab tabs, ctrl+c interrupt, ctrl+j newline",
+                    "also: ctrl+tab, ctrl+c, ctrl+j",
+                ],
+                inner_width,
+            ),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if held.contains(KeyModifiers::SHIFT) {
+        tail.push(Line::styled(
+            "also: shift+enter newline",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if let Some(error) = error {
+        tail.push(Line::styled(
+            crate::sanitize::sanitize_single_line(error),
+            Style::default().fg(COLORS.error),
+        ));
+    }
+    let footer = if locked_by.is_some() {
+        fit_picker_header(&["esc close", "esc"], inner_width)
+    } else if capturing {
+        fit_picker_header(
+            &[
+                "press ctrl+<letter> to bind, esc cancels",
+                "press ctrl+<letter>, esc cancels",
+                "ctrl+<letter>, esc",
+            ],
+            inner_width,
+        )
+    } else {
+        fit_picker_header(&["enter rebind, esc close", "enter, esc"], inner_width)
+    };
+    tail.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+
+    let fixed = 1 + usize::from(!held.is_empty()) + tail.len();
+    let visible = count
+        .min((area.height as usize).saturating_sub(fixed + 2))
+        .max(1);
+    let start = if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    };
     for (index, (action, label)) in KEYMAP_ACTIONS.iter().enumerate().skip(start).take(visible) {
         let matches_held = !held.is_empty()
             && keymap
@@ -33354,32 +33400,12 @@ fn draw_keymap_picker(frame: &mut ratatui::Frame, area: Rect, view: KeymapPicker
             .map(|binding| binding.label())
             .unwrap_or_else(|| "-".to_string());
         lines.push(Line::styled(
-            format!("{cursor} {label} | {binding}{marker}"),
+            fit_labeled_row(cursor, label, &format!("{binding}{marker}"), inner_width),
             style,
         ));
     }
-    lines.push(Line::styled(
-        "composer: ctrl+a line start | ctrl+w delete word | ctrl+u clear | alt+b/f word",
-        Style::default().fg(COLORS.muted),
-    ));
-    if held.contains(KeyModifiers::CONTROL) {
-        lines.push(Line::styled(
-            "also: ctrl+tab cycle tabs | ctrl+c interrupt | ctrl+j newline",
-            Style::default().fg(COLORS.muted),
-        ));
-    }
-    if held.contains(KeyModifiers::SHIFT) {
-        lines.push(Line::styled(
-            "also: shift+enter newline",
-            Style::default().fg(COLORS.muted),
-        ));
-    }
-    if let Some(error) = error {
-        lines.push(Line::styled(
-            crate::sanitize::sanitize_single_line(error),
-            Style::default().fg(COLORS.error),
-        ));
-    }
+    lines.extend(tail);
+
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -62166,10 +62192,10 @@ JSON
         assert_eq!(state.held_modifiers, KeyModifiers::CONTROL);
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("holding ctrl | 7 of 7 action bindings"),
+            text.contains("holding ctrl, 7 of 7 action bindings"),
             "{text}"
         );
-        assert!(text.contains("start a new thread | ctrl+n *"), "{text}");
+        assert!(text.contains("start a new thread  ctrl+n *"), "{text}");
 
         let release = KeyEvent::new_with_kind(
             KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
@@ -62199,7 +62225,7 @@ JSON
         );
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("holding alt | no action bindings use alt"),
+            text.contains("holding alt, no action bindings use alt"),
             "{text}"
         );
     }
@@ -70902,6 +70928,22 @@ exit 1
             switch_mode: false,
         };
         check(&mut state, "model", "model-c");
+
+        state.overlay = Overlay::KeymapPicker {
+            selected: 1,
+            capturing: false,
+        };
+        check(&mut state, "keymap", "Keymap: 2/7");
+        let keymap = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(keymap.contains("enter rebind, esc close"), "{keymap}");
+        assert!(
+            keymap
+                .lines()
+                .filter(|line| line.contains("Keymap:") || line.contains("enter rebind"))
+                .all(|line| !line.contains('|')),
+            "keymap header rows keep pipes: {keymap}"
+        );
+        check_narrow_header(&mut state, "keymap", 50, "Keymap: 2/7");
 
         state.overlay = Overlay::SettingsPicker {
             provider: state.thread.current_provider,

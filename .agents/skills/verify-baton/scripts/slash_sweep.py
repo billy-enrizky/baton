@@ -89,7 +89,7 @@ COMMANDS = [
     ("/settings", ["Settings: global and", "default session mode", "enter"]),
     ("/theme", ["Settings: global and", "theme: auto", "enter apply"]),
     ("/theme light", ["theme set to light"]),
-    ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
+    ("/keymap", ["Keymap:", "expand or collapse long diffs  ctrl+t", "enter rebind, esc close"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
     ("/memory", ["Memory:", "Auto-memory"]),
     ("/inbox", ["inbox empty"]),

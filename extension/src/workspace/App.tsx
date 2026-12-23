@@ -796,8 +796,7 @@ export function App() {
 
   async function runQuickCommand(command: string) {
     setError(null);
-    setTerminalOpen(true);
-    void chrome.storage.local.set({ terminalOpen: true });
+    openTerminalPanel();
     let id: string | null = null;
     for (let attempt = 0; attempt < 50; attempt++) {
       const stored = await chrome.storage.local.get("ptyId");
@@ -3849,65 +3848,6 @@ export function App() {
           )}
         </section>
       ) : null}
-      <section className="quick-commands" aria-labelledby="quick-commands-heading" data-quick-commands>
-        <div className="section-header">
-          <h2 id="quick-commands-heading">Quick commands</h2>
-        </div>
-        <div className="open-row">
-          <label>
-            Label
-            <input
-              name="quickLabel"
-              type="text"
-              value={quickLabel}
-              onChange={(event) => setQuickLabel(event.target.value)}
-            />
-          </label>
-          <label>
-            Command
-            <input
-              name="quickCommand"
-              type="text"
-              value={quickCommand}
-              onChange={(event) => setQuickCommand(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            data-action="add-quick-command"
-            onClick={addQuickCommand}
-            disabled={!quickLabel.trim() || !quickCommand.trim()}
-          >
-            Add
-          </button>
-        </div>
-        {quickCommands.length === 0 ? (
-          <p className="workspace__detail">No quick commands saved.</p>
-        ) : (
-          <ul className="grant-list">
-            {quickCommands.map((entry) => (
-              <li key={entry.id} data-command-id={entry.id}>
-                <span>{entry.label}</span>
-                <span className="tab-origin">{entry.command}</span>
-                <button
-                  type="button"
-                  data-action="run-quick-command"
-                  onClick={() => void runQuickCommand(entry.command)}
-                >
-                  Run
-                </button>
-                <button
-                  type="button"
-                  data-action="delete-quick-command"
-                  onClick={() => deleteQuickCommand(entry.id)}
-                >
-                  Delete
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
         </>
       ) : null}
       {!homeView && workspaceSection === "settings" ? (
@@ -4735,6 +4675,76 @@ export function App() {
           </article>
         ) : null}
       </section>
+      ) : null}
+      {!homeView && workspaceSection === "threads" ? (
+        <details className="quick-commands" data-quick-commands>
+          <summary>
+            <span className="quick-commands__summary-row">
+              <span>Quick commands</span>
+              <span className="quick-commands__summary">
+                {quickCommands.length === 0
+                  ? "None saved"
+                  : countLabel(quickCommands.length, "command")}
+              </span>
+            </span>
+          </summary>
+          <div className="quick-commands__body">
+            <div className="open-row">
+              <label>
+                Label
+                <input
+                  name="quickLabel"
+                  type="text"
+                  value={quickLabel}
+                  onChange={(event) => setQuickLabel(event.target.value)}
+                />
+              </label>
+              <label>
+                Command
+                <input
+                  name="quickCommand"
+                  type="text"
+                  value={quickCommand}
+                  onChange={(event) => setQuickCommand(event.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                data-action="add-quick-command"
+                onClick={addQuickCommand}
+                disabled={!quickLabel.trim() || !quickCommand.trim()}
+              >
+                Add
+              </button>
+            </div>
+            {quickCommands.length === 0 ? (
+              <p className="workspace__detail">No quick commands saved.</p>
+            ) : (
+              <ul className="grant-list">
+                {quickCommands.map((entry) => (
+                  <li key={entry.id} data-command-id={entry.id}>
+                    <span>{entry.label}</span>
+                    <span className="tab-origin">{entry.command}</span>
+                    <button
+                      type="button"
+                      data-action="run-quick-command"
+                      onClick={() => void runQuickCommand(entry.command)}
+                    >
+                      Run
+                    </button>
+                    <button
+                      type="button"
+                      data-action="delete-quick-command"
+                      onClick={() => deleteQuickCommand(entry.id)}
+                    >
+                      Delete
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </details>
       ) : null}
       {!homeView &&
       !rightPanelOpen &&

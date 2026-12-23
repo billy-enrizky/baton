@@ -1807,7 +1807,16 @@ try {
   );
   budgets.ptyLatencyMs = Date.now() - ptyStarted;
 
-  // Quick commands and terminal search.
+  // Quick commands start collapsed, and Run reopens the terminal panel.
+  await workspace.locator('[data-action="close-right-panel"]').click();
+  await workspace
+    .locator("[data-right-panel]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  const quickCommands = workspace.locator("[data-quick-commands]");
+  if ((await quickCommands.getAttribute("open")) !== null) {
+    throw new Error("quick commands did not start collapsed");
+  }
+  await quickCommands.locator("summary").click();
   await workspace.locator('input[name="quickLabel"]').fill("Answer");
   await workspace
     .locator('input[name="quickCommand"]')
@@ -1815,7 +1824,15 @@ try {
   await workspace.locator('[data-action="add-quick-command"]').click();
   const quickRow = workspace.locator("[data-command-id]").first();
   await quickRow.waitFor({ timeout: 15000 });
+  if (!(await quickCommands.locator("summary").textContent())?.includes("1 command")) {
+    throw new Error("quick command count did not update");
+  }
   await quickRow.locator('[data-action="run-quick-command"]').click();
+  await workspace
+    .locator('[data-right-panel][data-active="terminal"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator(".xterm").waitFor({ timeout: 15000 });
+  await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
   await workspace.locator(".xterm").scrollIntoViewIfNeeded();
   await workspace.waitForFunction(
     () => document.querySelector(".xterm-rows")?.textContent?.includes("quick-42"),
@@ -1835,6 +1852,10 @@ try {
   );
   await quickRow.locator('[data-action="delete-quick-command"]').click();
   await quickRow.waitFor({ state: "detached", timeout: 15000 });
+  if (!(await quickCommands.locator("summary").textContent())?.includes("None saved")) {
+    throw new Error("quick command summary did not clear");
+  }
+  await quickCommands.locator("summary").click();
 
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");

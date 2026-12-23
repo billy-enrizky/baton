@@ -32443,9 +32443,15 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
     else {
         return;
     };
+    let header = match filtered.len() {
+        1 => "ACP Registry: 1 agent".to_string(),
+        count => format!("ACP Registry: {count} agents"),
+    };
     let mut lines: Vec<Line> = vec![Line::styled(
-        "ACP Registry | type to filter | enter add or install | esc close",
-        Style::default().fg(COLORS.muted),
+        header,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     lines.push(Line::from(vec![
         Span::raw("filter: "),
@@ -32518,7 +32524,7 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
         }
     }
     lines.push(Line::styled(
-        "npx/uvx entries add a configured agent; binary entries install after SHA-256",
+        "type to filter, enter add or install, esc close",
         Style::default().fg(COLORS.muted),
     ));
     let block = Block::default()
@@ -32535,10 +32541,18 @@ fn draw_registry_installing(
     error: Option<&str>,
 ) {
     let mut lines = vec![
-        Line::styled(
-            "ACP Registry install | verifies SHA-256 before extraction",
-            Style::default().fg(COLORS.muted),
-        ),
+        Line::from(vec![
+            Span::styled(
+                "ACP Registry install",
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                ", verifies SHA-256 before extraction",
+                Style::default().fg(COLORS.muted),
+            ),
+        ]),
         Line::styled(
             format!(
                 "{} | {}",
@@ -63056,6 +63070,44 @@ JSON
     }
 
     #[test]
+    fn registry_picker_header_and_footer_use_commas() {
+        use crate::acp_registry::Distribution;
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = registry_picker_for(vec![
+            sample_registry_agent(
+                "alpha-acp",
+                Distribution::Npx {
+                    package: "alpha@1.2.3".to_string(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                },
+            ),
+            sample_registry_agent(
+                "beta-acp",
+                Distribution::Npx {
+                    package: "beta@1.2.3".to_string(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                },
+            ),
+        ]);
+        let text = buffer_lines(&render_state(&state, 60, 24)).join("\n");
+        assert!(text.contains("ACP Registry: 2 agents"), "{text}");
+        assert!(
+            text.contains("type to filter, enter add or install, esc close"),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .filter(|line| { line.contains("ACP Registry") || line.contains("type to filter") })
+                .all(|line| !line.contains('|')),
+            "registry header rows keep pipes: {text}"
+        );
+    }
+
+    #[test]
     fn registry_picker_refuses_a_binary_agent_with_a_reason() {
         use crate::acp_registry::Distribution;
         let home = tempfile::tempdir().unwrap();
@@ -63203,6 +63255,12 @@ JSON
         };
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(text.contains("ACP Registry install"), "{text}");
+        assert!(
+            text.lines()
+                .filter(|line| line.contains("ACP Registry install"))
+                .all(|line| !line.contains('|')),
+            "the install title keeps pipes: {text}"
+        );
         assert!(text.contains("binary-agent"), "{text}");
         assert!(
             text.contains("downloading, verifying, and extracting"),

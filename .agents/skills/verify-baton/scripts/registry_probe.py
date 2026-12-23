@@ -186,7 +186,7 @@ def open_registry(master, transcript, width, height, timeout) -> bool:
     if not wait_for(master, "switch harness | a add | s registry", timeout, transcript, width, height):
         return False
     os.write(master, b"s")
-    return wait_for(master, "ACP Registry | type to filter", timeout, transcript, width, height)
+    return wait_for(master, "ACP Registry:", timeout, transcript, width, height)
 
 
 def main() -> int:
@@ -230,7 +230,7 @@ def main() -> int:
         )
         os.write(master, b"s")
         checks["registry picker"] = wait_for(
-            master, "ACP Registry | type to filter", args.timeout, transcript, args.width, args.height
+            master, "ACP Registry:", args.timeout, transcript, args.width, args.height
         )
         checks["registry row"] = wait_for(
             master, "alpha-acp", args.timeout, transcript, args.width, args.height

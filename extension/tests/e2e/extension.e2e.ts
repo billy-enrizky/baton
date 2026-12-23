@@ -24,6 +24,16 @@ const fakeBin = mkdtempSync(join(tmpdir(), "baton-fake-bin-"));
 const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
 const demoFile = join(projectDir, "demo.txt");
 const errors: string[] = [];
+const budgetLimits = {
+  startupMs: 1500,
+  firstTokenMs: 2000,
+  ptyLatencyMs: 250,
+  snapshotMs: 750,
+  snapshotBytes: 256 * 1024,
+  snapshotTokens: 64 * 1024,
+  jsHeapBytes: 48 * 1024 * 1024,
+};
+const budgets: Record<string, number> = {};
 const tabServer = Bun.serve({
   port: 0,
   fetch(request) {
@@ -174,6 +184,7 @@ const host = Bun.spawn([batonBin, "serve"], {
     XDG_CONFIG_HOME: join(localHome, ".config"),
     BATON_OPENCODE_BIN: "/definitely/missing/opencode",
     BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
+    BATON_DEMO_STREAM: "1",
     PATH: `${fakeBin}:/usr/bin:/bin`,
   },
   stdin: "pipe",
@@ -285,6 +296,7 @@ try {
   }
 
   await cdp.send("Target.activateTarget", { targetId: tabTarget.targetId });
+  const startupStarted = Date.now();
   const workspacePromise = context.waitForEvent("page", { timeout: 15000 });
   await cdp.send("Extensions.triggerAction", {
     id: extensionId,
@@ -296,6 +308,7 @@ try {
   const heading = await workspace.locator("h1").textContent();
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  budgets.startupMs = Date.now() - startupStarted;
   const firstStatus = await workspace.locator(".workspace__status").textContent();
   if (!existsSync(join(batonHome, "native-host", "credentials.json"))) {
     throw new Error("native host did not bootstrap its grant");
@@ -415,7 +428,12 @@ try {
     throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
   }
   await workspace.locator('textarea[name="prompt"]').fill("Write the demo file");
+  const turnStarted = Date.now();
   await workspace.locator('[data-action="send"]').click();
+  await workspace
+    .locator('.transcript [data-live="true"]')
+    .waitFor({ timeout: 30000 });
+  budgets.firstTokenMs = Date.now() - turnStarted;
   await workspace
     .locator(".transcript")
     .getByText("rewrote the file")
@@ -437,6 +455,26 @@ try {
     const stored = await chrome.storage.local.get("ptyId");
     return stored.ptyId as string;
   });
+  const ptyStarted = Date.now();
+  await workspace.evaluate(async (id) => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 991,
+        command: "pty-write",
+        args: { id, data: btoa("echo budget-pty-$((6*7))\n") },
+      },
+    });
+    if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+  }, ptyId);
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("budget-pty-42"),
+    undefined,
+    { timeout: 15000 },
+  );
+  budgets.ptyLatencyMs = Date.now() - ptyStarted;
 
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
@@ -482,9 +520,13 @@ try {
   const activeWorkspace = await activeWorkspacePromise;
   await activeWorkspace.waitForLoadState("domcontentloaded");
   await activeWorkspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const snapshotStarted = Date.now();
   await activeWorkspace.locator('[data-action="read-active-tab"]').click();
   await activeWorkspace.locator(".snapshot").waitFor({ timeout: 15000 });
+  budgets.snapshotMs = Date.now() - snapshotStarted;
   const activeSnapshot = await activeWorkspace.locator(".snapshot pre").textContent();
+  budgets.snapshotBytes = new TextEncoder().encode(activeSnapshot ?? "").length;
+  budgets.snapshotTokens = Math.ceil((activeSnapshot ?? "").length / 4);
   if (!activeSnapshot?.includes("[redacted]") || activeSnapshot.includes("test-key")) {
     throw new Error(`active tab snapshot was not redacted: ${activeSnapshot}`);
   }
@@ -978,6 +1020,18 @@ try {
     throw new Error("PTY session did not survive the service worker crash");
   }
 
+  const pageCdp = await context.newCDPSession(workspace);
+  await pageCdp.send("Performance.enable");
+  const metrics = await pageCdp.send("Performance.getMetrics");
+  budgets.jsHeapBytes = Math.round(
+    metrics.metrics.find((metric) => metric.name === "JSHeapUsedSize")?.value ?? 0,
+  );
+  for (const [name, limit] of Object.entries(budgetLimits)) {
+    const value = budgets[name];
+    if (value === undefined) throw new Error(`missing budget ${name}`);
+    if (value > limit) throw new Error(`budget ${name}: ${value} > ${limit}`);
+  }
+
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")
@@ -1037,6 +1091,8 @@ try {
       tabAuditRows: tabActions.length,
       snapshotRedacted: true,
       consoleErrors: errors.length,
+      budgets,
+      budgetLimits,
     }),
   );
 } finally {

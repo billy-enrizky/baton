@@ -57,6 +57,18 @@ for line in sys.stdin:
             "result": {"turn": {"id": "demo-turn", "status": "inProgress"}},
         })
         edit()
+        if os.environ.get("BATON_DEMO_STREAM"):
+            send({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "demo-thread", "delta": "rewrote "},
+            })
+            time.sleep(0.5)
+            send({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {"threadId": "demo-thread", "delta": "the file"},
+            })
         send({
             "jsonrpc": "2.0",
             "method": "turn/completed",

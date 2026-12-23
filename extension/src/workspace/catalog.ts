@@ -72,6 +72,7 @@ export type ThreadSummary = {
   cwd: string;
   provider: string;
   running_turns: number;
+  archived: boolean;
 };
 
 export type Message = {

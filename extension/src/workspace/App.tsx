@@ -317,6 +317,9 @@ export function App() {
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [threadQuery, setThreadQuery] = useState("");
+  const [threadStatus, setThreadStatus] = useState<"active" | "archived" | "all">(
+    "active",
+  );
   const [projectScope, setProjectScope] = useState("");
   const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
@@ -354,10 +357,15 @@ export function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
-  const projects = Array.from(new Set(threads.map((entry) => entry.cwd))).sort();
+  const statusThreads = threads.filter((entry) => {
+    if (threadStatus === "active") return !entry.archived;
+    if (threadStatus === "archived") return entry.archived;
+    return true;
+  });
+  const projects = Array.from(new Set(statusThreads.map((entry) => entry.cwd))).sort();
   const homeView = !workspaceOpen && !thread && messages.length === 0;
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
-  const visibleThreads = threads.filter((entry) => {
+  const visibleThreads = statusThreads.filter((entry) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
@@ -381,7 +389,9 @@ export function App() {
         onKeyDown={(event) => threadKey(event, index)}
       >
         <span className="thread-row__title">{entry.title}</span>
-        <span className="thread-row__provider">{entry.provider}</span>
+        <span className="thread-row__provider">
+          {entry.archived ? `${entry.provider}, archived` : entry.provider}
+        </span>
       </button>
       <button
         type="button"
@@ -443,6 +453,7 @@ export function App() {
           "projectSettings",
           "launchDefaults",
           "pinnedThreads",
+          "threadStatus",
           "rightPanelOpen",
           "rightPanelTab",
           "rightPanelWidth",
@@ -453,6 +464,14 @@ export function App() {
               (entry): entry is string => typeof entry === "string",
             ),
           );
+        }
+        if (
+          active &&
+          (stored.threadStatus === "active" ||
+            stored.threadStatus === "archived" ||
+            stored.threadStatus === "all")
+        ) {
+          setThreadStatus(stored.threadStatus);
         }
         if (active && typeof stored.theme === "string") setTheme(stored.theme);
         if (active && typeof stored.accent === "string") setAccent(stored.accent);
@@ -739,7 +758,7 @@ export function App() {
 
   async function refreshThreads() {
     try {
-      const listed = await request<{ threads: ThreadSummary[] }>("threads");
+      const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
       setThreads(listed.threads);
       setThreadsError(null);
     } catch (caught) {
@@ -1200,6 +1219,7 @@ export function App() {
         cwd: result.thread.cwd,
         provider: result.thread.provider,
         running_turns: 0,
+        archived: false,
       });
       await refreshThreads();
     } catch (caught) {
@@ -1574,7 +1594,7 @@ export function App() {
       return;
     }
     try {
-      const listed = await request<{ threads: ThreadSummary[] }>("threads");
+      const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
       setThreads(listed.threads);
       const summary = listed.threads.find((entry) => entry.id === threadId);
       if (!summary) {
@@ -1615,7 +1635,7 @@ export function App() {
 
   async function openImportedThread(threadId: string) {
     try {
-      const listed = await request<{ threads: ThreadSummary[] }>("threads");
+      const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
       setThreads(listed.threads);
       const summary = listed.threads.find((entry) => entry.id === threadId);
       if (!summary) {
@@ -3035,6 +3055,22 @@ export function App() {
             ))}
           </select>
         </label>
+        <label className="sidebar__scope">
+          Status
+          <select
+            name="threadStatus"
+            value={threadStatus}
+            onChange={(event) => {
+              const next = event.target.value as "active" | "archived" | "all";
+              setThreadStatus(next);
+              void chrome.storage.local.set({ threadStatus: next });
+            }}
+          >
+            <option value="active">Active</option>
+            <option value="archived">Archived</option>
+            <option value="all">All</option>
+          </select>
+        </label>
         {workspaceListOpen ? (
           <section
             className="workspace-list"
@@ -3059,7 +3095,7 @@ export function App() {
                   >
                     <span className="thread-row__title">All projects</span>
                     <span className="thread-row__provider">
-                      {countLabel(threads.length, "thread")}
+                      {countLabel(statusThreads.length, "thread")}
                     </span>
                   </button>
                 </li>
@@ -3078,7 +3114,7 @@ export function App() {
                       <span className="thread-row__title">{cwd}</span>
                       <span className="thread-row__provider">
                         {countLabel(
-                          threads.filter((entry) => entry.cwd === cwd).length,
+                          statusThreads.filter((entry) => entry.cwd === cwd).length,
                           "thread",
                         )}
                       </span>
@@ -3120,7 +3156,13 @@ export function App() {
         {threadsError ? <p className="sidebar__error">{threadsError}</p> : null}
         {!threadsLoaded ? <div className="sidebar__skeleton" aria-hidden="true" /> : null}
         {threadsLoaded && visibleThreads.length === 0 ? (
-          <p className="sidebar__empty">No threads found.</p>
+          <p className="sidebar__empty">
+            {threadStatus === "archived"
+              ? "No archived threads."
+              : threadStatus === "active"
+                ? "No active threads."
+                : "No threads found."}
+          </p>
         ) : null}
         {pinned.length > 0 ? (
           <section data-thread-section="pinned">

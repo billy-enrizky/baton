@@ -2889,7 +2889,7 @@ fn handle_socket_line_with_pty(
     }
     if command == "threads" {
         let grant = grant.as_ref().expect("a read command verified its grant");
-        return match threads(store, grant) {
+        return match threads(store, grant, value.get("args")) {
             Ok(mut response) => {
                 response["id"] = id;
                 response
@@ -5762,9 +5762,21 @@ fn messages(
     ))
 }
 
-fn threads(store: &BatonStore, grant: &crate::store::GrantSummary) -> Result<Value> {
-    let rows: Vec<_> = store
-        .list_threads(None)?
+fn threads(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    args: Option<&Value>,
+) -> Result<Value> {
+    let include_archived = args
+        .and_then(|args| args.get("include_archived"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rows = if include_archived {
+        store.list_threads_all(None)?
+    } else {
+        store.list_threads(None)?
+    };
+    let rows: Vec<_> = rows
         .into_iter()
         .filter(|row| {
             crate::grants::allows_project(&grant.project_allowlist, std::path::Path::new(&row.cwd))
@@ -5778,6 +5790,7 @@ fn threads(store: &BatonStore, grant: &crate::store::GrantSummary) -> Result<Val
             "cwd": row.cwd,
             "provider": row.current_provider.to_string(),
             "running_turns": store.count_open_turns(Some(&row.id))?,
+            "archived": row.archived_at.is_some(),
         }));
     }
     Ok(response(Value::Null, json!({ "threads": listed })))
@@ -7106,6 +7119,56 @@ mod tests {
             open_messages["result"]["messages"][0]["text"],
             "outside secret prompt"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_include_archived_only_when_requested() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let archived = store
+            .create_thread(NewThread {
+                title: "archived".into(),
+                cwd: _dir.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.archive_thread(&archived.id).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = |id: u64, args: String| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"threads","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let active = handle_socket_line(&store, home.path(), &request(1, "null".to_string()), None);
+        let active_rows = active["result"]["threads"].as_array().unwrap();
+        assert_eq!(active_rows.len(), 1, "{active}");
+        assert_eq!(active_rows[0]["archived"], false);
+
+        let all = handle_socket_line(
+            &store,
+            home.path(),
+            &request(2, json!({"include_archived": true}).to_string()),
+            None,
+        );
+        let all_rows = all["result"]["threads"].as_array().unwrap();
+        assert_eq!(all_rows.len(), 2, "{all}");
+        let archived_row = all_rows
+            .iter()
+            .find(|row| row["id"] == archived.id)
+            .expect("archived thread");
+        assert_eq!(archived_row["archived"], true);
+        let active_row = all_rows
+            .iter()
+            .find(|row| row["id"] != archived.id)
+            .expect("active thread");
+        assert_eq!(active_row["archived"], false);
     }
 
     #[cfg(unix)]

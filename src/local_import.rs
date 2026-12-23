@@ -225,33 +225,16 @@ fn discover_mcp_servers(home: &Path, report: &mut LocalImportReport) {
 }
 
 fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
+    let homes = harness_config::HarnessConfigHomes {
+        claude: Some(&sources.claude_config_dir),
+        codex: Some(&sources.codex_home),
+        opencode: Some(&sources.opencode_config_dir),
+        cursor: sources.cursor_home.as_deref(),
+        grok: sources.grok_home.as_deref(),
+        gemini: sources.gemini_home.as_deref(),
+    };
     for provider in ProviderId::all() {
-        let config = match provider {
-            ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => {
-                harness_config::read_harness_config(
-                    *provider,
-                    Some(cwd),
-                    Some(&sources.claude_config_dir),
-                    Some(&sources.codex_home),
-                    Some(&sources.opencode_config_dir),
-                )
-            }
-            ProviderId::Cursor => sources
-                .cursor_home
-                .as_deref()
-                .map(harness_config::read_cursor_harness_config)
-                .unwrap_or_default(),
-            ProviderId::Grok => sources
-                .grok_home
-                .as_deref()
-                .map(harness_config::read_grok_harness_config)
-                .unwrap_or_default(),
-            ProviderId::Antigravity => sources
-                .gemini_home
-                .as_deref()
-                .map(harness_config::read_antigravity_harness_config)
-                .unwrap_or_default(),
-        };
+        let config = harness_config::read_harness_config(*provider, Some(cwd), homes);
         let configured = config.model.is_some()
             || config.auth_mode.is_some()
             || config.permission_mode.is_some()

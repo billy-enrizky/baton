@@ -561,3 +561,12 @@ body {
     flex-wrap: wrap;
   }
 }
+
+.tab-row select {
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 8px;
+  font: inherit;
+}

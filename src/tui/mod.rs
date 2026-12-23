@@ -5940,8 +5940,8 @@ fn apply_orchestration_event(
             state.orchestration_selected = 0;
             state.orchestration_settle = None;
             state.notice = Some(format!(
-                "plan ready with {} worker(s). Enter runs it, Esc edits it.",
-                preview.plan.tasks.len()
+                "plan ready with {}. Enter runs it, Esc edits it.",
+                worker_count_label(preview.plan.tasks.len())
             ));
             state.overlay = Overlay::OrchestrationPreview { preview };
         }
@@ -6014,12 +6014,15 @@ fn apply_orchestration_event(
             }
             record_orchestration_message(state, summary);
             state.notice = Some(if report.status == "cancelled" {
-                format!("orchestration cancelled: {} worker(s)", report.tasks.len())
+                format!(
+                    "orchestration cancelled: {}",
+                    worker_count_label(report.tasks.len())
+                )
             } else {
                 format!(
-                    "orchestration {}: {} worker(s)",
+                    "orchestration {}: {}",
                     report.status,
-                    report.tasks.len()
+                    worker_count_label(report.tasks.len())
                 )
             });
             state.orchestration_report = if viewing_worker && !keep_report_for_picker {
@@ -6134,8 +6137,8 @@ fn apply_orchestration_event(
                     })
                     .collect();
                 state.notice = Some(format!(
-                    "orchestrating: {} worker(s) planned",
-                    state.orchestration_workers.len()
+                    "orchestrating: {} planned",
+                    worker_count_label(state.orchestration_workers.len())
                 ));
             }
             OrchestrationProgress::WorkerThread {
@@ -29813,11 +29816,19 @@ fn draw_orchestration_report(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" | {} worker(s)", report.tasks.len()),
+            format!(
+                ", {} {}",
+                report.tasks.len(),
+                if report.tasks.len() == 1 {
+                    "worker"
+                } else {
+                    "workers"
+                }
+            ),
             Style::default().fg(COLORS.muted),
         ),
         if report.archived_at.is_some() {
-            Span::styled(" | archived", Style::default().fg(COLORS.warning))
+            Span::styled(", archived", Style::default().fg(COLORS.warning))
         } else {
             Span::raw("")
         },
@@ -29830,7 +29841,7 @@ fn draw_orchestration_report(
         )];
         for (position, verdict) in RunVerdict::ALL.iter().enumerate() {
             if position > 0 {
-                options.push(Span::styled(" | ", Style::default().fg(COLORS.muted)));
+                options.push(Span::styled(", ", Style::default().fg(COLORS.muted)));
             }
             let label = if position == index {
                 format!("[{}]", verdict.as_str())
@@ -29850,14 +29861,14 @@ fn draw_orchestration_report(
         }
         header_lines.push(Line::from(options));
         header_lines.push(Line::styled(
-            "←→ or ↑↓ choose | enter settles | esc cancels",
+            "←→ or ↑↓ choose, enter settles, esc cancels",
             Style::default().fg(COLORS.muted),
         ));
     } else {
         header_lines.push(if state.orchestration_confirm_integrate {
             Line::styled(
                 format!(
-                    "merge worker branches into {}? enter confirms | esc cancels",
+                    "merge worker branches into {}? enter confirms, esc cancels",
                     report
                         .repo_root
                         .as_ref()
@@ -29871,7 +29882,7 @@ fn draw_orchestration_report(
         } else if state.orchestration_confirm_ship {
             Line::styled(
                 format!(
-                    "push worker branches and open PRs from {}? enter confirms | esc cancels",
+                    "push worker branches and open PRs from {}? enter confirms, esc cancels",
                     report
                         .repo_root
                         .as_ref()
@@ -29898,20 +29909,20 @@ fn draw_orchestration_report(
             )
         } else {
             let settle = if report.status == "running" {
-                " | x settle"
+                ", x settle"
             } else {
                 ""
             };
             let full = format!(
-                "↑↓ select | enter open | r review | i merge | p PRs | a archive{settle} | PgUp/PgDn scroll | esc closes"
+                "↑↓ select, enter open, r review, i merge, p PRs, a archive{settle}, PgUp/PgDn scroll, esc closes"
             );
             let hint = if full.chars().count() <= width {
                 full
             } else {
                 let compact = if settle.is_empty() {
-                    "↑↓ open | r review | i merge | p PRs | a archive | esc closes".to_string()
+                    "↑↓ open, r review, i merge, p PRs, a archive, esc closes".to_string()
                 } else {
-                    "↑↓ open | r review | i merge | a archive | x settle | esc closes".to_string()
+                    "↑↓ open, r review, i merge, a archive, x settle, esc closes".to_string()
                 };
                 elide_end(&compact, width.max(1))
             };
@@ -30012,7 +30023,7 @@ fn draw_orchestration_report(
             Span::styled(
                 truncate_chars(
                     &format!(
-                        "[{}] {} | {}/{}{} | {}",
+                        "[{}] {}  {}/{}{}  {}",
                         index + 1,
                         task.title,
                         task.provider,
@@ -42885,7 +42896,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             let error = worker
                 .error
                 .as_deref()
-                .map(|error| format!(" | {error}"))
+                .map(|error| format!("  {error}"))
                 .unwrap_or_default();
             let timing = worker_timing_label(worker);
             live.extend(markdown::wrap_spans_with_indent(
@@ -42895,7 +42906,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                     Span::raw(" "),
                     Span::styled(
                         format!(
-                            "[{}] {} | {} | {}{}{}",
+                            "[{}] {}  {}  {}{}{}",
                             worker.index, worker.title, model, worker.status, timing, error
                         ),
                         Style::default().fg(color),
@@ -43079,11 +43090,19 @@ fn worker_timing_label(worker: &OrchestrationWorkerView) -> String {
         .unwrap_or(0);
     if quiet >= 60 {
         format!(
-            " | {elapsed} | quiet {}",
+            "  {elapsed}  quiet {}",
             TuiState::turn_elapsed_label(quiet as i64)
         )
     } else {
-        format!(" | {elapsed}")
+        format!("  {elapsed}")
+    }
+}
+
+fn worker_count_label(count: usize) -> String {
+    if count == 1 {
+        "1 worker".to_string()
+    } else {
+        format!("{count} workers")
     }
 }
 
@@ -44521,7 +44540,7 @@ fn draw_orchestration_preview(
             .unwrap_or_else(|| resolved.for_provider(provider).model.clone());
         lines.push(Line::styled(
             format!(
-                "  [{}] {} | {}/{}{}",
+                "  [{}] {}  {}/{}{}",
                 index + 1,
                 task.title,
                 provider,
@@ -89707,11 +89726,11 @@ exit 1
         let text = buffer_lines(&buffer).join("\n");
         assert!(text.contains("Orchestrating"), "{text}");
         assert!(
-            text.contains("[1] first task | codex/gpt-test | running"),
+            text.contains("[1] first task  codex/gpt-test  running"),
             "{text}"
         );
         assert!(text.contains("[2] second task"), "{text}");
-        assert!(text.contains("failed | boom"), "{text}");
+        assert!(text.contains("failed  boom"), "{text}");
     }
 
     #[test]
@@ -91497,7 +91516,7 @@ exit 1
             activity: Vec::new(),
         }];
         let text = buffer_lines(&render_state(&state, 140, 30)).join("\n");
-        assert!(text.contains("running | 2m "), "{text}");
+        assert!(text.contains("running  2m "), "{text}");
         assert!(text.contains("quiet 1m"), "{text}");
 
         state.orchestration_workers[0].status = "completed".to_string();

@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { transcriptBlocks } from "./markdown";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { renderMarkdown } from "./markdown";
+import { sanitizeHtml } from "./sanitize";
 
 export const COLLAPSED_ROWS = 12;
 const COLLAPSED_HEIGHT_PX = 320;
@@ -20,9 +21,15 @@ type MessageBodyProps = {
   text: string;
   role: string;
   live?: boolean;
+  sanitize?: (html: string) => string;
 };
 
-export function MessageBody({ text, role, live = false }: MessageBodyProps) {
+export function MessageBody({
+  text,
+  role,
+  live = false,
+  sanitize = sanitizeHtml,
+}: MessageBodyProps) {
   const id = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(() => shouldStartCollapsed(text, role));
@@ -39,7 +46,10 @@ export function MessageBody({ text, role, live = false }: MessageBodyProps) {
   }, [text]);
 
   const collapsed = overflowing && !expanded;
-  const blocks = transcriptBlocks(text);
+  const html = useMemo(
+    () => (live ? "" : renderMarkdown(text, sanitize)),
+    [live, sanitize, text],
+  );
 
   return (
     <div className="message-body">
@@ -49,45 +59,10 @@ export function MessageBody({ text, role, live = false }: MessageBodyProps) {
         className="message-body__content"
         data-collapsed={collapsed ? "true" : undefined}
       >
-        {blocks.map((block, blockIndex) =>
-          block.kind === "table" ? (
-            <div className="message-body__table" key={blockIndex}>
-              <table>
-                <thead>
-                  <tr>
-                    {block.header.map((cell, cellIndex) => (
-                      <th
-                        key={cellIndex}
-                        scope="col"
-                        data-align={block.aligns[cellIndex] ?? undefined}
-                      >
-                        {cell}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {block.rows.map((row, rowIndex) => (
-                    <tr key={rowIndex}>
-                      {row.map((cell, cellIndex) => (
-                        <td
-                          key={cellIndex}
-                          data-label={block.header[cellIndex] ?? ""}
-                          data-align={block.aligns[cellIndex] ?? undefined}
-                        >
-                          {cell}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <pre className="message-body__text" key={blockIndex}>
-              {block.text}
-            </pre>
-          ),
+        {live ? (
+          <pre className="message-body__text">{text}</pre>
+        ) : (
+          <div className="message-body__markdown" dangerouslySetInnerHTML={{ __html: html }} />
         )}
       </div>
       {overflowing ? (

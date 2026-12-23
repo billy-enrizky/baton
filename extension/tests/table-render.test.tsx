@@ -1,22 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MessageBody } from "../src/workspace/MessageBody";
+import { sanitize } from "./sanitize";
 
-describe("table rendering", () => {
+const body = (text: string, role = "assistant", live = false) =>
+  renderToStaticMarkup(<MessageBody text={text} role={role} live={live} sanitize={sanitize} />);
+
+describe("rich transcript rendering", () => {
   test("renders a table with alignment and per-cell labels", () => {
-    const text = "| Name | Count |\n| :--- | ---: |\n| alpha | 1 |\n| beta | 2 |";
-    const markup = renderToStaticMarkup(<MessageBody text={text} role="assistant" />);
+    const markup = body("| Name | Count |\n| :--- | ---: |\n| alpha | 1 |\n| beta | 2 |");
     expect(markup).toContain("<table>");
     expect(markup).toContain("<th");
-    expect(markup).toContain('data-align="left"');
-    expect(markup).toContain('data-align="right"');
+    expect(markup).toContain('align="left"');
+    expect(markup).toContain('align="right"');
     expect(markup).toContain('data-label="Name"');
     expect(markup).toContain("alpha");
   });
 
   test("keeps prose around the table", () => {
     const text = "Here is the result:\n\n| A |\n| --- |\n| 1 |\n\nDone.";
-    const markup = renderToStaticMarkup(<MessageBody text={text} role="assistant" />);
+    const markup = body(text);
     expect(markup).toContain("Here is the result:");
     expect(markup).toContain("<table>");
     expect(markup).toContain("Done.");
@@ -25,8 +28,16 @@ describe("table rendering", () => {
   test("a long table starts collapsed", () => {
     const rows = Array.from({ length: 30 }, (_, index) => `| row ${index} | ${index} |`).join("\n");
     const text = `| Name | Value |\n| --- | --- |\n${rows}`;
-    const markup = renderToStaticMarkup(<MessageBody text={text} role="assistant" />);
+    const markup = body(text);
     expect(markup).toContain('data-collapsed="true"');
     expect(markup).toContain("Show more");
+  });
+
+  test("a live stream stays plain text", () => {
+    const text = Array.from({ length: 20 }, () => "| A |\n| --- |\n| 1 |").join("\n");
+    const markup = body(text, "assistant", true);
+    expect(markup).not.toContain("<table>");
+    expect(markup).toContain("| A |");
+    expect(markup).toContain("Show less");
   });
 });

@@ -235,65 +235,197 @@ body {
   overflow-wrap: anywhere;
 }
 
-.message-body__table {
-  max-width: 100%;
+.message-body__markdown {
+  overflow-wrap: anywhere;
+}
+
+.message-body__markdown > :first-child {
+  margin-top: 0;
+}
+
+.message-body__markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.message-body__markdown p {
+  margin: 0 0 8px;
+}
+
+.message-body__markdown h1,
+.message-body__markdown h2,
+.message-body__markdown h3,
+.message-body__markdown h4,
+.message-body__markdown h5,
+.message-body__markdown h6 {
+  margin: 12px 0 6px;
+  font-size: 1em;
+  font-weight: 600;
+}
+
+.message-body__markdown ul,
+.message-body__markdown ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.message-body__markdown li {
+  margin: 2px 0;
+}
+
+.message-body__markdown blockquote {
+  margin: 0 0 8px;
+  padding-left: 10px;
+  border-left: 2px solid color-mix(in srgb, CanvasText 25%, transparent);
+  color: color-mix(in srgb, CanvasText 75%, transparent);
+}
+
+.message-body__markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.92em;
+  background: color-mix(in srgb, CanvasText 8%, transparent);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.message-body__markdown pre {
+  margin: 8px 0;
+  padding: 10px;
+  background: color-mix(in srgb, CanvasText 6%, transparent);
+  border-radius: 6px;
   overflow-x: auto;
 }
 
-.message-body__table table {
+.message-body__markdown pre code {
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+}
+
+.message-body__markdown a {
+  color: light-dark(#1d4ed8, #93c5fd);
+}
+
+.message-body__markdown hr {
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  margin: 12px 0;
+}
+
+.message-body__markdown img {
+  max-width: 100%;
+}
+
+.message-body__markdown .table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 8px 0;
+}
+
+.message-body__markdown table {
   width: 100%;
   border-collapse: collapse;
   font-size: 13px;
 }
 
-.message-body__table th,
-.message-body__table td {
+.message-body__markdown th,
+.message-body__markdown td {
   border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
   padding: 6px 8px;
   text-align: left;
   vertical-align: top;
 }
 
-.message-body__table th {
+.message-body__markdown th {
   font-weight: 600;
 }
 
-.message-body__table [data-align="center"] {
+.message-body__markdown th[align="center"],
+.message-body__markdown td[align="center"] {
   text-align: center;
 }
 
-.message-body__table [data-align="right"] {
+.message-body__markdown th[align="right"],
+.message-body__markdown td[align="right"] {
   text-align: right;
 }
 
 @media (max-width: 560px) {
-  .message-body__table table,
-  .message-body__table thead,
-  .message-body__table tbody,
-  .message-body__table tr,
-  .message-body__table th,
-  .message-body__table td {
+  .message-body__markdown table,
+  .message-body__markdown thead,
+  .message-body__markdown tbody,
+  .message-body__markdown tr,
+  .message-body__markdown th,
+  .message-body__markdown td {
     display: block;
   }
 
-  .message-body__table thead {
+  .message-body__markdown thead {
     display: none;
   }
 
-  .message-body__table tr {
+  .message-body__markdown tr {
     border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
     padding: 6px 0;
   }
 
-  .message-body__table td {
+  .message-body__markdown td {
     border: 0;
     padding: 2px 0;
   }
 
-  .message-body__table td::before {
+  .message-body__markdown td::before {
     content: attr(data-label) ": ";
     font-weight: 600;
   }
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: light-dark(#6b7280, #9ca3af);
+  font-style: italic;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal {
+  color: light-dark(#a626a4, #c678dd);
+}
+
+.hljs-string,
+.hljs-addition,
+.hljs-attribute {
+  color: light-dark(#15803d, #98c379);
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet {
+  color: light-dark(#b45309, #d19a66);
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-name {
+  color: light-dark(#1d4ed8, #61afef);
+}
+
+.hljs-attr,
+.hljs-variable,
+.hljs-template-variable {
+  color: light-dark(#0f766e, #56b6c2);
+}
+
+.hljs-built_in,
+.hljs-type {
+  color: light-dark(#7c3aed, #e5c07b);
+}
+
+.hljs-deletion {
+  color: light-dark(#b91c1c, #e06c75);
+}
+
+.hljs-meta {
+  color: light-dark(#6b7280, #abb2bf);
 }
 
 .message-body__toggle {

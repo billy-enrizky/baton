@@ -212,6 +212,25 @@ export type AuditEvent = {
   result: string;
   created_at: string;
 };
+export type LatestDiff = {
+  thread_id: string;
+  turn: number | null;
+  diff: string | null;
+};
+
+export type Checkpoint = {
+  turn: number;
+  git_ref: string;
+  created_at: string;
+};
+
+export type CheckpointDiff = {
+  thread_id: string;
+  turn: number;
+  git_ref: string;
+  diff: string;
+  truncated: boolean;
+};
 
 export type InterruptResult = {
   thread_id: string;

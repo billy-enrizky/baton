@@ -2821,6 +2821,18 @@ fn handle_socket_line_with_pty(
     if command == "audit" {
         return audit_request(store, id, &value);
     }
+    if command == "latest-diff" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return latest_diff_request(store, grant, id, &value);
+    }
+    if command == "checkpoints" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return checkpoints_request(store, grant, id, &value);
+    }
+    if command == "checkpoint-diff" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return checkpoint_diff_request(store, grant, id, &value);
+    }
     if command == "sessions" {
         let sources = crate::local_import::LocalSources::from_environment();
         return sessions_request(store, &sources, id, &value);
@@ -4929,6 +4941,125 @@ fn audit_request(store: &BatonStore, id: Value, value: &Value) -> Value {
                     })
                 })
                 .collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn latest_diff_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, _) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let messages = match store.list_messages(&thread.id) {
+        Ok(messages) => messages,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let diff = messages
+        .into_iter()
+        .rev()
+        .find(|message| message.role == "diff");
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "turn": diff.as_ref().map(|message| message.turn),
+            "diff": diff.as_ref().map(|message| message.text.clone()),
+        }),
+    )
+}
+
+fn checkpoints_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, _) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let checkpoints = match store.list_checkpoints(&thread.id) {
+        Ok(checkpoints) => checkpoints,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "checkpoints": checkpoints
+                .iter()
+                .map(|checkpoint| {
+                    json!({
+                        "turn": checkpoint.turn,
+                        "git_ref": checkpoint.git_ref,
+                        "created_at": checkpoint.created_at,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn checkpoint_diff_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let turn = match args.get("turn").and_then(Value::as_i64) {
+        Some(turn) if turn >= 1 => turn,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "checkpoint-diff args.turn must be a positive integer",
+            )
+        }
+    };
+    let checkpoint = match store.get_checkpoint(&thread.id, turn) {
+        Ok(Some(checkpoint)) => checkpoint,
+        Ok(None) => {
+            return error_response(
+                id,
+                "not_found",
+                format!("no checkpoint for turn {turn} on thread {}", thread.id),
+            )
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let cwd = std::path::PathBuf::from(&thread.cwd);
+    let diff = match crate::checkpoints::diff_checkpoint_against_worktree(&cwd, &checkpoint.git_ref)
+    {
+        Ok(diff) => diff,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let limit = 256 * 1024;
+    let truncated = diff.len() > limit;
+    let mut end = diff.len().min(limit);
+    while !diff.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut text = diff[..end].to_string();
+    if truncated {
+        text.push_str("\n[truncated]");
+    }
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "turn": turn,
+            "git_ref": checkpoint.git_ref,
+            "diff": text,
+            "truncated": truncated,
         }),
     )
 }
@@ -8492,6 +8623,63 @@ mod tests {
             .unwrap()
             .iter()
             .all(|event| event["thread_id"] == thread.id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changes_reads_latest_diff_and_checkpoints() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        store
+            .add_message(
+                &thread.id,
+                1,
+                "diff",
+                Some("codex"),
+                None,
+                "diff --git a/demo.txt b/demo.txt",
+            )
+            .unwrap();
+        store
+            .add_checkpoint(&thread.id, 1, "refs/baton/checkpoints/demo")
+            .unwrap();
+        let diff = latest_diff_request(
+            &store,
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id}}),
+        );
+        assert_eq!(diff["ok"], true, "{diff}");
+        assert_eq!(diff["result"]["turn"], 1);
+        assert_eq!(diff["result"]["diff"], "diff --git a/demo.txt b/demo.txt");
+        let checkpoints = checkpoints_request(
+            &store,
+            &read.summary,
+            json!(2),
+            &json!({"args": {"thread": thread.id}}),
+        );
+        assert_eq!(checkpoints["ok"], true, "{checkpoints}");
+        assert_eq!(checkpoints["result"]["checkpoints"][0]["turn"], 1);
+        assert_eq!(
+            checkpoints["result"]["checkpoints"][0]["git_ref"],
+            "refs/baton/checkpoints/demo"
+        );
+        let missing = checkpoint_diff_request(
+            &store,
+            &read.summary,
+            json!(3),
+            &json!({"args": {"thread": thread.id, "turn": 99}}),
+        );
+        assert_eq!(missing["error"]["code"], "not_found");
     }
 
     #[cfg(unix)]

@@ -454,6 +454,26 @@ body {
   outline-offset: 2px;
 }
 
+.changes {
+  padding-top: 24px;
+}
+
+.changes h3 {
+  margin: 12px 0 8px;
+  font-size: 13px;
+}
+
+.changes pre {
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 12px;
+}
+
 .activity {
   padding-top: 24px;
 }

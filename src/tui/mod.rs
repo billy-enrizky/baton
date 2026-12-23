@@ -29091,28 +29091,37 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
         .border_style(Style::default().fg(COLORS.accent));
     let inner = block.inner(area);
     let width = inner.width.saturating_sub(2) as usize;
+    let turns = view.rows.len();
+    let turn_label = if turns == 1 {
+        "1 turn".to_string()
+    } else {
+        format!("{turns} turns")
+    };
     let header = fit_picker_header(
         &[
-            &format!(
-                "activity | {} | {} turns | ↑↓ select | enter expand | y copy | d review | esc close",
-                state.thread.title,
-                view.rows.len()
-            ),
-            &format!(
-                "activity | {} | {} turns | ↑↓ | enter | y | d | esc",
-                state.thread.title,
-                view.rows.len()
-            ),
-            &format!("activity | {} turns | ↑↓ | enter | esc", view.rows.len()),
+            &format!("Activity: {}, {turn_label}", state.thread.title),
+            &format!("Activity: {turn_label}"),
         ],
         inner.width as usize,
     );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let footer = fit_picker_header(
+        &[
+            "↑↓ select  enter expand  y copy  d review  esc close",
+            "↑↓  enter  y  d  esc",
+        ],
+        inner.width as usize,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(
+        header,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     if view.expanded {
         if let Some(row) = view.rows.get(view.selected) {
             lines.push(Line::styled(
                 format!(
-                    "turn {} | {} | {} | {}",
+                    "turn {}: {}, {}, {}",
                     row.turn,
                     row.provider.as_str(),
                     row.model.as_deref().unwrap_or("harness default"),
@@ -29124,7 +29133,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
             ));
             lines.push(Line::styled(
                 format!(
-                    "source: {} | started {} | ended {}",
+                    "source {}, started {}, ended {}",
                     row.source,
                     row.started_at.as_deref().unwrap_or("?"),
                     row.ended_at.as_deref().unwrap_or("open")
@@ -29166,7 +29175,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
             }
             lines.push(Line::styled(
                 if row.has_diff {
-                    format!("diff: 1 | /review {} | press d", row.turn)
+                    format!("diff: 1, press d or run /review {}", row.turn)
                 } else {
                     "diff: none".to_string()
                 },
@@ -29201,6 +29210,11 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
             lines.push(Line::styled(truncate_chars(&text, width), style));
         }
     }
+    let footer_row = inner.height.saturating_sub(1) as usize;
+    if lines.len() > footer_row {
+        lines.truncate(footer_row);
+    }
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -73132,9 +73146,14 @@ exit 1
         );
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            narrow.contains("activity | 1 turns | ↑↓ | enter | esc"),
-            "the compact activity header keeps select, expand, and close: {narrow}"
+            narrow.contains("Activity: test, 1 turn"),
+            "the activity header names the thread and turn count: {narrow}"
         );
+        assert!(
+            narrow.contains("↑↓  enter  y  d  esc"),
+            "the compact activity footer keeps select, expand, and close: {narrow}"
+        );
+        assert!(!narrow.contains('|'), "activity rows keep pipes: {narrow}");
         assert!(
             narrow.lines().all(|line| line.chars().count() <= 50),
             "no activity row paints past the border: {narrow}"

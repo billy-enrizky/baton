@@ -1,4 +1,7 @@
 const WORKSPACE_PATH = "workspace.html";
+const DEFAULT_TIMEOUT_MS = 15000;
+const LONG_TIMEOUT_MS = 120000;
+const LONG_COMMANDS = new Set(["local-import", "openbrowser-install"]);
 
 type Pending = {
   resolve: (value: unknown) => void;
@@ -48,12 +51,16 @@ function request(request: Record<string, unknown>) {
   // Pages number their own requests, so two workspaces can reuse an id.
   // The worker owns correlation and must assign a unique id per port.
   const id = nextId++;
+  const command = typeof request.command === "string" ? request.command : "";
   const message = { ...request, id };
   return new Promise((resolve, reject) => {
+    const timeout = LONG_COMMANDS.has(command)
+      ? LONG_TIMEOUT_MS
+      : DEFAULT_TIMEOUT_MS;
     const timer = setTimeout(() => {
       if (!pending.delete(id)) return;
       reject(new Error("native host timed out"));
-    }, 3000);
+    }, timeout);
     pending.set(id, { resolve, reject, timer });
     try {
       nativePort?.postMessage(message);

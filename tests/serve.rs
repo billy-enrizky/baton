@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
@@ -2205,4 +2205,80 @@ fn serve_stdin_pair_and_attach_use_the_socket() {
     assert_eq!(events[1].action, "grant.renew");
     assert_eq!(events[2].action, "queue.delete");
     assert_eq!(events[3].action, "grant.mint");
+}
+
+#[cfg(unix)]
+fn write_native_frame(writer: &mut impl Write, value: &serde_json::Value) {
+    let bytes = serde_json::to_vec(value).unwrap();
+    writer
+        .write_all(&(bytes.len() as u32).to_ne_bytes())
+        .unwrap();
+    writer.write_all(&bytes).unwrap();
+    writer.flush().unwrap();
+}
+
+#[cfg(unix)]
+fn read_native_frame(reader: &mut impl Read) -> serde_json::Value {
+    let mut length = [0_u8; 4];
+    reader.read_exact(&mut length).unwrap();
+    let mut bytes = vec![0_u8; u32::from_ne_bytes(length) as usize];
+    reader.read_exact(&mut bytes).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn native_host_starts_a_missing_server_on_demand() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("serve.sock");
+    let binary = env!("CARGO_BIN_EXE_baton");
+    let mut child = Command::new(binary)
+        .arg("native-host")
+        .arg("--socket")
+        .arg(&socket)
+        .env("BATON_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_native_frame(&mut stdout));
+    });
+    write_native_frame(
+        &mut stdin,
+        &serde_json::json!({"v": 1, "kind": "request", "id": 1, "command": "ping"}),
+    );
+    let response = receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("native host did not start the server and answer ping");
+    assert_eq!(response["id"], 1, "{response}");
+    assert_eq!(response["result"]["pong"], true, "{response}");
+    assert!(
+        home.path().join("native-host/serve.log").is_file(),
+        "auto-start should leave a server log"
+    );
+
+    let store = baton::store::BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let claim = store
+        .get_host_claim()
+        .unwrap()
+        .expect("auto-started server should claim the store");
+    assert!(claim.pid > 0);
+    unsafe {
+        libc::kill(claim.pid as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while baton::process::process_identity_alive(claim.pid, Some(&claim.process_start)) {
+        assert!(
+            Instant::now() < deadline,
+            "auto-started server did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }

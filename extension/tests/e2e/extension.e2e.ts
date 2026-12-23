@@ -422,41 +422,44 @@ const warm = Bun.spawnSync([batonBin, "--version"]);
 if (warm.exitCode !== 0) {
   throw new Error(`baton warm-up failed: ${warm.stderr.toString()}`);
 }
-Bun.spawnSync([batonBin, "native-host"], {
-  env: { ...process.env, BATON_HOME: batonHome },
-  stdin: "ignore",
-  stdout: "ignore",
-  stderr: "ignore",
-});
-const host = Bun.spawn([batonBin, "serve"], {
-  env: {
-    ...process.env,
-    BATON_HOME: batonHome,
-    BATON_DEMO_FILE: demoFile,
-    HOME: localHome,
-    CLAUDE_CONFIG_DIR: claudeConfigDir,
-    CODEX_HOME: codexHome,
-    CURSOR_HOME: cursorHome,
-    GROK_HOME: grokHome,
-    GEMINI_HOME: geminiHome,
-    XDG_CONFIG_HOME: join(localHome, ".config"),
-    BATON_OPENCODE_BIN: openCodeBin,
-    BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
-    BATON_DEMO_STREAM: "1",
-    BATON_DEMO_SLOW_SECONDS: "10",
-    BATON_DEMO_STEER_WINDOW_SECONDS: "5",
-    PATH: `${fakeBin}:/usr/bin:/bin`,
-  },
-  stdin: "pipe",
-  stdout: "ignore",
-  stderr: "inherit",
-});
+const forwardedEnv = {
+  BATON_HOME: batonHome,
+  BATON_DEMO_FILE: demoFile,
+  HOME: localHome,
+  CLAUDE_CONFIG_DIR: claudeConfigDir,
+  CODEX_HOME: codexHome,
+  CURSOR_HOME: cursorHome,
+  GROK_HOME: grokHome,
+  GEMINI_HOME: geminiHome,
+  XDG_CONFIG_HOME: join(localHome, ".config"),
+  BATON_OPENCODE_BIN: openCodeBin,
+  BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
+  BATON_DEMO_STREAM: "1",
+  BATON_DEMO_SLOW_SECONDS: "10",
+  BATON_DEMO_STEER_WINDOW_SECONDS: "5",
+  PATH: `${fakeBin}:/usr/bin:/bin`,
+};
+const autoStart = process.env.BATON_E2E_AUTOSTART === "1";
+const host = autoStart
+  ? null
+  : Bun.spawn([batonBin, "serve"], {
+      env: { ...process.env, ...forwardedEnv },
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "inherit",
+    });
 const socketPath = join(batonHome, "serve.sock");
-const hostDeadline = Date.now() + 15000;
-while (!existsSync(socketPath)) {
-  if (host.exitCode !== null) throw new Error(`baton serve exited with ${host.exitCode}`);
-  if (Date.now() > hostDeadline) throw new Error("baton serve did not create its socket");
-  await Bun.sleep(25);
+if (host) {
+  const hostDeadline = Date.now() + 15000;
+  while (!existsSync(socketPath)) {
+    if (host.exitCode !== null) {
+      throw new Error(`baton serve exited with ${host.exitCode}`);
+    }
+    if (Date.now() > hostDeadline) {
+      throw new Error("baton serve did not create its socket");
+    }
+    await Bun.sleep(25);
+  }
 }
 
 const extensionId = (() => {
@@ -478,9 +481,13 @@ if (process.platform === "win32") {
     `@echo off\r\nset BATON_HOME=${batonHome}\r\n"${batonBin}" native-host\r\n`,
   );
 } else {
+  const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  const exports = Object.entries(forwardedEnv)
+    .map(([key, value]) => `${key}=${shellQuote(value)}\nexport ${key}`)
+    .join("\n");
   writeFileSync(
     wrapper,
-    `#!/bin/sh\nBATON_HOME='${batonHome}' exec '${batonBin}' native-host\n`,
+    `#!/bin/sh\n${exports}\nexec ${shellQuote(batonBin)} native-host\n`,
   );
   chmodSync(wrapper, 0o755);
 }
@@ -528,6 +535,40 @@ function watch(page: import("playwright").Page) {
     if (message.type() === "error") errors.push(message.text());
   });
   page.on("pageerror", (error) => errors.push(error.message));
+}
+
+async function stopAutoStartedServer() {
+  try {
+    const cleanupDb = new Database(join(batonHome, "baton.sqlite"), {
+      readonly: true,
+    });
+    const claims = cleanupDb
+      .query("select pid from host_claim limit 1")
+      .all() as { pid?: number }[];
+    cleanupDb.close();
+    const pid = claims[0]?.pid;
+    if (!pid) return;
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {
+      return;
+    }
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return;
+      }
+      await Bun.sleep(25);
+    }
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // The auto-started host already exited.
+    }
+  } catch {
+    // No auto-started store exists when startup failed early.
+  }
 }
 
 try {
@@ -2485,9 +2526,12 @@ try {
     }),
   );
 } finally {
+  if (!host) await stopAutoStartedServer();
   await context.close();
-  host.kill();
-  await host.exited;
+  if (host) {
+    host.kill();
+    await host.exited;
+  }
   rmSync(profile, { recursive: true, force: true });
   rmSync(unpacked, { recursive: true, force: true });
   rmSync(batonHome, { recursive: true, force: true });

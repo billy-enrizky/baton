@@ -231,9 +231,9 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub or Linear issue in a new worktree; /task <number>, /task linear <ENG-123>, or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
-    ("/sessions", "resume a Claude, Codex, Cursor, Grok, Antigravity, or OpenCode session in a new thread"),
+    ("/sessions", "browse stored sessions by directory and status; name a harness to import a local session"),
     ("/import", "import local sessions, MCP servers, skills, and harness settings"),
-    ("/resume", "resume a recent provider session as a new thread: /resume [provider]"),
+    ("/resume", "browse stored sessions by directory and status; name a harness to import a local session"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
@@ -554,10 +554,42 @@ enum ThreadPickerAction {
     Pane,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionScope {
+    Directory,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionStatus {
+    Active,
+    Archived,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionFilter {
+    Directory,
+    Status,
+}
+
+impl SessionFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::Directory => Self::Status,
+            Self::Status => Self::Directory,
+        }
+    }
+
+    fn previous(self) -> Self {
+        self.next()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ThreadChoice {
     full_id: String,
     title: String,
+    cwd: String,
     status: String,
     pinned: bool,
     /// `Some("14:32")` or `Some("until woken")` while a snooze is active.
@@ -573,6 +605,7 @@ fn thread_choice(thread: ThreadRow, latest_phase: Option<TurnPhase>) -> ThreadCh
     ThreadChoice {
         full_id: thread.id,
         title: thread.title,
+        cwd: thread.cwd,
         status,
         pinned: thread.pinned,
         snoozed_until,
@@ -612,8 +645,20 @@ fn project_thread_choices_matching(
 }
 
 fn all_thread_choices(store: &Arc<Mutex<BatonStore>>) -> Vec<ThreadChoice> {
+    all_thread_choices_matching(store, false)
+}
+
+fn all_thread_choices_matching(
+    store: &Arc<Mutex<BatonStore>>,
+    include_archived: bool,
+) -> Vec<ThreadChoice> {
     let guard = store.lock().unwrap();
-    let threads = guard.list_threads_display(None).unwrap_or_default();
+    let threads = if include_archived {
+        guard.list_threads_display_all(None)
+    } else {
+        guard.list_threads_display(None)
+    }
+    .unwrap_or_default();
     let ids = threads
         .iter()
         .map(|thread| thread.id.clone())
@@ -626,6 +671,47 @@ fn all_thread_choices(store: &Arc<Mutex<BatonStore>>) -> Vec<ThreadChoice> {
             thread_choice(thread, phase)
         })
         .collect()
+}
+
+fn session_browser_choices(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    scope: SessionScope,
+    status: SessionStatus,
+) -> Vec<ThreadChoice> {
+    let mut threads = match scope {
+        SessionScope::Directory => {
+            project_thread_choices_matching(state, store, status == SessionStatus::Archived)
+        }
+        SessionScope::All => all_thread_choices_matching(store, status == SessionStatus::Archived),
+    };
+    if status == SessionStatus::Archived {
+        threads.retain(|thread| thread.archived);
+    }
+    threads
+}
+
+fn reload_session_browser(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    scope: SessionScope,
+    status: SessionStatus,
+    focus: SessionFilter,
+    selected: usize,
+) {
+    let threads = session_browser_choices(state, store, scope, status);
+    let selected = if threads.is_empty() {
+        0
+    } else {
+        selected.min(threads.len() - 1)
+    };
+    state.overlay = Overlay::SessionBrowser {
+        selected,
+        threads,
+        scope,
+        status,
+        focus,
+    };
 }
 
 fn short_thread_status(phase: Option<TurnPhase>) -> &'static str {
@@ -1977,6 +2063,13 @@ enum Overlay {
         selected: usize,
         sessions: Vec<crate::scanner::DiscoveredSession>,
     },
+    SessionBrowser {
+        selected: usize,
+        threads: Vec<ThreadChoice>,
+        scope: SessionScope,
+        status: SessionStatus,
+        focus: SessionFilter,
+    },
     SessionsLoading {
         provider: Option<ProviderId>,
     },
@@ -2717,8 +2810,6 @@ pub struct TuiState {
     custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
     keychain: Option<crate::keychain::Keychain>,
-    cursor_home: std::path::PathBuf,
-    grok_home: std::path::PathBuf,
     local_sources: crate::local_import::LocalSources,
     memory_environment: crate::memory_files::MemoryEnvironment,
     thread: ThreadRow,
@@ -3229,7 +3320,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let mut local_sources = crate::local_import::LocalSources::from_environment();
     local_sources.cursor_home = Some(cursor_home.clone());
     local_sources.grok_home = Some(grok_home.clone());
-    let refresh_local_state = client_refusal.is_none();
+    // Probes seed harness sessions before startup, so this keeps the native picker populated.
+    let refresh_local_state =
+        client_refusal.is_none() && std::env::var_os("BATON_TEST_NO_AUTO_IMPORT").is_none();
     if refresh_local_state {
         spawn_local_import(LocalImportRequest {
             store: store.clone(),
@@ -3272,8 +3365,6 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         custom_commands,
         home,
         keychain: crate::keychain::Keychain::system(),
-        cursor_home,
-        grok_home,
         local_sources,
         memory_environment: crate::memory_files::MemoryEnvironment::from_env(),
         thread,
@@ -8790,6 +8881,7 @@ fn open_pane_picker(state: &mut TuiState) {
         .map(|tab| ThreadChoice {
             full_id: tab.id().to_string(),
             title: tab.title().to_string(),
+            cwd: tab.thread.cwd.clone(),
             status: if state
                 .background_runs
                 .get(tab.id())
@@ -12734,7 +12826,7 @@ fn activate_thread(
     state.scroll_offset = target_scroll;
     state.notice = Some(if unarchived {
         state.thread.archived_at = None;
-        format!("opened {} | unarchived", thread.title)
+        format!("opened {}, unarchived", thread.title)
     } else {
         format!("opened {}", thread.title)
     });
@@ -12825,7 +12917,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         ("Usage", "token and cache totals", "/usage"),
         ("Plan", "show the harness plan", "/plan"),
         ("Threads", "list threads", "/threads"),
-        ("Sessions", "resume a CLI session", "/sessions"),
+        ("Sessions", "browse and resume sessions", "/sessions"),
         ("Help", "keyboard and command help", "/help"),
         ("Quit", "exit baton", "/quit"),
     ];
@@ -18889,6 +18981,76 @@ fn handle_key(
                 state.overlay = Overlay::SessionsLoading { provider };
             }
         }
+        Overlay::SessionBrowser {
+            selected,
+            threads,
+            scope,
+            status,
+            focus,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Tab => {
+                reload_session_browser(state, store, scope, status, focus.next(), selected)
+            }
+            KeyCode::BackTab => {
+                reload_session_browser(state, store, scope, status, focus.previous(), selected)
+            }
+            KeyCode::Left | KeyCode::Right => {
+                let (scope, status) = match focus {
+                    SessionFilter::Directory => (
+                        match scope {
+                            SessionScope::Directory => SessionScope::All,
+                            SessionScope::All => SessionScope::Directory,
+                        },
+                        status,
+                    ),
+                    SessionFilter::Status => (
+                        scope,
+                        match status {
+                            SessionStatus::Active => SessionStatus::Archived,
+                            SessionStatus::Archived => SessionStatus::Active,
+                        },
+                    ),
+                };
+                reload_session_browser(state, store, scope, status, focus, 0);
+            }
+            KeyCode::Up => {
+                let selected = if threads.is_empty() {
+                    0
+                } else {
+                    (selected + threads.len() - 1) % threads.len()
+                };
+                state.overlay = Overlay::SessionBrowser {
+                    selected,
+                    threads,
+                    scope,
+                    status,
+                    focus,
+                };
+            }
+            KeyCode::Down => {
+                let selected = if threads.is_empty() {
+                    0
+                } else {
+                    (selected + 1) % threads.len()
+                };
+                state.overlay = Overlay::SessionBrowser {
+                    selected,
+                    threads,
+                    scope,
+                    status,
+                    focus,
+                };
+            }
+            KeyCode::Char('i') => open_local_sessions(state, store, None),
+            KeyCode::Enter => {
+                let Some(choice) = threads.get(selected).cloned() else {
+                    return;
+                };
+                open_thread_by_id(state, store, &choice.full_id);
+            }
+            _ => {}
+        },
         Overlay::SessionsPicker { selected, sessions } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -21135,6 +21297,40 @@ fn apply_local_import_event(state: &mut TuiState, event: LocalImportEvent) {
         },
         Err(error) => state.notice = Some(format!("local import failed: {error}")),
     }
+}
+
+fn open_local_sessions(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    provider: Option<ProviderId>,
+) {
+    let sources = state.local_sources.clone();
+    let claude_projects = sources.claude_config_dir.join("projects");
+    let codex_sessions = sources.codex_home.join("sessions");
+    let imported = store
+        .lock()
+        .unwrap()
+        .native_session_keys()
+        .unwrap_or_default();
+    let sender = state.sessions_picker_sender.clone();
+    state.overlay = Overlay::SessionsLoading { provider };
+    std::thread::spawn(move || {
+        let result = crate::scanner::recent_sessions_with_imported(
+            &imported,
+            crate::scanner::SessionSources {
+                claude_projects: &claude_projects,
+                codex_sessions: &codex_sessions,
+                cursor_home: sources.cursor_home.as_deref(),
+                grok_home: sources.grok_home.as_deref(),
+                gemini_home: sources.gemini_home.as_deref(),
+                opencode_bin: sources.opencode_bin.as_deref(),
+            },
+            provider,
+            SESSIONS_PICKER_LIMIT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(SessionsPickerEvent { provider, result });
+    });
 }
 
 fn apply_sessions_picker_event(state: &mut TuiState, event: SessionsPickerEvent) {
@@ -28474,36 +28670,26 @@ fn handle_command(
                     return;
                 }
             };
-            let claude_projects = crate::paths::claude_global_settings_dir().join("projects");
-            let codex_sessions = crate::paths::codex_global_home().join("sessions");
-            let cursor_home = state.cursor_home.clone();
-            let grok_home = state.grok_home.clone();
-            let gemini_home = crate::paths::gemini_global_home();
-            let imported = store
-                .lock()
-                .unwrap()
-                .native_session_keys()
-                .unwrap_or_default();
-            let sender = state.sessions_picker_sender.clone();
-            state.overlay = Overlay::SessionsLoading { provider };
-            std::thread::spawn(move || {
-                let opencode = crate::scanner::opencode_binary();
-                let result = crate::scanner::recent_sessions_with_imported(
-                    &imported,
-                    crate::scanner::SessionSources {
-                        claude_projects: &claude_projects,
-                        codex_sessions: &codex_sessions,
-                        cursor_home: Some(&cursor_home),
-                        grok_home: Some(&grok_home),
-                        gemini_home: Some(&gemini_home),
-                        opencode_bin: Some(opencode.as_str()),
-                    },
-                    provider,
-                    SESSIONS_PICKER_LIMIT,
-                )
-                .map_err(|error| error.to_string());
-                let _ = sender.send(SessionsPickerEvent { provider, result });
-            });
+            if args.is_empty() {
+                let threads = session_browser_choices(
+                    state,
+                    store,
+                    SessionScope::Directory,
+                    SessionStatus::Active,
+                );
+                state.overlay = Overlay::SessionBrowser {
+                    selected: 0,
+                    threads,
+                    scope: SessionScope::Directory,
+                    status: SessionStatus::Active,
+                    focus: SessionFilter::Directory,
+                };
+                return;
+            }
+            let Some(provider) = provider else {
+                return;
+            };
+            open_local_sessions(state, store, Some(provider));
         }
         "/remote" => match (args.first(), args.len()) {
             (Some(url), 1) => request_remote_threads(state, url),
@@ -30637,6 +30823,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::SessionsPicker { sessions, .. } => sessions.len().min(8) + 4,
+            Overlay::SessionBrowser { threads, .. } => threads.len().min(8) + 7,
             Overlay::SessionsLoading { .. } => 6,
             Overlay::RemoteThreadsPicker { threads, .. } => threads.len().min(8) + 4,
             Overlay::RemoteView { .. } => 14,
@@ -31138,6 +31325,15 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SessionsPicker { selected, sessions } => {
                 draw_sessions_picker(frame, chunks[2], sessions, *selected)
             }
+            Overlay::SessionBrowser {
+                selected,
+                threads,
+                scope,
+                status,
+                focus,
+            } => draw_session_browser(
+                frame, chunks[2], threads, *selected, *scope, *status, *focus,
+            ),
             Overlay::SessionsLoading { provider } => {
                 draw_sessions_loading(frame, chunks[2], *provider)
             }
@@ -38925,6 +39121,194 @@ fn draw_sessions_loading(frame: &mut ratatui::Frame, area: Rect, provider: Optio
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn session_filter_row(
+    filter: SessionFilter,
+    scope: SessionScope,
+    status: SessionStatus,
+    focused: bool,
+    width: usize,
+) -> Line<'static> {
+    let (label, compact_label, first, compact_first, second, first_active) = match filter {
+        SessionFilter::Directory => (
+            "directory",
+            "dir",
+            "this directory",
+            "this",
+            "all",
+            scope == SessionScope::Directory,
+        ),
+        SessionFilter::Status => (
+            "status",
+            "",
+            "active",
+            "active",
+            "archived",
+            status == SessionStatus::Active,
+        ),
+    };
+    let cursor = if focused { "› " } else { "  " };
+    let row_text = |label: &str, first: &str, second: &str| {
+        let first = if first_active {
+            format!("[{first}]")
+        } else {
+            first.to_string()
+        };
+        let second = if first_active {
+            second.to_string()
+        } else {
+            format!("[{second}]")
+        };
+        let label = if label.is_empty() {
+            String::new()
+        } else {
+            format!("{label}: ")
+        };
+        format!("{cursor}{label}{first}  {second}")
+    };
+    let (label, first, second) = if row_text(label, first, second).chars().count() <= width {
+        (label, first, second)
+    } else {
+        (compact_label, compact_first, second)
+    };
+
+    let label_style = if focused {
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(COLORS.muted)
+    };
+    let active_style = Style::default()
+        .fg(COLORS.accent)
+        .add_modifier(Modifier::BOLD);
+    let inactive_style = Style::default().fg(COLORS.muted);
+    let mut spans = vec![Span::styled(cursor, label_style)];
+    if !label.is_empty() {
+        spans.push(Span::styled(format!("{label}: "), label_style));
+    }
+    let (first, second, first_style, second_style) = if first_active {
+        (
+            format!("[{first}]"),
+            second.to_string(),
+            active_style,
+            inactive_style,
+        )
+    } else {
+        (
+            first.to_string(),
+            format!("[{second}]"),
+            inactive_style,
+            active_style,
+        )
+    };
+    spans.push(Span::styled(first, first_style));
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(second, second_style));
+    fit_picker_row(Line::from(spans), width)
+}
+
+fn draw_session_browser(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    threads: &[ThreadChoice],
+    selected: usize,
+    scope: SessionScope,
+    status: SessionStatus,
+    focus: SessionFilter,
+) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let title = format!("Sessions: {}", threads.len());
+    let mut lines: Vec<Line> = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    lines.push(session_filter_row(
+        SessionFilter::Directory,
+        scope,
+        status,
+        focus == SessionFilter::Directory,
+        inner_width,
+    ));
+    lines.push(session_filter_row(
+        SessionFilter::Status,
+        scope,
+        status,
+        focus == SessionFilter::Status,
+        inner_width,
+    ));
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let fixed = 4 + usize::from(threads.is_empty());
+    let visible = threads.len().min(inner_height.saturating_sub(fixed)).max(1);
+    let start = if threads.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible - 1)
+            .min(threads.len() - visible)
+    };
+    if threads.is_empty() {
+        lines.push(Line::styled(
+            "no sessions here, i imports local sessions",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        for (offset, choice) in threads.iter().skip(start).take(visible).enumerate() {
+            let index = start + offset;
+            let style = if index == selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.muted)
+            };
+            let cursor = if index == selected { "❯" } else { " " };
+            let title = crate::sanitize::sanitize_single_line(&choice.title);
+            let project = std::path::Path::new(&choice.cwd)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "-".to_string());
+            let mut detail = if scope == SessionScope::All {
+                format!("{project}  {}", choice.status)
+            } else {
+                choice.status.clone()
+            };
+            if choice.pinned {
+                detail.push_str("  pinned");
+            }
+            if let Some(until) = choice.snoozed_until.as_deref() {
+                detail.push_str(&format!("  snoozed until {until}"));
+            }
+            lines.push(Line::styled(
+                fit_labeled_row(cursor, &title, &detail, inner_width),
+                style,
+            ));
+        }
+    }
+
+    let footer = fit_picker_header(
+        &[
+            "tab filter, ←→ change, ↑↓ select, i import, enter open, esc close",
+            "tab, ←→, ↑↓, i import, enter, esc",
+            "tab, ←→, ↑↓, i, enter, esc",
+        ],
+        inner_width,
+    );
+    while lines.len() + 1 < inner_height {
+        lines.push(Line::raw(""));
+    }
+    if lines.len() + 1 > inner_height {
+        lines.truncate(inner_height.saturating_sub(1));
+    }
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_sessions_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -38980,8 +39364,8 @@ fn draw_sessions_picker(
     }
     let footer = fit_picker_header(
         &[
-            "↑↓ select  enter import and open  esc close",
-            "↑↓  enter  esc",
+            "↑↓ select, enter import and open, esc close",
+            "↑↓, enter, esc",
         ],
         inner_width,
     );
@@ -47601,8 +47985,6 @@ mod tests {
             custom_commands: Vec::new(),
             home: home.to_path_buf(),
             keychain: None,
-            cursor_home: crate::paths::cursor_global_home(),
-            grok_home: crate::paths::grok_global_home(),
             local_sources: fake_local_sources(home),
             memory_environment: crate::memory_files::MemoryEnvironment::for_test(
                 home.join("claude"),
@@ -60158,6 +60540,167 @@ mod tests {
         assert!(matches!(state.overlay, Overlay::None));
     }
 
+    fn session_browser_titles(state: &TuiState) -> Vec<String> {
+        match &state.overlay {
+            Overlay::SessionBrowser { threads, .. } => {
+                threads.iter().map(|thread| thread.title.clone()).collect()
+            }
+            _ => panic!("expected the session browser"),
+        }
+    }
+
+    fn new_thread_row(
+        store: &Arc<Mutex<BatonStore>>,
+        title: &str,
+        cwd: &std::path::Path,
+        archived: bool,
+    ) -> crate::store::ThreadRow {
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: title.to_string(),
+                cwd: cwd.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        if archived {
+            store.lock().unwrap().archive_thread(&thread.id).unwrap();
+        }
+        thread
+    }
+
+    #[test]
+    fn session_browser_separates_directory_and_archive_status() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        new_thread_row(&store, "same active", home.path(), false);
+        new_thread_row(&store, "same archived", home.path(), true);
+        new_thread_row(&store, "other active", other.path(), false);
+        new_thread_row(&store, "other archived", other.path(), true);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/sessions");
+        let titles = session_browser_titles(&state);
+        assert!(titles.contains(&"test".to_string()), "{titles:?}");
+        assert!(titles.contains(&"same active".to_string()), "{titles:?}");
+        assert!(!titles.contains(&"same archived".to_string()), "{titles:?}");
+        assert!(!titles.contains(&"other active".to_string()), "{titles:?}");
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionBrowser {
+                scope: SessionScope::Directory,
+                status: SessionStatus::Active,
+                focus: SessionFilter::Directory,
+                ..
+            }
+        ));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionBrowser {
+                focus: SessionFilter::Status,
+                ..
+            }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::BackTab));
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionBrowser {
+                focus: SessionFilter::Directory,
+                ..
+            }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Right));
+        let titles = session_browser_titles(&state);
+        assert_eq!(titles, vec!["same archived"]);
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionBrowser {
+                scope: SessionScope::Directory,
+                status: SessionStatus::Archived,
+                ..
+            }
+        ));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Right));
+        let mut titles = session_browser_titles(&state);
+        titles.sort();
+        assert_eq!(titles, vec!["other archived", "same archived"]);
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionBrowser {
+                scope: SessionScope::All,
+                status: SessionStatus::Archived,
+                focus: SessionFilter::Directory,
+                ..
+            }
+        ));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Right));
+        let mut titles = session_browser_titles(&state);
+        titles.sort();
+        assert_eq!(titles, vec!["other active", "same active", "test"]);
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionBrowser {
+                scope: SessionScope::All,
+                status: SessionStatus::Active,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn session_browser_enter_restores_an_archived_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let archived = new_thread_row(&store, "old work", home.path(), true);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/resume");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Right));
+        assert_eq!(session_browser_titles(&state), vec!["old work"]);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.id, archived.id);
+        assert_eq!(state.notice.as_deref(), Some("opened old work, unarchived"));
+        let restored = store
+            .lock()
+            .unwrap()
+            .list_threads_display_all(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.id == archived.id)
+            .unwrap();
+        assert!(restored.archived_at.is_none());
+    }
+
+    #[test]
+    fn session_browser_i_opens_the_local_import_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/sessions");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('i')));
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionsLoading { provider: None }
+        ));
+    }
+
     #[test]
     fn sessions_picker_lists_unimported_sessions_with_one_cursor() {
         let home = tempfile::tempdir().unwrap();
@@ -65385,6 +65928,7 @@ JSON
             threads: vec![ThreadChoice {
                 full_id: other.id.clone(),
                 title: other.title.clone(),
+                cwd: other.cwd.clone(),
                 status: "new".to_string(),
                 pinned: false,
                 snoozed_until: None,
@@ -67396,6 +67940,7 @@ exit 1
             threads: vec![ThreadChoice {
                 full_id: "12345678-full".to_string(),
                 title: "fix login".to_string(),
+                cwd: "/project".to_string(),
                 status: "failed".to_string(),
                 pinned: true,
                 snoozed_until: None,
@@ -70674,6 +71219,7 @@ exit 1
                 .map(|index| ThreadChoice {
                     full_id: format!("thread-{index}"),
                     title: format!("thread {index}"),
+                    cwd: format!("/project-{index}"),
                     status: "ready".to_string(),
                     pinned: false,
                     snoozed_until: None,
@@ -70945,6 +71491,77 @@ exit 1
             "keymap header rows keep pipes: {keymap}"
         );
         check_narrow_header(&mut state, "keymap", 50, "Keymap: 2/7");
+
+        state.overlay = Overlay::SessionBrowser {
+            selected: 1,
+            threads: vec![
+                ThreadChoice {
+                    full_id: "one".into(),
+                    title: "one".into(),
+                    cwd: "/one".into(),
+                    status: "new".into(),
+                    pinned: false,
+                    snoozed_until: None,
+                    archived: false,
+                },
+                ThreadChoice {
+                    full_id: "two".into(),
+                    title: "two".into(),
+                    cwd: "/two".into(),
+                    status: "working".into(),
+                    pinned: false,
+                    snoozed_until: None,
+                    archived: false,
+                },
+            ],
+            scope: SessionScope::Directory,
+            status: SessionStatus::Active,
+            focus: SessionFilter::Directory,
+        };
+        check(&mut state, "sessions", "Sessions: 2");
+        let browser = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(browser.contains("directory: [this directory]"), "{browser}");
+        assert!(browser.contains("status: [active]"), "{browser}");
+        assert!(
+            browser
+                .lines()
+                .filter(|line| line.contains("Sessions:")
+                    || line.contains("directory:")
+                    || line.contains("status:"))
+                .all(|line| !line.contains('|')),
+            "session browser filter rows keep pipes: {browser}"
+        );
+        check_narrow_header(&mut state, "sessions", 50, "Sessions: 2");
+        let browser_narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            browser_narrow.contains("directory: [this directory]"),
+            "the narrow directory filter stays whole: {browser_narrow}"
+        );
+        assert!(
+            browser_narrow.contains("status: [active]"),
+            "the narrow status filter stays whole: {browser_narrow}"
+        );
+        assert!(
+            browser_narrow
+                .lines()
+                .all(|line| line.chars().count() <= 50),
+            "no session browser row paints past the border: {browser_narrow}"
+        );
+        let browser_compact = buffer_lines(&render_state(&state, 30, 30)).join("\n");
+        assert!(
+            browser_compact.contains("dir: [this]"),
+            "the compact directory filter names this directory: {browser_compact}"
+        );
+        assert!(
+            browser_compact.contains("status: [active]"),
+            "the compact status filter stays whole: {browser_compact}"
+        );
+        assert!(
+            browser_compact
+                .lines()
+                .all(|line| line.chars().count() <= 30),
+            "no compact session browser row paints past the border: {browser_compact}"
+        );
 
         state.overlay = Overlay::SettingsPicker {
             provider: state.thread.current_provider,

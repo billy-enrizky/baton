@@ -29,4 +29,5 @@ The first command covers `discovering_local_state_reports_each_source_without_a_
 - The MCP registry is a file under the Baton home. Adoption never overwrites an entry Baton already owns. MCP and skill discovery use the harness environment overrides, not `BATON_HOME.parent()`, so a custom harness home is not missed.
 - Session import is idempotent through `provider_sessions`. Baton archives threads instead of deleting their rows, so the native session key stays present and a later launch does not import it again.
 - The background pass scans skill roots on every launch. It runs on its own thread, so the first frame and input stay responsive.
+- `BATON_TEST_NO_AUTO_IMPORT=1` skips the background pass. The session picker probe uses it so a seeded native session is still waiting in the import picker.
 - A malformed skill file or harness settings file is treated as absent by the existing readers, so the report counts it as unavailable rather than naming a file error. MCP registry errors are named in the notice. Per-file diagnostics for skills and settings are a separate reader change, not part of this pass.

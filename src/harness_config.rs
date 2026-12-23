@@ -1,8 +1,16 @@
 use base64::Engine as _;
+use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 use crate::types::{AuthMode, PermissionMode, ProviderId};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigDiagnostic {
+    pub source: String,
+    pub path: String,
+    pub error: String,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HarnessProviderConfig {
@@ -64,26 +72,40 @@ fn read_json_if_exists(path: &Path) -> Option<Value> {
     }
 }
 
-fn read_toml_if_exists(path: &Path) -> Option<toml::Value> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+enum TomlLayer {
+    Missing,
+    Unsafe,
+    Invalid,
+}
+
+fn read_toml_layer(path: &Path) -> Result<toml::Value, TomlLayer> {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Err(TomlLayer::Missing);
+    };
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
         || metadata.len() > SETTINGS_MAX_BYTES
     {
-        return None;
+        return Err(TomlLayer::Unsafe);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let effective_uid = unsafe { libc::geteuid() };
         if !settings_owner_allowed(metadata.uid(), effective_uid, false) {
-            return None;
+            return Err(TomlLayer::Unsafe);
         }
     }
-    crate::text_input::read(path)
-        .ok()
-        .and_then(|contents| toml::from_str::<toml::Table>(&contents).ok())
+    let Ok(contents) = crate::text_input::read(path) else {
+        return Err(TomlLayer::Invalid);
+    };
+    toml::from_str::<toml::Table>(&contents)
         .map(toml::Value::Table)
+        .map_err(|_| TomlLayer::Invalid)
+}
+
+fn read_toml_if_exists(path: &Path) -> Option<toml::Value> {
+    read_toml_layer(path).ok()
 }
 
 fn claude_permission_mode_map(value: &str) -> Option<PermissionMode> {
@@ -761,6 +783,138 @@ pub fn read_harness_config(
     }
 }
 
+/// Reports malformed or unsafe harness settings files without changing the
+/// readers. A missing file is normal; an unreadable, symlinked, oversized, or
+/// unparsable file gets one diagnostic so the import report can name it.
+pub fn harness_config_diagnostics(
+    project_root: Option<&Path>,
+    homes: HarnessConfigHomes<'_>,
+) -> Vec<ConfigDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let push_json =
+        |out: &mut Vec<ConfigDiagnostic>, source: &str, path: &Path| match read_json_layer(
+            path, false,
+        ) {
+            JsonLayer::Unsafe => out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "unsafe or unreadable JSON settings".to_string(),
+            }),
+            JsonLayer::Invalid => out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "invalid JSON".to_string(),
+            }),
+            JsonLayer::Missing | JsonLayer::Value(_) => {}
+        };
+    let push_toml =
+        |out: &mut Vec<ConfigDiagnostic>, source: &str, path: &Path| match read_toml_layer(path) {
+            Err(TomlLayer::Unsafe) => out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "unsafe or unreadable TOML config".to_string(),
+            }),
+            Err(TomlLayer::Invalid) => out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "invalid TOML".to_string(),
+            }),
+            Err(TomlLayer::Missing) | Ok(_) => {}
+        };
+    let push_opencode = |out: &mut Vec<ConfigDiagnostic>, source: &str, path: &Path| {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() > SETTINGS_MAX_BYTES
+        {
+            out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "unsafe or unreadable JSONC config".to_string(),
+            });
+            return;
+        }
+        let Ok(contents) = crate::text_input::read(path) else {
+            out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "unreadable JSONC config".to_string(),
+            });
+            return;
+        };
+        if parse_jsonc(&contents).is_none() {
+            out.push(ConfigDiagnostic {
+                source: source.to_string(),
+                path: path.to_string_lossy().to_string(),
+                error: "invalid JSONC".to_string(),
+            });
+        }
+    };
+
+    let default_claude = crate::paths::claude_global_settings_dir();
+    let claude = homes.claude.unwrap_or(&default_claude);
+    push_json(&mut diagnostics, "claude", &claude.join("settings.json"));
+    if let Some(root) = project_root {
+        push_json(
+            &mut diagnostics,
+            "claude",
+            &root.join(".claude/settings.json"),
+        );
+        push_json(
+            &mut diagnostics,
+            "claude",
+            &root.join(".claude/settings.local.json"),
+        );
+    }
+
+    let default_codex = crate::paths::codex_global_home();
+    let codex = homes.codex.unwrap_or(&default_codex);
+    push_toml(&mut diagnostics, "codex", &codex.join("config.toml"));
+    if let Some(root) = project_root {
+        push_toml(&mut diagnostics, "codex", &root.join(".codex/config.toml"));
+    }
+
+    let default_opencode = crate::paths::opencode_global_config_dir();
+    let opencode = homes.opencode.unwrap_or(&default_opencode);
+    push_opencode(
+        &mut diagnostics,
+        "opencode",
+        &opencode.join("opencode.json"),
+    );
+    push_opencode(
+        &mut diagnostics,
+        "opencode",
+        &opencode.join("opencode.jsonc"),
+    );
+    if let Some(root) = project_root {
+        push_opencode(&mut diagnostics, "opencode", &root.join("opencode.json"));
+        push_opencode(&mut diagnostics, "opencode", &root.join("opencode.jsonc"));
+    }
+
+    let default_cursor = crate::paths::cursor_global_home();
+    let cursor = homes.cursor.unwrap_or(&default_cursor);
+    push_json(&mut diagnostics, "cursor", &cursor.join("cli-config.json"));
+    let default_grok = crate::paths::grok_global_home();
+    let grok = homes.grok.unwrap_or(&default_grok);
+    push_toml(&mut diagnostics, "grok", &grok.join("config.toml"));
+    let default_gemini = crate::paths::gemini_global_home();
+    let gemini = homes.gemini.unwrap_or(&default_gemini);
+    push_json(&mut diagnostics, "gemini", &gemini.join("settings.json"));
+    push_json(
+        &mut diagnostics,
+        "antigravity",
+        &gemini.join("antigravity-cli/settings.json"),
+    );
+    diagnostics.sort_by(|left, right| {
+        left.source
+            .cmp(&right.source)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    diagnostics
+}
+
 pub fn default_config_dirs() -> (PathBuf, PathBuf) {
     (
         crate::paths::claude_global_settings_dir(),
@@ -1143,5 +1297,67 @@ default = "grok-4.6"
         write_settings(global.path(), "settings.json", "{not json");
 
         assert!(!claude_bypass_disabled(global.path(), None));
+    }
+
+    #[test]
+    fn diagnostics_name_malformed_json_and_toml_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let opencode = root.path().join("opencode");
+        let cursor = root.path().join("cursor");
+        let grok = root.path().join("grok");
+        let gemini = root.path().join("gemini");
+        let project = root.path().join("project");
+        write_settings(&claude, "settings.json", "{not json");
+        write_settings(
+            &project.join(".claude"),
+            "settings.local.json",
+            "{still not json",
+        );
+        write_settings(&codex, "config.toml", "model = [");
+        write_settings(&gemini, "settings.json", "{not json");
+        write_settings(&opencode, "opencode.json", r#"{"model":"ok"}"#);
+        write_settings(
+            &cursor,
+            "cli-config.json",
+            r#"{"approvalMode":"allowlist"}"#,
+        );
+        write_settings(&grok, "config.toml", "models = { default = \"grok\" }\n");
+        let homes = HarnessConfigHomes {
+            claude: Some(&claude),
+            codex: Some(&codex),
+            opencode: Some(&opencode),
+            cursor: Some(&cursor),
+            grok: Some(&grok),
+            gemini: Some(&gemini),
+        };
+
+        let diagnostics = harness_config_diagnostics(Some(&project), homes);
+
+        let errors: Vec<_> = diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.source.as_str(), diagnostic.error.as_str()))
+            .collect();
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|(_, error)| *error == "invalid JSON")
+                .count(),
+            3
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|(_, error)| *error == "invalid TOML")
+                .count(),
+            1
+        );
+        assert!(errors.iter().any(|(source, _)| *source == "claude"));
+        assert!(errors.iter().any(|(source, _)| *source == "codex"));
+        assert!(errors.iter().any(|(source, _)| *source == "gemini"));
+        assert!(!errors.iter().any(|(source, _)| *source == "opencode"));
+        assert!(!errors.iter().any(|(source, _)| *source == "cursor"));
+        assert!(!errors.iter().any(|(source, _)| *source == "grok"));
     }
 }

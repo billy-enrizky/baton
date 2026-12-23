@@ -229,6 +229,11 @@ writeFileSync(
   join(codexHome, "skills", "codex-fixture", "SKILL.md"),
   "---\nname: codex-fixture\ndescription: Codex fixture skill\n---\n",
 );
+mkdirSync(join(codexHome, "skills", "broken-fixture"), { recursive: true });
+writeFileSync(
+  join(codexHome, "skills", "broken-fixture", "SKILL.md"),
+  "---\nname: broken-fixture\ndescription: \"unterminated\n",
+);
 
 writeFileSync(
   join(cursorHome, "cli-config.json"),
@@ -343,6 +348,7 @@ writeFileSync(
   join(geminiHome, "antigravity-cli", "settings.json"),
   JSON.stringify({ model: "gemini-fixture", agentMode: "plan" }),
 );
+writeFileSync(join(geminiHome, "settings.json"), "{not json");
 const antigravityLogs = join(
   geminiHome,
   "antigravity-cli",
@@ -691,9 +697,10 @@ try {
   const localImport = await workspace.locator("[data-local-import]").textContent();
   if (
     !localImport?.includes("6 sessions") ||
-    !localImport.includes("6 skills") ||
+    !localImport.includes("7 skills") ||
     !localImport.includes("6 configured harnesses") ||
-    !localImport.includes("6 MCP servers")
+    !localImport.includes("6 MCP servers") ||
+    !localImport.includes("2 local file issues")
   ) {
     throw new Error(`local import did not run automatically: ${localImport}`);
   }
@@ -717,6 +724,7 @@ try {
   for (const name of [
     "local-fixture",
     "codex-fixture",
+    "broken-fixture",
     "cursor-fixture",
     "grok-fixture",
     "agy-fixture",
@@ -725,6 +733,36 @@ try {
     if (!importedSkillNames.includes(name)) {
       throw new Error(`missing imported skill ${name}: ${importedSkillNames}`);
     }
+  }
+  const diagnostics = localImportReply.diagnostics as {
+    source: string;
+    path: string;
+    error: string;
+  }[];
+  if (
+    !diagnostics.some((entry) => entry.error === "unclosed frontmatter") ||
+    !diagnostics.some((entry) => entry.error === "invalid JSON")
+  ) {
+    throw new Error(`missing local import diagnostics: ${JSON.stringify(diagnostics)}`);
+  }
+  const localDetailsElement = workspace.locator("[data-local-details]");
+  const detailsWereOpen = await localDetailsElement.evaluate(
+    (element) => (element as HTMLDetailsElement).open,
+  );
+  if (!detailsWereOpen) {
+    await localDetailsElement.locator("summary").click();
+  }
+  const diagnosticsSection = workspace.locator("[data-local-diagnostics]");
+  await diagnosticsSection.waitFor({ timeout: 15000 });
+  const diagnosticsText = await diagnosticsSection.textContent();
+  if (
+    !diagnosticsText?.includes("unclosed frontmatter") ||
+    !diagnosticsText.includes("invalid JSON")
+  ) {
+    throw new Error(`local details did not render diagnostics: ${diagnosticsText}`);
+  }
+  if (!detailsWereOpen) {
+    await localDetailsElement.locator("summary").click();
   }
   const importedMcpNames = localImportReply.mcp_servers as string[];
   for (const name of [

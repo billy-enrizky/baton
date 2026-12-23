@@ -83,6 +83,13 @@ pub struct HarnessSettingsSummary {
     pub api_key_present: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LocalDiagnostic {
+    pub source: String,
+    pub path: String,
+    pub error: String,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct LocalImportReport {
     pub sessions_found: usize,
@@ -98,6 +105,7 @@ pub struct LocalImportReport {
     pub skills_found: usize,
     pub skills: Vec<SkillSummary>,
     pub settings: Vec<HarnessSettingsSummary>,
+    pub diagnostics: Vec<LocalDiagnostic>,
 }
 
 const MAX_REPORT_ROWS: usize = 200;
@@ -194,6 +202,25 @@ fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportR
             description: skill.description,
         })
         .collect();
+    let extras_for_scan: Vec<(PathBuf, &str)> = sources
+        .extra_skill_roots
+        .iter()
+        .map(|(path, source)| (path.clone(), source.as_str()))
+        .collect();
+    report.diagnostics.extend(
+        sync::skill_diagnostics_from_roots(
+            cwd,
+            &sources.claude_skills_root,
+            &sources.codex_skills_root,
+            &extras_for_scan,
+        )
+        .into_iter()
+        .map(|diagnostic| LocalDiagnostic {
+            source: diagnostic.source,
+            path: diagnostic.path,
+            error: diagnostic.error,
+        }),
+    );
 }
 
 fn discover_mcp_servers(
@@ -255,6 +282,23 @@ fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImpor
             api_key_present: config.api_key.is_some(),
         });
     }
+    report.diagnostics.extend(
+        harness_config::harness_config_diagnostics(Some(cwd), homes)
+            .into_iter()
+            .map(|diagnostic| LocalDiagnostic {
+                source: diagnostic.source,
+                path: diagnostic.path,
+                error: diagnostic.error,
+            }),
+    );
+    report.diagnostics.sort_by(|left, right| {
+        left.source
+            .cmp(&right.source)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.error.cmp(&right.error))
+    });
+    report.diagnostics.dedup();
+    report.diagnostics.truncate(MAX_REPORT_ROWS);
 }
 
 /// Reads MCP servers, skills, and harness settings without importing sessions.
@@ -536,5 +580,40 @@ mod tests {
 
         let second = import_local(&store, &home, &cwd, &sources, 50).unwrap();
         assert_eq!(second.sessions_imported, 0);
+    }
+
+    #[test]
+    fn local_import_report_names_malformed_files_without_blocking_valid_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(&sources.codex_home.join("config.toml"), "model = [");
+        write(
+            &sources.claude_config_dir.join("settings.json"),
+            "{not json",
+        );
+        write(
+            &sources.codex_skills_root.join("broken/SKILL.md"),
+            "---\nname: broken\ndescription: \"unterminated\n",
+        );
+
+        let report = discover_local_state(&home, &cwd, &sources);
+
+        let errors: Vec<_> = report
+            .diagnostics
+            .iter()
+            .map(|item| (item.source.as_str(), item.error.as_str()))
+            .collect();
+        assert!(errors.contains(&("codex", "invalid TOML")), "{errors:?}");
+        assert!(errors.contains(&("claude", "invalid JSON")), "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|(source, error)| *source == "codex" && *error == "unclosed frontmatter"),
+            "{errors:?}"
+        );
     }
 }

@@ -3271,6 +3271,7 @@ export function App() {
         (localImport.sessions_found > 0 ||
           localImport.mcp_servers_found > 0 ||
           localImport.skills_found > 0 ||
+          localImport.diagnostics.length > 0 ||
           localImport.settings.some((settings) => settings.configured)) ? (
           <p className="workspace__detail" data-local-import>
             Local import: {countLabel(localImport.sessions_imported, "session")},
@@ -3281,6 +3282,9 @@ export function App() {
               "configured harnesses",
             )},
             {" "} {countLabel(localImport.mcp_servers_found, "MCP server")}
+            {localImport.diagnostics.length > 0
+              ? `, ${countLabel(localImport.diagnostics.length, "local file issue")}`
+              : ""}
           </p>
         ) : null}
       </section>
@@ -3346,6 +3350,23 @@ export function App() {
                 {localImport.mcp_servers.map((name) => (
                   <li key={name}>
                     <span>{name}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {localImport.diagnostics.length > 0 ? (
+            <section aria-labelledby="local-diagnostics-heading" data-local-diagnostics>
+              <h3 id="local-diagnostics-heading">File issues</h3>
+              <ul className="grant-list">
+                {localImport.diagnostics.map((diagnostic) => (
+                  <li
+                    key={`${diagnostic.source}:${diagnostic.path}:${diagnostic.error}`}
+                    data-diagnostic-source={diagnostic.source}
+                  >
+                    <span>{diagnostic.source}</span>
+                    <span className="tab-origin">{diagnostic.error}</span>
+                    <span className="workspace__detail">{diagnostic.path}</span>
                   </li>
                 ))}
               </ul>

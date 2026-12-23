@@ -1182,6 +1182,13 @@ impl LocalImportOutcome {
             1 => "1 harness configured".to_string(),
             configured => format!("{configured} harnesses configured"),
         });
+        let diagnostics = self.harness.diagnostics.len();
+        if diagnostics > 0 {
+            clauses.push(match diagnostics {
+                1 => "1 local file issue".to_string(),
+                diagnostics => format!("{diagnostics} local file issues"),
+            });
+        }
         Some(clauses.join(", "))
     }
 }
@@ -61022,6 +61029,36 @@ mod tests {
         assert_eq!(
             state.notice.as_deref(),
             Some("local import failed: cannot read the store")
+        );
+    }
+
+    #[test]
+    fn a_manual_local_import_notice_names_file_issues() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut report = harness_report(0, 1, 1);
+        report
+            .diagnostics
+            .push(crate::local_import::LocalDiagnostic {
+                source: "codex".into(),
+                path: "/tmp/config.toml".into(),
+                error: "invalid TOML".into(),
+            });
+        state.local_import_pending = true;
+        apply_local_import_event(
+            &mut state,
+            LocalImportEvent {
+                automatic: false,
+                result: Ok(LocalImportOutcome {
+                    sessions: crate::scanner::SessionImportReport::default(),
+                    harness: report,
+                }),
+            },
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("no new local sessions, no new MCP servers, 1 skill available, 1 harness configured, 1 local file issue")
         );
     }
 

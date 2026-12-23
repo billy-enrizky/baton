@@ -2013,6 +2013,36 @@ try {
   if (!storedThreadCwd || !projectCwd?.includes(storedThreadCwd)) {
     throw new Error(`project settings cwd missing: ${projectCwd} vs ${storedThreadCwd}`);
   }
+  const savedProjectKey = (
+    await workspace.locator("[data-project-cwd]").textContent()
+  )?.trim();
+  if (!savedProjectKey) throw new Error("project key missing before save");
+  const savedProjectModel = await workspace
+    .locator('select[name="model"]')
+    .inputValue();
+  const savedProjectEffort = await workspace
+    .locator('select[name="effort"]')
+    .inputValue();
+  await workspace.locator('input[name="projectName"]').fill("Fixture project");
+  await workspace.locator('input[name="projectModel"]').fill(savedProjectModel);
+  await workspace.locator('input[name="projectEffort"]').fill(savedProjectEffort);
+  await workspace.locator('[data-action="save-project-settings"]').click();
+  await workspace.locator("[data-project-saved]").waitFor({ timeout: 15000 });
+  const modelOptions = await workspace
+    .locator('select[name="model"] option')
+    .evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
+  const otherModel = modelOptions.find((value) => value !== savedProjectModel);
+  if (otherModel) {
+    await workspace.locator('select[name="model"]').selectOption(otherModel);
+  }
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('select[name="model"]') as HTMLSelectElement)
+        ?.value === expected,
+    savedProjectModel,
+    { timeout: 15000 },
+  );
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
@@ -2031,6 +2061,21 @@ try {
   if (await workspace.locator('input[name="notificationsEnabled"]').isChecked()) {
     throw new Error("notification setting did not persist");
   }
+  await workspace.locator('input[name="cwd"]').fill(savedProjectKey);
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('input[name="projectName"]') as HTMLInputElement)
+        ?.value === expected,
+    "Fixture project",
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('input[name="projectModel"]') as HTMLInputElement)
+        ?.value === expected,
+    savedProjectModel,
+    { timeout: 15000 },
+  );
 
   const pageCdp = await context.newCDPSession(workspace);
   await pageCdp.send("Performance.enable");

@@ -4,6 +4,7 @@
 import json
 import os
 import sys
+import time
 
 if "app-server" not in sys.argv:
     print("codex 0.0.0")
@@ -48,6 +49,8 @@ for line in sys.stdin:
         )]
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": data, "nextCursor": None}})
     elif method == "turn/start":
+        if "slow" in json.dumps(frame.get("params", {})).lower():
+            time.sleep(5)
         send({
             "jsonrpc": "2.0",
             "id": request_id,

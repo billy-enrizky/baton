@@ -102,8 +102,13 @@ export function App() {
     let active = true;
     const load = async () => {
       try {
-        const stored = await chrome.storage.session.get("terminalOpen");
+        const stored = await chrome.storage.local.get(["terminalOpen", "thread"]);
         if (active && stored.terminalOpen === true) setTerminalOpen(true);
+        const savedThread = stored.thread as Thread | undefined;
+        if (active && savedThread?.id) {
+          setThread(savedThread);
+          setPolling(true);
+        }
         type BridgeReply = {
           ok?: boolean;
           response?: { ok?: boolean; error?: { message?: string } };
@@ -472,6 +477,7 @@ export function App() {
       setMessages([]);
       setLive("");
       setThread(created.thread);
+      void chrome.storage.local.set({ thread: created.thread });
       setPrompt("");
       setPolling(true);
     } catch (caught) {
@@ -610,7 +616,7 @@ export function App() {
               type="button"
               data-action="open-terminal"
               onClick={() => {
-                void chrome.storage.session.set({ terminalOpen: true });
+                void chrome.storage.local.set({ terminalOpen: true });
                 setTerminalOpen(true);
               }}
             >
@@ -623,7 +629,7 @@ export function App() {
             <TerminalPane
               cwd={cwd}
               onClose={() => {
-                void chrome.storage.session.set({ terminalOpen: false });
+                void chrome.storage.local.set({ terminalOpen: false });
                 setTerminalOpen(false);
               }}
             />

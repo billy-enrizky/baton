@@ -45,7 +45,9 @@ function request(request: Record<string, unknown>) {
   if (!nativePort) {
     return Promise.reject(new Error(lastError ?? "native host unavailable"));
   }
-  const id = typeof request.id === "number" ? request.id : nextId++;
+  // Pages number their own requests, so two workspaces can reuse an id.
+  // The worker owns correlation and must assign a unique id per port.
+  const id = nextId++;
   const message = { ...request, id };
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {

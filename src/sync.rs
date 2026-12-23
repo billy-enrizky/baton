@@ -378,6 +378,25 @@ pub struct HarnessMcpSources {
 }
 
 impl HarnessMcpSources {
+    /// Resolves each harness's documented home, including its environment
+    /// override. A custom `BATON_HOME` must not hide the user's real harness
+    /// configs.
+    pub fn from_environment() -> Self {
+        let gemini_home = crate::paths::gemini_global_home();
+        Self {
+            claude_state: claude_global_state_path(),
+            codex_config: crate::paths::codex_global_home().join("config.toml"),
+            antigravity_mcp: gemini_home.join("config/mcp_config.json"),
+            gemini_settings: gemini_home.join("settings.json"),
+            opencode_config: opencode_config_path(),
+            cursor_mcp: crate::paths::cursor_global_home().join("mcp.json"),
+            grok_config: crate::paths::grok_global_home().join("config.toml"),
+        }
+    }
+
+    /// Resolves harness homes relative to a test Baton home. Tests use this
+    /// instead of the process environment so a probe never reads the user's
+    /// real configs.
     pub fn from_baton_home(baton_home: &Path) -> Self {
         let user_home = baton_home.parent().unwrap_or(baton_home);
         Self {
@@ -415,7 +434,7 @@ impl McpAdoptionReport {
 /// registry does not already own. Existing Baton entries always win, so a
 /// harness edit cannot rewrite a server the user configured here.
 pub fn adopt_harness_mcp_servers(baton_home: &Path) -> Result<McpAdoptionReport> {
-    adopt_harness_mcp_servers_at(baton_home, &HarnessMcpSources::from_baton_home(baton_home))
+    adopt_harness_mcp_servers_at(baton_home, &HarnessMcpSources::from_environment())
 }
 
 pub fn adopt_harness_mcp_servers_at(
@@ -1870,11 +1889,13 @@ pub fn read_only_skill_root(source: &str) -> Option<PathBuf> {
     Some(match source {
         "opencode" => crate::paths::opencode_global_config_dir().join("skills"),
         "muse" => crate::paths::muse_global_config_dir().join("skills"),
-        "cursor" => home.join(".cursor").join("skills"),
-        "grok" => home.join(".grok").join("skills"),
+        "cursor" => crate::paths::cursor_global_home().join("skills"),
+        "grok" => crate::paths::grok_global_home().join("skills"),
         "kiro" => home.join(".kiro").join("skills"),
-        "antigravity" => home.join(".gemini").join("config").join("skills"),
-        "gemini" => home.join(".gemini").join("skills"),
+        "antigravity" => crate::paths::gemini_global_home()
+            .join("config")
+            .join("skills"),
+        "gemini" => crate::paths::gemini_global_home().join("skills"),
         "droid" => home.join(".factory").join("skills"),
         "pi" => home.join(".pi").join("agent").join("skills"),
         "copilot" => home.join(".copilot").join("skills"),
@@ -3208,6 +3229,30 @@ mod tests {
             assert!(root.ends_with(suffix), "{source}: {}", root.display());
         }
         assert_eq!(
+            read_only_skill_root("cursor"),
+            Some(crate::paths::cursor_global_home().join("skills")),
+            "the Cursor root follows CURSOR_HOME"
+        );
+        assert_eq!(
+            read_only_skill_root("grok"),
+            Some(crate::paths::grok_global_home().join("skills")),
+            "the Grok root follows GROK_HOME"
+        );
+        assert_eq!(
+            read_only_skill_root("antigravity"),
+            Some(
+                crate::paths::gemini_global_home()
+                    .join("config")
+                    .join("skills")
+            ),
+            "the Antigravity root follows GEMINI_HOME"
+        );
+        assert_eq!(
+            read_only_skill_root("gemini"),
+            Some(crate::paths::gemini_global_home().join("skills")),
+            "the Gemini root follows GEMINI_HOME"
+        );
+        assert_eq!(
             read_only_skill_root("openclaude"),
             Some(crate::paths::openclaude_config_dir().join("skills"))
         );
@@ -3848,6 +3893,33 @@ mod tests {
     }
 
     #[test]
+    fn harness_mcp_sources_follow_the_resolved_harness_homes() {
+        let sources = HarnessMcpSources::from_environment();
+        assert_eq!(sources.claude_state, claude_global_state_path());
+        assert_eq!(
+            sources.codex_config,
+            crate::paths::codex_global_home().join("config.toml")
+        );
+        assert_eq!(
+            sources.antigravity_mcp,
+            crate::paths::gemini_global_home().join("config/mcp_config.json")
+        );
+        assert_eq!(
+            sources.gemini_settings,
+            crate::paths::gemini_global_home().join("settings.json")
+        );
+        assert_eq!(sources.opencode_config, opencode_config_path());
+        assert_eq!(
+            sources.cursor_mcp,
+            crate::paths::cursor_global_home().join("mcp.json")
+        );
+        assert_eq!(
+            sources.grok_config,
+            crate::paths::grok_global_home().join("config.toml")
+        );
+    }
+
+    #[test]
     fn adopting_mcp_servers_reads_every_local_harness_shape() {
         let root = tempfile::tempdir().unwrap();
         let baton = root.path().join(".baton");
@@ -3919,7 +3991,9 @@ headers = { "X-Key" = "grok-header" }
         )
         .unwrap();
 
-        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        let report =
+            adopt_harness_mcp_servers_at(&baton, &HarnessMcpSources::from_baton_home(&baton))
+                .unwrap();
         assert_eq!(report.adopted.len(), 11, "{report:?}");
         let registry = load_mcp_registry(&baton).unwrap();
         assert_eq!(registry.servers["codex-stdio"].command, "codex-mcp");
@@ -3982,7 +4056,9 @@ headers = { "X-Key" = "grok-header" }
         )
         .unwrap();
 
-        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        let report =
+            adopt_harness_mcp_servers_at(&baton, &HarnessMcpSources::from_baton_home(&baton))
+                .unwrap();
         assert_eq!(
             report.adopted,
             vec![("fresh".to_string(), "Codex".to_string())]
@@ -4002,7 +4078,9 @@ headers = { "X-Key" = "grok-header" }
         )
         .unwrap();
 
-        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        let report =
+            adopt_harness_mcp_servers_at(&baton, &HarnessMcpSources::from_baton_home(&baton))
+                .unwrap();
         assert_eq!(
             report.adopted,
             vec![("good-one".to_string(), "Claude Code".to_string())]
@@ -4024,9 +4102,13 @@ headers = { "X-Key" = "grok-header" }
         )
         .unwrap();
 
-        let first = adopt_harness_mcp_servers(&baton).unwrap();
+        let first =
+            adopt_harness_mcp_servers_at(&baton, &HarnessMcpSources::from_baton_home(&baton))
+                .unwrap();
         assert_eq!(first.adopted.len(), 1);
-        let second = adopt_harness_mcp_servers(&baton).unwrap();
+        let second =
+            adopt_harness_mcp_servers_at(&baton, &HarnessMcpSources::from_baton_home(&baton))
+                .unwrap();
         assert!(second.adopted.is_empty());
         assert!(second.skipped.is_empty());
         assert!(second.notice().is_none());
@@ -4036,7 +4118,9 @@ headers = { "X-Key" = "grok-header" }
     fn adopting_with_no_harness_files_writes_no_registry() {
         let root = tempfile::tempdir().unwrap();
         let baton = root.path().join(".baton");
-        let report = adopt_harness_mcp_servers(&baton).unwrap();
+        let report =
+            adopt_harness_mcp_servers_at(&baton, &HarnessMcpSources::from_baton_home(&baton))
+                .unwrap();
         assert!(report.adopted.is_empty());
         assert!(!mcp_registry_path(&baton).exists());
     }

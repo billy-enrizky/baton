@@ -23,6 +23,7 @@ pub struct LocalSources {
     pub claude_skills_root: PathBuf,
     pub codex_skills_root: PathBuf,
     pub extra_skill_roots: Vec<(PathBuf, String)>,
+    pub mcp_sources: sync::HarnessMcpSources,
 }
 
 impl LocalSources {
@@ -37,6 +38,7 @@ impl LocalSources {
                 .into_iter()
                 .map(|(path, source)| (path, source.to_string()))
                 .collect(),
+            mcp_sources: sync::HarnessMcpSources::from_environment(),
             claude_config_dir,
             codex_home,
             opencode_config_dir,
@@ -194,8 +196,12 @@ fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportR
         .collect();
 }
 
-fn discover_mcp_servers(home: &Path, report: &mut LocalImportReport) {
-    match sync::adopt_harness_mcp_servers(home) {
+fn discover_mcp_servers(
+    home: &Path,
+    sources: &sync::HarnessMcpSources,
+    report: &mut LocalImportReport,
+) {
+    match sync::adopt_harness_mcp_servers_at(home, sources) {
         Ok(adoption) => {
             report.mcp_adopted = adoption
                 .adopted
@@ -256,7 +262,7 @@ fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImpor
 /// no session is waiting, and `/import` combines it with a session pass.
 pub fn discover_local_state(home: &Path, cwd: &Path, sources: &LocalSources) -> LocalImportReport {
     let mut report = LocalImportReport::default();
-    discover_mcp_servers(home, &mut report);
+    discover_mcp_servers(home, &sources.mcp_sources, &mut report);
     discover_skills(cwd, sources, &mut report);
     discover_settings(cwd, sources, &mut report);
     report
@@ -299,6 +305,15 @@ mod tests {
             claude_skills_root: claude.join("skills"),
             codex_skills_root: codex.join("skills"),
             extra_skill_roots: Vec::new(),
+            mcp_sources: sync::HarnessMcpSources {
+                claude_state: claude.join(".claude.json"),
+                codex_config: codex.join("config.toml"),
+                antigravity_mcp: root.join("gemini/config/mcp_config.json"),
+                gemini_settings: root.join("gemini/settings.json"),
+                opencode_config: root.join("opencode/opencode.json"),
+                cursor_mcp: root.join("cursor/mcp.json"),
+                grok_config: root.join("grok/config.toml"),
+            },
         }
     }
 
@@ -319,8 +334,36 @@ mod tests {
             "---\nname: fixture\ndescription: Fixture skill\n---\n",
         );
         write(
-            &temp.path().join(".codex/config.toml"),
-            "[mcp_servers.fixture-mcp]\ncommand = \"echo\"\n",
+            &sources.codex_home.join("config.toml"),
+            "model = \"gpt-fixture\"\n\n[mcp_servers.fixture-mcp]\ncommand = \"echo\"\n",
+        );
+        write(
+            &sources.claude_config_dir.join(".claude.json"),
+            r#"{"mcpServers":{"claude-fixture":{"command":"echo"}}}"#,
+        );
+        write(
+            &sources.cursor_home.as_ref().unwrap().join("mcp.json"),
+            r#"{"mcpServers":{"cursor-fixture":{"command":"echo"}}}"#,
+        );
+        write(
+            &sources
+                .cursor_home
+                .as_ref()
+                .unwrap()
+                .join("cli-config.json"),
+            r#"{"approvalMode":"allowlist"}"#,
+        );
+        write(
+            &sources.grok_home.as_ref().unwrap().join("config.toml"),
+            "[models]\ndefault = \"grok-fixture\"\n\n[mcp_servers.grok-fixture]\ncommand = \"echo\"\n",
+        );
+        write(
+            &sources
+                .gemini_home
+                .as_ref()
+                .unwrap()
+                .join("config/mcp_config.json"),
+            r#"{"mcpServers":{"antigravity-fixture":{"command":"echo"}}}"#,
         );
         write(
             &sources
@@ -330,14 +373,45 @@ mod tests {
                 .join("antigravity-cli/settings.json"),
             r#"{"model":"gemini-fixture","agentMode":"plan"}"#,
         );
+        write(
+            &sources.opencode_config_dir.join("opencode.json"),
+            r#"{"model":"oc-fixture","mcp":{"opencode-fixture":{"type":"local","command":["echo"]}}}"#,
+        );
+        write(
+            &sources.codex_skills_root.join("codex-fixture/SKILL.md"),
+            "---\nname: codex-fixture\ndescription: Codex fixture skill\n---\n",
+        );
 
         let report = discover_local_state(&home, &cwd, &sources);
         assert_eq!(report.sessions_found, 0);
         assert_eq!(report.sessions_imported, 0);
-        assert_eq!(report.mcp_adopted, vec!["fixture-mcp (Codex)"]);
-        assert_eq!(report.skills_found, 1);
-        assert_eq!(report.skills[0].name, "fixture");
+        assert_eq!(
+            report.mcp_adopted,
+            vec![
+                "fixture-mcp (Codex)",
+                "claude-fixture (Claude Code)",
+                "antigravity-fixture (Antigravity)",
+                "cursor-fixture (Cursor)",
+                "opencode-fixture (OpenCode)",
+                "grok-fixture (Grok)",
+            ]
+        );
+        assert_eq!(report.mcp_servers_found, 6);
+        assert_eq!(report.skills_found, 2);
+        assert!(report.skills.iter().any(|skill| skill.name == "fixture"));
+        assert!(report
+            .skills
+            .iter()
+            .any(|skill| skill.name == "codex-fixture"));
         assert_eq!(report.settings.len(), ProviderId::all().len());
+        assert_eq!(
+            report
+                .settings
+                .iter()
+                .filter(|settings| settings.configured)
+                .count(),
+            ProviderId::all().len()
+        );
         let claude = report
             .settings
             .iter()
@@ -383,7 +457,7 @@ mod tests {
         );
 
         write(
-            &temp.path().join(".codex/config.toml"),
+            &sources.codex_home.join("config.toml"),
             "[mcp_servers.fixture-mcp]\ncommand = \"echo\"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = \"fixture-secret\"\n",
         );
         write(

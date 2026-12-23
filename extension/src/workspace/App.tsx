@@ -1152,6 +1152,21 @@ export function App() {
     void refreshWorktrees(summary.id);
   }
 
+  async function openImportedThread(threadId: string) {
+    try {
+      const listed = await request<{ threads: ThreadSummary[] }>("threads");
+      setThreads(listed.threads);
+      const summary = listed.threads.find((entry) => entry.id === threadId);
+      if (!summary) {
+        setError("The imported thread is no longer available");
+        return;
+      }
+      openThread(summary);
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
   async function loadHarness(harness: Harness) {
     setError(null);
     if (harness.kind === "configured") {
@@ -1992,6 +2007,26 @@ export function App() {
       {localImport ? (
         <details className="local-import" data-local-details>
           <summary>Local details</summary>
+          {localImport.threads.length > 0 ? (
+            <section aria-labelledby="local-sessions-heading">
+              <h3 id="local-sessions-heading">Imported sessions</h3>
+              <ul className="grant-list">
+                {localImport.threads.map((imported) => (
+                  <li key={imported.id}>
+                    <span className="tab-title">{imported.title}</span>
+                    <span className="tab-origin">{imported.provider}</span>
+                    <button
+                      type="button"
+                      data-imported-thread={imported.id}
+                      onClick={() => void openImportedThread(imported.id)}
+                    >
+                      Open
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
           {localImport.skills.length > 0 ? (
             <section aria-labelledby="local-skills-heading">
               <h3 id="local-skills-heading">Skills</h3>

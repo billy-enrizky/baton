@@ -125,6 +125,13 @@ export type SessionSummary = {
   last_active_ms: number;
   messages: number;
 };
+export type GitSettings = {
+  cwd: string;
+  name: string;
+  email: string;
+  default_branch: string;
+};
+
 export type HandoffPreview = {
   thread_id: string;
   needed: boolean;

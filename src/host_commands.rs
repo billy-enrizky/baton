@@ -105,6 +105,179 @@ pub fn set_api_key(
     crate::serve::response(id, json!({"provider": provider.as_str(), "mode": "api"}))
 }
 
+fn git_config_value(cwd: &Path, key: &str) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .arg("config")
+        .arg("--get")
+        .arg(key)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+fn git_settings_payload(cwd: &Path) -> Value {
+    json!({
+        "cwd": cwd.to_string_lossy(),
+        "name": git_config_value(cwd, "user.name").unwrap_or_default(),
+        "email": git_config_value(cwd, "user.email").unwrap_or_default(),
+        "default_branch": git_config_value(cwd, "init.defaultBranch").unwrap_or_default(),
+    })
+}
+
+fn git_cwd(id: Value, value: &Value) -> Result<PathBuf, Value> {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return Err(error);
+        }
+    };
+    let cwd = match args.get("cwd").and_then(Value::as_str) {
+        Some(cwd) if !cwd.trim().is_empty() => PathBuf::from(cwd),
+        _ => {
+            return Err(crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-settings args.cwd is required",
+            ));
+        }
+    };
+    let cwd = match std::fs::canonicalize(&cwd) {
+        Ok(cwd) if cwd.is_dir() => cwd,
+        _ => {
+            return Err(crate::serve::error_response(
+                id,
+                "wrong_project",
+                "git-settings cwd is not a directory",
+            ));
+        }
+    };
+    let repo = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&cwd)
+        .args(["rev-parse", "--git-dir"])
+        .output();
+    if !repo.is_ok_and(|output| output.status.success()) {
+        return Err(crate::serve::error_response(
+            id,
+            "wrong_project",
+            "git-settings cwd is not a git repository",
+        ));
+    }
+    Ok(cwd)
+}
+
+pub fn git_settings(id: Value, value: &Value) -> Value {
+    match git_cwd(id.clone(), value) {
+        Ok(cwd) => crate::serve::response(id, git_settings_payload(&cwd)),
+        Err(error) => error,
+    }
+}
+
+fn valid_git_setting(value: &str, max: usize) -> bool {
+    value.len() <= max && !value.chars().any(char::is_control)
+}
+
+pub fn set_git_settings(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let cwd = match git_cwd(id.clone(), value) {
+        Ok(cwd) => cwd,
+        Err(error) => return error,
+    };
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let mut updates = Vec::new();
+    for (key, arg, max) in [
+        ("user.name", "name", 128),
+        ("user.email", "email", 254),
+        ("init.defaultBranch", "default_branch", 128),
+    ] {
+        let Some(raw) = args.get(arg) else {
+            continue;
+        };
+        let Some(raw) = raw.as_str() else {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                format!("git-settings-set args.{arg} must be a string"),
+            );
+        };
+        let value = raw.trim();
+        if !valid_git_setting(value, max) {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                format!("git-settings-set args.{arg} is invalid"),
+            );
+        }
+        if arg == "default_branch" && !value.is_empty() {
+            let valid = std::process::Command::new("git")
+                .arg("check-ref-format")
+                .arg("--branch")
+                .arg(value)
+                .output();
+            if !valid.is_ok_and(|output| output.status.success()) {
+                return crate::serve::error_response(
+                    id,
+                    "malformed_line",
+                    "git-settings-set args.default_branch is not a valid branch name",
+                );
+            }
+        }
+        updates.push((key, value));
+    }
+    for (key, value) in updates {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(&cwd).arg("config").arg("--local");
+        let status = if value.is_empty() {
+            command.arg("--unset-all").arg("--").arg(key).status()
+        } else {
+            command.arg("--").arg(key).arg(value).status()
+        };
+        match status {
+            Ok(status) if status.success() || (value.is_empty() && status.code() == Some(5)) => {}
+            Ok(_) => {
+                return crate::serve::error_response(
+                    id,
+                    "internal",
+                    format!("git config could not write {key}"),
+                );
+            }
+            Err(error) => return crate::serve::error_response(id, "internal", error.to_string()),
+        }
+    }
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = audit::grant_event(
+        grant_id,
+        &environment,
+        None,
+        None,
+        AuditAction::SettingsWrite,
+        &json!({"cwd": cwd.to_string_lossy(), "keys": ["user.name", "user.email", "init.defaultBranch"]}),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    crate::serve::response(id, git_settings_payload(&cwd))
+}
+
 pub fn create_thread(
     home: &Path,
     store: &BatonStore,
@@ -236,4 +409,114 @@ pub fn create_thread(
     let mut thread = thread;
     thread.reasoning_effort = effort;
     crate::serve::response(id, json!({ "thread": thread_json(&thread) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn git_settings_read_and_write_local_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q"]);
+        let store = BatonStore::memory().unwrap();
+        let response = set_git_settings(
+            &store,
+            None,
+            "grant",
+            json!(1),
+            &json!({"args": {
+                "cwd": repo,
+                "name": "Baton Test",
+                "email": "baton@example.com",
+                "default_branch": "main"
+            }}),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(git(repo, &["config", "--local", "user.name"]), "Baton Test");
+        assert_eq!(
+            git(repo, &["config", "--local", "user.email"]),
+            "baton@example.com"
+        );
+        assert_eq!(
+            git(repo, &["config", "--local", "init.defaultBranch"]),
+            "main"
+        );
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "settings.write"));
+
+        let read = git_settings(json!(2), &json!({"args": {"cwd": repo}}));
+        assert_eq!(read["result"]["name"], "Baton Test");
+        assert_eq!(read["result"]["email"], "baton@example.com");
+        assert_eq!(read["result"]["default_branch"], "main");
+
+        let cleared = set_git_settings(
+            &store,
+            None,
+            "grant",
+            json!(3),
+            &json!({"args": {"cwd": repo, "name": ""}}),
+        );
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        let unset = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "--local", "--get", "user.name"])
+            .output()
+            .unwrap();
+        assert!(!unset.status.success());
+        assert!(unset.stdout.is_empty());
+    }
+
+    #[test]
+    fn git_settings_refuse_a_non_repository_and_an_invalid_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let not_repo = git_settings(json!(1), &json!({"args": {"cwd": temp.path()}}));
+        assert_eq!(not_repo["error"]["code"], "wrong_project");
+
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        let invalid = set_git_settings(
+            &store,
+            None,
+            "grant",
+            json!(2),
+            &json!({"args": {
+                "cwd": repo,
+                "name": "Must Not Land",
+                "default_branch": "bad branch"
+            }}),
+        );
+        assert_eq!(invalid["error"]["code"], "malformed_line");
+        let unset = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["config", "--local", "--get", "user.name"])
+            .output()
+            .unwrap();
+        assert!(!unset.status.success());
+        assert!(unset.stdout.is_empty());
+    }
 }

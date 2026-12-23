@@ -1988,7 +1988,9 @@ fn handle_socket_line_with_pty(
             | "openbrowser-install" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
-            "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" => "settings",
+            "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set" => {
+                "settings"
+            }
             "tab-action"
             | "tab-action-complete"
             | "tab-action-undo"
@@ -2731,6 +2733,13 @@ fn handle_socket_line_with_pty(
     if command == "auth-api-key" {
         let grant = grant.expect("auth-api-key requires a verified grant");
         return crate::host_commands::set_api_key(home, store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "git-settings" {
+        return crate::host_commands::git_settings(id, &value);
+    }
+    if command == "git-settings-set" {
+        let grant = grant.expect("git-settings-set requires a verified grant");
+        return crate::host_commands::set_git_settings(store, engine, &grant.grant_id, id, &value);
     }
     if command == "thread-create" {
         let grant = grant.expect("thread-create requires a verified grant");
@@ -7369,6 +7378,51 @@ mod tests {
         .to_string();
         let denied = handle_socket_line_with_pty(&store, home.path(), &request, None, &pty);
         assert_eq!(denied["error"]["code"], "not_permitted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_settings_writes_require_settings_scope() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .arg("init")
+            .arg("-q")
+            .status()
+            .unwrap()
+            .success());
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let settings = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": "git-settings-set",
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": {"cwd": repo.path(), "name": "Baton Test"},
+            })
+            .to_string()
+        };
+        let denied =
+            handle_socket_line_with_pty(&store, home.path(), &request(&read, 1), None, &pty);
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let allowed =
+            handle_socket_line_with_pty(&store, home.path(), &request(&settings, 2), None, &pty);
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert_eq!(allowed["result"]["name"], "Baton Test");
     }
 
     #[cfg(unix)]

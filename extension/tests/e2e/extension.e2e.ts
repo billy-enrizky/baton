@@ -2142,6 +2142,34 @@ try {
   );
   await workspace.locator('input[name="defaultCwd"]').fill(projectDir);
   await workspace.locator('[data-action="save-default-cwd"]').click();
+  await workspace.locator("[data-git-settings]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    (expected) => {
+      const section = document.querySelector("[data-git-settings]");
+      const cwd = document.querySelector("[data-git-cwd]")?.textContent;
+      return (
+        section?.getAttribute("data-git-state") === "ready" && cwd === expected
+      );
+    },
+    projectDir,
+    { timeout: 15000 },
+  );
+  await workspace.locator('input[name="gitName"]').fill("Baton Test");
+  await workspace.locator('input[name="gitEmail"]').fill("baton@example.com");
+  await workspace.locator('input[name="gitDefaultBranch"]').fill("main");
+  await workspace.locator('[data-action="save-git-settings"]').click();
+  await workspace.locator("[data-git-saved]").waitFor({ timeout: 15000 });
+  const gitName = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "config",
+    "--local",
+    "user.name",
+  ]).stdout.toString().trim();
+  if (gitName !== "Baton Test") {
+    throw new Error(`git user.name was not written: ${gitName}`);
+  }
   const projectCwd = await workspace.locator("[data-project-cwd]").textContent();
   const storedThreadCwd = await workspace.evaluate(async () => {
     const stored = await chrome.storage.local.get("thread");
@@ -2260,6 +2288,25 @@ try {
       (document.querySelector('input[name="defaultModel"]') as HTMLInputElement)
         ?.value === expected,
     launchModel,
+    { timeout: 15000 },
+  );
+  await workspace.locator('input[name="cwd"]').fill(projectDir);
+  await workspace.waitForFunction(
+    (expected) => {
+      const section = document.querySelector("[data-git-settings]");
+      return (
+        section?.getAttribute("data-git-state") === "ready" &&
+        (document.querySelector("[data-git-cwd]")?.textContent ?? "") === expected
+      );
+    },
+    projectDir,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('input[name="gitName"]') as HTMLInputElement)
+        ?.value === expected,
+    "Baton Test",
     { timeout: 15000 },
   );
 

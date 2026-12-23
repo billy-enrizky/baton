@@ -27,6 +27,7 @@ import {
   type FilePreview,
   type GrepListing,
   type GrepMatch,
+  type GitSettings,
   type Harness,
   type LocalImportReport,
   type Message,
@@ -242,6 +243,16 @@ export function App() {
     effort: "",
   });
   const [launchSaved, setLaunchSaved] = useState(false);
+  const [gitForm, setGitForm] = useState({
+    name: "",
+    email: "",
+    default_branch: "",
+  });
+  const gitDirty = useRef(false);
+  const [gitState, setGitState] = useState<
+    "idle" | "loading" | "ready" | "unavailable"
+  >("idle");
+  const [gitSaved, setGitSaved] = useState(false);
   const [projectForm, setProjectForm] = useState<ProjectSettings>({
     name: "",
     model: "",
@@ -1209,6 +1220,28 @@ export function App() {
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
   }
 
+  async function saveGitSettings() {
+    if (!gitCwd || gitState !== "ready") return;
+    setGitSaved(false);
+    try {
+      const saved = await request<GitSettings>("git-settings-set", {
+        cwd: gitCwd,
+        name: gitForm.name,
+        email: gitForm.email,
+        default_branch: gitForm.default_branch,
+      });
+      setGitForm({
+        name: saved.name,
+        email: saved.email,
+        default_branch: saved.default_branch,
+      });
+      gitDirty.current = false;
+      setGitSaved(true);
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
   async function saveLaunchDefaults() {
     const next = {
       harness: launchForm.harness,
@@ -1815,6 +1848,37 @@ export function App() {
   }
 
   const projectKey = (thread?.cwd ?? cwd).trim();
+  const gitCwd = cwd.trim() || thread?.cwd || "";
+
+  useEffect(() => {
+    if (!gitCwd) {
+      setGitState("idle");
+      return;
+    }
+    let active = true;
+    gitDirty.current = false;
+    setGitState("loading");
+    setGitSaved(false);
+    void request<GitSettings>("git-settings", { cwd: gitCwd })
+      .then((settings) => {
+        if (!active) return;
+        if (!gitDirty.current) {
+          setGitForm({
+            name: settings.name,
+            email: settings.email,
+            default_branch: settings.default_branch,
+          });
+        }
+        setGitState("ready");
+      })
+      .catch(() => {
+        if (!active) return;
+        setGitState("unavailable");
+      });
+    return () => {
+      active = false;
+    };
+  }, [gitCwd]);
 
   useEffect(() => {
     const settings = projectSettings[projectKey];
@@ -3746,6 +3810,84 @@ export function App() {
             </span>
           ) : null}
         </div>
+        <h3>Git settings</h3>
+        <p className="workspace__detail" data-git-cwd>
+          {gitCwd || "No project directory"}
+        </p>
+        <p className="workspace__detail">
+          Effective values. Save writes this repository's local config; empty
+          removes the local override.
+        </p>
+        {gitState === "unavailable" ? (
+          <p className="workspace__detail">Not a git repository.</p>
+        ) : (
+          <div className="picker-row" data-git-settings data-git-state={gitState}>
+            <label>
+              Name
+              <input
+                name="gitName"
+                type="text"
+                value={gitForm.name}
+                disabled={gitState !== "ready"}
+                onChange={(event) => {
+                  gitDirty.current = true;
+                  setGitSaved(false);
+                  setGitForm((current) => ({
+                    ...current,
+                    name: event.target.value,
+                  }));
+                }}
+              />
+            </label>
+            <label>
+              Email
+              <input
+                name="gitEmail"
+                type="email"
+                value={gitForm.email}
+                disabled={gitState !== "ready"}
+                onChange={(event) => {
+                  gitDirty.current = true;
+                  setGitSaved(false);
+                  setGitForm((current) => ({
+                    ...current,
+                    email: event.target.value,
+                  }));
+                }}
+              />
+            </label>
+            <label>
+              Default branch
+              <input
+                name="gitDefaultBranch"
+                type="text"
+                value={gitForm.default_branch}
+                disabled={gitState !== "ready"}
+                onChange={(event) => {
+                  gitDirty.current = true;
+                  setGitSaved(false);
+                  setGitForm((current) => ({
+                    ...current,
+                    default_branch: event.target.value,
+                  }));
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              data-action="save-git-settings"
+              disabled={gitState !== "ready"}
+              onClick={() => void saveGitSettings()}
+            >
+              Save git settings
+            </button>
+            {gitSaved ? (
+              <span className="workspace__detail" data-git-saved>
+                Git settings saved
+              </span>
+            ) : null}
+          </div>
+        )}
         <h3 id="settings-shortcuts">Keyboard shortcuts</h3>
         <ul className="grant-list" data-shortcuts>
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>

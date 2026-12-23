@@ -21,6 +21,7 @@
     "https://*/*"
   ],
   "optional_permissions": [
-    "sessions"
+    "sessions",
+    "tabGroups"
   ]
 }

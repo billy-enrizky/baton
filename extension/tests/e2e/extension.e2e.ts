@@ -57,6 +57,10 @@ unpackedManifest.host_permissions = [
   ...(unpackedManifest.host_permissions ?? []),
   "http://127.0.0.1/*",
 ];
+unpackedManifest.permissions = [
+  ...(unpackedManifest.permissions ?? []),
+  "tabGroups",
+];
 writeFileSync(unpackedManifestPath, JSON.stringify(unpackedManifest, null, 2));
 
 const configuredBin = process.env.BATON_BIN;
@@ -307,6 +311,7 @@ try {
   if (!activeSnapshot?.includes("[redacted]") || activeSnapshot.includes("test-key")) {
     throw new Error(`active tab snapshot was not redacted: ${activeSnapshot}`);
   }
+  await activeWorkspace.close();
 
   await workspace.bringToFront();
   await workspace.locator('[data-action="read-tabs"]').click();
@@ -587,6 +592,92 @@ try {
     [matchUrlOne, matchUrlTwo],
     { timeout: 15000 },
   );
+
+  await workspace.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    const fixtureIds = tabs.flatMap((tab) =>
+      tab.id !== undefined && tab.url?.startsWith("http://127.0.0.1:") ? [tab.id] : [],
+    );
+    if (fixtureIds.length > 0) await chrome.tabs.remove(fixtureIds);
+  });
+  const groupUrls = [`${tabUrl}?group=1`, `${tabUrl}?group=2`];
+  await workspace.evaluate(async (urls) => {
+    for (const url of urls) await chrome.tabs.create({ url });
+  }, groupUrls);
+  await workspace.waitForFunction(
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      return urls.every((url) => tabs.some((tab) => tab.url === url));
+    },
+    groupUrls,
+    { timeout: 15000 },
+  );
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const groupRowId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, groupUrls[0]);
+  if (groupRowId === null) throw new Error("group fixture was not listed");
+  const pinnedId = await workspace.evaluate(async (url) => {
+    const tab = await chrome.tabs.create({ url, active: false });
+    if (tab.id === undefined) throw new Error("pinned group fixture has no id");
+    await chrome.tabs.update(tab.id, { pinned: true });
+    return tab.id;
+  }, `${tabUrl}?group=pinned`);
+  const groupRow = workspace.locator(`[data-tab-id="${groupRowId}"]`);
+  await groupRow.locator('[data-action="tab-more"]').selectOption("group");
+  await workspace
+    .locator(".undo-bar", { hasText: "Grouped 2 tabs" })
+    .waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      const grouped = tabs.filter((tab) => tab.url && urls.includes(tab.url));
+      const first = grouped[0];
+      const second = grouped[1];
+      if (
+        grouped.length !== 2 ||
+        first?.groupId === undefined ||
+        first.groupId === -1 ||
+        first.groupId !== second?.groupId
+      ) {
+        return false;
+      }
+      const group = await chrome.tabGroups.get(first.groupId);
+      return group.title === "127.0.0.1";
+    },
+    groupUrls,
+    { timeout: 15000 },
+  );
+  const groupTitle = await workspace.evaluate(async (urls) => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find((entry) => entry.url && urls.includes(entry.url));
+    if (!tab || tab.groupId === undefined || tab.groupId === -1) return null;
+    const group = await chrome.tabGroups.get(tab.groupId);
+    return group.title;
+  }, groupUrls);
+  if (groupTitle !== "127.0.0.1") {
+    throw new Error(`unexpected group title: ${groupTitle}`);
+  }
+  const pinnedGroupId = await workspace.evaluate(
+    async (id) => (await chrome.tabs.get(id)).groupId,
+    pinnedId,
+  );
+  if (pinnedGroupId !== -1) throw new Error("grouping moved a pinned tab");
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await workspace.waitForFunction(
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs
+        .filter((tab) => tab.url && urls.includes(tab.url))
+        .every((tab) => tab.groupId === -1);
+    },
+    groupUrls,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(async (id) => chrome.tabs.remove(id), pinnedId);
 
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");

@@ -20,6 +20,7 @@ import {
   discardTab as discardTabAction,
   duplicateTab as duplicateTabAction,
   grantOrigin,
+  groupTabs as groupTabsAction,
   hasSessionsPermission,
   listGrants,
   moveTab as moveTabAction,
@@ -331,6 +332,13 @@ export function App() {
           id: result.actionId,
           kind: "discard_tab",
           label: `Discarded ${tab.title || tab.url}`,
+        });
+      } else if (action === "group") {
+        const result = await groupTabsAction(tab, "Group tabs");
+        setLastAction({
+          id: result.actionId,
+          kind: "group_tabs",
+          label: `Grouped ${result.count} tabs from ${originOf(tab.url) ?? "this site"}`,
         });
       } else if (action === "close-origin") {
         const origin = originOf(tab.url);
@@ -818,6 +826,9 @@ export function App() {
                     <option value="move">Move to new window</option>
                     {!tab.discarded ? (
                       <option value="discard">Discard</option>
+                    ) : null}
+                    {origin && tab.groupId === -1 ? (
+                      <option value="group">Group with same origin</option>
                     ) : null}
                     {origin ? <option value="close-origin">Close all from this origin</option> : null}
                   </select>

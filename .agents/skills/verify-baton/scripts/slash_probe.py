@@ -527,9 +527,9 @@ def main() -> int:
         pump(master, 0.8, transcript)
         auth_picker = screen_text(transcript, args.width, args.height)
         for value in [
-            "billing mode | 1/12",
+            "Billing mode: 1/12",
             "claude subscription",
-            "codex api | key CODEX_API_KEY",
+            "codex api  key CODEX_API_KEY",
             "antigravity api",
             "enter apply",
             "esc close",
@@ -550,7 +550,7 @@ def main() -> int:
         os.write(master, b"/auth \r")
         if not wait_for_screen(
             master,
-            "billing mode | 1/12",
+            "Billing mode: 1/12",
             3.0,
             transcript,
             args.width,

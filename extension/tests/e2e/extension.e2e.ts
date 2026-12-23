@@ -705,6 +705,43 @@ try {
     { timeout: 30000 },
   );
 
+  if (headful) {
+    // A minimized headful window is hidden, so the next question creates a
+    // browser notification. Headless Chrome keeps extension tabs visible.
+    await workspace.locator('textarea[name="prompt"]').fill("question notify");
+    await workspace.evaluate(async () => {
+      const current = await chrome.windows.getCurrent();
+      if (current.id !== undefined) {
+        await chrome.windows.update(current.id, { state: "minimized" });
+      }
+    });
+    await workspace.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('[data-action="send"]')?.click();
+    });
+    await workspace.locator("[data-question-id]").first().waitFor({ timeout: 30000 });
+    const notificationCount = await workspace.evaluate(async () => {
+      const shown = await chrome.notifications.getAll();
+      return Object.keys(shown).length;
+    });
+    if (notificationCount < 1) {
+      throw new Error("question did not create a browser notification");
+    }
+    await workspace.evaluate(async () => {
+      const current = await chrome.windows.getCurrent();
+      if (current.id !== undefined) {
+        await chrome.windows.update(current.id, { state: "normal" });
+      }
+    });
+    const notifyQuestion = workspace.locator("[data-question-id]").first();
+    await notifyQuestion
+      .locator('[data-action="question-option"]', { hasText: "Alpha" })
+      .click();
+    await notifyQuestion.locator('[data-action="answer-question"]').click();
+    await workspace
+      .locator("[data-questions]")
+      .waitFor({ state: "detached", timeout: 15000 });
+  }
+
   // Activity: subagents, orchestration runs, and the host audit log.
   await workspace.locator("[data-activity]").scrollIntoViewIfNeeded();
   await workspace.locator('[data-action="refresh-activity"]').click();

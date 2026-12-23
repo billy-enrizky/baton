@@ -20,7 +20,8 @@
     "nativeMessaging",
     "storage",
     "tabs",
-    "scripting"
+    "scripting",
+    "notifications"
   ],
   "optional_host_permissions": [
     "http://*/*",

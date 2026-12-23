@@ -1009,9 +1009,96 @@ textarea:focus-visible {
 
 .workspace-shell {
   display: grid;
+  grid-template-areas: "rail sidebar main";
   grid-template-columns: auto auto minmax(0, 1fr);
   max-width: 1200px;
   margin: 0 auto;
+}
+
+.workspace-shell[data-panel="open"] {
+  grid-template-areas: "rail sidebar main right";
+  grid-template-columns: auto auto minmax(0, 1fr) var(--right-panel-width, 480px);
+}
+
+.app-rail {
+  grid-area: rail;
+}
+
+.workspace {
+  grid-area: main;
+}
+
+.right-panel {
+  position: sticky;
+  top: 0;
+  grid-area: right;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-width: 0;
+  border-left: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  background: Canvas;
+  overflow: hidden;
+}
+
+.right-panel__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+}
+
+.right-panel__tabs {
+  display: flex;
+  flex: 1;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.right-panel__tabs button,
+.right-panel__header > button {
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.right-panel__tabs button[aria-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  color: var(--accent);
+}
+
+.right-panel__body {
+  flex: 1;
+  min-width: 0;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.right-panel__body > [data-surface] {
+  display: none;
+}
+
+.right-panel[data-active="files"] .right-panel__body > [data-surface="files"],
+.right-panel[data-active="changes"] .right-panel__body > [data-surface="changes"],
+.right-panel[data-active="worktrees"] .right-panel__body > [data-surface="worktrees"],
+.right-panel[data-active="usage"] .right-panel__body > [data-surface="usage"],
+.right-panel[data-active="activity"] .right-panel__body > [data-surface="activity"] {
+  display: block;
+}
+
+.right-panel__resize {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 6px;
+  cursor: col-resize;
 }
 
 .workspace__toggle {
@@ -1317,8 +1404,24 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
+@media (max-width: 1100px) {
+  .workspace-shell[data-panel="open"] {
+    grid-template-areas: "rail sidebar main";
+    grid-template-columns: auto auto minmax(0, 1fr);
+  }
+
+  .right-panel {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 30;
+    width: min(88vw, 480px);
+    box-shadow: -8px 0 24px color-mix(in srgb, CanvasText 18%, transparent);
+  }
+}
+
 @media (max-width: 800px) {
   .workspace-shell {
+    grid-template-areas: "main";
     grid-template-columns: 1fr;
   }
 

@@ -4,9 +4,11 @@ import {
   useEffect,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
 const TerminalPane = lazy(() =>
   import("./TerminalPane").then((module) => ({ default: module.TerminalPane })),
@@ -97,6 +99,16 @@ function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
   }
   return parsed;
 }
+
+const RIGHT_TABS = [
+  { id: "files", label: "Files" },
+  { id: "changes", label: "Changes" },
+  { id: "worktrees", label: "Worktrees" },
+  { id: "usage", label: "Usage" },
+  { id: "activity", label: "Activity" },
+] as const;
+
+type RightTab = (typeof RIGHT_TABS)[number]["id"];
 
 const roleLabels: Record<string, string> = {
   user: "You",
@@ -224,6 +236,10 @@ export function App() {
   const [threadQuery, setThreadQuery] = useState("");
   const [projectScope, setProjectScope] = useState("");
   const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const [rightPanelTab, setRightPanelTab] = useState<RightTab>("files");
+  const [rightPanelWidth, setRightPanelWidth] = useState(480);
+  const [rightPanelSlot, setRightPanelSlot] = useState<HTMLDivElement | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(280);
@@ -310,6 +326,9 @@ export function App() {
           "defaultCwd",
           "projectSettings",
           "pinnedThreads",
+          "rightPanelOpen",
+          "rightPanelTab",
+          "rightPanelWidth",
         ]);
         if (active && Array.isArray(stored.pinnedThreads)) {
           setPinnedThreads(
@@ -328,6 +347,17 @@ export function App() {
         }
         if (active && stored.projectSettings) {
           setProjectSettings(parseProjectSettings(stored.projectSettings));
+        }
+        if (active && stored.rightPanelOpen === true) setRightPanelOpen(true);
+        if (
+          active &&
+          typeof stored.rightPanelTab === "string" &&
+          RIGHT_TABS.some((tab) => tab.id === stored.rightPanelTab)
+        ) {
+          setRightPanelTab(stored.rightPanelTab as RightTab);
+        }
+        if (active && typeof stored.rightPanelWidth === "number") {
+          setRightPanelWidth(clampRightWidth(stored.rightPanelWidth));
         }
         if (active && stored.drafts && typeof stored.drafts === "object") {
           setDrafts(stored.drafts as Record<string, string>);
@@ -1143,6 +1173,69 @@ export function App() {
     action();
   }
 
+  function clampRightWidth(value: number) {
+    return Math.min(760, Math.max(320, Math.round(value)));
+  }
+
+  function toggleRightPanel() {
+    setRightPanelOpen((current) => {
+      const next = !current;
+      void chrome.storage.local.set({ rightPanelOpen: next });
+      if (next) void chrome.storage.local.set({ rightPanelTab });
+      return next;
+    });
+  }
+
+  function openRightPanel(tab: RightTab) {
+    setRightPanelTab(tab);
+    setRightPanelOpen(true);
+    void chrome.storage.local.set({ rightPanelTab: tab, rightPanelOpen: true });
+  }
+
+  function rightTabKey(event: KeyboardEvent<HTMLButtonElement>, index: number) {
+    let next: number;
+    if (event.key === "ArrowRight") next = (index + 1) % RIGHT_TABS.length;
+    else if (event.key === "ArrowLeft") {
+      next = (index - 1 + RIGHT_TABS.length) % RIGHT_TABS.length;
+    } else {
+      return;
+    }
+    event.preventDefault();
+    const tab = RIGHT_TABS[next];
+    if (!tab) return;
+    openRightPanel(tab.id);
+    document
+      .querySelector<HTMLButtonElement>(`[data-right-tab="${tab.id}"]`)
+      ?.focus();
+  }
+
+  function beginRightResize(event: PointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = rightPanelWidth;
+    let latest = startWidth;
+    const move = (moveEvent: globalThis.PointerEvent) => {
+      latest = clampRightWidth(startWidth + (startX - moveEvent.clientX));
+      setRightPanelWidth(latest);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      void chrome.storage.local.set({ rightPanelWidth: latest });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function rightResizeKey(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const delta = event.key === "ArrowLeft" ? 16 : -16;
+    const next = clampRightWidth(rightPanelWidth + delta);
+    setRightPanelWidth(next);
+    void chrome.storage.local.set({ rightPanelWidth: next });
+  }
+
   function clampWidth(value: number) {
     return Math.min(480, Math.max(220, Math.round(value)));
   }
@@ -1652,6 +1745,10 @@ export function App() {
         event.preventDefault();
         setPaletteOpen((current) => !current);
       }
+      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        toggleRightPanel();
+      }
       if ((event.metaKey || event.ctrlKey) && event.key === "[") {
         event.preventDefault();
         window.history.back();
@@ -1803,6 +1900,11 @@ export function App() {
     { id: "new-thread", label: "New thread", action: startNewThread },
     { id: "toggle-sidebar", label: "Toggle thread sidebar", action: toggleSidebar },
     {
+      id: "toggle-right-panel",
+      label: "Toggle right panel",
+      action: toggleRightPanel,
+    },
+    {
       id: "open-terminal",
       label: "Open terminal",
       action: () => {
@@ -1880,8 +1982,305 @@ export function App() {
         ? "Connecting"
         : "Host offline";
 
+  const surfaces = (
+    <>
+      <section className="files" aria-labelledby="files-heading" data-files data-surface="files">
+        <div className="section-header">
+          <h2 id="files-heading">Files</h2>
+        </div>
+        <div className="open-row">
+          <label>
+            File name
+            <input
+              name="fileQuery"
+              type="text"
+              value={fileQuery}
+              onChange={(event) => setFileQuery(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-action="file-search"
+            onClick={() => void searchFiles()}
+            disabled={filesBusy}
+          >
+            Find files
+          </button>
+        </div>
+        {fileResults.length === 0 ? (
+          <p className="workspace__detail">No files loaded.</p>
+        ) : (
+          <ul className="grant-list" data-file-results>
+            {fileResults.map((path) => (
+              <li key={path}>
+                <button
+                  type="button"
+                  data-action="file-open"
+                  data-path={path}
+                  onClick={() => void openFile(path)}
+                >
+                  {path}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="open-row">
+          <label>
+            Content search
+            <input
+              name="grepQuery"
+              type="text"
+              value={grepQuery}
+              onChange={(event) => setGrepQuery(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-action="grep-search"
+            onClick={() => void searchGrep()}
+            disabled={filesBusy || !grepQuery.trim()}
+          >
+            Search contents
+          </button>
+        </div>
+        {grepResults.length > 0 ? (
+          <ul className="grant-list" data-grep-results>
+            {grepResults.map((match) => (
+              <li key={`${match.path}:${match.line}`}>
+                <span>
+                  {match.path}:{match.line}
+                </span>
+                <span className="tab-origin">{match.text}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {filePreview ? (
+          <pre data-file-preview>{filePreview.text || "Empty file."}</pre>
+        ) : null}
+      </section>
+      <section className="changes" aria-labelledby="changes-heading" data-changes data-surface="changes">
+        <div className="section-header">
+          <h2 id="changes-heading">Changes</h2>
+          <button
+            type="button"
+            data-action="refresh-changes"
+            onClick={() => void refreshChanges()}
+            disabled={changesBusy}
+          >
+            {changesBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        <h3>Latest diff</h3>
+        {latestDiff?.diff ? (
+          <pre data-latest-diff>{latestDiff.diff}</pre>
+        ) : (
+          <p className="workspace__detail">No diff recorded.</p>
+        )}
+        <h3>Checkpoints</h3>
+        {checkpoints.length === 0 ? (
+          <p className="workspace__detail">No checkpoints recorded.</p>
+        ) : (
+          <ul className="grant-list" data-checkpoints>
+            {checkpoints.map((checkpoint) => (
+              <li key={checkpoint.turn}>
+                <span>Turn {checkpoint.turn}</span>
+                <button
+                  type="button"
+                  data-action="view-checkpoint"
+                  data-turn={checkpoint.turn}
+                  onClick={() => void viewCheckpoint(checkpoint.turn)}
+                >
+                  View diff
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {checkpointDiff ? (
+          <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
+        ) : null}
+      </section>
+      <section className="worktrees" aria-labelledby="worktrees-heading" data-worktrees data-surface="worktrees">
+        <div className="section-header">
+          <h2 id="worktrees-heading">Worktrees</h2>
+          <button
+            type="button"
+            data-action="refresh-worktrees"
+            onClick={() => void refreshWorktrees()}
+            disabled={worktreesBusy}
+          >
+            {worktreesBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        {worktrees.length === 0 ? (
+          <p className="workspace__detail">No worktrees found.</p>
+        ) : (
+          <ul className="grant-list" data-worktree-rows>
+            {worktrees.map((worktree) => (
+              <li key={worktree.path}>
+                <span>{worktree.path}</span>
+                <span className="tab-origin">
+                  {[worktree.branch, worktree.detached ? "detached" : null]
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section className="usage" aria-labelledby="usage-heading" data-usage data-surface="usage">
+        <div className="section-header">
+          <h2 id="usage-heading">Usage</h2>
+          <button
+            type="button"
+            data-action="refresh-usage"
+            onClick={() => void refreshUsage()}
+            disabled={usageBusy}
+          >
+            {usageBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        {!usage || usage.rows.length === 0 ? (
+          <p className="workspace__detail">No usage recorded.</p>
+        ) : (
+          <ul className="grant-list" data-usage-rows>
+            <li>
+              <span>Input tokens</span>
+              <span>{usage.totals.input_tokens}</span>
+            </li>
+            <li>
+              <span>Output tokens</span>
+              <span>{usage.totals.output_tokens}</span>
+            </li>
+            <li>
+              <span>Cache read</span>
+              <span>{usage.totals.cache_read_tokens}</span>
+            </li>
+            <li>
+              <span>Cache creation</span>
+              <span>{usage.totals.cache_creation_tokens}</span>
+            </li>
+            <li>
+              <span>Cost (USD)</span>
+              <span>{usage.totals.cost_usd.toFixed(4)}</span>
+            </li>
+            {usage.rows.map((row) => (
+              <li key={`${row.turn}:${row.created_at}`}>
+                <span>Turn {row.turn}</span>
+                <span className="tab-origin">
+                  {[row.provider, row.model, `${row.input_tokens} in`, `${row.output_tokens} out`]
+                    .filter(Boolean)
+                    .join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section className="activity" aria-labelledby="activity-heading" data-activity data-surface="activity">
+        <div className="section-header">
+          <h2 id="activity-heading">Activity</h2>
+          <button
+            type="button"
+            data-action="refresh-activity"
+            onClick={() => void refreshActivity()}
+            disabled={activityBusy}
+          >
+            {activityBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        <h3>Subagents</h3>
+        {subagents.length === 0 ? (
+          <p className="workspace__detail">No subagents recorded.</p>
+        ) : (
+          <ul className="grant-list" data-subagents>
+            {subagents.map((subagent) => (
+              <li key={`${subagent.thread_id}:${subagent.turn}:${subagent.name}`}>
+                <button
+                  type="button"
+                  className="thread-row"
+                  data-action="open-subagent"
+                  onClick={() => setSelectedSubagent(subagent)}
+                >
+                  <span>{subagent.name}</span>
+                  <span className="tab-origin">
+                    {[subagent.status, subagent.provider, subagent.thread_title]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <h3>Orchestration</h3>
+        {runs.length === 0 ? (
+          <p className="workspace__detail">No orchestration runs.</p>
+        ) : (
+          <ul className="grant-list" data-orchestration>
+            {runs.map((run) => (
+              <li key={run.id}>
+                <button
+                  type="button"
+                  className="thread-row"
+                  data-action="toggle-run"
+                  data-run-id={run.id}
+                  aria-expanded={expandedRun === run.id}
+                  onClick={() =>
+                    setExpandedRun((current) => (current === run.id ? null : run.id))
+                  }
+                >
+                  <span>{run.goal}</span>
+                  <span className="tab-origin">
+                    {[run.status, `${run.tasks.length} task(s)`].join(", ")}
+                  </span>
+                </button>
+                {expandedRun === run.id ? (
+                  <ul className="grant-list" data-run-tasks>
+                    {run.tasks.map((task) => (
+                      <li key={task.id}>
+                        <span>{task.title}</span>
+                        <span className="tab-origin">
+                          {[task.status, task.provider, task.branch]
+                            .filter(Boolean)
+                            .join(", ")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+        <h3>Audit</h3>
+        {auditEvents.length === 0 ? (
+          <p className="workspace__detail">No audit events.</p>
+        ) : (
+          <ul className="grant-list" data-audit>
+            {auditEvents.map((event) => (
+              <li key={event.id}>
+                <span>{event.action}</span>
+                <span className="tab-origin">
+                  {[event.scope, event.actor, event.created_at].join(", ")}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  );
+
   return (
-    <div className="workspace-shell">
+    <div
+      className="workspace-shell"
+      data-panel={rightPanelOpen ? "open" : "closed"}
+      style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
+    >
       <nav className="app-rail" aria-label="Workspace sections">
         <button
           type="button"
@@ -2213,6 +2612,14 @@ export function App() {
           </button>
           <h1>Baton</h1>
           <span className="workspace__version">v{version}</span>
+          <button
+            type="button"
+            data-action="toggle-right-panel"
+            aria-expanded={rightPanelOpen}
+            onClick={toggleRightPanel}
+          >
+            Panel
+          </button>
           <button type="button" data-action="pop-out" onClick={popOut}>
             Pop out
           </button>
@@ -2938,6 +3345,7 @@ export function App() {
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>
           <li><span>Command palette</span><span className="tab-origin">Ctrl+K or Cmd+K</span></li>
           <li><span>History back/forward</span><span className="tab-origin">Ctrl+[ / Ctrl+] or Cmd+[ / Cmd+]</span></li>
+          <li><span>Toggle right panel</span><span className="tab-origin">Ctrl+Alt+B or Cmd+Alt+B</span></li>
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
@@ -3303,295 +3711,65 @@ export function App() {
           </article>
         ) : null}
       </section>
-      <section className="files" aria-labelledby="files-heading" data-files>
-        <div className="section-header">
-          <h2 id="files-heading">Files</h2>
-        </div>
-        <div className="open-row">
-          <label>
-            File name
-            <input
-              name="fileQuery"
-              type="text"
-              value={fileQuery}
-              onChange={(event) => setFileQuery(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            data-action="file-search"
-            onClick={() => void searchFiles()}
-            disabled={filesBusy}
-          >
-            Find files
-          </button>
-        </div>
-        {fileResults.length === 0 ? (
-          <p className="workspace__detail">No files loaded.</p>
-        ) : (
-          <ul className="grant-list" data-file-results>
-            {fileResults.map((path) => (
-              <li key={path}>
-                <button
-                  type="button"
-                  data-action="file-open"
-                  data-path={path}
-                  onClick={() => void openFile(path)}
-                >
-                  {path}
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        <div className="open-row">
-          <label>
-            Content search
-            <input
-              name="grepQuery"
-              type="text"
-              value={grepQuery}
-              onChange={(event) => setGrepQuery(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            data-action="grep-search"
-            onClick={() => void searchGrep()}
-            disabled={filesBusy || !grepQuery.trim()}
-          >
-            Search contents
-          </button>
-        </div>
-        {grepResults.length > 0 ? (
-          <ul className="grant-list" data-grep-results>
-            {grepResults.map((match) => (
-              <li key={`${match.path}:${match.line}`}>
-                <span>
-                  {match.path}:{match.line}
-                </span>
-                <span className="tab-origin">{match.text}</span>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        {filePreview ? (
-          <pre data-file-preview>{filePreview.text || "Empty file."}</pre>
-        ) : null}
-      </section>
-      <section className="changes" aria-labelledby="changes-heading" data-changes>
-        <div className="section-header">
-          <h2 id="changes-heading">Changes</h2>
-          <button
-            type="button"
-            data-action="refresh-changes"
-            onClick={() => void refreshChanges()}
-            disabled={changesBusy}
-          >
-            {changesBusy ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-        <h3>Latest diff</h3>
-        {latestDiff?.diff ? (
-          <pre data-latest-diff>{latestDiff.diff}</pre>
-        ) : (
-          <p className="workspace__detail">No diff recorded.</p>
-        )}
-        <h3>Checkpoints</h3>
-        {checkpoints.length === 0 ? (
-          <p className="workspace__detail">No checkpoints recorded.</p>
-        ) : (
-          <ul className="grant-list" data-checkpoints>
-            {checkpoints.map((checkpoint) => (
-              <li key={checkpoint.turn}>
-                <span>Turn {checkpoint.turn}</span>
-                <button
-                  type="button"
-                  data-action="view-checkpoint"
-                  data-turn={checkpoint.turn}
-                  onClick={() => void viewCheckpoint(checkpoint.turn)}
-                >
-                  View diff
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {checkpointDiff ? (
-          <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
-        ) : null}
-      </section>
-      <section className="worktrees" aria-labelledby="worktrees-heading" data-worktrees>
-        <div className="section-header">
-          <h2 id="worktrees-heading">Worktrees</h2>
-          <button
-            type="button"
-            data-action="refresh-worktrees"
-            onClick={() => void refreshWorktrees()}
-            disabled={worktreesBusy}
-          >
-            {worktreesBusy ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-        {worktrees.length === 0 ? (
-          <p className="workspace__detail">No worktrees found.</p>
-        ) : (
-          <ul className="grant-list" data-worktree-rows>
-            {worktrees.map((worktree) => (
-              <li key={worktree.path}>
-                <span>{worktree.path}</span>
-                <span className="tab-origin">
-                  {[worktree.branch, worktree.detached ? "detached" : null]
-                    .filter(Boolean)
-                    .join(", ")}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <section className="usage" aria-labelledby="usage-heading" data-usage>
-        <div className="section-header">
-          <h2 id="usage-heading">Usage</h2>
-          <button
-            type="button"
-            data-action="refresh-usage"
-            onClick={() => void refreshUsage()}
-            disabled={usageBusy}
-          >
-            {usageBusy ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-        {!usage || usage.rows.length === 0 ? (
-          <p className="workspace__detail">No usage recorded.</p>
-        ) : (
-          <ul className="grant-list" data-usage-rows>
-            <li>
-              <span>Input tokens</span>
-              <span>{usage.totals.input_tokens}</span>
-            </li>
-            <li>
-              <span>Output tokens</span>
-              <span>{usage.totals.output_tokens}</span>
-            </li>
-            <li>
-              <span>Cache read</span>
-              <span>{usage.totals.cache_read_tokens}</span>
-            </li>
-            <li>
-              <span>Cache creation</span>
-              <span>{usage.totals.cache_creation_tokens}</span>
-            </li>
-            <li>
-              <span>Cost (USD)</span>
-              <span>{usage.totals.cost_usd.toFixed(4)}</span>
-            </li>
-            {usage.rows.map((row) => (
-              <li key={`${row.turn}:${row.created_at}`}>
-                <span>Turn {row.turn}</span>
-                <span className="tab-origin">
-                  {[row.provider, row.model, `${row.input_tokens} in`, `${row.output_tokens} out`]
-                    .filter(Boolean)
-                    .join(", ")}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-      <section className="activity" aria-labelledby="activity-heading" data-activity>
-        <div className="section-header">
-          <h2 id="activity-heading">Activity</h2>
-          <button
-            type="button"
-            data-action="refresh-activity"
-            onClick={() => void refreshActivity()}
-            disabled={activityBusy}
-          >
-            {activityBusy ? "Refreshing..." : "Refresh"}
-          </button>
-        </div>
-        <h3>Subagents</h3>
-        {subagents.length === 0 ? (
-          <p className="workspace__detail">No subagents recorded.</p>
-        ) : (
-          <ul className="grant-list" data-subagents>
-            {subagents.map((subagent) => (
-              <li key={`${subagent.thread_id}:${subagent.turn}:${subagent.name}`}>
-                <button
-                  type="button"
-                  className="thread-row"
-                  data-action="open-subagent"
-                  onClick={() => setSelectedSubagent(subagent)}
-                >
-                  <span>{subagent.name}</span>
-                  <span className="tab-origin">
-                    {[subagent.status, subagent.provider, subagent.thread_title]
-                      .filter(Boolean)
-                      .join(", ")}
-                  </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        <h3>Orchestration</h3>
-        {runs.length === 0 ? (
-          <p className="workspace__detail">No orchestration runs.</p>
-        ) : (
-          <ul className="grant-list" data-orchestration>
-            {runs.map((run) => (
-              <li key={run.id}>
-                <button
-                  type="button"
-                  className="thread-row"
-                  data-action="toggle-run"
-                  data-run-id={run.id}
-                  aria-expanded={expandedRun === run.id}
-                  onClick={() =>
-                    setExpandedRun((current) => (current === run.id ? null : run.id))
-                  }
-                >
-                  <span>{run.goal}</span>
-                  <span className="tab-origin">
-                    {[run.status, `${run.tasks.length} task(s)`].join(", ")}
-                  </span>
-                </button>
-                {expandedRun === run.id ? (
-                  <ul className="grant-list" data-run-tasks>
-                    {run.tasks.map((task) => (
-                      <li key={task.id}>
-                        <span>{task.title}</span>
-                        <span className="tab-origin">
-                          {[task.status, task.provider, task.branch]
-                            .filter(Boolean)
-                            .join(", ")}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        )}
-        <h3>Audit</h3>
-        {auditEvents.length === 0 ? (
-          <p className="workspace__detail">No audit events.</p>
-        ) : (
-          <ul className="grant-list" data-audit>
-            {auditEvents.map((event) => (
-              <li key={event.id}>
-                <span>{event.action}</span>
-                <span className="tab-origin">
-                  {[event.scope, event.actor, event.created_at].join(", ")}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
+      {rightPanelOpen ? null : surfaces}
       </main>
+      {rightPanelOpen ? (
+        <aside
+          className="right-panel"
+          aria-label="Right panel"
+          data-right-panel
+          data-active={rightPanelTab}
+          style={
+            { "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties
+          }
+        >
+          <div className="right-panel__header">
+            <div className="right-panel__tabs" role="tablist" aria-label="Surfaces">
+              {RIGHT_TABS.map((tab, index) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={rightPanelTab === tab.id}
+                  data-right-tab={tab.id}
+                  onClick={() => openRightPanel(tab.id)}
+                  onKeyDown={(event) => rightTabKey(event, index)}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              data-action="close-right-panel"
+              aria-label="Close right panel"
+              onClick={toggleRightPanel}
+            >
+              Close
+            </button>
+          </div>
+          <div
+            id="right-panel-body"
+            className="right-panel__body"
+            ref={setRightPanelSlot}
+          />
+          <div
+            className="right-panel__resize"
+            role="separator"
+            aria-label="Resize right panel"
+            aria-orientation="vertical"
+            aria-valuenow={rightPanelWidth}
+            aria-valuemin={320}
+            aria-valuemax={760}
+            tabIndex={0}
+            onPointerDown={beginRightResize}
+            onKeyDown={rightResizeKey}
+          />
+        </aside>
+      ) : null}
+      {rightPanelOpen && rightPanelSlot
+        ? createPortal(surfaces, rightPanelSlot)
+        : null}
       {selectedSubagent ? (
         <aside className="subagent-sheet" aria-label="Subagent detail" data-subagent-sheet>
           <div className="section-header">

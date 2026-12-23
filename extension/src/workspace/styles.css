@@ -918,6 +918,41 @@ body {
   margin-top: 8px;
 }
 
+.drafts {
+  display: grid;
+  gap: 6px;
+  padding: 8px 0;
+  border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+}
+
+.drafts h3 {
+  margin: 0;
+  font-size: 13px;
+}
+
+.drafts li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.drafts .thread-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.find-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.find-bar input {
+  flex: 1;
+  min-width: 0;
+}
+
 .sidebar__header {
   display: flex;
   align-items: center;

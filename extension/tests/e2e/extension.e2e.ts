@@ -453,6 +453,48 @@ try {
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
 
+  // Drafts: a composer draft persists, restores from the sidebar, and discards.
+  await workspace.locator('textarea[name="prompt"]').fill("draft note");
+  await workspace.locator("[data-drafts]").waitFor({ timeout: 15000 });
+  const draftRow = workspace.locator("[data-drafts] [data-draft-id]").first();
+  await draftRow.locator(".thread-row").click();
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector('textarea[name="prompt"]') as HTMLTextAreaElement)
+        ?.value === "draft note",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator("[data-drafts] [data-draft-id]")
+    .first()
+    .locator('[data-action="discard-draft"]')
+    .click();
+  await workspace
+    .locator("[data-drafts]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
+  // Find: Ctrl+F filters the transcript and Escape closes the bar.
+  await workspace.keyboard.press("Control+f");
+  await workspace.locator("[data-find]").waitFor({ timeout: 15000 });
+  await workspace.locator('input[name="findQuery"]').fill("rewrote");
+  await workspace
+    .locator("[data-find]")
+    .getByText(/match/)
+    .waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Escape");
+  await workspace.locator("[data-find]").waitFor({ state: "detached", timeout: 15000 });
+
+  // Pop out opens a second workspace window.
+  const popupPromise = context.waitForEvent("page", { timeout: 15000 });
+  await workspace.locator('[data-action="pop-out"]').click();
+  const popup = await popupPromise;
+  await popup.waitForLoadState("domcontentloaded");
+  if (!popup.url().includes("workspace.html")) {
+    throw new Error(`unexpected pop-out URL: ${popup.url()}`);
+  }
+  await popup.close();
+
   // Queue controls: a running turn accepts follow-ups, one can be removed,
   // and the remaining follow-up drains into its own turn.
   await workspace.waitForFunction(

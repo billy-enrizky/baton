@@ -1090,7 +1090,8 @@ textarea:focus-visible {
 .right-panel[data-active="changes"] .right-panel__body > [data-surface="changes"],
 .right-panel[data-active="worktrees"] .right-panel__body > [data-surface="worktrees"],
 .right-panel[data-active="usage"] .right-panel__body > [data-surface="usage"],
-.right-panel[data-active="activity"] .right-panel__body > [data-surface="activity"] {
+.right-panel[data-active="activity"] .right-panel__body > [data-surface="activity"],
+.right-panel[data-active="agents"] .right-panel__body > [data-surface="agents"] {
   display: block;
 }
 
@@ -1248,7 +1249,8 @@ textarea:focus-visible {
   font-size: 12px;
 }
 
-.sidebar__search input {
+.sidebar__search input,
+.agent-search input {
   min-width: 0;
   border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
   border-radius: 6px;
@@ -1256,6 +1258,13 @@ textarea:focus-visible {
   color: CanvasText;
   padding: 6px 8px;
   font: inherit;
+}
+
+.agent-search {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0;
+  font-size: 12px;
 }
 
 .thread-row-wrap {

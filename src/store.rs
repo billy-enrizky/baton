@@ -583,6 +583,27 @@ pub enum QueueDeleteOutcome {
     Conflict(String),
 }
 
+/// The result of one remote queue add. The queue row, audit row, and
+/// idempotency claim commit together, so a retry cannot enqueue twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueAddOutcome {
+    Added { id: i64, event: Box<AuditEventRow> },
+    Replayed(String),
+    Conflict(String),
+}
+
+/// The result of one remote queue clear. The delete, audit row, and
+/// idempotency claim commit together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueClearOutcome {
+    Cleared {
+        count: usize,
+        event: Box<AuditEventRow>,
+    },
+    Replayed(String),
+    Conflict(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct MessageRow {
     pub id: i64,
@@ -6381,6 +6402,57 @@ impl BatonStore {
         Ok(Self::audit_event_row(id, created_at, event))
     }
 
+    /// Enqueues one follow-up with its audit row and an idempotency claim in
+    /// one transaction. A replay returns the stored response and adds nothing.
+    pub fn enqueue_message_with_audit_idempotent(
+        &self,
+        thread_id: &str,
+        text: &str,
+        key: &str,
+        operation: &str,
+        response: &str,
+        event: &NewAuditEvent,
+    ) -> Result<QueueAddOutcome> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "DELETE FROM idempotent_requests WHERE created_at < ?",
+            params![idempotency_cutoff()],
+        )?;
+        let stored: Option<(String, String)> = write
+            .query_row(
+                "SELECT operation, response FROM idempotent_requests WHERE key = ?",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_operation, stored_response)) = stored {
+            write.commit()?;
+            return if stored_operation == operation {
+                Ok(QueueAddOutcome::Replayed(stored_response))
+            } else {
+                Ok(QueueAddOutcome::Conflict(format!(
+                    "idempotency key was used for {stored_operation}, not {operation}"
+                )))
+            };
+        }
+        write.execute(
+            "INSERT INTO queued_messages (thread_id, text, created_at) VALUES (?, ?, ?)",
+            params![thread_id, text, created_at],
+        )?;
+        let queue_id = write.last_insert_rowid();
+        let audit_id = Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.execute(
+            "INSERT INTO idempotent_requests (key, operation, thread_id, response, created_at) VALUES (?, ?, ?, ?, ?)",
+            params![key, operation, thread_id, response, created_at],
+        )?;
+        write.commit()?;
+        Ok(QueueAddOutcome::Added {
+            id: queue_id,
+            event: Box::new(Self::audit_event_row(audit_id, created_at, event)),
+        })
+    }
+
     pub fn list_queued_messages(&self, thread_id: &str) -> Result<Vec<String>> {
         let mut statement = self
             .db
@@ -6614,6 +6686,60 @@ impl BatonStore {
         let id = Self::insert_audit_event_in(&write, event, &created_at)?;
         write.commit()?;
         Ok(Self::audit_event_row(id, created_at, event))
+    }
+
+    /// Clears one thread's queue with its audit row and idempotency claim in
+    /// one transaction. A replay reports the stored response and deletes
+    /// nothing that was queued after the first call.
+    pub fn clear_queued_messages_with_audit_idempotent(
+        &self,
+        thread_id: &str,
+        key: &str,
+        operation: &str,
+        response: &str,
+        event: &NewAuditEvent,
+    ) -> Result<QueueClearOutcome> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "DELETE FROM idempotent_requests WHERE created_at < ?",
+            params![idempotency_cutoff()],
+        )?;
+        let stored: Option<(String, String)> = write
+            .query_row(
+                "SELECT operation, response FROM idempotent_requests WHERE key = ?",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_operation, stored_response)) = stored {
+            write.commit()?;
+            return if stored_operation == operation {
+                Ok(QueueClearOutcome::Replayed(stored_response))
+            } else {
+                Ok(QueueClearOutcome::Conflict(format!(
+                    "idempotency key was used for {stored_operation}, not {operation}"
+                )))
+            };
+        }
+        let count = write.execute(
+            "DELETE FROM queued_messages WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        write.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        let audit_id = Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.execute(
+            "INSERT INTO idempotent_requests (key, operation, thread_id, response, created_at) VALUES (?, ?, ?, ?, ?)",
+            params![key, operation, thread_id, response, created_at],
+        )?;
+        write.commit()?;
+        Ok(QueueClearOutcome::Cleared {
+            count,
+            event: Box::new(Self::audit_event_row(audit_id, created_at, event)),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8434,6 +8560,119 @@ mod tests {
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].action, "queue.add");
         assert_eq!(audit[0].scope, crate::audit::OPERATE_SCOPE);
+    }
+
+    #[test]
+    fn queue_add_and_clear_are_idempotent_with_audit() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "queued".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let add_event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::QueueAdd,
+            &serde_json::json!({"thread_id": thread.id, "bytes": 8}),
+        )
+        .unwrap();
+        let add_body = serde_json::json!({"thread_id": thread.id, "queued": true}).to_string();
+        let added = store
+            .enqueue_message_with_audit_idempotent(
+                &thread.id,
+                "follow up",
+                "queue-add-1",
+                "queue-add",
+                &add_body,
+                &add_event,
+            )
+            .unwrap();
+        let crate::store::QueueAddOutcome::Added { id, .. } = added else {
+            panic!("first add must insert: {added:?}");
+        };
+        assert!(id > 0);
+        let replay = store
+            .enqueue_message_with_audit_idempotent(
+                &thread.id,
+                "follow up",
+                "queue-add-1",
+                "queue-add",
+                &add_body,
+                &add_event,
+            )
+            .unwrap();
+        assert_eq!(
+            replay,
+            crate::store::QueueAddOutcome::Replayed(add_body.clone())
+        );
+        let conflict = store
+            .enqueue_message_with_audit_idempotent(
+                &thread.id,
+                "follow up",
+                "queue-add-1",
+                "other",
+                &add_body,
+                &add_event,
+            )
+            .unwrap();
+        assert!(matches!(
+            conflict,
+            crate::store::QueueAddOutcome::Conflict(_)
+        ));
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["follow up".to_string()]
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+
+        let clear_event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::QueueClear,
+            &serde_json::json!({"thread_id": thread.id, "clear": true}),
+        )
+        .unwrap();
+        let clear_body = serde_json::json!({"thread_id": thread.id, "cleared": true}).to_string();
+        let cleared = store
+            .clear_queued_messages_with_audit_idempotent(
+                &thread.id,
+                "queue-clear-1",
+                "queue-clear",
+                &clear_body,
+                &clear_event,
+            )
+            .unwrap();
+        assert!(matches!(
+            cleared,
+            crate::store::QueueClearOutcome::Cleared { count: 1, .. }
+        ));
+        let replay = store
+            .clear_queued_messages_with_audit_idempotent(
+                &thread.id,
+                "queue-clear-1",
+                "queue-clear",
+                &clear_body,
+                &clear_event,
+            )
+            .unwrap();
+        assert_eq!(
+            replay,
+            crate::store::QueueClearOutcome::Replayed(clear_body)
+        );
+        assert!(store.list_queued_messages(&thread.id).unwrap().is_empty());
+        let audit = store.list_audit_events(10).unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0].action, "queue.clear", "newest audit row first");
+        assert_eq!(audit[1].action, "queue.add");
     }
 
     #[test]

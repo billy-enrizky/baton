@@ -70,6 +70,26 @@ export type MessagesPage = {
   live: { text: string; streaming: boolean } | null;
 };
 
+export type QueueEntry = {
+  id: number;
+  text: string;
+};
+
+export type QueuePage = {
+  thread_id: string;
+  count: number;
+  queue: QueueEntry[];
+};
+
+export type QueueDrainResult = {
+  thread_id: string;
+  drained: boolean;
+  busy: boolean;
+  count: number;
+  queue_id?: number;
+  text?: string;
+};
+
 let nextId = 1;
 
 export async function request<T>(

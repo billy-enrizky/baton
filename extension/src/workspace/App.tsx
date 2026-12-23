@@ -23,6 +23,9 @@ import {
   type ModelCatalog,
   type OpenBrowserInstallResult,
   type OpenBrowserStatus,
+  type QueueDrainResult,
+  type QueueEntry,
+  type QueuePage,
   type Thread,
   type ThreadSummary,
 } from "./catalog";
@@ -96,7 +99,9 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState("");
   const [polling, setPolling] = useState(false);
+  const [turnRunning, setTurnRunning] = useState(false);
   const [sending, setSending] = useState(false);
+  const [queue, setQueue] = useState<QueueEntry[]>([]);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -127,6 +132,7 @@ export function App() {
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
+  const draining = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const visibleThreads = threads.filter((entry) => {
@@ -161,6 +167,13 @@ export function App() {
         if (active && savedThread?.id) {
           setThread(savedThread);
           setPolling(true);
+          void request<QueuePage>("queue", { thread: savedThread.id })
+            .then((page) => {
+              if (active) setQueue(page.queue);
+            })
+            .catch((caught) => {
+              if (active) setError(String(caught));
+            });
         }
         type BridgeReply = {
           ok?: boolean;
@@ -233,7 +246,7 @@ export function App() {
     let active = true;
     let timer = 0;
     let sawActivity = false;
-    const startedAt = Date.now();
+    let startedAt = Date.now();
     const tick = async () => {
       try {
         const page = await request<MessagesPage>("messages", {
@@ -247,11 +260,34 @@ export function App() {
           setMessages((current) => [...current, ...page.messages]);
           cursor.current = page.cursor;
         }
-        if (page.running_turns > 0 || page.live) sawActivity = true;
+        const running = page.running_turns > 0 || Boolean(page.live);
+        setTurnRunning(running);
+        if (running) sawActivity = true;
         setLive(page.live?.text ?? "");
-        if (sawActivity && page.running_turns === 0 && !page.live) {
-          setPolling(false);
-          return;
+        if (sawActivity && !running) {
+          const queued = await request<QueuePage>("queue", { thread: thread.id });
+          if (!active) return;
+          setQueue(queued.queue);
+          if (queued.queue.length > 0) {
+            const outcome = await drainNext(thread.id);
+            if (!active) return;
+            if (outcome === "drained") {
+              sawActivity = false;
+              startedAt = Date.now();
+              setLive("");
+            } else if (outcome === "busy" || outcome === null) {
+              // A turn is still settling or another drain is in flight.
+              // The next tick observes it and drains when it ends.
+            } else {
+              setTurnRunning(false);
+              setPolling(false);
+              return;
+            }
+          } else {
+            setTurnRunning(false);
+            setPolling(false);
+            return;
+          }
         }
         if (!sawActivity && Date.now() - startedAt > 15000) {
           setError("the turn did not start");
@@ -315,6 +351,75 @@ export function App() {
     }
   }
 
+  async function refreshQueue(threadId: string) {
+    try {
+      const page = await request<QueuePage>("queue", { thread: threadId });
+      setQueue(page.queue);
+      return page.queue;
+    } catch (caught) {
+      setError(String(caught));
+      return [];
+    }
+  }
+
+  async function drainNext(
+    threadId: string,
+  ): Promise<"drained" | "busy" | "idle" | "error" | null> {
+    if (draining.current) return null;
+    draining.current = true;
+    try {
+      const result = await request<QueueDrainResult>("queue-drain", {
+        thread: threadId,
+        idempotency_key: crypto.randomUUID(),
+      });
+      await refreshQueue(threadId);
+      if (result.drained) {
+        setTurnRunning(true);
+        setPolling(true);
+        return "drained";
+      }
+      if (result.busy) {
+        setPolling(true);
+        return "busy";
+      }
+      return "idle";
+    } catch (caught) {
+      setError(String(caught));
+      return "error";
+    } finally {
+      draining.current = false;
+    }
+  }
+
+  async function deleteQueued(queueId: number) {
+    if (!thread) return;
+    setError(null);
+    try {
+      await request("queue-delete", {
+        thread: thread.id,
+        id: queueId,
+        idempotency_key: crypto.randomUUID(),
+      });
+      await refreshQueue(thread.id);
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
+  async function clearQueue() {
+    if (!thread) return;
+    setError(null);
+    try {
+      await request("queue-clear", {
+        thread: thread.id,
+        idempotency_key: crypto.randomUUID(),
+      });
+      await refreshQueue(thread.id);
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
   function toggleSidebar() {
     setSidebarOpen((current) => {
       const next = !current;
@@ -328,6 +433,10 @@ export function App() {
     setMessages([]);
     setLive("");
     setPrompt("");
+    setQueue([]);
+    setTurnRunning(false);
+    setPolling(false);
+    void chrome.storage.local.remove("thread");
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
   }
 
@@ -407,9 +516,12 @@ export function App() {
     cursor.current = 0;
     setMessages([]);
     setLive("");
+    setQueue([]);
+    setTurnRunning(summary.running_turns > 0);
     setThread(next);
     setPolling(true);
     void chrome.storage.local.set({ thread: next });
+    void refreshQueue(summary.id);
   }
 
   async function loadHarness(harness: Harness) {
@@ -671,25 +783,44 @@ export function App() {
     setSending(true);
     setError(null);
     try {
-      const created = await request<{ thread: Thread }>("thread-create", {
-        cwd: cwd || undefined,
-        provider: selected,
-        model: model || undefined,
-        effort: effort || undefined,
-        title: "Browser thread",
-      });
-      await request("submit", {
-        thread: created.thread.id,
-        text: prompt,
-        idempotency_key: crypto.randomUUID(),
-      });
-      cursor.current = 0;
-      setMessages([]);
-      setLive("");
-      setThread(created.thread);
-      void chrome.storage.local.set({ thread: created.thread });
-      setPrompt("");
-      setPolling(true);
+      let target = thread;
+      if (!target) {
+        const created = await request<{ thread: Thread }>("thread-create", {
+          cwd: cwd || undefined,
+          provider: selected,
+          model: model || undefined,
+          effort: effort || undefined,
+          title: "Browser thread",
+        });
+        target = created.thread;
+        cursor.current = 0;
+        setMessages([]);
+        setLive("");
+        setThread(target);
+        void chrome.storage.local.set({ thread: target });
+      }
+      const text = prompt;
+      if (turnRunning || polling || queue.length > 0) {
+        await request("queue-add", {
+          thread: target.id,
+          text,
+          idempotency_key: crypto.randomUUID(),
+        });
+        setPrompt("");
+        const entries = await refreshQueue(target.id);
+        if (entries.length > 0) {
+          await drainNext(target.id);
+        }
+      } else {
+        await request("submit", {
+          thread: target.id,
+          text,
+          idempotency_key: crypto.randomUUID(),
+        });
+        setPrompt("");
+        setTurnRunning(true);
+        setPolling(true);
+      }
       void refreshThreads();
     } catch (caught) {
       setError(String(caught));
@@ -1015,11 +1146,55 @@ export function App() {
           type="button"
           data-action="send"
           onClick={() => void send()}
-          disabled={!prompt.trim() || sending || polling}
+          disabled={!prompt.trim() || sending}
         >
-          {sending ? "Starting..." : polling ? "Turn running..." : "Send prompt"}
+          {sending
+            ? "Starting..."
+            : turnRunning
+              ? prompt.trim()
+                ? "Queue prompt"
+                : "Turn running..."
+              : queue.length > 0
+                ? "Queue prompt"
+                : "Send prompt"}
         </button>
       </section>
+      {thread ? (
+        <section className="queue" aria-labelledby="queue-heading" data-queue>
+          <div className="section-header">
+            <h2 id="queue-heading">
+              Queue{queue.length > 0 ? ` (${queue.length})` : ""}
+            </h2>
+            {queue.length > 0 ? (
+              <button
+                type="button"
+                data-action="clear-queue"
+                onClick={() => void clearQueue()}
+              >
+                Clear queue
+              </button>
+            ) : null}
+          </div>
+          {queue.length === 0 ? (
+            <p className="workspace__detail">No queued follow-ups.</p>
+          ) : (
+            <ul className="grant-list queue-list">
+              {queue.map((entry) => (
+                <li key={entry.id} data-queue-id={entry.id}>
+                  <span className="queue-text">{entry.text}</span>
+                  <button
+                    type="button"
+                    data-action="delete-queued"
+                    onClick={() => void deleteQueued(entry.id)}
+                  >
+                    Remove
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      ) : null}
       <section className="terminal-section" aria-label="Terminal">
         <div className="terminal-header">
           <h2>Terminal</h2>

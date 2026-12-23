@@ -232,6 +232,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
     ("/sessions", "resume a Claude, Codex, Cursor, Grok, Antigravity, or OpenCode session in a new thread"),
+    ("/import", "import up to 50 recent local harness sessions as threads"),
     ("/resume", "resume a recent provider session as a new thread: /resume [provider]"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
@@ -1029,6 +1030,10 @@ struct DoctorUpdateRow {
 struct SessionsPickerEvent {
     provider: Option<ProviderId>,
     result: Result<Vec<crate::scanner::DiscoveredSession>, String>,
+}
+
+struct SessionImportEvent {
+    result: Result<crate::scanner::SessionImportReport, String>,
 }
 
 enum RegistryPickerEvent {
@@ -2886,6 +2891,9 @@ pub struct TuiState {
     task_folder_pending: Option<TaskFolderPending>,
     sessions_picker_sender: std::sync::mpsc::Sender<SessionsPickerEvent>,
     sessions_picker_receiver: std::sync::mpsc::Receiver<SessionsPickerEvent>,
+    session_import_sender: std::sync::mpsc::Sender<SessionImportEvent>,
+    session_import_receiver: std::sync::mpsc::Receiver<SessionImportEvent>,
+    session_import_pending: bool,
     files_picker_include_ignored: bool,
     /// True while the files picker stages attachments instead of inserting a path.
     files_picker_attach: bool,
@@ -2988,6 +2996,62 @@ pub struct TuiLaunch {
     pub client_refusal: Option<String>,
 }
 
+struct SessionImportRequest {
+    store: Arc<Mutex<BatonStore>>,
+    sender: std::sync::mpsc::Sender<SessionImportEvent>,
+    home: std::path::PathBuf,
+    cwd: String,
+    claude_projects: std::path::PathBuf,
+    codex_sessions: std::path::PathBuf,
+    cursor_home: std::path::PathBuf,
+    grok_home: std::path::PathBuf,
+    gemini_home: std::path::PathBuf,
+    opencode_bin: String,
+    limit: usize,
+    marker: Option<std::path::PathBuf>,
+}
+
+fn spawn_session_import(request: SessionImportRequest) {
+    std::thread::spawn(move || {
+        let SessionImportRequest {
+            store,
+            sender,
+            home,
+            cwd,
+            claude_projects,
+            codex_sessions,
+            cursor_home,
+            grok_home,
+            gemini_home,
+            opencode_bin,
+            limit,
+            marker,
+        } = request;
+        let result = crate::scanner::import_recent_sessions(
+            &store,
+            crate::scanner::SessionSources {
+                claude_projects: &claude_projects,
+                codex_sessions: &codex_sessions,
+                cursor_home: Some(&cursor_home),
+                grok_home: Some(&grok_home),
+                gemini_home: Some(&gemini_home),
+                opencode_bin: Some(opencode_bin.as_str()),
+            },
+            None,
+            limit,
+            &home,
+            &cwd,
+        )
+        .map_err(|error| error.to_string());
+        if result.is_ok() {
+            if let Some(marker) = marker.as_ref() {
+                let _ = std::fs::write(marker, b"1");
+            }
+        }
+        let _ = sender.send(SessionImportEvent { result });
+    });
+}
+
 pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let TuiLaunch {
         home,
@@ -3064,6 +3128,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (doctor_update_sender, doctor_update_receiver) = std::sync::mpsc::channel();
     let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
+    let (session_import_sender, session_import_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
     let (skills_registry_sender, skills_registry_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
@@ -3097,6 +3162,25 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let mcp_adoption_notice = crate::sync::adopt_harness_mcp_servers(&home)
         .ok()
         .and_then(|report| report.notice());
+    let auto_session_import = client_refusal.is_none() && !home.join(".sessions-adopted").exists();
+    if auto_session_import {
+        spawn_session_import(SessionImportRequest {
+            store: store.clone(),
+            sender: session_import_sender.clone(),
+            home: home.clone(),
+            cwd: thread.cwd.clone(),
+            claude_projects: crate::paths::claude_global_settings_dir().join("projects"),
+            codex_sessions: crate::paths::codex_global_home().join("sessions"),
+            cursor_home: cursor_home.clone(),
+            grok_home: grok_home.clone(),
+            gemini_home: crate::paths::gemini_global_home(),
+            opencode_bin: crate::scanner::opencode_binary(),
+            limit: 10,
+            marker: Some(home.join(".sessions-adopted")),
+        });
+    }
+    let startup_notice = mcp_adoption_notice
+        .or_else(|| auto_session_import.then(|| "importing recent local sessions".to_string()));
     let mut state = TuiState {
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
@@ -3210,7 +3294,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         activity: None,
         multi: None,
         parallel_turns: std::collections::BTreeSet::new(),
-        notice: mcp_adoption_notice,
+        notice: startup_notice,
         client_refusal: client_refusal.clone(),
         diff_output: None,
         diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
@@ -3291,6 +3375,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         task_folder_pending: None,
         sessions_picker_sender,
         sessions_picker_receiver,
+        session_import_sender,
+        session_import_receiver,
+        session_import_pending: auto_session_import,
         files_picker_include_ignored: false,
         files_picker_attach: false,
         files_picker_preview: std::cell::RefCell::new(None),
@@ -3604,6 +3691,10 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         }
         while let Ok(event) = state.compact_receiver.try_recv() {
             apply_compact_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.session_import_receiver.try_recv() {
+            apply_session_import_event(&mut state, event);
             redraw = true;
         }
         let mut files_events = Vec::new();
@@ -9495,6 +9586,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/unarchive", _) => Some("unarchive [thread id or title]"),
         ("/threads", "all") => Some("threads all"),
         ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|antigravity|opencode]"),
+        ("/import", _) => Some("import (no arguments; imports up to 50 recent local sessions)"),
         ("/resume", _) => Some("resume [claude|codex|cursor|grok|antigravity|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
@@ -20942,6 +21034,14 @@ fn apply_skills_registry_picker_event(
     }
 }
 
+fn apply_session_import_event(state: &mut TuiState, event: SessionImportEvent) {
+    state.session_import_pending = false;
+    state.notice = Some(match event.result {
+        Ok(report) => report.notice(),
+        Err(error) => format!("session import failed: {error}"),
+    });
+}
+
 fn apply_sessions_picker_event(state: &mut TuiState, event: SessionsPickerEvent) {
     if !matches!(
         &state.overlay,
@@ -28228,6 +28328,32 @@ fn handle_command(
                     action: ThreadPickerAction::Open,
                 };
             }
+        }
+        "/import" => {
+            if !args.is_empty() {
+                state.notice = Some("use /import".into());
+                return;
+            }
+            if state.session_import_pending {
+                state.notice = Some("a local session import is already running".into());
+                return;
+            }
+            state.session_import_pending = true;
+            state.notice = Some("importing recent local sessions".into());
+            spawn_session_import(SessionImportRequest {
+                store: store.clone(),
+                sender: state.session_import_sender.clone(),
+                home: state.home.clone(),
+                cwd: state.thread.cwd.clone(),
+                claude_projects: crate::paths::claude_global_settings_dir().join("projects"),
+                codex_sessions: crate::paths::codex_global_home().join("sessions"),
+                cursor_home: state.cursor_home.clone(),
+                grok_home: state.grok_home.clone(),
+                gemini_home: crate::paths::gemini_global_home(),
+                opencode_bin: crate::scanner::opencode_binary(),
+                limit: 50,
+                marker: None,
+            });
         }
         "/sessions" | "/resume" => {
             let provider = match (args.first().map(String::as_str), args.len()) {
@@ -46944,6 +47070,7 @@ mod tests {
         let (doctor_update_sender, doctor_update_receiver) = std::sync::mpsc::channel();
         let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
         let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
+        let (session_import_sender, session_import_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
         let (skills_registry_sender, skills_registry_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
@@ -47176,6 +47303,9 @@ mod tests {
             task_folder_pending: None,
             sessions_picker_sender,
             sessions_picker_receiver,
+            session_import_sender,
+            session_import_receiver,
+            session_import_pending: false,
             files_picker_include_ignored: false,
             files_picker_attach: false,
             files_picker_preview: std::cell::RefCell::new(None),
@@ -59552,6 +59682,57 @@ mod tests {
                 provider: Some(ProviderId::Claude)
             }
         ));
+    }
+
+    #[test]
+    fn import_command_refuses_arguments_and_a_second_run() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/import extra");
+        assert_eq!(state.notice.as_deref(), Some("use /import"));
+        state.session_import_pending = true;
+        handle_command(&mut state, &store, &engine_command_sender, "/import");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("a local session import is already running")
+        );
+    }
+
+    #[test]
+    fn a_session_import_event_replaces_the_pending_notice() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.session_import_pending = true;
+        apply_session_import_event(
+            &mut state,
+            SessionImportEvent {
+                result: Ok(crate::scanner::SessionImportReport {
+                    imported: 2,
+                    skipped: 0,
+                }),
+            },
+        );
+        assert!(!state.session_import_pending);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("imported 2 local sessions as threads")
+        );
+
+        state.session_import_pending = true;
+        apply_session_import_event(
+            &mut state,
+            SessionImportEvent {
+                result: Err("cannot read the store".into()),
+            },
+        );
+        assert!(!state.session_import_pending);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("session import failed: cannot read the store")
+        );
     }
 
     #[test]

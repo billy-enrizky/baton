@@ -165,8 +165,11 @@ export function App() {
     { id: string; label: string; command: string }[]
   >([]);
   const [theme, setTheme] = useState("system");
+  const [accent, setAccent] = useState("#2dd4bf");
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [defaultCwd, setDefaultCwd] = useState("");
+  const [expandedRun, setExpandedRun] = useState<string | null>(null);
+  const [selectedSubagent, setSelectedSubagent] = useState<Subagent | null>(null);
   const [quickLabel, setQuickLabel] = useState("");
   const [quickCommand, setQuickCommand] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -253,6 +256,10 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    document.documentElement.style.setProperty("--accent", accent);
+  }, [accent]);
+
+  useEffect(() => {
     let active = true;
     const load = async () => {
       try {
@@ -264,6 +271,7 @@ export function App() {
           "drafts",
           "quickCommands",
           "theme",
+          "accent",
           "notificationsEnabled",
           "defaultCwd",
           "pinnedThreads",
@@ -276,6 +284,7 @@ export function App() {
           );
         }
         if (active && typeof stored.theme === "string") setTheme(stored.theme);
+        if (active && typeof stored.accent === "string") setAccent(stored.accent);
         if (active && stored.notificationsEnabled === false) setNotificationsEnabled(false);
         const savedDefaultCwd = stored.defaultCwd;
         if (active && typeof savedDefaultCwd === "string") {
@@ -2338,6 +2347,18 @@ export function App() {
               <option value="dark">Dark</option>
             </select>
           </label>
+          <label>
+            Accent
+            <input
+              name="accent"
+              type="color"
+              value={accent}
+              onChange={(event) => {
+                setAccent(event.target.value);
+                void chrome.storage.local.set({ accent: event.target.value });
+              }}
+            />
+          </label>
           <label className="settings__checkbox">
             <input
               name="notificationsEnabled"
@@ -2374,6 +2395,13 @@ export function App() {
             Save directory
           </button>
         </div>
+        <h3>Current project</h3>
+        <p className="workspace__detail" data-project-cwd>
+          {thread?.cwd ?? "No thread selected"}
+        </p>
+        <p className="workspace__detail" data-project-provider>
+          {thread ? `${thread.provider}${thread.model ? `, ${thread.model}` : ""}` : ""}
+        </p>
         <h3>Keyboard shortcuts</h3>
         <ul className="grant-list" data-shortcuts>
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>
@@ -2958,12 +2986,19 @@ export function App() {
           <ul className="grant-list" data-subagents>
             {subagents.map((subagent) => (
               <li key={`${subagent.thread_id}:${subagent.turn}:${subagent.name}`}>
-                <span>{subagent.name}</span>
-                <span className="tab-origin">
-                  {[subagent.status, subagent.provider, subagent.thread_title]
-                    .filter(Boolean)
-                    .join(", ")}
-                </span>
+                <button
+                  type="button"
+                  className="thread-row"
+                  data-action="open-subagent"
+                  onClick={() => setSelectedSubagent(subagent)}
+                >
+                  <span>{subagent.name}</span>
+                  <span className="tab-origin">
+                    {[subagent.status, subagent.provider, subagent.thread_title]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
+                </button>
               </li>
             ))}
           </ul>
@@ -2975,10 +3010,35 @@ export function App() {
           <ul className="grant-list" data-orchestration>
             {runs.map((run) => (
               <li key={run.id}>
-                <span>{run.goal}</span>
-                <span className="tab-origin">
-                  {[run.status, `${run.tasks.length} task(s)`].join(", ")}
-                </span>
+                <button
+                  type="button"
+                  className="thread-row"
+                  data-action="toggle-run"
+                  data-run-id={run.id}
+                  aria-expanded={expandedRun === run.id}
+                  onClick={() =>
+                    setExpandedRun((current) => (current === run.id ? null : run.id))
+                  }
+                >
+                  <span>{run.goal}</span>
+                  <span className="tab-origin">
+                    {[run.status, `${run.tasks.length} task(s)`].join(", ")}
+                  </span>
+                </button>
+                {expandedRun === run.id ? (
+                  <ul className="grant-list" data-run-tasks>
+                    {run.tasks.map((task) => (
+                      <li key={task.id}>
+                        <span>{task.title}</span>
+                        <span className="tab-origin">
+                          {[task.status, task.provider, task.branch]
+                            .filter(Boolean)
+                            .join(", ")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -3000,6 +3060,28 @@ export function App() {
         )}
       </section>
       </main>
+      {selectedSubagent ? (
+        <aside className="subagent-sheet" aria-label="Subagent detail" data-subagent-sheet>
+          <div className="section-header">
+            <h2>{selectedSubagent.name}</h2>
+            <button
+              type="button"
+              data-action="close-subagent"
+              onClick={() => setSelectedSubagent(null)}
+            >
+              Close
+            </button>
+          </div>
+          <ul className="grant-list">
+            <li><span>Status</span><span>{selectedSubagent.status}</span></li>
+            <li><span>Provider</span><span>{selectedSubagent.provider}</span></li>
+            <li><span>Thread</span><span>{selectedSubagent.thread_title}</span></li>
+            <li><span>Turn</span><span>{selectedSubagent.turn}</span></li>
+            <li><span>Effort</span><span>{selectedSubagent.effort ?? "default"}</span></li>
+            <li><span>Detail</span><span>{selectedSubagent.detail ?? "None"}</span></li>
+          </ul>
+        </aside>
+      ) : null}
       <footer className="status-bar" data-status-bar>
         <span>{status}</span>
         <span>{thread ? thread.title : "No thread"}</span>

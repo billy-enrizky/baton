@@ -211,7 +211,7 @@ def run(
         if surface in ("picker-auth", "picker-login", "picker-api"):
             os.write(master, b"/login\r" if surface == "picker-login" else b"/auth\r")
             if surface == "picker-login":
-                wait_screen("sign in |")
+                wait_screen("Sign in:")
                 target = provider_row
             elif surface == "picker-auth":
                 wait_screen("Billing mode:")

@@ -65,7 +65,7 @@ COMMANDS = [
     # with the Esc it already sends after every command.
     ("/file zzz", ["file attachments are supported on a Codex, Claude, or OpenCode 2 single-harness thread"]),
     ("/image zzz", ["image attachments are supported on a Codex, Claude, Grok, Cursor, OpenCode, Antigravity, or configured ACP"]),
-    ("/logout", ["sign out |", "isolated profile, removes the isolated sign-in"]),
+    ("/logout", ["Sign out: choose a harness", "isolated profile, removes the isolated sign-in"]),
     ("/move", ["use /move <path>"]),
     ("/preview", ["select a file, then press ctrl+p to preview"]),
     ("/profile", ["profiles |", "codex | default"]),
@@ -84,7 +84,7 @@ COMMANDS = [
     ("/mode", ["permission mode", "acceptEdits", "plan"]),
     ("/auth", ["billing mode", "1/12", "esc"]),
     ("/auth codex", ["codex billing", "subscription", "api"]),
-    ("/login", ["sign in |", "antigravity", "enter"]),
+    ("/login", ["Sign in: choose a harness", "antigravity", "enter run"]),
     ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
     ("/settings", ["settings |", "default session mode", "enter"]),
     ("/theme", ["settings |", "theme: auto", "enter apply"]),

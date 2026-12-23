@@ -30401,8 +30401,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::MultiPicker { prompt, .. } => {
                 PROVIDERS.len() + 6 + usize::from(!prompt.trim().is_empty())
             }
-            Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
-            Overlay::LogoutPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::LoginPicker { .. } => PROVIDERS.len() + 5,
+            Overlay::LogoutPicker { .. } => PROVIDERS.len() + 5,
             Overlay::AuthSourcePicker {
                 provider, target, ..
             } => auth_source_rows(state, *provider, target).len() + 4,
@@ -37140,9 +37140,12 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
-        "sign in | ↑↓ select | enter run | esc close",
-        Style::default().fg(COLORS.muted),
+        "Sign in: choose a harness",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let detail = match crate::cli::login_command(*provider) {
@@ -37158,11 +37161,15 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {} | {detail}", provider_label(*provider)),
+            format!("{cursor} {}  {detail}", provider_label(*provider)),
             style,
         ));
     }
-    let inner_width = area.width.saturating_sub(2) as usize;
+    let footer = fit_picker_header(
+        &["↑↓ select, enter run, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -37182,9 +37189,12 @@ fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
-        "sign out | ↑↓ select | enter run | esc close",
-        Style::default().fg(COLORS.muted),
+        "Sign out: choose a harness",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let detail = match crate::cli::logout_command(*provider) {
@@ -37200,11 +37210,15 @@ fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {} | {detail}", provider_label(*provider)),
+            format!("{cursor} {}  {detail}", provider_label(*provider)),
             style,
         ));
     }
-    let inner_width = area.width.saturating_sub(2) as usize;
+    let footer = fit_picker_header(
+        &["↑↓ select, enter run, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -70508,7 +70522,7 @@ exit 1
         check(&mut state, "profile", "Profile: codex, 2/2");
 
         state.overlay = Overlay::LoginPicker { selected: 1 };
-        check(&mut state, "login", "codex | run codex login");
+        check(&mut state, "login", "codex  run codex login");
 
         state.overlay = Overlay::CommandPalette {
             selected: 1,
@@ -76878,6 +76892,7 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::LoginPicker { selected: 1 };
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Sign in: choose a harness"), "{text}");
         assert_eq!(text.matches('❯').count(), 1, "{text}");
         for provider in PROVIDERS {
             assert!(
@@ -76895,7 +76910,7 @@ exit 1
             assert!(text.contains(command), "{command} missing: {text}");
         }
         assert!(
-            text.contains("antigravity | ACP Google sign-in, opens browser"),
+            text.contains("antigravity  ACP Google sign-in, opens browser"),
             "{text}"
         );
         assert!(text.contains("enter run"), "{text}");
@@ -76983,6 +76998,7 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::LogoutPicker { selected: 1 };
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Sign out: choose a harness"), "{text}");
         assert_eq!(text.matches('❯').count(), 1, "{text}");
         for provider in PROVIDERS {
             assert!(
@@ -77000,7 +77016,7 @@ exit 1
             assert!(text.contains(command), "{command} missing: {text}");
         }
         assert!(
-            text.contains("antigravity | isolated profile, removes the isolated sign-in"),
+            text.contains("antigravity  isolated profile, removes the isolated sign-in"),
             "{text}"
         );
         assert!(text.contains("enter run"), "{text}");

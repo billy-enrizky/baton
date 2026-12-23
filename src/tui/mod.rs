@@ -30396,7 +30396,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => auth_source_rows(state, *provider, target).len() + 4,
             Overlay::AuthValue { .. } => 8,
             Overlay::ModelPicker { models, filter, .. } => {
-                model_filter_indices(models, filter).len().min(8) + 4 + MODEL_PICKER_ACTIONS
+                model_filter_indices(models, filter).len().min(8) + 5 + MODEL_PICKER_ACTIONS
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
@@ -32837,31 +32837,31 @@ fn draw_model_picker(
             .min(filtered.len() - visible)
     };
     let end = (start + visible).min(filtered.len());
-    let filter_label = if filter.is_empty() {
-        "type to filter".to_string()
-    } else {
-        format!("filter \"{filter}\"")
-    };
     let position = if filtered.is_empty() {
         0
     } else {
         selected.min(filtered.len() - 1) + 1
     };
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            &format!(
-                "{provider} models | {position}/{} | {filter_label} | enter apply | esc close",
-                filtered.len()
-            ),
-            &format!(
-                "{provider} models | {position}/{} | enter | esc",
-                filtered.len()
-            ),
-        ],
+    let title = fit_picker_header(
+        &[&format!("Model: {provider}, {position}/{}", filtered.len())],
         inner_width,
     );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    lines.push(Line::from(vec![
+        Span::raw("filter: "),
+        Span::styled(
+            format!("{filter}█"),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
     for (offset, model_index) in filtered[start..end].iter().enumerate() {
         let index = start + offset;
         let model = &models[*model_index];
@@ -32891,6 +32891,19 @@ fn draw_model_picker(
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(format!("{cursor} + {label}"), style));
     }
+    let footer = fit_picker_header(
+        &[
+            "type to filter, enter apply, esc close",
+            "enter apply, esc close",
+            "enter, esc",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -53744,16 +53757,55 @@ mod tests {
 
         let narrow = buffer_lines(&render_state(&state, 50, 32)).join("\n");
         assert!(
-            narrow.contains("claude models |"),
-            "the model header names its harness at fifty columns: {narrow}"
+            narrow.contains("Model: claude"),
+            "the model title names its harness at fifty columns: {narrow}"
         );
         assert!(
-            narrow.contains("enter | esc"),
-            "the compact model header keeps apply and close: {narrow}"
+            narrow.contains("filter: "),
+            "the filter line holds the typed query: {narrow}"
+        );
+        assert!(
+            narrow.contains("enter apply, esc close"),
+            "the compact footer keeps apply and close: {narrow}"
         );
         assert!(
             !narrow.contains("enter ap\n") && !narrow.contains("enter ap "),
-            "the model header never clips the apply key: {narrow}"
+            "the footer never clips the apply key: {narrow}"
+        );
+        let title_row = narrow
+            .lines()
+            .find(|line| line.contains("Model: claude"))
+            .expect("the model title row");
+        let footer_row = narrow
+            .lines()
+            .find(|line| line.contains("enter apply"))
+            .expect("the model footer row");
+        assert!(
+            !title_row.contains('|') && !footer_row.contains('|'),
+            "the model title and footer use layout, not pipes: {narrow}"
+        );
+    }
+
+    #[test]
+    fn model_picker_elides_a_long_model_at_forty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ModelPicker {
+            provider: ProviderId::Codex,
+            models: vec!["a-very-long-model-identifier-that-does-not-fit".into()],
+            selected: 0,
+            filter: String::new(),
+            switch_mode: false,
+        };
+        let narrow = buffer_lines(&render_state(&state, 40, 30)).join("\n");
+        assert!(
+            narrow.contains('…'),
+            "a long model elides instead of painting past the border: {narrow}"
+        );
+        assert!(
+            !narrow.contains("a-very-long-model-identifier-that-does-not-fit"),
+            "the full model id does not overflow: {narrow}"
         );
     }
 
@@ -53858,7 +53910,7 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 80, 30)).join("\n");
         assert!(text.contains("beta-model"), "filtered row: {text}");
         assert!(!text.contains("alpha-model"), "non-match hidden: {text}");
-        assert!(text.contains("filter \"b\""), "filter visible: {text}");
+        assert!(text.contains("filter: b"), "filter visible: {text}");
         handle_key(
             &mut state,
             &store,

@@ -171,7 +171,7 @@ def main() -> int:
             raise RuntimeError("the claude harness row could not be selected")
         submenu_sent = time.time()
         os.write(master, b"\r")
-        if not wait_for("claude models |", args.timeout):
+        if not wait_for("Model: claude", args.timeout):
             raise RuntimeError("the claude model list did not open")
         submenu_ms = int((time.time() - submenu_sent) * 1000)
         (evidence / "claude-models.txt").write_text(read_screen() + "\n")

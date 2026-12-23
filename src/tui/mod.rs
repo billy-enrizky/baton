@@ -37060,7 +37060,7 @@ fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
     {
         parts.push("custom endpoint".to_string());
     }
-    parts.join(" | ")
+    parts.join(", ")
 }
 
 fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
@@ -37866,6 +37866,7 @@ fn draw_profile_picker(
     let (rows, active) = profile_rows(state, provider);
     let cooling = profile_cooldowns(state, provider);
     let signed_out = profile_sign_out_keys(state, provider);
+    let inner_width = area.width.saturating_sub(2) as usize;
     let now = chrono::Utc::now();
     let count = rows.len().max(1);
     let selected = selected.min(count - 1);
@@ -37875,13 +37876,11 @@ fn draw_profile_picker(
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let position = format!(" | {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "{} profile{position} | ↑↓ select | enter apply | n new | e edit | r rename | d delete | esc close",
-            provider_label(provider)
-        ),
-        Style::default().fg(COLORS.muted),
+        format!("Profile: {provider}, {}/{}", selected + 1, count),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
         let auth = if row == "default" {
@@ -37896,14 +37895,14 @@ fn draw_profile_picker(
             .unwrap_or_else(|| "not configured".to_string());
         let detail = if let Some(until) = cooling.get(profile_key(row)) {
             format!(
-                "{detail} | cooling {}",
-                rate_limit_reset(Some(*until), now).trim_start_matches(" | ")
+                "{detail}  cooling {}",
+                rate_limit_reset(Some(*until), now).trim_start_matches(", ")
             )
         } else {
             detail
         };
         let detail = if signed_out.contains(profile_key(row)) {
-            format!("{detail} | signed out, pick to reuse")
+            format!("{detail}  signed out, pick to reuse")
         } else {
             detail
         };
@@ -37921,10 +37920,22 @@ fn draw_profile_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {row} | {detail}"),
+            format!("{cursor} {marker} {row}  {detail}"),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &[
+            "↑↓ select, enter apply, n new, e edit, r rename, d delete, esc close",
+            "↑↓, enter, n, e, r, d, esc",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -70483,7 +70494,7 @@ exit 1
             provider: ProviderId::Codex,
             selected: 1,
         };
-        check(&mut state, "profile", "codex profile | 2/2");
+        check(&mut state, "profile", "Profile: codex, 2/2");
 
         state.overlay = Overlay::LoginPicker { selected: 1 };
         check(&mut state, "login", "codex | run codex login");
@@ -73972,10 +73983,9 @@ exit 1
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "codex profile | 3/3",
-            "default |",
-            "personal | mode subscription",
-            "work | mode api | key PROFILE_KEY",
+            "Profile: codex, 3/3",
+            "personal  mode subscription",
+            "work  mode api, key PROFILE_KEY",
             "● work",
             "enter apply",
         ] {
@@ -74022,7 +74032,7 @@ exit 1
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("work | mode api | key PROFILE_KEY | cooling"),
+            text.contains("work  mode api, key PROFILE_KEY  cooling resets"),
             "{text}"
         );
         assert_eq!(text.matches('❯').count(), 1, "{text}");
@@ -74669,7 +74679,7 @@ exit 1
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("● default"), "{text}");
         assert!(!text.contains("● work"), "{text}");
-        assert!(text.contains("codex profile | 1/2"), "{text}");
+        assert!(text.contains("Profile: codex, 1/2"), "{text}");
     }
 
     #[test]

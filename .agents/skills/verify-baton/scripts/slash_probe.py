@@ -674,9 +674,9 @@ def main() -> int:
         pump(master, 0.8, transcript)
         profile_picker = screen_text(transcript, args.width, args.height)
         for value in [
-            "codex profile | 1/2",
-            "default | mode auto | key CODEX_API_KEY",
-            "work | mode api | key PROBE_PROFILE_KEY",
+            "Profile: codex, 1/2",
+            "default  mode auto, key CODEX_API_KEY",
+            "work  mode api, key PROBE_PROFILE_KEY",
             "enter apply",
         ]:
             if value not in profile_picker:

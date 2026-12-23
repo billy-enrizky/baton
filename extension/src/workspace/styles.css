@@ -489,6 +489,10 @@ body {
   font-size: 12px;
 }
 
+.worktrees {
+  padding-top: 24px;
+}
+
 .usage {
   padding-top: 24px;
 }

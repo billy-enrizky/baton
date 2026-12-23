@@ -68,13 +68,13 @@ COMMANDS = [
     ("/logout", ["Sign out: choose a harness", "isolated profile, removes the isolated sign-in"]),
     ("/move", ["use /move <path>"]),
     ("/preview", ["select a file, then press ctrl+p to preview"]),
-    ("/profile", ["profiles |", "codex | default"]),
+    ("/profile", ["Profile: choose a harness", "codex default"]),
     ("/remote", ["use /remote <pairing url>"]),
     ("/role", ["use /role orchestrator|planner|implementor|reviewer|off"]),
     ("/schedule", ["no schedules | add one with baton schedule add"]),
     ("/sessions", ["Sessions:", "directory:", "status:", "esc close"]),
     ("/resume", ["Sessions:", "directory:", "status:", "esc close"]),
-    ("/snippets", ["Snippets", "no snippets yet", "esc close"]),
+    ("/snippets", ["Snippets: 0", "no snippets yet", "a add, esc close"]),
     ("/tab", ["usage: /tab close|move left|right"]),
     ("/workers", ["no orchestration workers; start /orchestrate first"]),
     ("/worktrees", ["worktrees |", "no managed worktrees for this project", "esc"]),
@@ -82,10 +82,10 @@ COMMANDS = [
     ("/model", ["Model: choose a harness", "enter next, esc cancel"]),
     ("/effort", ["reasoning effort", "xhigh", "max"]),
     ("/mode", ["permission mode", "acceptEdits", "plan"]),
-    ("/auth", ["billing mode", "1/12", "esc"]),
-    ("/auth codex", ["codex billing", "subscription", "api"]),
+    ("/auth", ["Billing mode: 1/12", "esc"]),
+    ("/auth codex", ["Billing: codex", "subscription", "api"]),
     ("/login", ["Sign in: choose a harness", "antigravity", "enter run"]),
-    ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
+    ("/roles", ["Roles: 4", "orchestrator", "reviewer"]),
     ("/settings", ["Settings: global and", "default session mode", "enter"]),
     ("/theme", ["Settings: global and", "theme: auto", "enter apply"]),
     ("/theme light", ["theme set to light"]),
@@ -200,6 +200,12 @@ def prepare_state(home: Path, workdir: Path, dirty: bool = False) -> None:
         skill = root / "skills" / name
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+    # The TUI auto-imports local harness state at startup. A stub OpenCode
+    # binary keeps a developer's real sessions out of the sweep, so commands
+    # that read the store see only this run's rows on every machine.
+    stub = home / "fake-opencode"
+    stub.write_text("#!/bin/sh\nprintf '[]\\n'\n")
+    stub.chmod(0o755)
     (home / "config.json").write_text(
         json.dumps({"defaultProvider": "claude"}) + "\n"
     )
@@ -238,6 +244,12 @@ def spawn_tui(
         env["TERM"] = "xterm-256color"
         env["CLAUDE_CONFIG_DIR"] = str(home / "claude-config")
         env["CODEX_HOME"] = str(home / "codex-config")
+        env["XDG_CONFIG_HOME"] = str(home / "xdg-config")
+        env["XDG_DATA_HOME"] = str(home / "xdg-data")
+        env["CURSOR_HOME"] = str(home / "cursor-config")
+        env["GROK_HOME"] = str(home / "grok-config")
+        env["GEMINI_HOME"] = str(home / "gemini-config")
+        env["BATON_OPENCODE_BIN"] = str(home / "fake-opencode")
         env["BATON_CLIPBOARD_COMMAND"] = "cat"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
@@ -406,7 +418,9 @@ def run_fresh(
                     pump(master, 0.2, transcript)
                     if command.startswith("/skills"):
                         # A filtered picker clears its filter on the first Esc
-                        # and stays open, so close it again before the quit.
+                        # and stays open. The view-transition guard drops the
+                        # same key inside one second, so wait before closing it.
+                        pump(master, 1.2, transcript)
                         os.write(master, b"\x1b")
                         pump(master, 0.2, transcript)
                 os.write(master, b"/quit\r")
@@ -572,8 +586,9 @@ def main() -> int:
                     os.write(master, b"\x1b")
                     if command.startswith("/skills"):
                         # A filtered picker clears its filter on the first Esc
-                        # and stays open, so close it before the next command
-                        # is typed into its filter.
+                        # and stays open. The view-transition guard drops the
+                        # same key inside one second, so wait before closing it.
+                        pump(master, 1.2, transcript)
                         os.write(master, b"\x1b")
                 pump(master, 0.4, transcript)
             if saw_exit:

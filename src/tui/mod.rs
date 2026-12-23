@@ -54741,7 +54741,7 @@ mod tests {
             .lines()
             .find(|line| line.contains("policy denies"))
             .expect("the denied claude row");
-        assert!(denied_row.contains("claude  claude-sonnet"), "{denied_row}");
+        assert!(denied_row.contains("● claude  "), "{denied_row}");
         assert!(
             !denied_row.contains(" | "),
             "the switch row uses layout, not pipes: {denied_row}"
@@ -57457,7 +57457,7 @@ mod tests {
             .find(|line| line.contains("[ ] claude"))
             .expect("the claude harness row");
         assert!(
-            harness_row.contains("claude  claude-sonnet") && !harness_row.contains(" | "),
+            harness_row.contains("[ ] claude  ") && !harness_row.contains(" | "),
             "the harness row uses layout, not pipes: {harness_row}"
         );
         assert!(text.contains("0 selected  worktrees off"), "{text}");

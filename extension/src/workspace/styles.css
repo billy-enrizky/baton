@@ -1167,6 +1167,33 @@ textarea:focus-visible {
   opacity: 0.65;
 }
 
+.sidebar__scope {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.sidebar__footer {
+  display: flex;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+}
+
+.sidebar__footer button {
+  flex: 1;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 6px;
+  background: Canvas;
+  color: CanvasText;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
 .sidebar__resize {
   position: absolute;
   top: 0;

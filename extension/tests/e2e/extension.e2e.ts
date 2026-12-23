@@ -494,6 +494,20 @@ try {
   await workspace
     .locator('[data-thread-section="pinned"]')
     .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.locator('select[name="projectScope"]').selectOption(projectDir);
+  await workspace.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
+  await workspace.locator('select[name="projectScope"]').selectOption("");
+  await workspace.locator('[data-action="footer-settings"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const rect = document
+        .getElementById("settings-heading")
+        ?.getBoundingClientRect();
+      return rect !== undefined && rect.top < window.innerHeight && rect.bottom > 0;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
 
   // Drafts: a composer draft persists, restores from the sidebar, and discards.
   await workspace.locator('textarea[name="prompt"]').fill("draft note");

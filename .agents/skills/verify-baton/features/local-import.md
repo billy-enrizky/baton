@@ -3,7 +3,7 @@
 ## Sub-features
 - `/import` first adopts MCP servers, reads skills, and reads model, auth, and permission settings from every local harness, then imports up to 50 recent unimported sessions from Claude Code, Codex, Cursor, Grok, Antigravity, and OpenCode. A session failure does not roll back an MCP server the pass already adopted.
 - The completion notice names all four results in one comma-separated sentence, for example `imported 2 local sessions as threads, adopted 3 MCP servers, 14 skills available, 6 harnesses configured`. The session clause counts sessions that could not be read; it does not name them individually.
-- An automatic refresh runs on every launch. The first launch also imports up to 10 sessions and writes `.sessions-adopted`; later launches refresh only the read-only state and MCP adoption, so a deleted thread is not recreated.
+- An automatic refresh runs on every launch: it imports up to 10 unimported sessions, then refreshes MCP adoption, skills, and settings. The session scan skips every key already in `provider_sessions`, so an archived thread is never recreated.
 - An automatic refresh stays quiet only when it imported no session, skipped none, adopted no MCP server, and found no MCP error. A skipped session or MCP error is reported even when nothing changed. A manual `/import` always reports every count, and an MCP adoption failure is reported as an error in the same notice.
 - A read-only client skips the background write pass. The startup MCP adoption still runs.
 - `LocalSources` carries the Claude, Codex, OpenCode, Cursor, Grok, and Gemini/Antigravity roots plus the extra skill roots. `discover_local_state` owns MCP, skills, and settings discovery; `scanner::import_recent_sessions` owns session import.
@@ -20,11 +20,10 @@ cargo test --locked --lib an_automatic_local_import
 cargo test --locked --lib import_command
 ```
 
-The first command covers `discovering_local_state_reports_each_source_without_a_session` and the secret-free report. The TUI tests cover the manual summary, the quiet automatic pass, and the pending guard.
+The first command covers `discovering_local_state_reports_each_source_without_a_session` and the secret-free report. The TUI tests cover the manual summary, the quiet automatic pass, the pending guard, and two launch passes where the first imports one session and the second imports none.
 
 ## Gotchas
-- The first-launch marker is per Baton home. Deleting it asks the next launch to import sessions again; a manual `/import` does not depend on it.
 - The MCP registry is a file under the Baton home. Adoption never overwrites an entry Baton already owns.
-- Session import is idempotent through `provider_sessions`; a thread removed from the store is not remembered by the marker, so only the first-launch guard prevents an automatic re-import.
+- Session import is idempotent through `provider_sessions`. Baton archives threads instead of deleting their rows, so the native session key stays present and a later launch does not import it again.
 - The background pass scans skill roots on every launch. It runs on its own thread, so the first frame and input stay responsive.
 - A malformed skill file or harness settings file is treated as absent by the existing readers, so the report counts it as unavailable rather than naming a file error. MCP registry errors are named in the notice. Per-file diagnostics for skills and settings are a separate reader change, not part of this pass.

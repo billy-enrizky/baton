@@ -39159,9 +39159,15 @@ fn draw_changes_view(
         frame.render_widget(
             Paragraph::new(vec![
                 Line::styled(
+                    "Changes",
+                    Style::default()
+                        .fg(COLORS.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
                     match turn {
-                        Some(turn) => format!("no diff in turn {turn}"),
-                        None => "no diff recorded yet".to_string(),
+                        Some(turn) => format!("No diff in turn {turn}"),
+                        None => "No diff recorded yet".to_string(),
                     },
                     Style::default().fg(COLORS.muted),
                 ),
@@ -39172,22 +39178,31 @@ fn draw_changes_view(
         state.changes_scroll_max.set(0);
         return;
     }
-    let visible = inner.height.saturating_sub(1) as usize;
+    let visible = inner.height.saturating_sub(2) as usize;
     let max = content.len().saturating_sub(visible);
     state.changes_scroll_max.set(max);
     let start = scroll.min(max);
-    let hint = match turn {
-        Some(turn) => format!(
-            "changes | turn {turn} | {} diff block(s) | [ ] jump | esc close",
-            offsets.len()
-        ),
-        None => format!(
-            "changes | {} diff block(s) | [ ] jump | esc close",
-            offsets.len()
-        ),
+    let blocks = offsets.len();
+    let noun = if blocks == 1 {
+        "diff block"
+    } else {
+        "diff blocks"
     };
-    let mut lines = vec![Line::styled(hint, Style::default().fg(COLORS.muted))];
+    let title = match turn {
+        Some(turn) => format!("Changes: turn {turn}, {blocks} {noun}"),
+        None => format!("Changes: {blocks} {noun}"),
+    };
+    let mut lines = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     lines.extend(content.into_iter().skip(start).take(visible));
+    lines.push(Line::styled(
+        "[ ] jump  esc close",
+        Style::default().fg(COLORS.muted),
+    ));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -69435,7 +69450,15 @@ exit 1
         assert!(text.contains("turn 2"), "{text}");
         assert!(text.contains("new first"), "{text}");
         assert!(text.contains("new second"), "{text}");
-        assert!(text.contains("2 diff block(s)"), "{text}");
+        assert!(text.contains("Changes: 2 diff blocks"), "{text}");
+        assert!(text.contains("[ ] jump  esc close"), "{text}");
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        for line in narrow.lines() {
+            if line.contains("Changes:") || line.contains("[ ] jump") {
+                assert!(line.chars().count() <= 50, "{line}");
+                assert!(!line.contains('|'), "{line}");
+            }
+        }
 
         handle_command(&mut state, &store, &engine_command_sender, "/changes 2");
         assert!(matches!(

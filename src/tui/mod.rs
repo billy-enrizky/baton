@@ -30454,7 +30454,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::MemoryPicker { listing, .. } => {
                 let warning_lines =
                     listing.warnings.len().min(3) + usize::from(listing.warnings.len() > 3);
-                listing.row_count().min(10) + 6 + warning_lines
+                listing.row_count().min(10) + 7 + warning_lines
             }
             Overlay::TaskFolderGitPicker { rows, .. } => rows.len().min(10) + 4,
             Overlay::ShipConfirm { plan, .. } => plan.repositories.len() + plan.skipped.len() + 7,
@@ -34332,7 +34332,7 @@ fn draw_memory_import_confirm(
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            "y approve for this project | n decline | esc cancel",
+            "y approve for this project, n decline, esc cancel",
             Style::default().fg(COLORS.warning),
         ),
     ];
@@ -34357,11 +34357,6 @@ fn draw_memory_picker(
     let count = listing.row_count();
     let selected = selected.min(count.saturating_sub(1));
     let (start, visible) = memory_picker_window(listing, selected, area.height);
-    let position = if count > visible {
-        format!(" | {}/{}", selected + 1, count)
-    } else {
-        String::new()
-    };
     let read_only_toggle = listing
         .row(selected)
         .map(|(_, row)| {
@@ -34369,35 +34364,13 @@ fn draw_memory_picker(
                 && !listing.auto_memory.can_toggle
         })
         .unwrap_or(false);
-    let action_hint = if read_only_toggle {
-        "↑↓ select | auto-memory read-only | enter open | esc close"
-    } else {
-        "↑↓ select | ←→ toggle | enter open/toggle | esc close"
-    };
     let inner_width = area.width.saturating_sub(2) as usize;
-    let mut header = format!("Memory{position} | {action_hint}");
-    if header.chars().count() > inner_width {
-        // A narrow picker keeps the key actions and the close hint instead of
-        // clipping the last word at the border.
-        let compact = if read_only_toggle {
-            "↑↓ select | read-only | enter open | esc close"
-        } else {
-            "↑↓ select | ←→ toggle | enter | esc close"
-        };
-        header = format!("Memory{position} | {compact}");
-    }
-    if header.chars().count() > inner_width {
-        // The narrowest tier keeps the selection, toggle, apply, and close
-        // keys instead of losing `esc` to an ellipsis.
-        let minimal = if read_only_toggle {
-            "↑↓ | enter | esc"
-        } else {
-            "↑↓ | ←→ | enter | esc"
-        };
-        header = format!("Memory{position} | {minimal}");
-    }
-    let header = elide_end(&header, inner_width);
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("Memory: {}/{}", selected + 1, count),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     let mut current_section = "";
     for (index, (section, row)) in rows.enumerate().skip(start).take(visible) {
         if section.title != current_section {
@@ -34438,6 +34411,26 @@ fn draw_memory_picker(
             Style::default().fg(COLORS.warning),
         ));
     }
+    let footer = if read_only_toggle {
+        fit_picker_header(
+            &[
+                "↑↓ select, auto-memory read-only, enter open, esc close",
+                "↑↓ select, read-only, enter open, esc close",
+                "↑↓, enter, esc",
+            ],
+            inner_width,
+        )
+    } else {
+        fit_picker_header(
+            &[
+                "↑↓ select, ←→ toggle, enter open or toggle, esc close",
+                "↑↓ select, ←→ toggle, enter, esc close",
+                "↑↓, ←→, enter, esc",
+            ],
+            inner_width,
+        )
+    };
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -34470,7 +34463,7 @@ fn memory_picker_window(
             .windows(2)
             .filter(|pair| pair[0] != pair[1])
             .count();
-        let needed = 1 + headers + visible + warning_lines;
+        let needed = 2 + headers + visible + warning_lines;
         if needed <= inner || visible <= 1 {
             return (start, visible);
         }
@@ -78553,7 +78546,7 @@ exit 1
         assert!(labels.iter().any(|label| label.ends_with("topic.md")));
         assert!(labels.contains(&"Open auto-memory folder"));
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
-        assert!(text.contains("Memory |"), "{text}");
+        assert!(text.contains("Memory: 1/"), "{text}");
         assert!(text.contains("←→ toggle"), "{text}");
         assert!(text.contains("enter open"), "{text}");
         assert!(
@@ -79007,7 +79000,7 @@ exit 1
         }
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
         assert!(text.contains("rule-11.md"), "{text}");
-        assert!(text.contains("Memory | 13/"), "{text}");
+        assert!(text.contains("Memory: 13/"), "{text}");
     }
 
     #[test]

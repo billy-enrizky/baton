@@ -91,7 +91,7 @@ def main() -> int:
             os.write(master, ch.encode())
             pump(master, 0.02, transcript)
         os.write(master, b"\r")
-        checks.append(("picker opened", wait_for_screen(master, "Memory |", args.timeout, transcript, args.width, args.height)))
+        checks.append(("picker opened", wait_for_screen(master, "Memory:", args.timeout, transcript, args.width, args.height)))
         wait_for_screen(master, "Auto-memory", args.timeout, transcript, args.width, args.height)
         picker = screen_text(transcript, args.width, args.height)
         checks.append(("locked detail", "locked by" in picker))

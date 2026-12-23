@@ -91,7 +91,7 @@ COMMANDS = [
     ("/theme light", ["theme set to light"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
-    ("/memory", ["Memory |", "Auto-memory"]),
+    ("/memory", ["Memory:", "Auto-memory"]),
     ("/inbox", ["inbox empty"]),
     ("/questions", ["no open worker questions"]),
     ("/trust", ["no pending trust requests"]),

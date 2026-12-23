@@ -79,7 +79,7 @@ def main() -> int:
         )
         os.write(master, b"/memory\r")
         checks["picker"] = wait_for(
-            master, "Memory |", args.timeout, transcript, args.width, args.height
+            master, "Memory:", args.timeout, transcript, args.width, args.height
         )
         checks["project fallback"] = wait_for(
             master, "PROJECT.md", args.timeout, transcript, args.width, args.height

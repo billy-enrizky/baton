@@ -1831,7 +1831,7 @@ fn scan_skill_roots_with_settings(
 fn scan_skill_roots_with_extras(
     claude_root: &Path,
     codex_root: &Path,
-    extras: &[(PathBuf, &'static str)],
+    extras: &[(PathBuf, &str)],
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
@@ -1949,6 +1949,18 @@ pub fn scan_skills_in(cwd: &Path) -> Vec<DiscoveredSkill> {
     scan_skills_in_at(cwd, &crate::paths::baton_home())
 }
 
+/// Scans an explicitly named set of skill roots. Callers use this to keep
+/// discovery inside a fixture or a caller-selected home.
+pub fn scan_skills_from_roots(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &str)],
+    settings_dir: &Path,
+) -> Vec<DiscoveredSkill> {
+    scan_skills_with_extras(cwd, claude_root, codex_root, extras, settings_dir)
+}
+
 /// Scans the project, the built-in global roots, and Baton's isolated
 /// Antigravity profile. The profile can hold skills that the global scan
 /// never sees, and it is read-only like the other non-Claude roots.
@@ -2005,7 +2017,7 @@ fn scan_skills_with_extras(
     cwd: &Path,
     claude_root: &Path,
     codex_root: &Path,
-    extras: &[(PathBuf, &'static str)],
+    extras: &[(PathBuf, &str)],
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
     let mut skills: Vec<DiscoveredSkill> = Vec::new();

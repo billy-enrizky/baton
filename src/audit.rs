@@ -85,6 +85,7 @@ pub enum AuditAction {
     ProjectSetup,
     ProjectTeardown,
     SkillToggle,
+    LocalImport,
 }
 
 impl AuditAction {
@@ -143,6 +144,7 @@ impl AuditAction {
             AuditAction::ProjectSetup => "project.setup",
             AuditAction::ProjectTeardown => "project.teardown",
             AuditAction::SkillToggle => "skill.toggle",
+            AuditAction::LocalImport => "local.import",
         }
     }
 
@@ -201,7 +203,8 @@ impl AuditAction {
             AuditAction::TabAction
             | AuditAction::TabActionComplete
             | AuditAction::TabActionUndo
-            | AuditAction::TabActionUndoComplete => OPERATE_SCOPE,
+            | AuditAction::TabActionUndoComplete
+            | AuditAction::LocalImport => OPERATE_SCOPE,
         }
     }
 }

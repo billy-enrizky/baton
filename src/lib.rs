@@ -40,6 +40,7 @@ pub mod keychain;
 pub mod keymap;
 pub mod launch_log;
 pub mod linear;
+pub mod local_import;
 pub mod mcp;
 pub mod mcp_oauth;
 pub mod mcp_secret;

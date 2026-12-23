@@ -8,6 +8,7 @@ import {
   request,
   type EffortCatalog,
   type Harness,
+  type LocalImportReport,
   type Message,
   type MessagesPage,
   type ModelCatalog,
@@ -58,6 +59,10 @@ function isCloseAction(kind: TabActionKind) {
   return kind === "close_tab" || kind === "close_tabs_matching";
 }
 
+function countLabel(count: number, singular: string, plural = `${singular}s`) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
 type BridgeState =
   | { kind: "connecting" }
   | { kind: "connected" }
@@ -95,6 +100,7 @@ export function App() {
     label: string;
   } | null>(null);
   const [sessionsGranted, setSessionsGranted] = useState(false);
+  const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
@@ -145,6 +151,13 @@ export function App() {
           setSelected(first.id);
           await loadHarness(first);
         }
+        void request<LocalImportReport>("local-import", {})
+          .then((report) => {
+            if (active) setLocalImport(report);
+          })
+          .catch((caught) => {
+            if (active) setError(String(caught));
+          });
         const origins = await listGrants();
         if (active) setGrants(origins);
         const sessions = await hasSessionsPermission();
@@ -512,6 +525,20 @@ export function App() {
         <p>{status}</p>
         {bridge.kind === "unavailable" ? (
           <p className="workspace__detail">{bridge.detail}</p>
+        ) : null}
+        {localImport &&
+        (localImport.sessions_found > 0 ||
+          localImport.skills_found > 0 ||
+          localImport.settings.some((settings) => settings.configured)) ? (
+          <p className="workspace__detail" data-local-import>
+            Local import: {countLabel(localImport.sessions_imported, "session")},
+            {" "} {countLabel(localImport.skills_found, "skill")},
+            {" "} {countLabel(
+              localImport.settings.filter((settings) => settings.configured).length,
+              "configured harness",
+              "configured harnesses",
+            )}
+          </p>
         ) : null}
       </section>
       {error ? (

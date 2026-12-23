@@ -81,6 +81,41 @@ const batonBin = join(
 copyFileSync(batonSource, batonBin);
 chmodSync(batonBin, 0o755);
 mkdirSync(batonHome, { recursive: true });
+const localHome = join(batonHome, "user-home");
+const claudeConfigDir = join(localHome, ".claude");
+const codexHome = join(localHome, ".codex");
+const opencodeConfigDir = join(localHome, ".config", "opencode");
+mkdirSync(join(claudeConfigDir, "projects", "fixture"), { recursive: true });
+mkdirSync(join(claudeConfigDir, "skills", "local-fixture"), { recursive: true });
+mkdirSync(codexHome, { recursive: true });
+mkdirSync(opencodeConfigDir, { recursive: true });
+writeFileSync(
+  join(claudeConfigDir, "projects", "fixture", "session.jsonl"),
+  [
+    JSON.stringify({
+      type: "user",
+      sessionId: "local-import-fixture",
+      cwd: projectDir,
+      message: { content: "Imported local prompt" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      message: { content: "Imported local reply" },
+    }),
+  ].join("\n"),
+);
+writeFileSync(
+  join(claudeConfigDir, "skills", "local-fixture", "SKILL.md"),
+  "---\nname: local-fixture\ndescription: Local fixture skill\n---\n# Fixture\n",
+);
+writeFileSync(
+  join(claudeConfigDir, "settings.json"),
+  JSON.stringify({
+    model: "claude-fixture",
+    permissions: { defaultMode: "plan" },
+    env: { ANTHROPIC_API_KEY: "fixture-secret" },
+  }),
+);
 const warm = Bun.spawnSync([batonBin, "--version"]);
 if (warm.exitCode !== 0) {
   throw new Error(`baton warm-up failed: ${warm.stderr.toString()}`);
@@ -96,6 +131,14 @@ const host = Bun.spawn([batonBin, "serve"], {
     ...process.env,
     BATON_HOME: batonHome,
     BATON_DEMO_FILE: demoFile,
+    HOME: localHome,
+    CLAUDE_CONFIG_DIR: claudeConfigDir,
+    CODEX_HOME: codexHome,
+    CURSOR_HOME: join(localHome, ".cursor"),
+    GROK_HOME: join(localHome, ".grok"),
+    GEMINI_HOME: join(localHome, ".gemini"),
+    XDG_CONFIG_HOME: join(localHome, ".config"),
+    BATON_OPENCODE_BIN: "/definitely/missing/opencode",
     PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
   },
   stdin: "pipe",
@@ -223,6 +266,39 @@ try {
     throw new Error("native host did not bootstrap its grant");
   }
   await workspace.locator('[data-harness="codex"]').waitFor({ timeout: 15000 });
+  await workspace.locator("[data-local-import]").waitFor({ timeout: 15000 });
+  const localImport = await workspace.locator("[data-local-import]").textContent();
+  if (!localImport?.includes("1 session") || !localImport.includes("1 skill")) {
+    throw new Error(`local import did not run automatically: ${localImport}`);
+  }
+  const localImportReply = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 4244,
+        command: "local-import",
+        args: {},
+      },
+    });
+    if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+    return reply.response.result;
+  });
+  if (
+    localImportReply.sessions_imported !== 0 ||
+    !localImportReply.skills.some(
+      (skill: { name: string }) => skill.name === "local-fixture",
+    ) ||
+    localImportReply.settings.find(
+      (settings: { provider: string }) => settings.provider === "claude",
+    )?.model !== "claude-fixture"
+  ) {
+    throw new Error(`local import was not idempotent: ${JSON.stringify(localImportReply)}`);
+  }
+  if (JSON.stringify(localImportReply).includes("fixture-secret")) {
+    throw new Error("local import exposed a harness API key");
+  }
   const harnessCount = await workspace.locator("[data-harness]").count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
   await workspace.locator('[data-harness="codex"]').click();
@@ -777,7 +853,13 @@ try {
   const tabActions = db
     .query("select action from audit_events where action like 'tab.%'")
     .all() as { action: string }[];
+  const localImports = db
+    .query("select action from audit_events where action = 'local.import'")
+    .all() as { action: string }[];
   db.close();
+  if (localImports.length === 0) {
+    throw new Error("missing local.import audit row");
+  }
   if (!ptyActions.some((row) => row.action === "pty.open")) {
     throw new Error("missing pty.open audit row");
   }

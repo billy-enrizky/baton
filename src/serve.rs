@@ -1782,7 +1782,7 @@ fn handle_socket_line_with_pty(
         };
         let required = match command {
             "submit" | "retry" | "queue-delete" | "trust-request" | "thread-create"
-            | "pty-open" | "pty-write" | "pty-close" | "pty-resize" => "operate",
+            | "pty-open" | "pty-write" | "pty-close" | "pty-resize" | "local-import" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
             "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" => "settings",
@@ -1847,6 +1847,45 @@ fn handle_socket_line_with_pty(
             return error_response(id, "malformed_line", "efforts args.provider is required");
         };
         return response(id, crate::host_catalog::efforts(provider));
+    }
+    if command == "local-import" {
+        let grant = grant.expect("local-import requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let cwd = args
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        let limit = args
+            .and_then(|args| args.get("limit"))
+            .and_then(Value::as_u64)
+            .unwrap_or(crate::scanner::SESSION_SCAN_LIMIT as u64)
+            .min(crate::scanner::SESSION_SCAN_LIMIT as u64) as usize;
+        let sources = crate::local_import::LocalSources::from_environment();
+        return match crate::local_import::import_local(store, home, &cwd, &sources, limit) {
+            Ok(report) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                let payload = json!({
+                    "sessions_imported": report.sessions_imported,
+                    "sessions_failed": report.sessions_failed.len(),
+                    "skills_found": report.skills_found,
+                });
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    None,
+                    None,
+                    crate::audit::AuditAction::LocalImport,
+                    &payload,
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(id, json!(report))
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
     }
     if command == "tab-action" {
         let grant = grant.expect("tab-action requires a verified grant");
@@ -5566,6 +5605,29 @@ mod tests {
         assert!(error.to_string().contains("absolute"), "{error}");
         let error = parse_pair(vec!["--bogus"]).unwrap_err();
         assert!(error.to_string().contains("unknown pair option"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_import_requires_operate_scope() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = json!({
+            "v": 1,
+            "kind": "request",
+            "id": 1,
+            "command": "local-import",
+            "grant_id": read.summary.grant_id,
+            "secret": read.secret,
+            "args": {},
+        })
+        .to_string();
+        let denied = handle_socket_line_with_pty(&store, home.path(), &request, None, &pty);
+        assert_eq!(denied["error"]["code"], "not_permitted");
     }
 
     #[cfg(unix)]

@@ -79,3 +79,22 @@ export async function request<T>(
   }
   return reply.response.result as T;
 }
+
+export type LocalImportReport = {
+  sessions_found: number;
+  sessions_imported: number;
+  sessions_already_present: number;
+  sessions_failed: { provider: string; session: string; error: string }[];
+  threads: { id: string; provider: string; title: string }[];
+  skills_found: number;
+  skills: { name: string; source: string; path: string; description: string | null }[];
+  settings: {
+    provider: string;
+    supported: boolean;
+    configured: boolean;
+    model: string | null;
+    auth_mode: string | null;
+    permission_mode: string | null;
+    api_key_present: boolean;
+  }[];
+};

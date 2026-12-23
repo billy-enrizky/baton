@@ -453,6 +453,20 @@ try {
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
 
+  // Pinned and active thread sections.
+  const firstThreadRow = workspace.locator(".thread-row-wrap").first();
+  await firstThreadRow.waitFor({ timeout: 15000 });
+  await firstThreadRow.locator('[data-action="pin-thread"]').click();
+  await workspace
+    .locator('[data-thread-section="pinned"] .thread-row-wrap')
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-thread-section="pinned"] [data-action="pin-thread"]')
+    .click();
+  await workspace
+    .locator('[data-thread-section="pinned"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+
   // Drafts: a composer draft persists, restores from the sidebar, and discards.
   await workspace.locator('textarea[name="prompt"]').fill("draft note");
   await workspace.locator("[data-drafts]").waitFor({ timeout: 15000 });

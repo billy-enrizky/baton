@@ -8662,6 +8662,7 @@ mod tests {
             claude_skills_root: root.join("claude/skills"),
             codex_skills_root: root.join("codex/skills"),
             extra_skill_roots: Vec::new(),
+            mcp_sources: crate::sync::HarnessMcpSources::from_baton_home(&root.join("baton")),
         }
     }
 

@@ -123,11 +123,24 @@ mkdirSync(batonHome, { recursive: true });
 const localHome = join(batonHome, "user-home");
 const claudeConfigDir = join(localHome, ".claude");
 const codexHome = join(localHome, ".codex");
+const cursorHome = join(localHome, ".cursor");
+const grokHome = join(localHome, ".grok");
+const geminiHome = join(localHome, ".gemini");
 const opencodeConfigDir = join(localHome, ".config", "opencode");
+const fixtureTime = Date.now();
+
 mkdirSync(join(claudeConfigDir, "projects", "fixture"), { recursive: true });
 mkdirSync(join(claudeConfigDir, "skills", "local-fixture"), { recursive: true });
-mkdirSync(codexHome, { recursive: true });
-mkdirSync(opencodeConfigDir, { recursive: true });
+mkdirSync(join(codexHome, "skills", "codex-fixture"), { recursive: true });
+mkdirSync(join(cursorHome, "skills", "cursor-fixture"), { recursive: true });
+mkdirSync(join(grokHome, "skills", "grok-fixture"), { recursive: true });
+mkdirSync(join(geminiHome, "config", "skills", "agy-fixture"), {
+  recursive: true,
+});
+mkdirSync(join(opencodeConfigDir, "skills", "opencode-fixture"), {
+  recursive: true,
+});
+
 writeFileSync(
   join(claudeConfigDir, "projects", "fixture", "session.jsonl"),
   [
@@ -155,11 +168,245 @@ writeFileSync(
     env: { ANTHROPIC_API_KEY: "fixture-secret" },
   }),
 );
-mkdirSync(join(batonHome, "..", ".codex"), { recursive: true });
 writeFileSync(
-  join(batonHome, "..", ".codex", "config.toml"),
-  '[mcp_servers.fixture-mcp]\ncommand = "echo"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = "fixture-secret"\n',
+  join(claudeConfigDir, ".claude.json"),
+  JSON.stringify({
+    mcpServers: {
+      "claude-fixture": {
+        command: "echo",
+        env: { API_KEY: "fixture-secret" },
+      },
+    },
+  }),
 );
+
+writeFileSync(
+  join(codexHome, "config.toml"),
+  'model = "gpt-fixture"\n\n[mcp_servers.fixture-mcp]\ncommand = "echo"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = "fixture-secret"\n',
+);
+const codexSessionDir = join(codexHome, "sessions", "2026", "12", "23");
+mkdirSync(codexSessionDir, { recursive: true });
+writeFileSync(
+  join(
+    codexSessionDir,
+    "rollout-2026-12-23T10-00-00-codex-local-fixture.jsonl",
+  ),
+  [
+    JSON.stringify({
+      type: "session_meta",
+      payload: { id: "codex-local-fixture", cwd: projectDir },
+    }),
+    JSON.stringify({
+      type: "turn_context",
+      payload: { model: "gpt-fixture", cwd: projectDir },
+    }),
+    JSON.stringify({
+      type: "event_msg",
+      payload: { type: "user_message", message: "Codex local prompt" },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "Codex local reply" }],
+      },
+    }),
+  ].join("\n"),
+);
+writeFileSync(
+  join(codexHome, "skills", "codex-fixture", "SKILL.md"),
+  "---\nname: codex-fixture\ndescription: Codex fixture skill\n---\n",
+);
+
+writeFileSync(
+  join(cursorHome, "cli-config.json"),
+  JSON.stringify({ approvalMode: "allowlist" }),
+);
+writeFileSync(
+  join(cursorHome, "mcp.json"),
+  JSON.stringify({
+    mcpServers: {
+      "cursor-fixture": {
+        command: "echo",
+        env: { API_KEY: "fixture-secret" },
+      },
+    },
+  }),
+);
+const cursorTranscriptDir = join(
+  cursorHome,
+  "projects",
+  "fixture",
+  "agent-transcripts",
+  "cursor-local",
+);
+mkdirSync(cursorTranscriptDir, { recursive: true });
+writeFileSync(
+  join(cursorTranscriptDir, "cursor-local.jsonl"),
+  [
+    JSON.stringify({
+      role: "user",
+      message: {
+        content: [
+          { type: "text", text: "<user_query>\nCursor local prompt\n</user_query>" },
+        ],
+      },
+    }),
+    JSON.stringify({
+      role: "assistant",
+      message: {
+        content: [{ type: "text", text: "Cursor local reply" }],
+      },
+    }),
+  ].join("\n"),
+);
+const cursorChatDir = join(cursorHome, "chats", "bucket", "cursor-local");
+mkdirSync(cursorChatDir, { recursive: true });
+writeFileSync(
+  join(cursorChatDir, "meta.json"),
+  JSON.stringify({ cwd: projectDir, updatedAtMs: fixtureTime }),
+);
+writeFileSync(
+  join(cursorHome, "skills", "cursor-fixture", "SKILL.md"),
+  "---\nname: cursor-fixture\ndescription: Cursor fixture skill\n---\n",
+);
+
+writeFileSync(
+  join(grokHome, "config.toml"),
+  '[models]\ndefault = "grok-fixture"\n\n[mcp_servers.grok-fixture]\ncommand = "echo"\n',
+);
+const grokSessionDir = join(grokHome, "sessions", "probe", "grok-local");
+mkdirSync(grokSessionDir, { recursive: true });
+writeFileSync(
+  join(grokSessionDir, "summary.json"),
+  JSON.stringify({
+    info: { id: "grok-local", cwd: projectDir },
+    session_summary: "Grok local prompt",
+    updated_at: new Date(fixtureTime).toISOString(),
+    current_model_id: "grok-fixture",
+  }),
+);
+writeFileSync(
+  join(grokSessionDir, "updates.jsonl"),
+  [
+    JSON.stringify({
+      timestamp_us: fixtureTime * 1000,
+      params: {
+        update: {
+          sessionUpdate: "user_message_chunk",
+          content: { type: "text", text: "Grok local prompt" },
+        },
+      },
+    }),
+    JSON.stringify({
+      timestamp_us: fixtureTime * 1000 + 1,
+      params: {
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Grok local reply" },
+        },
+      },
+    }),
+  ].join("\n"),
+);
+writeFileSync(
+  join(grokHome, "skills", "grok-fixture", "SKILL.md"),
+  "---\nname: grok-fixture\ndescription: Grok fixture skill\n---\n",
+);
+
+mkdirSync(join(geminiHome, "config"), { recursive: true });
+mkdirSync(join(geminiHome, "antigravity-cli"), { recursive: true });
+writeFileSync(
+  join(geminiHome, "config", "mcp_config.json"),
+  JSON.stringify({
+    mcpServers: {
+      "antigravity-fixture": {
+        command: "echo",
+        env: { API_KEY: "fixture-secret" },
+      },
+    },
+  }),
+);
+writeFileSync(
+  join(geminiHome, "antigravity-cli", "settings.json"),
+  JSON.stringify({ model: "gemini-fixture", agentMode: "plan" }),
+);
+const antigravityLogs = join(
+  geminiHome,
+  "antigravity-cli",
+  "brain",
+  "agy-local",
+  ".system_generated",
+  "logs",
+);
+mkdirSync(antigravityLogs, { recursive: true });
+writeFileSync(
+  join(antigravityLogs, "transcript.jsonl"),
+  [
+    JSON.stringify({
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      created_at: "2026-12-23T10:00:00.000Z",
+      content: "<USER_REQUEST>\nAntigravity local prompt\n</USER_REQUEST>",
+    }),
+    JSON.stringify({
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-23T10:00:01.000Z",
+      content: "Antigravity local reply",
+      model: "gemini-fixture",
+    }),
+  ].join("\n"),
+);
+writeFileSync(
+  join(geminiHome, "antigravity-cli", "history.jsonl"),
+  JSON.stringify({
+    conversationId: "agy-local",
+    workspace: projectDir,
+    display: "Antigravity local prompt",
+    timestamp: fixtureTime,
+  }),
+);
+writeFileSync(
+  join(geminiHome, "config", "skills", "agy-fixture", "SKILL.md"),
+  "---\nname: agy-fixture\ndescription: Antigravity fixture skill\n---\n",
+);
+
+writeFileSync(
+  join(opencodeConfigDir, "opencode.json"),
+  JSON.stringify({
+    model: "oc-fixture",
+    mcp: {
+      "opencode-fixture": {
+        type: "local",
+        command: ["echo"],
+        environment: { API_KEY: "fixture-secret" },
+      },
+    },
+  }),
+);
+writeFileSync(
+  join(opencodeConfigDir, "skills", "opencode-fixture", "SKILL.md"),
+  "---\nname: opencode-fixture\ndescription: OpenCode fixture skill\n---\n",
+);
+const openCodeBin = join(fakeBin, "opencode");
+writeFileSync(
+  openCodeBin,
+  `#!/bin/sh
+if [ "$1" = "db" ]; then
+cat <<'JSON'
+[{"id":"opencode-local","title":"OpenCode local prompt","directory":${JSON.stringify(projectDir)},"model":{"id":"oc-fixture"},"time_updated":${fixtureTime}}]
+JSON
+else
+cat <<'JSON'
+{"info":{"title":"OpenCode local prompt","directory":${JSON.stringify(projectDir)},"model":{"id":"oc-fixture"}},"messages":[{"info":{"role":"user","time":{"created":${fixtureTime}}},"parts":[{"type":"text","text":"OpenCode local prompt"}]},{"info":{"role":"assistant","time":{"created":${fixtureTime + 1}}},"parts":[{"type":"text","text":"OpenCode local reply"}]}]}
+JSON
+fi
+`,
+);
+chmodSync(openCodeBin, 0o755);
+
 const warm = Bun.spawnSync([batonBin, "--version"]);
 if (warm.exitCode !== 0) {
   throw new Error(`baton warm-up failed: ${warm.stderr.toString()}`);
@@ -178,11 +425,11 @@ const host = Bun.spawn([batonBin, "serve"], {
     HOME: localHome,
     CLAUDE_CONFIG_DIR: claudeConfigDir,
     CODEX_HOME: codexHome,
-    CURSOR_HOME: join(localHome, ".cursor"),
-    GROK_HOME: join(localHome, ".grok"),
-    GEMINI_HOME: join(localHome, ".gemini"),
+    CURSOR_HOME: cursorHome,
+    GROK_HOME: grokHome,
+    GEMINI_HOME: geminiHome,
     XDG_CONFIG_HOME: join(localHome, ".config"),
-    BATON_OPENCODE_BIN: "/definitely/missing/opencode",
+    BATON_OPENCODE_BIN: openCodeBin,
     BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
     BATON_DEMO_STREAM: "1",
     BATON_DEMO_SLOW_SECONDS: "10",
@@ -321,9 +568,10 @@ try {
   await workspace.locator("[data-local-import]").waitFor({ timeout: 15000 });
   const localImport = await workspace.locator("[data-local-import]").textContent();
   if (
-    !localImport?.includes("1 session") ||
-    !localImport.includes("1 skill") ||
-    !localImport.includes("1 MCP server")
+    !localImport?.includes("6 sessions") ||
+    !localImport.includes("6 skills") ||
+    !localImport.includes("6 configured harnesses") ||
+    !localImport.includes("6 MCP servers")
   ) {
     throw new Error(`local import did not run automatically: ${localImport}`);
   }
@@ -341,11 +589,54 @@ try {
     if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
     return reply.response.result;
   });
+  const importedSkillNames = localImportReply.skills.map(
+    (skill: { name: string }) => skill.name,
+  );
+  for (const name of [
+    "local-fixture",
+    "codex-fixture",
+    "cursor-fixture",
+    "grok-fixture",
+    "agy-fixture",
+    "opencode-fixture",
+  ]) {
+    if (!importedSkillNames.includes(name)) {
+      throw new Error(`missing imported skill ${name}: ${importedSkillNames}`);
+    }
+  }
+  const importedMcpNames = localImportReply.mcp_servers as string[];
+  for (const name of [
+    "fixture-mcp",
+    "claude-fixture",
+    "cursor-fixture",
+    "grok-fixture",
+    "antigravity-fixture",
+    "opencode-fixture",
+  ]) {
+    if (!importedMcpNames.includes(name)) {
+      throw new Error(`missing adopted MCP server ${name}: ${importedMcpNames}`);
+    }
+  }
+  const configuredProviders = localImportReply.settings
+    .filter((settings: { configured: boolean }) => settings.configured)
+    .map((settings: { provider: string }) => settings.provider);
+  for (const provider of [
+    "claude",
+    "codex",
+    "cursor",
+    "grok",
+    "antigravity",
+    "opencode",
+  ]) {
+    if (!configuredProviders.includes(provider)) {
+      throw new Error(
+        `missing configured harness ${provider}: ${configuredProviders}`,
+      );
+    }
+  }
   if (
     localImportReply.sessions_imported !== 0 ||
-    !localImportReply.skills.some(
-      (skill: { name: string }) => skill.name === "local-fixture",
-    ) ||
+    localImportReply.sessions_already_present !== 6 ||
     localImportReply.settings.find(
       (settings: { provider: string }) => settings.provider === "claude",
     )?.model !== "claude-fixture"
@@ -357,13 +648,42 @@ try {
   }
   await workspace.locator("[data-local-details] summary").click();
   const localDetails = await workspace.locator("[data-local-details]").textContent();
-  if (
-    !localDetails?.includes("local-fixture") ||
-    !localDetails.includes("claude-fixture") ||
-    !localDetails.includes("fixture-mcp")
-  ) {
-    throw new Error(`local details are incomplete: ${localDetails}`);
+  for (const expected of [
+    "Imported local prompt",
+    "Codex local prompt",
+    "Cursor local prompt",
+    "Grok local prompt",
+    "Antigravity local prompt",
+    "OpenCode local prompt",
+    "local-fixture",
+    "codex-fixture",
+    "cursor-fixture",
+    "grok-fixture",
+    "agy-fixture",
+    "opencode-fixture",
+    "claude-fixture",
+    "gpt-fixture",
+    "gemini-fixture",
+    "oc-fixture",
+    "fixture-mcp",
+    "antigravity-fixture",
+  ]) {
+    if (!localDetails?.includes(expected)) {
+      throw new Error(`local details are missing ${expected}: ${localDetails}`);
+    }
   }
+  const importedCodexRow = workspace.locator("[data-local-details] li", {
+    hasText: "Codex local prompt",
+  });
+  await importedCodexRow.locator("[data-imported-thread]").click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local reply")
+    .waitFor({ timeout: 15000 });
   await workspace.locator(".sidebar__search input").fill("no such thread");
   await workspace.waitForFunction(
     () => document.querySelectorAll(".thread-row").length === 0,
@@ -371,7 +691,10 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator(".sidebar__search input").fill("");
-  await workspace.locator(".sidebar [data-thread-id]").first().click();
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Imported local prompt" })
+    .first()
+    .click();
   await workspace
     .locator(".transcript")
     .getByText("Imported local prompt")

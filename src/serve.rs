@@ -1988,9 +1988,8 @@ fn handle_socket_line_with_pty(
             | "openbrowser-install" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
-            "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set" => {
-                "settings"
-            }
+            "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set"
+            | "profile-use" => "settings",
             "tab-action"
             | "tab-action-complete"
             | "tab-action-undo"
@@ -2024,6 +2023,15 @@ fn handle_socket_line_with_pty(
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.to_path_buf());
         return response(id, crate::host_catalog::harnesses(home, &cwd));
+    }
+    if command == "profiles" {
+        let cwd = value
+            .get("args")
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        return response(id, crate::host_catalog::profiles(home, &cwd, store));
     }
     if command == "models" {
         let Some(provider) = value
@@ -2740,6 +2748,10 @@ fn handle_socket_line_with_pty(
     if command == "git-settings-set" {
         let grant = grant.expect("git-settings-set requires a verified grant");
         return crate::host_commands::set_git_settings(store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "profile-use" {
+        let grant = grant.expect("profile-use requires a verified grant");
+        return crate::host_commands::use_profile(home, store, engine, &grant.grant_id, id, &value);
     }
     if command == "thread-create" {
         let grant = grant.expect("thread-create requires a verified grant");
@@ -7423,6 +7435,46 @@ mod tests {
             handle_socket_line_with_pty(&store, home.path(), &request(&settings, 2), None, &pty);
         assert_eq!(allowed["ok"], true, "{allowed}");
         assert_eq!(allowed["result"]["name"], "Baton Test");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_use_requires_settings_scope() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let settings = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": "profile-use",
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": {"provider": "codex", "profile": "work"},
+            })
+            .to_string()
+        };
+        let denied =
+            handle_socket_line_with_pty(&store, home.path(), &request(&read, 1), None, &pty);
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let allowed =
+            handle_socket_line_with_pty(&store, home.path(), &request(&settings, 2), None, &pty);
+        assert_eq!(allowed["ok"], true, "{allowed}");
     }
 
     #[cfg(unix)]

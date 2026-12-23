@@ -278,6 +278,88 @@ pub fn set_git_settings(
     crate::serve::response(id, git_settings_payload(&cwd))
 }
 
+pub fn use_profile(
+    home: &Path,
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let provider = match args
+        .get("provider")
+        .and_then(Value::as_str)
+        .and_then(ProviderId::parse)
+    {
+        Some(provider) => provider,
+        None => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "profile-use args.provider must be a built-in harness",
+            )
+        }
+    };
+    let requested = args
+        .get("profile")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    if requested != "default" && !config::is_safe_profile_name(requested) {
+        return crate::serve::error_response(
+            id,
+            "malformed_line",
+            "profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit",
+        );
+    }
+    let key = crate::profile_cooldown::key(requested);
+    let now = chrono::Utc::now().timestamp();
+    let cooldowns = store.list_profile_cooldowns().unwrap_or_default();
+    if let Some(until) = crate::profile_cooldown::active(&cooldowns, provider, now).get(key) {
+        let reset = chrono::DateTime::from_timestamp(*until, 0)
+            .map(|value| value.to_rfc3339())
+            .unwrap_or_else(|| until.to_string());
+        return crate::serve::error_response(
+            id,
+            "profile_cooling",
+            format!("{provider} profile {requested} is cooling until {reset}"),
+        );
+    }
+    let selection = (requested != "default").then_some(requested);
+    if let Err(error) = config::update_config_file(home, true, |file| {
+        config::set_active_profile(file, provider, selection)
+    }) {
+        return crate::serve::error_response(id, "malformed_line", error.to_string());
+    }
+    let _ = store.clear_profile_signed_out(provider, key);
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = audit::grant_event(
+        grant_id,
+        &environment,
+        Some(provider.as_str()),
+        None,
+        AuditAction::SettingsWrite,
+        &json!({"provider": provider.as_str(), "profile": requested}),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    let cwd = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf());
+    crate::serve::response(id, crate::host_catalog::profiles(home, &cwd, store))
+}
+
 pub fn create_thread(
     home: &Path,
     store: &BatonStore,
@@ -518,5 +600,99 @@ mod tests {
             .unwrap();
         assert!(!unset.status.success());
         assert!(unset.stdout.is_empty());
+    }
+
+    fn write_config(home: &Path) {
+        std::fs::write(
+            home.join("config.json"),
+            r#"{
+                "profiles": {
+                    "codex": {
+                        "work": {"mode": "subscription"},
+                        "personal": {"mode": "api", "apiKey": "profile-secret"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn profile_use_updates_the_global_choice_and_refuses_cooling() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        write_config(home);
+        let store = BatonStore::memory().unwrap();
+        let work = use_profile(
+            home,
+            &store,
+            None,
+            "grant",
+            json!(1),
+            &json!({"args": {"provider": "codex", "profile": "work"}}),
+        );
+        assert_eq!(work["ok"], true, "{work}");
+        assert_eq!(
+            config::active_profile_name(
+                &config::load_config_file(home).unwrap(),
+                ProviderId::Codex
+            )
+            .as_deref(),
+            Some("work")
+        );
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "settings.write"));
+
+        let until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        store
+            .set_profile_cooldown(ProviderId::Codex, "personal", &until)
+            .unwrap();
+        let cooling = use_profile(
+            home,
+            &store,
+            None,
+            "grant",
+            json!(2),
+            &json!({"args": {"provider": "codex", "profile": "personal"}}),
+        );
+        assert_eq!(cooling["error"]["code"], "profile_cooling");
+        assert_eq!(
+            config::active_profile_name(
+                &config::load_config_file(home).unwrap(),
+                ProviderId::Codex
+            )
+            .as_deref(),
+            Some("work")
+        );
+
+        let default = use_profile(
+            home,
+            &store,
+            None,
+            "grant",
+            json!(3),
+            &json!({"args": {"provider": "codex", "profile": "default"}}),
+        );
+        assert_eq!(default["ok"], true, "{default}");
+        assert_eq!(
+            config::active_profile_name(
+                &config::load_config_file(home).unwrap(),
+                ProviderId::Codex
+            ),
+            None
+        );
+
+        let missing = use_profile(
+            home,
+            &store,
+            None,
+            "grant",
+            json!(4),
+            &json!({"args": {"provider": "codex", "profile": "missing"}}),
+        );
+        assert_eq!(missing["error"]["code"], "malformed_line");
     }
 }

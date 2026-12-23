@@ -9,7 +9,7 @@ describe("extension manifest", () => {
     expect(manifest.action?.default_popup).toBeUndefined();
     expect(manifest.permissions ?? []).toEqual(["nativeMessaging", "storage", "tabs", "scripting"]);
     expect(manifest.optional_host_permissions ?? []).toEqual(["http://*/*", "https://*/*"]);
-    expect(manifest.optional_permissions ?? []).toEqual(["sessions"]);
+    expect(manifest.optional_permissions ?? []).toEqual(["sessions", "tabGroups"]);
     expect(manifest.host_permissions ?? []).toEqual([]);
     expect(manifest.background?.service_worker).toBe("service-worker.js");
   });

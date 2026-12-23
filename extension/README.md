@@ -51,4 +51,4 @@ The workspace sends requests through the service worker, shows whether the local
 
 ## Permissions
 
-The extension requests `nativeMessaging`, `storage`, `tabs`, and `scripting`. Page reads use optional `http` and `https` host permissions granted per origin at runtime, and session restore uses the optional `sessions` permission. `identity` for browser OAuth and `tabGroups` for explicit tab grouping remain future additions and must be justified in the capability matrix.
+The extension requests `nativeMessaging`, `storage`, `tabs`, and `scripting`. Page reads use optional `http` and `https` host permissions granted per origin at runtime, session restore uses the optional `sessions` permission, and explicit tab grouping uses the optional `tabGroups` permission. `identity` for browser OAuth remains a future addition and must be justified in the capability matrix.

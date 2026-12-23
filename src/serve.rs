@@ -1869,6 +1869,7 @@ fn handle_socket_line_with_pty(
                 | "reload_tab"
                 | "discard_tab"
                 | "duplicate_tab"
+                | "group_tabs"
                 | "restore_closed_tab"
         ) {
             return error_response(id, "malformed_line", "unsupported tab action");
@@ -5700,6 +5701,12 @@ mod tests {
             json!({"kind": "pin_tab", "target": {"tabId": 7, "pinned": true}, "reason": "pin", "approved": true}),
         );
         assert!(pin["result"]["actionId"].as_str().is_some());
+        let group = call(
+            "tab-action",
+            4,
+            json!({"kind": "group_tabs", "target": {"tabIds": [7, 8]}, "reason": "group", "approved": true}),
+        );
+        assert!(group["result"]["actionId"].as_str().is_some());
 
         let opened = call(
             "tab-action",
@@ -5714,21 +5721,21 @@ mod tests {
         let action_id = opened["result"]["actionId"].as_str().unwrap().to_string();
         let completed = call(
             "tab-action-complete",
-            4,
+            5,
             json!({"actionId": action_id, "result": {"tabId": 9}, "undo": {"tabId": 9}}),
         );
         assert_eq!(completed["result"]["ok"], true);
 
-        let undo = call("tab-action-undo", 5, json!({"actionId": action_id}));
+        let undo = call("tab-action-undo", 6, json!({"actionId": action_id}));
         assert_eq!(undo["result"]["kind"], "open_url");
         assert_eq!(undo["result"]["undo"]["tabId"], 9);
         let done = call(
             "tab-action-undo-complete",
-            6,
+            7,
             json!({"actionId": action_id, "result": {"closed": true}}),
         );
         assert_eq!(done["result"]["ok"], true);
-        let again = call("tab-action-undo", 7, json!({"actionId": action_id}));
+        let again = call("tab-action-undo", 8, json!({"actionId": action_id}));
         assert_eq!(again["error"]["code"], "not_found");
 
         let actions = store

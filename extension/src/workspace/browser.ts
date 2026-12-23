@@ -150,6 +150,7 @@ export type TabActionKind =
   | "reload_tab"
   | "discard_tab"
   | "duplicate_tab"
+  | "group_tabs"
   | "restore_closed_tab";
 
 export type TabActionRecord = {
@@ -165,7 +166,34 @@ export type UndoResult = {
   pinned?: boolean;
   muted?: boolean;
   reloaded?: boolean;
+  ungrouped?: boolean;
 };
+
+const GROUP_COLORS = [
+  "grey",
+  "blue",
+  "red",
+  "yellow",
+  "green",
+  "pink",
+  "purple",
+  "cyan",
+  "orange",
+] as const;
+
+function groupColor(origin: string): chrome.tabGroups.Color {
+  let hash = 0;
+  for (const char of origin) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return GROUP_COLORS[hash % GROUP_COLORS.length] as chrome.tabGroups.Color;
+}
+
+function groupTitle(origin: string): string {
+  try {
+    return new URL(origin).hostname;
+  } catch {
+    return "Tabs";
+  }
+}
 
 async function beginTabAction(
   kind: TabActionKind,
@@ -460,6 +488,67 @@ export async function closeTabsMatching(
   return { actionId, count: matches.length };
 }
 
+export async function groupTabs(
+  tab: TabInfo,
+  reason: string,
+): Promise<{ actionId: string; groupId: number; count: number }> {
+  const origin = originOf(tab.url);
+  if (!origin) throw new Error("This page cannot be grouped");
+  if (tab.groupId !== -1) throw new Error("Tab is already in a group");
+  const hasPermission = await chrome.permissions.contains({ permissions: ["tabGroups"] });
+  if (!hasPermission) {
+    const granted = await chrome.permissions.request({ permissions: ["tabGroups"] });
+    if (!granted) throw new Error("Tab grouping permission was not granted");
+  }
+  const tabs = await readTabs();
+  const matches = tabs.filter(
+    (candidate) =>
+      candidate.windowId === tab.windowId &&
+      !candidate.pinned &&
+      candidate.groupId === -1 &&
+      originOf(candidate.url) === origin,
+  );
+  if (!matches.some((candidate) => candidate.id === tab.id)) {
+    throw new Error("Tab is no longer available");
+  }
+  const tabIds = matches.map((candidate) => candidate.id);
+  const title = groupTitle(origin);
+  const color = groupColor(origin);
+  const { actionId } = await beginTabAction(
+    "group_tabs",
+    { origin, tabIds, title, color },
+    reason,
+    true,
+  );
+  let groupId: number;
+  try {
+    groupId = (await chrome.tabs.group({
+      tabIds: tabIds as [number, ...number[]],
+    })) as number;
+    await chrome.tabGroups.update(groupId, { title, color });
+  } catch (error) {
+    await chrome.tabs.ungroup(tabIds as [number, ...number[]]).catch(() => undefined);
+    await completeTabAction(
+      actionId,
+      { grouped: false, error: String(error) },
+      { previousGroups: matches.map((candidate) => ({ tabId: candidate.id, groupId: -1 })) },
+    ).catch(() => undefined);
+    throw error;
+  }
+  await completeTabAction(
+    actionId,
+    { grouped: tabIds.length, groupId, title, color },
+    {
+      previousGroups: matches.map((candidate) => ({
+        tabId: candidate.id,
+        groupId: candidate.groupId,
+      })),
+      groupId,
+    },
+  );
+  return { actionId, groupId, count: tabIds.length };
+}
+
 export async function hasSessionsPermission(): Promise<boolean> {
   return chrome.permissions.contains({ permissions: ["sessions"] });
 }
@@ -551,6 +640,26 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
       await chrome.tabs.update(tabId, { url }).catch(() => undefined);
       result = { reloaded: true };
     }
+  } else if (record.kind === "group_tabs") {
+    const previous = Array.isArray(record.undo.previousGroups)
+      ? record.undo.previousGroups.filter(
+          (entry): entry is { tabId: number; groupId: number } =>
+            typeof entry === "object" &&
+            entry !== null &&
+            typeof (entry as { tabId?: unknown }).tabId === "number" &&
+            typeof (entry as { groupId?: unknown }).groupId === "number",
+        )
+      : [];
+    for (const entry of previous) {
+      if (entry.groupId >= 0) {
+        await chrome.tabs
+          .group({ tabIds: [entry.tabId], groupId: entry.groupId })
+          .catch(() => undefined);
+      } else {
+        await chrome.tabs.ungroup(entry.tabId).catch(() => undefined);
+      }
+    }
+    result = { ungrouped: true };
   } else if (record.kind === "duplicate_tab") {
     const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
     const url = typeof record.undo.url === "string" ? record.undo.url : null;

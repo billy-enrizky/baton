@@ -196,6 +196,7 @@ export function App() {
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
   const [composerExpanded, setComposerExpanded] = useState(false);
+  const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
   const [thread, setThread] = useState<Thread | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState("");
@@ -355,6 +356,7 @@ export function App() {
   const retryFirst = retryable[0];
   const projects = Array.from(new Set(threads.map((entry) => entry.cwd))).sort();
   const homeView = !workspaceOpen && !thread && messages.length === 0;
+  const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const visibleThreads = threads.filter((entry) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
@@ -425,6 +427,7 @@ export function App() {
       try {
         const stored = await chrome.storage.local.get([
           "terminalOpen",
+          "sessionSettingsOpen",
           "thread",
           "sidebarOpen",
           "sidebarWidth",
@@ -498,6 +501,9 @@ export function App() {
           );
         }
         if (active && stored.terminalOpen === true) setTerminalOpen(true);
+        if (active && stored.sessionSettingsOpen === true) {
+          setSessionSettingsOpen(true);
+        }
         if (active) {
           if (typeof stored.sidebarOpen === "boolean") {
             setSidebarOpen(stored.sidebarOpen);
@@ -1262,6 +1268,13 @@ export function App() {
     });
   }
 
+  function toggleSessionSettings() {
+    setSessionSettingsOpen((current) => {
+      const next = !current;
+      void chrome.storage.local.set({ sessionSettingsOpen: next });
+      return next;
+    });
+  }
   function toggleSidebar() {
     setSidebarOpen((current) => {
       const next = !current;
@@ -3299,7 +3312,7 @@ export function App() {
         </details>
       ) : null}
       {error ? (
-        <p className="catalog__error" role="alert">
+        <p className="workspace__error" role="alert">
           {error}
         </p>
       ) : null}
@@ -3393,92 +3406,12 @@ export function App() {
           ))}
         </section>
       ) : null}
-      {!homeView && workspaceSection === "threads" ? (
-      <section className="catalog" aria-labelledby="harness-heading">
-        <h2 id="harness-heading">Harness</h2>
-        <ul className="harness-list">
-          {harnesses.map((harness) => (
-            <li key={harness.id}>
-              <button
-                type="button"
-                data-harness={harness.id}
-                aria-pressed={selected === harness.id}
-                title={harness.auth.description}
-                onClick={() => {
-                  setSelected(harness.id);
-                  void loadHarness(harness);
-                }}
-              >
-                <strong>{harness.name}</strong>
-                <span>{harness.auth.description}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-        <div className="picker-row">
-          <label>
-            Model
-            <select name="model" value={model} onChange={(event) => setModel(event.target.value)}>
-              {models.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Effort
-            <select
-              name="effort"
-              value={effort}
-              onChange={(event) => setEffort(event.target.value)}
-            >
-              {efforts.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <div className="picker-row">
-          <label>
-            API key
-            <input
-              name="apiKey"
-              type="password"
-              value={apiKey}
-              onChange={(event) => setApiKey(event.target.value)}
-              autoComplete="off"
-            />
-          </label>
-          <button
-            type="button"
-            data-action="save-api-key"
-            onClick={() => void saveApiKey()}
-            disabled={!apiKey}
-          >
-            Save key
-          </button>
-        </div>
-      </section>
-      ) : null}
       {!homeView && workspaceSection !== "threads" ? null : (
       <section
         className={homeView ? "composer composer--home" : "composer"}
         aria-labelledby="composer-heading"
       >
         <h2 id="composer-heading">New turn</h2>
-        <label>
-          Working directory
-          <input
-            name="cwd"
-            type="text"
-            value={cwd}
-            onChange={(event) => setCwd(event.target.value)}
-            placeholder="Host current directory"
-          />
-        </label>
         <label>
           Prompt
           <div
@@ -3542,58 +3475,118 @@ export function App() {
             ))}
           </ul>
         ) : null}
-        {homeView ? (
-          <div className="composer__home-controls">
-            <label>
-              Harness
-              <select
-                name="homeHarness"
-                value={selected}
-                onChange={(event) => {
-                  const harness = harnesses.find(
-                    (entry) => entry.id === event.target.value,
-                  );
-                  if (!harness) return;
-                  setSelected(harness.id);
-                  void loadHarness(harness);
-                }}
-              >
-                {harnesses.map((harness) => (
-                  <option key={harness.id} value={harness.id}>
-                    {harness.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Model
-              <select
-                name="homeModel"
-                value={model}
-                onChange={(event) => setModel(event.target.value)}
-              >
-                {models.map((entry) => (
-                  <option key={entry} value={entry}>
-                    {entry}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              Effort
-              <select
-                name="homeEffort"
-                value={effort}
-                onChange={(event) => setEffort(event.target.value)}
-              >
-                {efforts.map((entry) => (
-                  <option key={entry} value={entry}>
-                    {entry}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+        <div className="composer__controls">
+          <label>
+            Harness
+            <select
+              name="harness"
+              value={selected}
+              onChange={(event) => {
+                const harness = harnesses.find(
+                  (entry) => entry.id === event.target.value,
+                );
+                if (!harness) return;
+                setSelected(harness.id);
+                void loadHarness(harness);
+              }}
+            >
+              {harnesses.length === 0 ? <option value="">Loading...</option> : null}
+              {harnesses.map((harness) => (
+                <option key={harness.id} value={harness.id}>
+                  {harness.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Model
+            <select
+              name="model"
+              value={model}
+              onChange={(event) => setModel(event.target.value)}
+            >
+              {models.length === 0 ? <option value="">Loading...</option> : null}
+              {models.map((entry) => (
+                <option key={entry} value={entry}>
+                  {entry}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Effort
+            <select
+              name="effort"
+              value={effort}
+              onChange={(event) => setEffort(event.target.value)}
+            >
+              {efforts.length === 0 ? <option value="">Loading...</option> : null}
+              {efforts.map((entry) => (
+                <option key={entry} value={entry}>
+                  {entry}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {!homeView ? (
+          <details
+            className="session-settings"
+            data-session-settings
+            open={sessionSettingsOpen}
+          >
+            <summary
+              onClick={(event) => {
+                event.preventDefault();
+                toggleSessionSettings();
+              }}
+            >
+              <span className="session-settings__summary-row">
+                <span>Session settings</span>
+                <span
+                  className="session-settings__summary"
+                  title={cwd || "Host current directory"}
+                >
+                  {cwd || "Host current directory"}
+                </span>
+              </span>
+            </summary>
+            <div className="session-settings__body">
+              <p className="session-settings__auth" data-harness-auth>
+                {selectedHarness?.auth.description ?? "Harness details unavailable."}
+              </p>
+              <div className="session-settings__fields">
+                <label>
+                  Working directory
+                  <input
+                    name="cwd"
+                    type="text"
+                    value={cwd}
+                    onChange={(event) => setCwd(event.target.value)}
+                    placeholder="Host current directory"
+                  />
+                </label>
+                <label>
+                  API key
+                  <input
+                    name="apiKey"
+                    type="password"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)}
+                    autoComplete="off"
+                  />
+                </label>
+                <button
+                  type="button"
+                  data-action="save-api-key"
+                  onClick={() => void saveApiKey()}
+                  disabled={!apiKey}
+                >
+                  Save key
+                </button>
+              </div>
+            </div>
+          </details>
         ) : null}
         <button
           type="button"
@@ -4396,7 +4389,7 @@ export function App() {
           </div>
         </div>
         {browserError ? (
-          <p className="catalog__error" role="alert">
+          <p className="workspace__error" role="alert">
             {browserError}
           </p>
         ) : null}

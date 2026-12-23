@@ -641,6 +641,27 @@ try {
     .getByText("Resume e2e reply")
     .waitFor({ timeout: 15000 });
 
+  // Handoff preview: an imported thread has messages the current provider
+  // session has not covered, so send offers the handoff first.
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("handoff prompt");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.locator("[data-handoff]").waitFor({ timeout: 15000 });
+  const handoffText = await workspace.locator("[data-handoff]").textContent();
+  if (!handoffText?.includes("unseen")) {
+    throw new Error(`handoff preview is missing unseen turns: ${handoffText}`);
+  }
+  await workspace.locator('[data-action="handoff-cancel"]').click();
+  await workspace
+    .locator("[data-handoff]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

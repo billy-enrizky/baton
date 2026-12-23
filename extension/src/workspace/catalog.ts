@@ -125,6 +125,12 @@ export type SessionSummary = {
   last_active_ms: number;
   messages: number;
 };
+export type HandoffPreview = {
+  thread_id: string;
+  needed: boolean;
+  payload?: string;
+  unseen: number;
+};
 
 export type InterruptResult = {
   thread_id: string;

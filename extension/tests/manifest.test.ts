@@ -7,7 +7,13 @@ describe("extension manifest", () => {
   test("is an MV3 action that opens a workspace with native messaging and session storage", () => {
     expect(manifest.manifest_version).toBe(3);
     expect(manifest.action?.default_popup).toBeUndefined();
-    expect(manifest.permissions ?? []).toEqual(["nativeMessaging", "storage", "tabs", "scripting"]);
+    expect(manifest.permissions ?? []).toEqual([
+      "nativeMessaging",
+      "storage",
+      "tabs",
+      "scripting",
+      "notifications",
+    ]);
     expect(manifest.optional_host_permissions ?? []).toEqual(["http://*/*", "https://*/*"]);
     expect(manifest.optional_permissions ?? []).toEqual(["sessions", "tabGroups"]);
     expect(manifest.host_permissions ?? []).toEqual([]);

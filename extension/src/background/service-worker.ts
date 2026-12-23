@@ -81,6 +81,21 @@ chrome.action.onClicked.addListener((tab) => {
   void chrome.tabs.create({ url: chrome.runtime.getURL(WORKSPACE_PATH) });
 });
 
+chrome.notifications.onClicked.addListener((notificationId) => {
+  void chrome.notifications.clear(notificationId);
+  void chrome.tabs.query({ url: chrome.runtime.getURL(WORKSPACE_PATH) }).then((tabs) => {
+    const existing = tabs[0];
+    if (existing?.id !== undefined) {
+      void chrome.tabs.update(existing.id, { active: true });
+      if (existing.windowId !== undefined) {
+        void chrome.windows.update(existing.windowId, { focused: true });
+      }
+      return;
+    }
+    void chrome.tabs.create({ url: chrome.runtime.getURL(WORKSPACE_PATH) });
+  });
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   void chrome.storage.session.get("activeTabGrantId").then((stored) => {
     if (stored.activeTabGrantId === tabId) {

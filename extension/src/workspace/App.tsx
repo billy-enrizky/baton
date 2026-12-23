@@ -13,6 +13,7 @@ const TerminalPane = lazy(() =>
 );
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
+import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
   request,
   type Approval,
@@ -135,6 +136,7 @@ export function App() {
   const [questions, setQuestions] = useState<QuestionRequest[]>([]);
   const [answers, setAnswers] = useState<Record<string, Record<string, string>>>({});
   const [interactionBusy, setInteractionBusy] = useState(false);
+  const seenInteractions = useRef<Set<string>>(new Set());
   const [subagents, setSubagents] = useState<Subagent[]>([]);
   const [runs, setRuns] = useState<OrchestrationRun[]>([]);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
@@ -623,6 +625,15 @@ export function App() {
       ]);
       setApprovals(approvalPage.approvals);
       setQuestions(questionPage.questions);
+      const background = await workspaceInBackground(chrome.tabs, chrome.windows);
+      notifyNewInteractions(
+        chrome.notifications,
+        chrome.runtime.getURL("icons/icon-128.png"),
+        seenInteractions.current,
+        approvalPage.approvals,
+        questionPage.questions,
+        background,
+      );
     } catch (caught) {
       setError(String(caught));
     }

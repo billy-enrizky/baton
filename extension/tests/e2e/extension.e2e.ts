@@ -453,6 +453,34 @@ try {
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
 
+  // Workspace rail, status bar, and thread switcher.
+  await workspace.locator('[data-rail="activity"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const rect = document
+        .getElementById("activity-heading")
+        ?.getBoundingClientRect();
+      return rect !== undefined && rect.top < window.innerHeight && rect.bottom > 0;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const statusBar = await workspace.locator("[data-status-bar]").textContent();
+  if (!statusBar?.includes("Baton host reachable")) {
+    throw new Error(`status bar is missing host state: ${statusBar}`);
+  }
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("Browser thread");
+  await workspace
+    .locator("[cmdk-item]", { hasText: "Browser thread" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Write the demo file")
+    .waitFor({ timeout: 15000 });
+
   // Pinned and active thread sections.
   const firstThreadRow = workspace.locator(".thread-row-wrap").first();
   await firstThreadRow.waitFor({ timeout: 15000 });

@@ -1518,6 +1518,46 @@ export function App() {
         event.preventDefault();
         openThreadAt(Number(event.key) - 1);
       }
+      if (event.altKey && event.key.toLowerCase() === "t") {
+        event.preventDefault();
+        setTerminalOpen((current) => {
+          const next = !current;
+          void chrome.storage.local.set({ terminalOpen: next });
+          return next;
+        });
+      }
+      if (event.altKey && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        startNewThread();
+      }
+      if (event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        document.querySelector<HTMLInputElement>('input[name="fileQuery"]')?.focus();
+      }
+      if (event.altKey && event.key.toLowerCase() === "g") {
+        event.preventDefault();
+        document.querySelector<HTMLInputElement>('input[name="grepQuery"]')?.focus();
+      }
+      if (event.altKey && event.key.toLowerCase() === "m") {
+        event.preventDefault();
+        document.querySelector<HTMLSelectElement>('select[name="model"]')?.focus();
+      }
+      if (event.altKey && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        document.getElementById("settings-heading")?.scrollIntoView();
+      }
+      if (event.altKey && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        document.getElementById("activity-heading")?.scrollIntoView();
+      }
+      if (event.altKey && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        document.getElementById("changes-heading")?.scrollIntoView();
+      }
+      if (event.altKey && event.key.toLowerCase() === "u") {
+        event.preventDefault();
+        document.getElementById("usage-heading")?.scrollIntoView();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -1606,6 +1646,46 @@ export function App() {
 
   return (
     <div className="workspace-shell">
+      <nav className="app-rail" aria-label="Workspace sections">
+        <button type="button" data-rail="threads" onClick={toggleSidebar}>
+          Threads
+        </button>
+        <button
+          type="button"
+          data-rail="activity"
+          onClick={() => document.getElementById("activity-heading")?.scrollIntoView()}
+        >
+          Activity
+        </button>
+        <button
+          type="button"
+          data-rail="changes"
+          onClick={() => document.getElementById("changes-heading")?.scrollIntoView()}
+        >
+          Changes
+        </button>
+        <button
+          type="button"
+          data-rail="files"
+          onClick={() => document.getElementById("files-heading")?.scrollIntoView()}
+        >
+          Files
+        </button>
+        <button
+          type="button"
+          data-rail="usage"
+          onClick={() => document.getElementById("usage-heading")?.scrollIntoView()}
+        >
+          Usage
+        </button>
+        <button
+          type="button"
+          data-rail="settings"
+          onClick={() => document.getElementById("settings-heading")?.scrollIntoView()}
+        >
+          Settings
+        </button>
+      </nav>
       <aside
         id="thread-sidebar"
         className="sidebar"
@@ -2920,6 +3000,12 @@ export function App() {
         )}
       </section>
       </main>
+      <footer className="status-bar" data-status-bar>
+        <span>{status}</span>
+        <span>{thread ? thread.title : "No thread"}</span>
+        <span>{terminalOpen ? "Terminal open" : "Terminal closed"}</span>
+        <span>{queue.length > 0 ? `${queue.length} queued` : "Queue empty"}</span>
+      </footer>
       {paletteOpen ? (
         <div
           className="command-backdrop"
@@ -2950,6 +3036,19 @@ export function App() {
                   {command.label}
                 </Command.Item>
               ))}
+              {visibleThreads.length > 0 ? (
+                <Command.Group heading="Threads">
+                  {visibleThreads.map((entry) => (
+                    <Command.Item
+                      key={entry.id}
+                      value={`thread ${entry.title} ${entry.provider}`}
+                      onSelect={() => runCommand(() => openThread(entry))}
+                    >
+                      {entry.title}
+                    </Command.Item>
+                  ))}
+                </Command.Group>
+              ) : null}
             </Command.List>
           </Command>
         </div>

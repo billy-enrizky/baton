@@ -841,6 +841,22 @@ body {
   text-align: left;
 }
 
+.quick-commands {
+  padding-top: 24px;
+}
+
+.terminal-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.terminal-search input {
+  flex: 1;
+  min-width: 0;
+}
+
 .openbrowser {
   padding-top: 24px;
 }

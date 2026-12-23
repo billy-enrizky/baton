@@ -160,6 +160,11 @@ export function App() {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [quickCommands, setQuickCommands] = useState<
+    { id: string; label: string; command: string }[]
+  >([]);
+  const [quickLabel, setQuickLabel] = useState("");
+  const [quickCommand, setQuickCommand] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -213,9 +218,23 @@ export function App() {
           "sidebarOpen",
           "sidebarWidth",
           "drafts",
+          "quickCommands",
         ]);
         if (active && stored.drafts && typeof stored.drafts === "object") {
           setDrafts(stored.drafts as Record<string, string>);
+        }
+        if (active && Array.isArray(stored.quickCommands)) {
+          setQuickCommands(
+            stored.quickCommands.filter(
+              (entry): entry is { id: string; label: string; command: string } =>
+                Boolean(
+                  entry &&
+                    typeof entry.id === "string" &&
+                    typeof entry.label === "string" &&
+                    typeof entry.command === "string",
+                ),
+            ),
+          );
         }
         if (active && stored.terminalOpen === true) setTerminalOpen(true);
         if (active) {
@@ -424,6 +443,55 @@ export function App() {
       setThreadsError(String(caught));
     } finally {
       setThreadsLoaded(true);
+    }
+  }
+
+  function saveQuickCommands(next: { id: string; label: string; command: string }[]) {
+    setQuickCommands(next);
+    void chrome.storage.local.set({ quickCommands: next });
+  }
+
+  function addQuickCommand() {
+    const label = quickLabel.trim();
+    const command = quickCommand.trim();
+    if (!label || !command) return;
+    saveQuickCommands([...quickCommands, { id: crypto.randomUUID(), label, command }]);
+    setQuickLabel("");
+    setQuickCommand("");
+  }
+
+  function deleteQuickCommand(id: string) {
+    saveQuickCommands(quickCommands.filter((entry) => entry.id !== id));
+  }
+
+  function encodeBase64(text: string) {
+    const bytes = new TextEncoder().encode(text);
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  }
+
+  async function runQuickCommand(command: string) {
+    setError(null);
+    setTerminalOpen(true);
+    void chrome.storage.local.set({ terminalOpen: true });
+    let id: string | null = null;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const stored = await chrome.storage.local.get("ptyId");
+      if (typeof stored.ptyId === "string") {
+        id = stored.ptyId;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (!id) {
+      setError("the terminal did not open a PTY");
+      return;
+    }
+    try {
+      await request("pty-write", { id, data: encodeBase64(`${command}\n`) });
+    } catch (caught) {
+      setError(String(caught));
     }
   }
 
@@ -1433,6 +1501,12 @@ export function App() {
       action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
     },
     {
+      id: "add-quick-command",
+      label: "Add quick command",
+      action: () =>
+        document.querySelector<HTMLInputElement>('input[name="quickLabel"]')?.focus(),
+    },
+    {
       id: "focus-search",
       label: "Search the web",
       action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
@@ -2026,6 +2100,65 @@ export function App() {
             />
           </Suspense>
         ) : null}
+      </section>
+      <section className="quick-commands" aria-labelledby="quick-commands-heading" data-quick-commands>
+        <div className="section-header">
+          <h2 id="quick-commands-heading">Quick commands</h2>
+        </div>
+        <div className="open-row">
+          <label>
+            Label
+            <input
+              name="quickLabel"
+              type="text"
+              value={quickLabel}
+              onChange={(event) => setQuickLabel(event.target.value)}
+            />
+          </label>
+          <label>
+            Command
+            <input
+              name="quickCommand"
+              type="text"
+              value={quickCommand}
+              onChange={(event) => setQuickCommand(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            data-action="add-quick-command"
+            onClick={addQuickCommand}
+            disabled={!quickLabel.trim() || !quickCommand.trim()}
+          >
+            Add
+          </button>
+        </div>
+        {quickCommands.length === 0 ? (
+          <p className="workspace__detail">No quick commands saved.</p>
+        ) : (
+          <ul className="grant-list">
+            {quickCommands.map((entry) => (
+              <li key={entry.id} data-command-id={entry.id}>
+                <span>{entry.label}</span>
+                <span className="tab-origin">{entry.command}</span>
+                <button
+                  type="button"
+                  data-action="run-quick-command"
+                  onClick={() => void runQuickCommand(entry.command)}
+                >
+                  Run
+                </button>
+                <button
+                  type="button"
+                  data-action="delete-quick-command"
+                  onClick={() => deleteQuickCommand(entry.id)}
+                >
+                  Delete
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       <section className="openbrowser" aria-labelledby="openbrowser-heading">
         <div className="section-header">

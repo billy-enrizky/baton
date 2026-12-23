@@ -950,6 +950,35 @@ try {
   );
   budgets.ptyLatencyMs = Date.now() - ptyStarted;
 
+  // Quick commands and terminal search.
+  await workspace.locator('input[name="quickLabel"]').fill("Answer");
+  await workspace
+    .locator('input[name="quickCommand"]')
+    .fill("echo quick-$((6*7))");
+  await workspace.locator('[data-action="add-quick-command"]').click();
+  const quickRow = workspace.locator("[data-command-id]").first();
+  await quickRow.waitFor({ timeout: 15000 });
+  await quickRow.locator('[data-action="run-quick-command"]').click();
+  await workspace.locator(".xterm").scrollIntoViewIfNeeded();
+  await workspace.waitForFunction(
+    () => document.querySelector(".xterm-rows")?.textContent?.includes("quick-42"),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="terminal-search"]').click();
+  await workspace.locator('input[name="terminalSearch"]').fill("quick-42");
+  await workspace.locator('[data-action="terminal-find-next"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const text = document.querySelector("[data-terminal-search-results]")?.textContent;
+      return text !== null && text !== undefined && text !== "0/0";
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await quickRow.locator('[data-action="delete-quick-command"]').click();
+  await quickRow.waitFor({ state: "detached", timeout: 15000 });
+
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });

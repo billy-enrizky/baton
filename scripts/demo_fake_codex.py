@@ -194,6 +194,27 @@ for line in sys.stdin:
             })
         send({
             "jsonrpc": "2.0",
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "demo-thread",
+                "turnId": "demo-turn",
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": 120,
+                        "cachedInputTokens": 20,
+                        "outputTokens": 60,
+                    },
+                    "last": {
+                        "inputTokens": 120,
+                        "cachedInputTokens": 20,
+                        "outputTokens": 60,
+                    },
+                    "modelContextWindow": 200000,
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
             "method": "turn/completed",
             "params": {
                 "threadId": "demo-thread",

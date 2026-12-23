@@ -807,6 +807,18 @@ try {
     .getByText("demo.txt:2")
     .waitFor({ timeout: 15000 });
 
+  // Usage: the fake harness reports token usage for the turn.
+  await workspace.locator("[data-usage]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-usage"]').click();
+  await workspace
+    .locator("[data-usage-rows]")
+    .getByText("Input tokens")
+    .waitFor({ timeout: 15000 });
+  const usageText = await workspace.locator("[data-usage-rows]").textContent();
+  if (!usageText?.match(/[1-9][0-9]*/)) {
+    throw new Error(`usage totals are empty: ${usageText}`);
+  }
+
   await workspace.locator('[data-action="open-terminal"]').click();
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });

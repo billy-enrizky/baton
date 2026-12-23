@@ -2845,6 +2845,10 @@ fn handle_socket_line_with_pty(
         let grant = grant.as_ref().expect("a read command verified its grant");
         return file_read_request(store, grant, id, &value);
     }
+    if command == "usage" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return usage_request(store, grant, id, &value);
+    }
     if command == "sessions" {
         let sources = crate::local_import::LocalSources::from_environment();
         return sessions_request(store, &sources, id, &value);
@@ -5246,6 +5250,63 @@ fn file_read_request(
             "path": path,
             "text": text,
             "truncated": truncated,
+        }),
+    )
+}
+
+fn usage_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, _) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let rows = match store.list_usage(Some(&thread.id)) {
+        Ok(rows) => rows,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let mut input_tokens = 0i64;
+    let mut output_tokens = 0i64;
+    let mut cache_read_tokens = 0i64;
+    let mut cache_creation_tokens = 0i64;
+    let mut cost_usd = 0f64;
+    for row in &rows {
+        input_tokens += row.usage.input_tokens;
+        output_tokens += row.usage.output_tokens;
+        cache_read_tokens += row.usage.cache_read_tokens;
+        cache_creation_tokens += row.usage.cache_creation_tokens;
+        cost_usd += row.usage.cost_usd.unwrap_or(0.0);
+    }
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "totals": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "cache_creation_tokens": cache_creation_tokens,
+                "cost_usd": cost_usd,
+            },
+            "rows": rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "turn": row.turn,
+                        "provider": row.provider.as_str(),
+                        "model": row.model,
+                        "input_tokens": row.usage.input_tokens,
+                        "output_tokens": row.usage.output_tokens,
+                        "cache_read_tokens": row.usage.cache_read_tokens,
+                        "cache_creation_tokens": row.usage.cache_creation_tokens,
+                        "cost_usd": row.usage.cost_usd,
+                        "created_at": row.created_at,
+                    })
+                })
+                .collect::<Vec<_>>(),
         }),
     )
 }
@@ -8941,6 +9002,50 @@ mod tests {
                 .iter()
                 .any(|found| found["path"] == "src/main.rs" && found["line"] == 1));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_reports_rows_and_totals() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        store
+            .add_usage(
+                &thread.id,
+                1,
+                ProviderId::Codex,
+                Some("gpt-test"),
+                &crate::types::TurnUsage {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_read_tokens: 10,
+                    cache_creation_tokens: 5,
+                    cost_usd: Some(0.25),
+                },
+            )
+            .unwrap();
+        let usage = usage_request(
+            &store,
+            &read.summary,
+            json!(1),
+            &json!({"args": {"thread": thread.id}}),
+        );
+        assert_eq!(usage["ok"], true, "{usage}");
+        assert_eq!(usage["result"]["totals"]["input_tokens"], 100);
+        assert_eq!(usage["result"]["totals"]["output_tokens"], 40);
+        assert_eq!(usage["result"]["totals"]["cache_read_tokens"], 10);
+        assert_eq!(usage["result"]["totals"]["cache_creation_tokens"], 5);
+        assert_eq!(usage["result"]["totals"]["cost_usd"], 0.25);
+        assert_eq!(usage["result"]["rows"][0]["model"], "gpt-test");
     }
 
     #[cfg(unix)]

@@ -169,7 +169,7 @@ def main() -> int:
         pump(master, 0.3, transcript)
         os.write(master, b"\r")
         if not wait_for_screen(
-            master, "Git | whole repository", args.timeout, args.width, args.height, transcript
+            master, "Git: whole repository", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("the repository git picker did not open")
         if not wait_for_screen(

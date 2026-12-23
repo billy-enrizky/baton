@@ -110,7 +110,7 @@ COMMANDS = [
     (
         "/git",
         [
-            "Git | whole repository",
+            "Git: whole repository",
             "Commit all changes",
             "Push current branch",
             "Checks",

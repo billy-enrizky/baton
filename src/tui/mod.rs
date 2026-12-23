@@ -30463,7 +30463,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::GitPicker {
                 status, blocked, ..
             } => {
-                12 + usize::from(blocked.is_some())
+                13 + usize::from(blocked.is_some())
                     + usize::from(status.operation.is_some())
                     + usize::from(status.conflicts)
             }
@@ -34961,14 +34961,12 @@ fn draw_git_picker(
         ("Cancel".to_string(), "esc".to_string()),
     ];
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            "Git | whole repository | ↑↓ select | enter | esc close",
-            "Git | whole repository | ↑↓ | enter | esc",
-        ],
-        inner_width,
-    );
-    let mut lines = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines = vec![Line::styled(
+        "Git: whole repository",
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     for (index, (label, detail)) in rows.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -35003,6 +35001,11 @@ fn draw_git_picker(
             Style::default().fg(COLORS.warning),
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -79191,7 +79194,8 @@ exit 1
         assert_eq!(*selected, 0);
         assert_eq!(status.changed_files(), vec!["dirty.txt".to_string()]);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Git |"), "{text}");
+        assert!(text.contains("Git: whole repository"), "{text}");
+        assert!(text.contains("↑↓ select, enter, esc close"), "{text}");
         assert!(text.contains("Commit all changes"), "{text}");
         assert!(text.contains("Commit staged changes"), "{text}");
         assert!(text.contains("Push current branch"), "{text}");
@@ -79199,8 +79203,9 @@ exit 1
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            narrow.contains("Git | whole repository | ↑↓ | enter | esc"),
-            "the compact git header keeps select, open, and close: {narrow}"
+            narrow.contains("Git: whole repository")
+                && narrow.contains("↑↓ select, enter, esc close"),
+            "the title and footer keep select, open, and close: {narrow}"
         );
         assert!(
             narrow.lines().all(|line| line.chars().count() <= 50),

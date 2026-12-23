@@ -118,7 +118,7 @@ exit 1
         )
         os.write(master, b"/git\r")
         checks.append(
-            ("picker", wait_for(master, "Git | whole repository", args.timeout, transcript, args.width, args.height))
+            ("picker", wait_for(master, "Git: whole repository", args.timeout, transcript, args.width, args.height))
         )
         for _ in range(5):
             os.write(master, b"\x1b[B")

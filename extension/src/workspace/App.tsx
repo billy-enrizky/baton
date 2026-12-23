@@ -11,6 +11,7 @@ import {
 const TerminalPane = lazy(() =>
   import("./TerminalPane").then((module) => ({ default: module.TerminalPane })),
 );
+import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import {
   request,
@@ -116,6 +117,7 @@ export function App() {
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [threadQuery, setThreadQuery] = useState("");
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
@@ -126,6 +128,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
+  const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const visibleThreads = threads.filter((entry) => {
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
@@ -318,6 +321,27 @@ export function App() {
       void chrome.storage.local.set({ sidebarOpen: next });
       return next;
     });
+  }
+
+  function startNewThread() {
+    setThread(null);
+    setMessages([]);
+    setLive("");
+    setPrompt("");
+    document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+  }
+
+  function closePalette(restoreFocus: boolean) {
+    setPaletteOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => paletteReturnFocus.current?.focus());
+    }
+  }
+
+  function runCommand(action: () => void) {
+    paletteReturnFocus.current = null;
+    setPaletteOpen(false);
+    action();
   }
 
   function clampWidth(value: number) {
@@ -684,10 +708,50 @@ export function App() {
           return next;
         });
       }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((current) => !current);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  useEffect(() => {
+    if (paletteOpen) {
+      paletteReturnFocus.current = document.activeElement as HTMLElement | null;
+    }
+  }, [paletteOpen]);
+
+  const commands = [
+    { id: "new-thread", label: "New thread", action: startNewThread },
+    { id: "toggle-sidebar", label: "Toggle thread sidebar", action: toggleSidebar },
+    {
+      id: "open-terminal",
+      label: "Open terminal",
+      action: () => {
+        void chrome.storage.local.set({ terminalOpen: true });
+        setTerminalOpen(true);
+      },
+    },
+    { id: "read-active", label: "Read active page", action: () => void readActivePage() },
+    { id: "read-tabs", label: "Read tabs", action: () => void readTabsNow() },
+    {
+      id: "focus-open-url",
+      label: "Open URL",
+      action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+    },
+    {
+      id: "focus-search",
+      label: "Search the web",
+      action: () => document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+    },
+    {
+      id: "openbrowser",
+      label: "Open OpenBrowser settings",
+      action: () => document.getElementById("openbrowser-heading")?.scrollIntoView(),
+    },
+  ];
 
   const status =
     bridge.kind === "connecting"
@@ -710,13 +774,7 @@ export function App() {
           <button
             type="button"
             data-action="new-thread"
-            onClick={() => {
-              setThread(null);
-              setMessages([]);
-              setLive("");
-              setPrompt("");
-              document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
-            }}
+            onClick={startNewThread}
           >
             New thread
           </button>
@@ -1313,6 +1371,40 @@ export function App() {
         ) : null}
       </section>
       </main>
+      {paletteOpen ? (
+        <div
+          className="command-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closePalette(true);
+          }}
+        >
+          <Command
+            className="command-palette"
+            label="Command palette"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                closePalette(true);
+              }
+            }}
+          >
+            <Command.Input autoFocus placeholder="Type a command" />
+            <Command.List>
+              <Command.Empty>No commands found.</Command.Empty>
+              {commands.map((command) => (
+                <Command.Item
+                  key={command.id}
+                  value={command.label}
+                  onSelect={() => runCommand(command.action)}
+                >
+                  {command.label}
+                </Command.Item>
+              ))}
+            </Command.List>
+          </Command>
+        </div>
+      ) : null}
     </div>
   );
 }

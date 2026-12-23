@@ -14,6 +14,7 @@
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
+    "cmdk": "^1.1.1",
     "dompurify": "^3.5.2",
     "highlight.js": "^11.13.0",
     "marked": "^18.4.4",

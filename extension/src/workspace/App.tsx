@@ -106,6 +106,7 @@ const RIGHT_TABS = [
   { id: "worktrees", label: "Worktrees" },
   { id: "usage", label: "Usage" },
   { id: "activity", label: "Activity" },
+  { id: "agents", label: "Agents" },
 ] as const;
 
 type RightTab = (typeof RIGHT_TABS)[number]["id"];
@@ -161,6 +162,7 @@ export function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resumeBusy, setResumeBusy] = useState(false);
+  const [agentQuery, setAgentQuery] = useState("");
   const [handoff, setHandoff] = useState<{
     payload: string;
     unseen: number;
@@ -1004,13 +1006,13 @@ export function App() {
     }
   }
 
-  async function loadSessions() {
+  async function loadSessions(openResume = true) {
     setResumeBusy(true);
     setError(null);
     try {
       const result = await request<{ sessions: SessionSummary[] }>("sessions", {});
       setSessions(result.sessions);
-      setResumeOpen(true);
+      if (openResume) setResumeOpen(true);
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -1718,6 +1720,12 @@ export function App() {
   }, [projectKey, projectSettings]);
 
   useEffect(() => {
+    if (rightPanelOpen && rightPanelTab === "agents") {
+      void loadSessions(false);
+    }
+  }, [rightPanelOpen, rightPanelTab]);
+
+  useEffect(() => {
     const onPopState = (event: PopStateEvent) => {
       const threadId =
         typeof event.state?.batonThread === "string" ? event.state.batonThread : null;
@@ -1982,8 +1990,93 @@ export function App() {
         ? "Connecting"
         : "Host offline";
 
+  const agentNeedle = agentQuery.trim().toLowerCase();
+  const agentThreads = threads.filter((entry) =>
+    !agentNeedle ||
+    [entry.title, entry.provider, entry.cwd].some((value) =>
+      value.toLowerCase().includes(agentNeedle),
+    ),
+  );
+  const agentSessions = sessions.filter((entry) =>
+    !agentNeedle ||
+    [entry.title, entry.provider, entry.cwd ?? ""].some((value) =>
+      value.toLowerCase().includes(agentNeedle),
+    ),
+  );
+
   const surfaces = (
     <>
+      {rightPanelOpen ? (
+      <section className="agents" aria-labelledby="agents-heading" data-agents data-surface="agents">
+        <div className="section-header">
+          <h2 id="agents-heading">Agents</h2>
+          <button
+            type="button"
+            data-action="refresh-agents"
+            onClick={() => void loadSessions(false)}
+            disabled={resumeBusy}
+          >
+            {resumeBusy ? "Scanning..." : "Refresh"}
+          </button>
+        </div>
+        <label className="agent-search">
+          Search sessions
+          <input
+            name="agentQuery"
+            type="search"
+            value={agentQuery}
+            onChange={(event) => setAgentQuery(event.target.value)}
+            placeholder="Title, provider, or path"
+          />
+        </label>
+        <h3>Imported</h3>
+        {agentThreads.length === 0 ? (
+          <p className="workspace__detail">No imported sessions match.</p>
+        ) : (
+          <ul className="thread-list" data-agent-threads>
+            {agentThreads.map((entry) => (
+              <li key={entry.id}>
+                <button
+                  type="button"
+                  className="thread-row"
+                  data-agent-thread={entry.id}
+                  onClick={() => openThread(entry)}
+                >
+                  <span className="thread-row__title">{entry.title}</span>
+                  <span className="thread-row__provider">
+                    {[entry.provider, entry.cwd].filter(Boolean).join(", ")}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <h3>Local sessions</h3>
+        {resumeBusy ? (
+          <p className="workspace__detail">Scanning sessions...</p>
+        ) : agentSessions.length === 0 ? (
+          <p className="workspace__detail">No unimported sessions.</p>
+        ) : (
+          <ul className="thread-list" data-agent-sessions>
+            {agentSessions.map((session) => (
+              <li key={`${session.provider}:${session.native_session_id}`}>
+                <button
+                  type="button"
+                  className="thread-row"
+                  data-agent-session={session.native_session_id}
+                  onClick={() => void resumeSession(session)}
+                >
+                  <span className="thread-row__title">{session.title}</span>
+                  <span className="thread-row__provider">
+                    {[session.provider, session.cwd].filter(Boolean).join(", ")}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      ) : null}
       <section className="files" aria-labelledby="files-heading" data-files data-surface="files">
         <div className="section-header">
           <h2 id="files-heading">Files</h2>

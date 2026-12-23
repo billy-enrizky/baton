@@ -1356,6 +1356,21 @@ try {
   await workspace
     .locator('.right-panel [data-surface="activity"]')
     .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-right-tab="agents"]').click();
+  await workspace.locator("[data-agent-threads]").waitFor({ timeout: 15000 });
+  await workspace.locator('input[name="agentQuery"]').fill("Codex local");
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-agent-threads] [data-agent-thread]").length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator("[data-agent-thread]", { hasText: "Codex local prompt" })
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
   await workspace.locator(".right-panel__resize").focus();
   await workspace.keyboard.press("ArrowLeft");
   const resized = await workspace

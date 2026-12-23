@@ -1458,6 +1458,12 @@ textarea:focus-visible {
   background: color-mix(in srgb, CanvasText 20%, transparent);
 }
 
+.command-palette [cmdk-item] {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .command-palette {
   width: min(560px, 90vw);
   border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);

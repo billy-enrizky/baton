@@ -26,6 +26,7 @@ import {
   type FileListing,
   type FilePreview,
   type GrepListing,
+  type GrepMatch,
   type Harness,
   type LocalImportReport,
   type Message,
@@ -246,6 +247,10 @@ export function App() {
   const [rightPanelWidth, setRightPanelWidth] = useState(480);
   const [rightPanelSlot, setRightPanelSlot] = useState<HTMLDivElement | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [paletteFiles, setPaletteFiles] = useState<string[]>([]);
+  const [paletteGrep, setPaletteGrep] = useState<GrepMatch[]>([]);
+  const [paletteSearching, setPaletteSearching] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
@@ -1756,6 +1761,51 @@ export function App() {
       void loadSessions(false);
     }
   }, [rightPanelOpen, rightPanelTab]);
+
+  useEffect(() => {
+    if (paletteOpen) return;
+    setPaletteQuery("");
+    setPaletteFiles([]);
+    setPaletteGrep([]);
+    setPaletteSearching(false);
+  }, [paletteOpen]);
+
+  useEffect(() => {
+    if (!paletteOpen) return;
+    const query = paletteQuery.trim();
+    const threadId = thread?.id;
+    if (!threadId || query.length < 2) {
+      setPaletteFiles([]);
+      setPaletteGrep([]);
+      setPaletteSearching(false);
+      return;
+    }
+    let active = true;
+    setPaletteSearching(true);
+    const timer = window.setTimeout(() => {
+      void Promise.all([
+        request<FileListing>("files", { thread: threadId, query, limit: 8 }),
+        request<GrepListing>("grep", { thread: threadId, query, limit: 8 }),
+      ])
+        .then(([files, grep]) => {
+          if (!active) return;
+          setPaletteFiles(files.files);
+          setPaletteGrep(grep.matches);
+        })
+        .catch(() => {
+          if (!active) return;
+          setPaletteFiles([]);
+          setPaletteGrep([]);
+        })
+        .finally(() => {
+          if (active) setPaletteSearching(false);
+        });
+    }, 150);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [paletteOpen, paletteQuery, thread?.id]);
 
   useEffect(() => {
     const onPopState = (event: PopStateEvent) => {
@@ -3983,9 +4033,16 @@ export function App() {
               }
             }}
           >
-            <Command.Input autoFocus placeholder="Type a command" />
+            <Command.Input
+              autoFocus
+              value={paletteQuery}
+              onValueChange={setPaletteQuery}
+              placeholder="Search commands, threads, files, and content"
+            />
             <Command.List>
-              <Command.Empty>No commands found.</Command.Empty>
+              <Command.Empty>
+                {paletteSearching ? "Searching..." : "No commands found."}
+              </Command.Empty>
               {commands.map((command) => (
                 <Command.Item
                   key={command.id}
@@ -4004,6 +4061,46 @@ export function App() {
                       onSelect={() => runCommand(() => openThread(entry))}
                     >
                       {entry.title}
+                    </Command.Item>
+                  ))}
+                </Command.Group>
+              ) : null}
+              {paletteFiles.length > 0 ? (
+                <Command.Group heading="Files">
+                  {paletteFiles.map((path) => (
+                    <Command.Item
+                      key={`file:${path}`}
+                      value={`file ${path}`}
+                      data-palette-file={path}
+                      onSelect={() =>
+                        runCommand(() => {
+                          openRightPanel("files");
+                          void openFile(path);
+                        })
+                      }
+                    >
+                      {path}
+                    </Command.Item>
+                  ))}
+                </Command.Group>
+              ) : null}
+              {paletteGrep.length > 0 ? (
+                <Command.Group heading="Content">
+                  {paletteGrep.map((match) => (
+                    <Command.Item
+                      key={`grep:${match.path}:${match.line}`}
+                      value={`content ${paletteQuery} ${match.path} ${match.text}`}
+                      data-palette-grep={`${match.path}:${match.line}`}
+                      onSelect={() =>
+                        runCommand(() => {
+                          openRightPanel("files");
+                          setGrepQuery(paletteQuery);
+                          void openFile(match.path);
+                        })
+                      }
+                    >
+                      <span>{match.path}:{match.line}</span>
+                      <span className="tab-origin">{match.text}</span>
                     </Command.Item>
                   ))}
                 </Command.Group>

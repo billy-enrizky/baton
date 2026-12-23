@@ -2196,6 +2196,47 @@ try {
     if (value > limit) throw new Error(`budget ${name}: ${value} > ${limit}`);
   }
 
+  // Search everything: the command palette finds file contents and names.
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Imported local prompt" })
+    .first()
+    .click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("probe line 002");
+  await workspace
+    .locator('[data-palette-grep="demo.txt:2"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-palette-grep="demo.txt:2"]').click();
+  await workspace.locator("[data-right-panel]").waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.right-panel [data-file-preview]')
+    .getByText("probe line 002")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="close-right-panel"]').click();
+  await workspace
+    .locator("[data-right-panel]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("demo");
+  await workspace
+    .locator('[data-palette-file="demo.txt"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-palette-file="demo.txt"]').click();
+  await workspace.locator("[data-right-panel]").waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.right-panel [data-file-preview]')
+    .getByText("probe line 001")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="close-right-panel"]').click();
+  await workspace
+    .locator("[data-right-panel]")
+    .waitFor({ state: "detached", timeout: 15000 });
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")

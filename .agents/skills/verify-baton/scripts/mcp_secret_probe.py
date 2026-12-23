@@ -155,7 +155,7 @@ def run_manager(
             os.write(master, b"\x1b[B")
             pump(master, 0.05, transcript)
         os.write(master, b"\r")
-        if not wait_for(master, "MCP secrets |", args.timeout, transcript, args.width, args.height):
+        if not wait_for(master, "MCP secrets:", args.timeout, transcript, args.width, args.height):
             return False, screen_text(transcript, args.width, args.height)
         wait_for(master, "TOKEN |", args.timeout, transcript, args.width, args.height)
         if set_value is not None:

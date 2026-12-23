@@ -112,7 +112,7 @@ def run_sync(binary: Path, env: Env, workdir: Path, args) -> tuple[bool, str]:
         if not wait_for(master, "Ask anything", args.timeout, transcript, args.width, args.height):
             return False, screen_text(transcript, args.width, args.height)
         os.write(master, b"/mcp\r")
-        wait_for(master, "MCP servers | enter select", args.timeout, transcript, args.width, args.height)
+        wait_for(master, "MCP servers", args.timeout, transcript, args.width, args.height)
         for _ in range(5):
             os.write(master, b"\x1b[B")
             pump(master, 0.05, transcript)
@@ -150,7 +150,7 @@ def run_manager(
         if not wait_for(master, "Ask anything", args.timeout, transcript, args.width, args.height):
             return False, screen_text(transcript, args.width, args.height)
         os.write(master, b"/mcp\r")
-        wait_for(master, "MCP servers | enter select", args.timeout, transcript, args.width, args.height)
+        wait_for(master, "MCP servers", args.timeout, transcript, args.width, args.height)
         for _ in range(3):
             os.write(master, b"\x1b[B")
             pump(master, 0.05, transcript)
@@ -160,7 +160,7 @@ def run_manager(
         wait_for(master, "TOKEN |", args.timeout, transcript, args.width, args.height)
         if set_value is not None:
             os.write(master, b"s")
-            if not wait_for(master, "set MCP secret TOKEN", args.timeout, transcript, args.width, args.height):
+            if not wait_for(master, "MCP secret: TOKEN", args.timeout, transcript, args.width, args.height):
                 return False, screen_text(transcript, args.width, args.height)
             os.write(master, set_value.encode())
             pump(master, 0.2, transcript)
@@ -198,7 +198,7 @@ def run_manager_reload(binary: Path, env: Env, workdir: Path, args) -> tuple[boo
         if not wait_for(master, "Ask anything", args.timeout, transcript, args.width, args.height):
             return False, screen_text(transcript, args.width, args.height)
         os.write(master, b"/mcp\r")
-        wait_for(master, "MCP servers | enter select", args.timeout, transcript, args.width, args.height)
+        wait_for(master, "MCP servers", args.timeout, transcript, args.width, args.height)
         for _ in range(3):
             os.write(master, b"\x1b[B")
             pump(master, 0.05, transcript)

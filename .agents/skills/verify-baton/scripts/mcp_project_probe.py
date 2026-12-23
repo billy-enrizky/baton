@@ -136,7 +136,7 @@ def main() -> int:
         os.write(master, b"/mcp\r")
         checks["action picker"] = wait_for(
             master,
-            "MCP servers | enter select",
+            "MCP servers",
             args.timeout,
             transcript,
             args.width,
@@ -148,7 +148,7 @@ def main() -> int:
         os.write(master, b"\r")
         checks["toggle picker"] = wait_for(
             master,
-            "toggle MCP server | enter flip",
+            "enter flip, esc close",
             args.timeout,
             transcript,
             args.width,
@@ -214,7 +214,7 @@ def main() -> int:
         os.write(master, b"/mcp\r")
         checks["add menu"] = wait_for(
             master,
-            "MCP servers | enter select",
+            "MCP servers",
             args.timeout,
             transcript,
             args.width,

@@ -530,6 +530,41 @@ try {
     .locator("[data-drafts]")
     .waitFor({ state: "detached", timeout: 15000 });
 
+  // Composer slash suggestions: a matching command runs from the menu.
+  await workspace.locator('textarea[name="prompt"]').fill("/set");
+  await workspace
+    .locator('[data-suggestions] [data-command="settings"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').press("ArrowDown");
+  await workspace.waitForFunction(
+    () =>
+      document.activeElement?.getAttribute("data-command") === "settings",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.keyboard.press("Enter");
+  await workspace.waitForFunction(
+    () => {
+      const rect = document
+        .querySelector("[data-settings]")
+        ?.getBoundingClientRect();
+      const prompt = document.querySelector(
+        'textarea[name="prompt"]',
+      ) as HTMLTextAreaElement | null;
+      return (
+        rect !== undefined &&
+        rect.top < window.innerHeight &&
+        rect.bottom > 0 &&
+        prompt?.value === ""
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator("[data-suggestions]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
   // Find: Ctrl+F filters the transcript and Escape closes the bar.
   await workspace.keyboard.press("Control+f");
   await workspace.locator("[data-find]").waitFor({ timeout: 15000 });

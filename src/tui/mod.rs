@@ -5988,21 +5988,28 @@ fn apply_orchestration_event(
                 summary.push_str("\n\n");
             }
             summary.push_str(&format!(
-                "run {} | {}\n{}",
+                "Run {}, {}: {}\n",
                 &report.run_id[..8.min(report.run_id.len())],
                 report.status,
-                report.goal
+                orchestration_table_cell(&report.goal)
             ));
-            for (index, task) in report.tasks.iter().enumerate() {
-                summary.push_str(&format!(
-                    "\n  [{}] {} | {} | {}",
-                    index + 1,
-                    task.title,
-                    task.provider,
-                    task.status
-                ));
-                if let Some(commit) = &task.commit {
-                    summary.push_str(&format!(" | {}", &commit[..8.min(commit.len())]));
+            if !report.tasks.is_empty() {
+                summary.push_str("\n| # | Worker | Harness | Status | Commit |\n");
+                summary.push_str("| --- | --- | --- | --- | --- |\n");
+                for (index, task) in report.tasks.iter().enumerate() {
+                    let commit = task
+                        .commit
+                        .as_deref()
+                        .map(|commit| orchestration_table_cell(&commit[..8.min(commit.len())]))
+                        .unwrap_or_else(|| "-".to_string());
+                    summary.push_str(&format!(
+                        "| {} | {} | {} | {} | {} |\n",
+                        index + 1,
+                        orchestration_table_cell(&task.title),
+                        orchestration_table_cell(&task.provider.to_string()),
+                        orchestration_table_cell(&task.status),
+                        commit
+                    ));
                 }
             }
             record_orchestration_message(state, summary);
@@ -6910,6 +6917,15 @@ fn last_orchestration_context(history: &[MessageRow]) -> Option<String> {
         .rev()
         .find(|message| message.role == "orchestration")
         .map(|message| message.text.clone())
+}
+
+/// A markdown table cell cannot contain a bare pipe, so one in a goal or a
+/// task field becomes a slash. Control characters never reach the table.
+fn orchestration_table_cell(text: &str) -> String {
+    crate::sanitize::sanitize_single_line(text)
+        .replace('|', "/")
+        .trim()
+        .to_string()
 }
 
 fn record_orchestration_message(state: &mut TuiState, text: String) {
@@ -89435,9 +89451,29 @@ exit 1
             message.text
         );
         assert!(
-            message.text.contains("run abcdef12 | completed"),
+            message.text.contains("Run abcdef12, completed"),
             "{}",
             message.text
+        );
+        assert!(
+            message
+                .text
+                .contains("| # | Worker | Harness | Status | Commit |"),
+            "{}",
+            message.text
+        );
+        assert!(
+            message
+                .text
+                .contains("| 1 | worker one | codex | completed | 01234567 |"),
+            "{}",
+            message.text
+        );
+        state.orchestration_report = None;
+        let rendered = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            rendered.contains("Worker") && rendered.contains("worker one"),
+            "{rendered}"
         );
     }
 
@@ -91789,10 +91825,11 @@ exit 1
             message.text
         );
         assert!(
-            message.text.contains("run abcdef12 | completed"),
+            message.text.contains("Run abcdef12, completed"),
             "{}",
             message.text
         );
+        assert!(!message.text.contains("| Worker |"), "{}", message.text);
         assert!(!message.text.contains("worker one"), "{}", message.text);
     }
 

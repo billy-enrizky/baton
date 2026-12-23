@@ -360,6 +360,7 @@ export type LocalImportReport = {
     permission_mode: string | null;
     api_key_present: boolean;
   }[];
+  diagnostics: { source: string; path: string; error: string }[];
 };
 
 export type OpenBrowserStatus = {

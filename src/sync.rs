@@ -1520,6 +1520,13 @@ pub struct DiscoveredSkill {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillDiagnostic {
+    pub source: String,
+    pub path: String,
+    pub error: String,
+}
+
 fn is_skill_dir(path: &Path) -> bool {
     path.join("SKILL.md").is_file() || path.join("skill.md").is_file()
 }
@@ -2099,6 +2106,125 @@ pub fn scan_skills_from_roots(
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
     scan_skills_with_extras(cwd, claude_root, codex_root, extras, settings_dir)
+}
+
+fn walk_skill_dirs(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if !path.is_dir() {
+        return;
+    }
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        if name.starts_with(".baton-staging-")
+            || name.starts_with(".baton-backup-")
+            || name.starts_with(".baton-trash-")
+        {
+            return;
+        }
+    }
+    if is_skill_dir(path) {
+        out.push(path.to_path_buf());
+        return;
+    }
+    if depth > 0 {
+        return;
+    }
+    if let Ok(children) = std::fs::read_dir(path) {
+        for child in children.flatten() {
+            walk_skill_dirs(&child.path(), depth + 1, out);
+        }
+    }
+}
+
+fn diagnose_skill_dir(path: &Path, source: &str, out: &mut Vec<SkillDiagnostic>) {
+    let file = if path.join("SKILL.md").exists() {
+        path.join("SKILL.md")
+    } else {
+        path.join("skill.md")
+    };
+    let push = |out: &mut Vec<SkillDiagnostic>, error: &str| {
+        out.push(SkillDiagnostic {
+            source: source.to_string(),
+            path: file.to_string_lossy().to_string(),
+            error: error.to_string(),
+        });
+    };
+    let Ok(metadata) = std::fs::symlink_metadata(&file) else {
+        push(out, "skill file is missing");
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        push(out, "skill file is not a regular file");
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&file) else {
+        push(out, "skill file could not be read");
+        return;
+    };
+    if bytes.is_empty() {
+        push(out, "skill file is empty");
+        return;
+    }
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        push(out, "skill file is empty");
+        return;
+    };
+    if first.trim() != "---" {
+        return;
+    }
+    let mut front = Vec::new();
+    let mut closed = false;
+    for line in lines.by_ref().take(60) {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+        front.push(line);
+    }
+    if !closed {
+        push(out, "unclosed frontmatter");
+        return;
+    }
+    if front.iter().any(|line| line.starts_with("description:"))
+        && crate::frontmatter::value_from_lines(&front, "description").is_none()
+    {
+        push(out, "description has no readable scalar value");
+    }
+}
+
+/// Reports malformed skill files under the same roots the scanner reads.
+pub fn skill_diagnostics_from_roots(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &str)],
+) -> Vec<SkillDiagnostic> {
+    let mut roots: Vec<(PathBuf, String)> = Vec::new();
+    for (folder, source) in PROJECT_SKILL_FOLDERS {
+        roots.push((cwd.join(folder).join("skills"), source.to_string()));
+    }
+    roots.push((claude_root.to_path_buf(), "claude".to_string()));
+    roots.push((codex_root.to_path_buf(), "codex".to_string()));
+    for (path, source) in extras {
+        roots.push((path.clone(), (*source).to_string()));
+    }
+    let mut seen = BTreeSet::new();
+    let mut diagnostics = Vec::new();
+    for (root, source) in roots {
+        let mut dirs = Vec::new();
+        walk_skill_dirs(&root, 0, &mut dirs);
+        for dir in dirs {
+            if seen.insert(dir.clone()) {
+                diagnose_skill_dir(&dir, &source, &mut diagnostics);
+            }
+        }
+    }
+    diagnostics.sort_by(|left, right| {
+        left.source
+            .cmp(&right.source)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    diagnostics
 }
 
 /// Scans the project, the built-in global roots, and Baton's isolated
@@ -4112,6 +4238,44 @@ headers = { "X-Key" = "grok-header" }
         assert!(second.adopted.is_empty());
         assert!(second.skipped.is_empty());
         assert!(second.notice().is_none());
+    }
+
+    #[test]
+    fn skill_diagnostics_report_malformed_files_and_ignore_valid_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let cwd = root.path().join("project");
+        let write_skill = |root: &Path, name: &str, body: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), body).unwrap();
+        };
+        write_skill(
+            &claude,
+            "valid",
+            "---\nname: valid\ndescription: Fine\n---\nbody\n",
+        );
+        write_skill(&codex, "unclosed", "---\nname: unclosed\n");
+        write_skill(
+            &cwd.join(".claude").join("skills"),
+            "mapped",
+            "---\nname: mapped\ndescription:\n  key: value\n---\n",
+        );
+        write_skill(&codex, "empty", "");
+
+        let diagnostics = skill_diagnostics_from_roots(&cwd, &claude, &codex, &[]);
+        let errors: Vec<_> = diagnostics.iter().map(|item| item.error.as_str()).collect();
+        assert!(errors.contains(&"unclosed frontmatter"), "{errors:?}");
+        assert!(
+            errors.contains(&"description has no readable scalar value"),
+            "{errors:?}"
+        );
+        assert!(errors.contains(&"skill file is empty"), "{errors:?}");
+        assert!(
+            !diagnostics.iter().any(|item| item.path.contains("valid")),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

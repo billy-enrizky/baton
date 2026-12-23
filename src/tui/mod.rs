@@ -30419,8 +30419,12 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::McpRemovePicker { rows, .. } => rows.len().min(8) + 4,
             Overlay::McpSecretsPicker { rows, .. } => rows.len().min(8) + 4,
             Overlay::McpSecretInput { .. } => 6,
-            Overlay::SkillsPicker { skills, .. } => {
-                skills.len().min(8) + 4 + skill_header_count(skills)
+            Overlay::SkillsPicker { skills, filter, .. } => {
+                skills.len().min(8)
+                    + 4
+                    + skill_header_count(skills)
+                    + usize::from(filter.is_some())
+                    + usize::from(skills.is_empty() && filter.is_some())
             }
             Overlay::SkillDestinationPicker { global, .. } => {
                 let count = if *global {
@@ -34156,16 +34160,10 @@ fn draw_skills_picker(
     selected: usize,
     filter: Option<&str>,
 ) {
-    let filter_line = filter.map(|text| {
-        if text.is_empty() {
-            "filter: type to narrow | esc clear".to_string()
-        } else {
-            format!("filter: {text} | backspace edit | esc clear")
-        }
-    });
+    let filter_line = filter.map(|text| format!("filter: {text}█"));
     let empty_line = skills.is_empty() && filter.is_some();
     let header_count = skill_header_count(skills);
-    let visible = (area.height.saturating_sub(3) as usize)
+    let visible = (area.height.saturating_sub(4) as usize)
         .saturating_sub(header_count)
         .saturating_sub(usize::from(filter_line.is_some()))
         .saturating_sub(usize::from(empty_line))
@@ -34178,63 +34176,18 @@ fn draw_skills_picker(
             .saturating_sub(visible - 1)
             .min(skills.len() - visible)
     };
-    let position = if skills.len() > visible {
-        format!(" | {}/{}", selected + 1, skills.len())
-    } else {
-        String::new()
-    };
     let inner_width = area.width.saturating_sub(2) as usize;
-    let (long_footer, medium_footer, compact_footer, minimal_footer) = if filter.is_some() {
-        (
-            format!(
-                "skills ({}){position} | ↑↓ | enter insert | type to filter | esc clear",
-                skills.len()
-            ),
-            format!(
-                "skills {}/{} | ↑↓ | enter | type filter | esc clear",
-                selected + 1,
-                skills.len()
-            ),
-            format!(
-                "skills {}/{} | enter | esc clear",
-                selected + 1,
-                skills.len()
-            ),
-            format!("skills {}/{} | esc", selected + 1, skills.len()),
-        )
+    let title = if skills.len() > visible {
+        format!("Skills: {}/{}", selected + 1, skills.len())
     } else {
-        (
-            format!(
-                "skills ({}){position} | ↑↓ | enter insert | / filter | s registry | i install | u update | d remove | p publish | x off/on | esc close",
-                skills.len()
-            ),
-            format!(
-                "skills {}/{} | ↑↓ | enter | / filter | i install | u update | d remove | p publish | esc",
-                selected + 1,
-                skills.len()
-            ),
-            format!(
-                "skills {}/{} | ↑↓ | enter | i install | u update",
-                selected + 1,
-                skills.len()
-            ),
-            format!(
-                "skills {}/{} | ↑↓ | enter | esc",
-                selected + 1,
-                skills.len()
-            ),
-        )
+        format!("Skills: {}", skills.len())
     };
-    let footer = fit_picker_header(
-        &[
-            long_footer.as_str(),
-            medium_footer.as_str(),
-            compact_footer.as_str(),
-            minimal_footer.as_str(),
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     if let Some(filter_line) = filter_line {
         lines.push(Line::styled(
             filter_line,
@@ -34275,8 +34228,8 @@ fn draw_skills_picker(
         let name = skill_label(&skill.name, 32);
         let source = skill_label(&skill.source, 16);
         let location = if skill.project { "project" } else { "global" };
-        let off = if skill.disabled { " | off" } else { "" };
-        let prefix = format!("{cursor} {name} ({source} | {location}){off}");
+        let off = if skill.disabled { ", off" } else { "" };
+        let prefix = format!("{cursor} {name} ({source}, {location}){off}");
         let description_budget = inner_width
             .saturating_sub(prefix.chars().count() + 4)
             .min(80);
@@ -34286,10 +34239,33 @@ fn draw_skills_picker(
             .filter(|_| description_budget >= 8)
             .map(|description| skill_label(description, description_budget))
             .filter(|description| !description.is_empty())
-            .map(|description| format!(" | {description}"))
+            .map(|description| format!("  {description}"))
             .unwrap_or_default();
         lines.push(Line::styled(format!("{prefix}{description}"), style));
     }
+    let footer = if filter.is_some() {
+        fit_picker_header(
+            &[
+                "↑↓ select, enter insert, type to filter, esc clear",
+                "↑↓, enter, type filter, esc clear",
+                "↑↓, enter, esc clear",
+                "↑↓, esc",
+            ],
+            inner_width,
+        )
+    } else {
+        fit_picker_header(
+            &[
+                "↑↓ select, enter insert, / filter, s registry, i install, u update, d remove, p publish, x toggle, esc close",
+                "↑↓ select, enter, / filter, i install, u update, d remove, p publish, x toggle, esc",
+                "↑↓ select, enter, i install, u update, d remove, p publish, x, esc",
+                "↑↓ select, enter, i install, u update, esc",
+                "↑↓, enter, i, u, d, p, x, esc",
+            ],
+            inner_width,
+        )
+    };
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -58392,9 +58368,9 @@ mod tests {
         assert!(text.contains("filter: r"), "{text}");
         assert!(text.contains("type to filter"), "{text}");
         assert!(!text.contains("i install"), "{text}");
-        assert!(text.contains("review (claude | global)"), "{text}");
-        assert!(text.contains("run (codex | global)"), "{text}");
-        assert!(!text.contains("docs (claude | global)"), "{text}");
+        assert!(text.contains("review (claude, global)"), "{text}");
+        assert!(text.contains("run (codex, global)"), "{text}");
+        assert!(!text.contains("docs (claude, global)"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
         match &state.overlay {
@@ -58402,7 +58378,7 @@ mod tests {
             _ => panic!("expected the picker to stay open"),
         }
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("docs (claude | global)"), "{text}");
+        assert!(text.contains("docs (claude, global)"), "{text}");
         assert!(text.contains("i install"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
@@ -58513,8 +58489,8 @@ mod tests {
             _ => panic!("expected skills picker"),
         }
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("xylophone (claude | project)"), "{text}");
-        assert!(!text.contains("review (codex | global)"), "{text}");
+        assert!(text.contains("xylophone (claude, project)"), "{text}");
+        assert!(!text.contains("review (codex, global)"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
@@ -58595,11 +58571,11 @@ mod tests {
         assert!(text.contains("Claude (2)"), "{text}");
         assert!(text.contains("Codex (1)"), "{text}");
         assert!(
-            text.find("Claude (2)").unwrap() < text.find("review (claude | global)").unwrap(),
+            text.find("Claude (2)").unwrap() < text.find("review (claude, global)").unwrap(),
             "{text}"
         );
         assert!(
-            text.find("Codex (1)").unwrap() < text.find("run (codex | global)").unwrap(),
+            text.find("Codex (1)").unwrap() < text.find("run (codex, global)").unwrap(),
             "{text}"
         );
     }
@@ -58834,7 +58810,7 @@ mod tests {
             .iter()
             .any(|row| row.action == "skill.toggle" && row.target.as_deref() == Some("demo")));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("| off"), "{text}");
+        assert!(text.contains(", off"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         let notice = state.notice.clone().unwrap_or_default();
@@ -58891,14 +58867,14 @@ mod tests {
         };
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("review (codex | global) | Review the current diff"),
+            text.contains("review (codex, global)  Review the current diff"),
             "{text}"
         );
         assert!(!text.contains('\u{1b}'), "{text}");
         assert!(text.contains("safe\u{fffd}]0;title"), "{text}");
         assert_eq!(
             text.lines()
-                .filter(|line| line.contains("long (codex | global)"))
+                .filter(|line| line.contains("long (codex, global)"))
                 .count(),
             1
         );
@@ -58906,15 +58882,15 @@ mod tests {
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            narrow.contains("skills 1/3 | ↑↓ | enter | i install | u update"),
-            "the compact header keeps the install and update keys: {narrow}"
+            narrow.contains("↑↓ select, enter, i install, u update, esc"),
+            "the compact footer keeps the install and update keys: {narrow}"
         );
         assert!(
             narrow.lines().all(|line| line.chars().count() <= 50),
             "no skill row paints past the border: {narrow}"
         );
         assert!(
-            narrow.contains("(codex | global) | Review the current …"),
+            narrow.contains("(codex, global)  Review the current") && narrow.contains('…'),
             "the description uses the width left after the name: {narrow}"
         );
     }
@@ -60272,10 +60248,10 @@ JSON
             filter: None,
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("skills 10/10"), "{text}");
-        assert!(text.contains("❯ skill-9 (codex | global)"), "{text}");
+        assert!(text.contains("Skills: 10/10"), "{text}");
+        assert!(text.contains("❯ skill-9 (codex, global)"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
-        assert!(!text.contains("skill-0 (codex | global)"), "{text}");
+        assert!(!text.contains("skill-0 (codex, global)"), "{text}");
         assert!(text.contains("enter"), "{text}");
         assert!(text.contains("i install"), "{text}");
         assert!(text.contains("u update"), "{text}");
@@ -60317,7 +60293,7 @@ JSON
             filter: None,
         };
         let text = buffer_lines(&render_state(&state, 80, 16)).join("\n");
-        assert!(text.contains("skill-9 (codex | global)"), "{text}");
+        assert!(text.contains("skill-9 (codex, global)"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
     }
 

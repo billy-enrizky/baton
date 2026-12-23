@@ -3094,6 +3094,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         .iter()
         .map(|(provider, info)| (crate::types::ProviderKey::from(*provider), info.clone()))
         .collect();
+    let mcp_adoption_notice = crate::sync::adopt_harness_mcp_servers(&home)
+        .ok()
+        .and_then(|report| report.notice());
     let mut state = TuiState {
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
@@ -3207,7 +3210,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         activity: None,
         multi: None,
         parallel_turns: std::collections::BTreeSet::new(),
-        notice: None,
+        notice: mcp_adoption_notice,
         client_refusal: client_refusal.clone(),
         diff_output: None,
         diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),

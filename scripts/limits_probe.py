@@ -180,7 +180,7 @@ def main() -> int:
             raise RuntimeError("the first live snapshot did not render")
         first = wait_for_screen(
             master,
-            "spend | 8000 / 25000 USD used | 68% remaining",
+            "spend: 8000 / 25000 USD used, 68% remaining",
             args.timeout,
             args.width,
             args.height,
@@ -209,7 +209,7 @@ def main() -> int:
             raise RuntimeError("the second live snapshot did not render")
         second = wait_for_screen(
             master,
-            "spend | 12000 / 25000 USD used | 52% remaining",
+            "spend: 12000 / 25000 USD used, 52% remaining",
             args.timeout,
             args.width,
             args.height,

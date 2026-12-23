@@ -29,6 +29,8 @@ Icons live in `public/icons` and are generated from `icon.svg` at 16, 32, 48, an
 
 `bun run e2e` unpacks `baton-extension.zip` into a clean profile, loads it into headless Chrome for Testing through Playwright's `chromium` channel, triggers the toolbar action through the Chrome DevTools `Extensions.triggerAction` command, and verifies the workspace opens with no console errors. It also enforces startup, first streamed output, PTY latency, tab snapshot, and JS heap budgets. It runs headless so it does not take over the screen.
 
+Set `BATON_HEADFUL=1` to run headful and `BATON_CHROME_EXECUTABLE=/path/to/chrome` to use a system Chrome for Testing binary. The result includes the browser user agent so a headful run can be distinguished from a headless one. A Daytona Linux run with Xvfb, Openbox, Chrome for Testing 161, and the real native host is recorded in `local_docs/Daytona Thin Slice Verification.md`.
+
 ## Load unpacked
 
 1. `bun run build`

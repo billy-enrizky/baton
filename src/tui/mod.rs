@@ -30495,7 +30495,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::SessionsPicker { sessions, .. } => sessions.len().min(8) + 4,
-            Overlay::SessionsLoading { .. } => 5,
+            Overlay::SessionsLoading { .. } => 6,
             Overlay::RemoteThreadsPicker { threads, .. } => threads.len().min(8) + 4,
             Overlay::RemoteView { .. } => 14,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
@@ -38633,23 +38633,20 @@ fn draw_sessions_loading(frame: &mut ratatui::Frame, area: Rect, provider: Optio
     let inner_width = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = vec![
         Line::styled(
-            fit_picker_header(
-                &[
-                    "sessions | scanning harness history | esc close",
-                    "sessions | scanning | esc",
-                ],
-                inner_width,
-            ),
-            Style::default().fg(COLORS.muted),
+            "Sessions",
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
         ),
         Line::styled(
-            format!("reading {scope} history"),
+            format!("Reading {scope} history"),
             Style::default().fg(COLORS.text),
         ),
         Line::styled(
-            "the scan runs in the background; esc closes this view",
+            "The scan runs in the background.",
             Style::default().fg(COLORS.muted),
         ),
+        Line::styled("esc close", Style::default().fg(COLORS.muted)),
     ]
     .into_iter()
     .map(|line| fit_picker_row(line, inner_width))
@@ -38667,17 +38664,13 @@ fn draw_sessions_picker(
     selected: usize,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let header = fit_picker_header(
-        &[
-            &format!(
-                "sessions ({}) | ↑↓ select | enter import and open | esc close",
-                sessions.len()
-            ),
-            &format!("sessions ({}) | ↑↓ | enter | esc", sessions.len()),
-        ],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let header = format!("Sessions: {}", sessions.len());
+    let mut lines: Vec<Line> = vec![Line::styled(
+        fit_picker_header(&[&header], inner_width),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     let visible = 8;
     let start = if sessions.len() <= visible {
         0
@@ -38717,6 +38710,21 @@ fn draw_sessions_picker(
             inner_width,
         ));
     }
+    let footer = fit_picker_header(
+        &[
+            "↑↓ select  enter import and open  esc close",
+            "↑↓  enter  esc",
+        ],
+        inner_width,
+    );
+    let inner_height = area.height.saturating_sub(2) as usize;
+    while lines.len() + 1 < inner_height {
+        lines.push(Line::raw(""));
+    }
+    if lines.len() + 1 > inner_height {
+        lines.truncate(inner_height.saturating_sub(1));
+    }
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -38731,22 +38739,31 @@ fn draw_thread_picker(
     action: ThreadPickerAction,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let (heading, compact) = match action {
+    let (title, footer_tiers) = match action {
         ThreadPickerAction::Open => (
-            "threads | enter open | r rename | esc close",
-            "threads | enter | r | esc",
+            "Threads",
+            ["enter open  r rename  esc close", "enter  r  esc"],
         ),
         ThreadPickerAction::Pin => (
-            "pin | ctrl+↑/↓ move | enter toggle | r rename | esc close",
-            "pin | ctrl+↑/↓ | enter | r | esc",
+            "Pin threads",
+            [
+                "ctrl+↑/↓ move  enter toggle  r rename  esc close",
+                "ctrl+↑/↓  enter  r  esc",
+            ],
         ),
         ThreadPickerAction::Pane => (
-            "pane | enter show | r rename | esc close",
-            "pane | enter | r | esc",
+            "Second pane",
+            ["enter show  r rename  esc close", "enter  r  esc"],
         ),
     };
-    let heading = fit_picker_header(&[heading, compact], inner_width);
-    let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
+    let heading = fit_picker_header(&[&format!("{title}: {}", threads.len())], inner_width);
+    let footer = fit_picker_header(&footer_tiers, inner_width);
+    let mut lines: Vec<Line> = vec![Line::styled(
+        heading,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     let visible = 8;
     let start = if threads.len() <= visible {
         0
@@ -38783,6 +38800,14 @@ fn draw_thread_picker(
             inner_width,
         ));
     }
+    let inner_height = area.height.saturating_sub(2) as usize;
+    while lines.len() + 1 < inner_height {
+        lines.push(Line::raw(""));
+    }
+    if lines.len() + 1 > inner_height {
+        lines.truncate(inner_height.saturating_sub(1));
+    }
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -59635,7 +59660,7 @@ mod tests {
             ],
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("sessions (2)"), "{text}");
+        assert!(text.contains("Sessions: 2"), "{text}");
         assert!(text.contains("enter import and open"), "{text}");
         assert!(text.contains("esc close"), "{text}");
         assert!(text.contains("parser work"), "{text}");
@@ -59643,8 +59668,17 @@ mod tests {
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            narrow.contains("sessions (2) | ↑↓ | enter | esc"),
-            "the compact sessions header keeps select, import, and close: {narrow}"
+            narrow.contains("Sessions: 2")
+                && narrow.contains("enter")
+                && narrow.contains("esc close"),
+            "the compact sessions header keeps the count and keys: {narrow}"
+        );
+        assert!(
+            !narrow
+                .lines()
+                .any(|line| (line.contains("Sessions") || line.contains("enter import"))
+                    && line.contains('|')),
+            "session header rows keep pipes: {narrow}"
         );
         assert!(
             narrow.lines().all(|line| line.chars().count() <= 50),
@@ -59660,9 +59694,10 @@ mod tests {
         state.overlay = Overlay::SessionsLoading { provider: None };
         let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            text.contains("sessions | scanning harness history | esc close"),
-            "the loading view names the scan and the close key: {text}"
+            text.contains("Sessions") && text.contains("The scan runs in the background."),
+            "the loading view names the scan: {text}"
         );
+        assert!(text.contains("esc close"), "{text}");
         assert!(
             text.lines().all(|line| line.chars().count() <= 50),
             "no loading row paints past the border: {text}"
@@ -69875,8 +69910,9 @@ exit 1
             action: ThreadPickerAction::Pin,
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("Pin threads: 9"), "{text}");
         assert!(
-            text.contains("pin | ctrl+↑/↓ move | enter toggle | r rename | esc close"),
+            text.contains("ctrl+↑/↓ move  enter toggle  r rename  esc close"),
             "{text}"
         );
         assert!(text.contains("thread 9"), "{text}");

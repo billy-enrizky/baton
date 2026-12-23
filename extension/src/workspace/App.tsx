@@ -13,6 +13,7 @@ import {
   type MessagesPage,
   type ModelCatalog,
   type Thread,
+  type ThreadSummary,
 } from "./catalog";
 import {
   auditTabs,
@@ -101,6 +102,7 @@ export function App() {
   } | null>(null);
   const [sessionsGranted, setSessionsGranted] = useState(false);
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
+  const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cursor = useRef(0);
@@ -152,8 +154,11 @@ export function App() {
           await loadHarness(first);
         }
         void request<LocalImportReport>("local-import", {})
-          .then((report) => {
-            if (active) setLocalImport(report);
+          .then(async (report) => {
+            if (!active) return;
+            setLocalImport(report);
+            const listed = await request<{ threads: ThreadSummary[] }>("threads");
+            if (active) setThreads(listed.threads);
           })
           .catch((caught) => {
             if (active) setError(String(caught));
@@ -221,6 +226,23 @@ export function App() {
     const catalog = await request<{ harnesses: Harness[] }>("harnesses");
     setHarnesses(catalog.harnesses);
     return catalog.harnesses;
+  }
+
+  function openThread(summary: ThreadSummary) {
+    const next: Thread = {
+      id: summary.id,
+      title: summary.title,
+      cwd: summary.cwd,
+      provider: summary.provider,
+      model: null,
+      effort: null,
+    };
+    cursor.current = 0;
+    setMessages([]);
+    setLive("");
+    setThread(next);
+    setPolling(true);
+    void chrome.storage.local.set({ thread: next });
   }
 
   async function loadHarness(harness: Harness) {
@@ -528,6 +550,7 @@ export function App() {
         ) : null}
         {localImport &&
         (localImport.sessions_found > 0 ||
+          localImport.mcp_servers_found > 0 ||
           localImport.skills_found > 0 ||
           localImport.settings.some((settings) => settings.configured)) ? (
           <p className="workspace__detail" data-local-import>
@@ -537,10 +560,80 @@ export function App() {
               localImport.settings.filter((settings) => settings.configured).length,
               "configured harness",
               "configured harnesses",
-            )}
+            )},
+            {" "} {countLabel(localImport.mcp_servers_found, "MCP server")}
           </p>
         ) : null}
       </section>
+      {localImport ? (
+        <details className="local-import" data-local-details>
+          <summary>Local details</summary>
+          {threads.length > 0 ? (
+            <section aria-labelledby="local-threads-heading">
+              <h3 id="local-threads-heading">Threads</h3>
+              <ul className="tab-list">
+                {threads.map((entry) => (
+                  <li key={entry.id} className="tab-row">
+                    <button
+                      type="button"
+                      className="tab-title"
+                      data-thread-id={entry.id}
+                      onClick={() => openThread(entry)}
+                    >
+                      {entry.title}
+                    </button>
+                    <span className="tab-origin">{entry.provider}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {localImport.skills.length > 0 ? (
+            <section aria-labelledby="local-skills-heading">
+              <h3 id="local-skills-heading">Skills</h3>
+              <ul className="grant-list">
+                {localImport.skills.map((skill) => (
+                  <li key={`${skill.source}:${skill.path}`}>
+                    <span>{skill.name}</span>
+                    <span className="tab-origin">{skill.source}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {localImport.settings.some((settings) => settings.configured) ? (
+            <section aria-labelledby="local-settings-heading">
+              <h3 id="local-settings-heading">Harness settings</h3>
+              <ul className="grant-list">
+                {localImport.settings
+                  .filter((settings) => settings.configured)
+                  .map((settings) => (
+                    <li key={settings.provider}>
+                      <span>{settings.provider}</span>
+                      <span className="tab-origin">
+                        {[settings.model, settings.permission_mode]
+                          .filter(Boolean)
+                          .join(", ") || "Default"}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
+            </section>
+          ) : null}
+          {localImport.mcp_servers.length > 0 ? (
+            <section aria-labelledby="local-mcp-heading">
+              <h3 id="local-mcp-heading">MCP servers</h3>
+              <ul className="grant-list">
+                {localImport.mcp_servers.map((name) => (
+                  <li key={name}>
+                    <span>{name}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+        </details>
+      ) : null}
       {error ? (
         <p className="catalog__error" role="alert">
           {error}

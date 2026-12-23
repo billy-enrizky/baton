@@ -702,3 +702,25 @@ body {
   padding: 4px 8px;
   font: inherit;
 }
+
+.local-import {
+  margin-top: 16px;
+}
+
+.local-import summary {
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.local-import section {
+  margin-top: 16px;
+}
+
+.local-import h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+
+.tab-row button.tab-title {
+  text-align: left;
+}

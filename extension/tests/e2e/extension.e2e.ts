@@ -241,9 +241,11 @@ writeFileSync(
   ),
 );
 
+const executablePath = process.env.BATON_CHROME_EXECUTABLE;
+const headful = process.env.BATON_HEADFUL === "1";
 const context = await chromium.launchPersistentContext(profile, {
-  channel: "chromium",
-  headless: true,
+  ...(executablePath ? { executablePath } : { channel: "chromium" }),
+  headless: !headful,
   args: [
     `--disable-extensions-except=${unpacked}`,
     `--load-extension=${unpacked}`,
@@ -1428,9 +1430,11 @@ try {
   }
 
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
+  const userAgent = await workspace.evaluate(() => navigator.userAgent);
   console.log(
     JSON.stringify({
-      headless: true,
+      headless: !headful,
+      userAgent,
       extensionId,
       workspaceUrl: workspace.url(),
       heading,

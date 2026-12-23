@@ -628,7 +628,7 @@ def main() -> int:
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
         workers_sent = time.time()
-        picker = wait_for("workers (", args.max_dispatch_ms / 1000, "picker")
+        picker = wait_for("Workers:", args.max_dispatch_ms / 1000, "picker")
         thread_row = wait_until(
             wait_for_available_worker,
             args.max_dispatch_ms / 1000,

@@ -90,7 +90,7 @@ def main() -> int:
         )
         os.write(master, b"/memory\r")
         checks["picker"] = wait_for(
-            master, "Memory |", args.timeout, transcript, args.width, args.height
+            master, "Memory:", args.timeout, transcript, args.width, args.height
         )
         for _ in range(5):
             os.write(master, b"\x1b[B")

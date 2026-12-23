@@ -1036,7 +1036,7 @@ def main() -> int:
         pump(master, 0.8, transcript)
         memory_picker = screen_text(transcript, args.width, args.height)
         memory_required = [
-            "Memory |",
+            "Memory:",
             "Claude Code",
             "User instructions",
             "one.md",

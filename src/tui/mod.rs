@@ -2460,7 +2460,6 @@ const FILE_REF_SUGGESTIONS: usize = 8;
 const FILE_REF_DIRECTORY_SUGGESTIONS: usize = 4;
 const GREP_PICKER_LIMIT: usize = 200;
 const SESSIONS_PICKER_LIMIT: usize = 50;
-const LOCAL_IMPORT_PENDING_NOTICE: &str = "importing local harness state";
 const LOCAL_IMPORT_RUNNING_NOTICE: &str = "a local import is already running";
 
 const PROVIDERS: [ProviderId; 6] = [
@@ -3073,7 +3072,6 @@ struct LocalImportRequest {
     cwd: String,
     sources: crate::local_import::LocalSources,
     limit: usize,
-    marker: Option<std::path::PathBuf>,
     automatic: bool,
 }
 
@@ -3086,7 +3084,6 @@ fn spawn_local_import(request: LocalImportRequest) {
             cwd,
             sources,
             limit,
-            marker,
             automatic,
         } = request;
         let result = (|| -> Result<LocalImportOutcome, String> {
@@ -3095,35 +3092,26 @@ fn spawn_local_import(request: LocalImportRequest) {
                 std::path::Path::new(&cwd),
                 &sources,
             );
-            let sessions = if limit == 0 {
-                crate::scanner::SessionImportReport::default()
-            } else {
-                let claude_projects = sources.claude_config_dir.join("projects");
-                let codex_sessions = sources.codex_home.join("sessions");
-                crate::scanner::import_recent_sessions(
-                    &store,
-                    crate::scanner::SessionSources {
-                        claude_projects: &claude_projects,
-                        codex_sessions: &codex_sessions,
-                        cursor_home: sources.cursor_home.as_deref(),
-                        grok_home: sources.grok_home.as_deref(),
-                        gemini_home: sources.gemini_home.as_deref(),
-                        opencode_bin: sources.opencode_bin.as_deref(),
-                    },
-                    None,
-                    limit,
-                    &home,
-                    &cwd,
-                )
-                .map_err(|error| error.to_string())?
-            };
+            let claude_projects = sources.claude_config_dir.join("projects");
+            let codex_sessions = sources.codex_home.join("sessions");
+            let sessions = crate::scanner::import_recent_sessions(
+                &store,
+                crate::scanner::SessionSources {
+                    claude_projects: &claude_projects,
+                    codex_sessions: &codex_sessions,
+                    cursor_home: sources.cursor_home.as_deref(),
+                    grok_home: sources.grok_home.as_deref(),
+                    gemini_home: sources.gemini_home.as_deref(),
+                    opencode_bin: sources.opencode_bin.as_deref(),
+                },
+                None,
+                limit,
+                &home,
+                &cwd,
+            )
+            .map_err(|error| error.to_string())?;
             Ok(LocalImportOutcome { sessions, harness })
         })();
-        if result.is_ok() {
-            if let Some(marker) = marker.as_ref() {
-                let _ = std::fs::write(marker, b"1");
-            }
-        }
         let _ = sender.send(LocalImportEvent { automatic, result });
     });
 }
@@ -3241,7 +3229,6 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let mut local_sources = crate::local_import::LocalSources::from_environment();
     local_sources.cursor_home = Some(cursor_home.clone());
     local_sources.grok_home = Some(grok_home.clone());
-    let first_local_import = client_refusal.is_none() && !home.join(".sessions-adopted").exists();
     let refresh_local_state = client_refusal.is_none();
     if refresh_local_state {
         spawn_local_import(LocalImportRequest {
@@ -3250,13 +3237,11 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
             home: home.clone(),
             cwd: thread.cwd.clone(),
             sources: local_sources.clone(),
-            limit: if first_local_import { 10 } else { 0 },
-            marker: first_local_import.then(|| home.join(".sessions-adopted")),
+            limit: 10,
             automatic: true,
         });
     }
-    let startup_notice = mcp_adoption_notice
-        .or_else(|| first_local_import.then(|| LOCAL_IMPORT_PENDING_NOTICE.to_string()));
+    let startup_notice = mcp_adoption_notice;
     let mut state = TuiState {
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
@@ -21142,10 +21127,7 @@ fn apply_local_import_event(state: &mut TuiState, event: LocalImportEvent) {
         Ok(outcome) => match outcome.notice(event.automatic) {
             Some(notice) => state.notice = Some(notice),
             None if event.automatic
-                && matches!(
-                    state.notice.as_deref(),
-                    Some(LOCAL_IMPORT_PENDING_NOTICE | LOCAL_IMPORT_RUNNING_NOTICE)
-                ) =>
+                && state.notice.as_deref() == Some(LOCAL_IMPORT_RUNNING_NOTICE) =>
             {
                 state.notice = None;
             }
@@ -28467,7 +28449,6 @@ fn handle_command(
                 cwd: state.thread.cwd.clone(),
                 sources: state.local_sources.clone(),
                 limit: 50,
-                marker: None,
                 automatic: false,
             });
         }
@@ -47596,18 +47577,7 @@ mod tests {
             keychain: None,
             cursor_home: crate::paths::cursor_global_home(),
             grok_home: crate::paths::grok_global_home(),
-            local_sources: crate::local_import::LocalSources {
-                claude_config_dir: home.join("claude"),
-                codex_home: home.join("codex"),
-                opencode_config_dir: home.join("opencode"),
-                cursor_home: Some(home.join("cursor")),
-                grok_home: Some(home.join("grok")),
-                gemini_home: Some(home.join("gemini")),
-                opencode_bin: Some("/definitely/missing/opencode".to_string()),
-                claude_skills_root: home.join("claude/skills"),
-                codex_skills_root: home.join("codex/skills"),
-                extra_skill_roots: Vec::new(),
-            },
+            local_sources: fake_local_sources(home),
             memory_environment: crate::memory_files::MemoryEnvironment::for_test(
                 home.join("claude"),
                 home.join("codex"),
@@ -60267,6 +60237,21 @@ mod tests {
         ));
     }
 
+    fn fake_local_sources(home: &std::path::Path) -> crate::local_import::LocalSources {
+        crate::local_import::LocalSources {
+            claude_config_dir: home.join("claude"),
+            codex_home: home.join("codex"),
+            opencode_config_dir: home.join("opencode"),
+            cursor_home: Some(home.join("cursor")),
+            grok_home: Some(home.join("grok")),
+            gemini_home: Some(home.join("gemini")),
+            opencode_bin: Some("/definitely/missing/opencode".to_string()),
+            claude_skills_root: home.join("claude/skills"),
+            codex_skills_root: home.join("codex/skills"),
+            extra_skill_roots: Vec::new(),
+        }
+    }
+
     fn harness_report(
         adopted: usize,
         skills: usize,
@@ -60370,24 +60355,6 @@ mod tests {
         assert!(!state.local_import_pending);
         assert_eq!(state.notice.as_deref(), Some("keep me"));
 
-        state.notice = Some(LOCAL_IMPORT_PENDING_NOTICE.into());
-        state.local_import_pending = true;
-        apply_local_import_event(
-            &mut state,
-            LocalImportEvent {
-                automatic: true,
-                result: Ok(LocalImportOutcome {
-                    sessions: crate::scanner::SessionImportReport::default(),
-                    harness: harness_report(0, 14, 6),
-                }),
-            },
-        );
-        assert_eq!(
-            state.notice.as_deref(),
-            None,
-            "a quiet pass clears its own pending notice"
-        );
-
         state.notice = Some(LOCAL_IMPORT_RUNNING_NOTICE.into());
         state.local_import_pending = true;
         apply_local_import_event(
@@ -60458,6 +60425,66 @@ mod tests {
             state.notice.as_deref(),
             Some("no new local sessions; 1 could not be read")
         );
+    }
+
+    #[test]
+    fn every_launch_imports_new_sessions_and_skips_the_second_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = fake_local_sources(temp.path());
+        let session = sources
+            .claude_config_dir
+            .join("projects/fixture/session.jsonl");
+        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session,
+            [
+                r#"{"type":"user","sessionId":"auto-session","cwd":"/work","message":{"content":"Automatic prompt"}}"#,
+                r#"{"type":"assistant","message":{"content":"Automatic reply"}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        spawn_local_import(LocalImportRequest {
+            store: store.clone(),
+            sender,
+            home: home.clone(),
+            cwd: cwd.to_string_lossy().to_string(),
+            sources: sources.clone(),
+            limit: 10,
+            automatic: true,
+        });
+        let event = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(event.automatic);
+        let first = event.result.unwrap();
+        assert_eq!(first.sessions.imported, 1);
+        assert_eq!(first.sessions.skipped, 0);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        spawn_local_import(LocalImportRequest {
+            store,
+            sender,
+            home,
+            cwd: cwd.to_string_lossy().to_string(),
+            sources,
+            limit: 10,
+            automatic: true,
+        });
+        let second = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(second.sessions.imported, 0);
+        assert_eq!(second.sessions.skipped, 0);
     }
 
     #[test]

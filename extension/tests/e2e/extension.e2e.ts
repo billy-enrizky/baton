@@ -7,9 +7,11 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -57,12 +59,34 @@ unpackedManifest.host_permissions = [
 ];
 writeFileSync(unpackedManifestPath, JSON.stringify(unpackedManifest, null, 2));
 
-const batonBin =
-  process.env.BATON_BIN ??
-  (existsSync(join(extensionRoot, "..", "target", "debug", "baton"))
-    ? join(extensionRoot, "..", "target", "debug", "baton")
-    : "baton");
+const configuredBin = process.env.BATON_BIN;
+const localBin = join(extensionRoot, "..", "target", "debug", "baton");
+const batonSource = configuredBin
+  ? configuredBin.includes("/") || configuredBin.includes("\\")
+    ? configuredBin
+    : Bun.which(configuredBin)
+  : existsSync(localBin)
+    ? localBin
+    : Bun.which("baton");
+if (!batonSource) throw new Error("baton binary not found for the extension e2e");
+const batonBinDir = mkdtempSync(join(tmpdir(), "baton-extension-bin-"));
+const batonBin = join(
+  batonBinDir,
+  process.platform === "win32" ? "baton.exe" : "baton",
+);
+copyFileSync(batonSource, batonBin);
+chmodSync(batonBin, 0o755);
 mkdirSync(batonHome, { recursive: true });
+const warm = Bun.spawnSync([batonBin, "--version"]);
+if (warm.exitCode !== 0) {
+  throw new Error(`baton warm-up failed: ${warm.stderr.toString()}`);
+}
+Bun.spawnSync([batonBin, "native-host"], {
+  env: { ...process.env, BATON_HOME: batonHome },
+  stdin: "ignore",
+  stdout: "ignore",
+  stderr: "ignore",
+});
 const host = Bun.spawn([batonBin, "serve"], {
   env: {
     ...process.env,
@@ -81,6 +105,46 @@ while (!existsSync(socketPath)) {
   if (Date.now() > hostDeadline) throw new Error("baton serve did not create its socket");
   await Bun.sleep(25);
 }
+
+const extensionId = (() => {
+  const hex = createHash("sha256").update(realpathSync(unpacked)).digest("hex").slice(0, 32);
+  return hex.replace(/[0-9a-f]/g, (char) =>
+    String.fromCharCode(97 + Number.parseInt(char, 16)),
+  );
+})();
+
+const nativeDir = join(profile, "NativeMessagingHosts");
+mkdirSync(nativeDir, { recursive: true });
+const wrapper = join(
+  mkdtempSync(join(tmpdir(), "baton-native-host-")),
+  process.platform === "win32" ? "native-host.cmd" : "native-host.sh",
+);
+if (process.platform === "win32") {
+  writeFileSync(
+    wrapper,
+    `@echo off\r\nset BATON_HOME=${batonHome}\r\n"${batonBin}" native-host\r\n`,
+  );
+} else {
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh\nBATON_HOME='${batonHome}' exec '${batonBin}' native-host\n`,
+  );
+  chmodSync(wrapper, 0o755);
+}
+writeFileSync(
+  join(nativeDir, "com.baton.host.json"),
+  JSON.stringify(
+    {
+      name: "com.baton.host",
+      description: "Baton native messaging host",
+      path: wrapper,
+      type: "stdio",
+      allowed_origins: [`chrome-extension://${extensionId}/`],
+    },
+    null,
+    2,
+  ),
+);
 
 const context = await chromium.launchPersistentContext(profile, {
   channel: "chromium",
@@ -107,46 +171,12 @@ try {
   const worker =
     context.serviceWorkers()[0] ??
     (await context.waitForEvent("serviceworker", { timeout: 15000 }));
-  const extensionId = new URL(worker.url()).host;
   const actionReady = await worker.evaluate(async () => {
     if (!chrome.action.onClicked.hasListeners()) return false;
     await chrome.action.getTitle({});
     return true;
   });
   if (!actionReady) throw new Error("extension action listener is not ready");
-
-  const nativeDir = join(profile, "NativeMessagingHosts");
-  mkdirSync(nativeDir, { recursive: true });
-  const wrapper = join(
-    mkdtempSync(join(tmpdir(), "baton-native-host-")),
-    process.platform === "win32" ? "native-host.cmd" : "native-host.sh",
-  );
-  if (process.platform === "win32") {
-    writeFileSync(
-      wrapper,
-      `@echo off\r\nset BATON_HOME=${batonHome}\r\n"${batonBin}" native-host\r\n`,
-    );
-  } else {
-    writeFileSync(
-      wrapper,
-      `#!/bin/sh\nBATON_HOME='${batonHome}' exec '${batonBin}' native-host\n`,
-    );
-    chmodSync(wrapper, 0o755);
-  }
-  writeFileSync(
-    join(nativeDir, "com.baton.host.json"),
-    JSON.stringify(
-      {
-        name: "com.baton.host",
-        description: "Baton native messaging host",
-        path: wrapper,
-        type: "stdio",
-        allowed_origins: [`chrome-extension://${extensionId}/`],
-      },
-      null,
-      2,
-    ),
-  );
 
   const existingPages = context.pages();
   const page = existingPages[0] ?? (await context.newPage());
@@ -393,6 +423,152 @@ try {
     throw new Error("a vanished tab produced an undo action");
   }
 
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const organizeUrl = `${tabUrl}?organize=1`;
+  const organizeTarget = await context.newPage();
+  await organizeTarget.goto(organizeUrl);
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const organizeId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, organizeUrl);
+  if (organizeId === null) throw new Error("organize fixture was not listed");
+  const organizeRow = workspace.locator(`[data-tab-id="${organizeId}"]`);
+
+  await organizeRow.locator('[data-action="tab-more"]').selectOption("pin");
+  await workspace.waitForFunction(
+    async (id) => (await chrome.tabs.get(id)).pinned,
+    organizeId,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (id) => !(await chrome.tabs.get(id)).pinned,
+    organizeId,
+    { timeout: 15000 },
+  );
+
+  await organizeRow.locator('[data-action="tab-more"]').selectOption("mute");
+  await workspace.waitForFunction(
+    async (id) => (await chrome.tabs.get(id)).mutedInfo?.muted === true,
+    organizeId,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (id) => (await chrome.tabs.get(id)).mutedInfo?.muted === false,
+    organizeId,
+    { timeout: 15000 },
+  );
+
+  await organizeRow.locator('[data-action="tab-more"]').selectOption("duplicate");
+  await workspace.waitForFunction(
+    async (url) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.filter((tab) => tab.url === url).length === 2;
+    },
+    organizeUrl,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (url) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.filter((tab) => tab.url === url).length === 1;
+    },
+    organizeUrl,
+    { timeout: 15000 },
+  );
+
+  const originalWindowId = await workspace.evaluate(
+    async (id) => (await chrome.tabs.get(id)).windowId,
+    organizeId,
+  );
+  await organizeRow.locator('[data-action="tab-more"]').selectOption("move");
+  await workspace.waitForFunction(
+    async ({ id, original }) => (await chrome.tabs.get(id)).windowId !== original,
+    { id: organizeId, original: originalWindowId },
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async ({ id, original }) => (await chrome.tabs.get(id)).windowId === original,
+    { id: organizeId, original: originalWindowId },
+    { timeout: 15000 },
+  );
+
+  const discardTarget = await context.newPage();
+  const discardUrl = `${tabUrl}?discard=1`;
+  await discardTarget.goto(discardUrl);
+  await workspace.bringToFront();
+  const { targetInfos: workspaceTargets } = await cdp.send("Target.getTargets", { filter: [{}] });
+  const workspaceTarget = workspaceTargets.find(
+    (entry) => entry.type === "tab" && entry.url === workspace.url(),
+  );
+  if (workspaceTarget) {
+    await cdp.send("Target.activateTarget", { targetId: workspaceTarget.targetId });
+  }
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const discardId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, discardUrl);
+  if (discardId === null) throw new Error("discard fixture was not listed");
+  const discardRow = workspace.locator(`[data-tab-id="${discardId}"]`);
+  await discardRow.locator('[data-action="tab-more"]').selectOption("discard");
+  await workspace.waitForFunction(
+    async (url) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.find((tab) => tab.url === url)?.discarded === true;
+    },
+    discardUrl,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (url) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.find((tab) => tab.url === url)?.discarded === false;
+    },
+    discardUrl,
+    { timeout: 15000 },
+  );
+
+  const matchOne = await context.newPage();
+  const matchTwo = await context.newPage();
+  const matchUrlOne = `${tabUrl}?match=1`;
+  const matchUrlTwo = `${tabUrl}?match=2`;
+  await matchOne.goto(matchUrlOne);
+  await matchTwo.goto(matchUrlTwo);
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const matchRowId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, matchUrlOne);
+  if (matchRowId === null) throw new Error("close-origin fixture was not listed");
+  const matchRow = workspace.locator(`[data-tab-id="${matchRowId}"]`);
+  await matchRow.locator('[data-action="tab-more"]').selectOption("close-origin");
+  await workspace.locator('[data-action="confirm-close-origin"]').click();
+  await workspace.waitForFunction(
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      return !tabs.some((tab) => tab.url && urls.includes(tab.url));
+    },
+    [matchUrlOne, matchUrlTwo],
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await workspace.waitForFunction(
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      return urls.every((url) => tabs.some((tab) => tab.url === url));
+    },
+    [matchUrlOne, matchUrlTwo],
+    { timeout: 15000 },
+  );
+
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")
@@ -451,5 +627,6 @@ try {
   rmSync(batonHome, { recursive: true, force: true });
   rmSync(fakeBin, { recursive: true, force: true });
   rmSync(projectDir, { recursive: true, force: true });
+  rmSync(batonBinDir, { recursive: true, force: true });
   tabServer.stop(true);
 }

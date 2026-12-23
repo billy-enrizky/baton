@@ -16,17 +16,24 @@ import {
 import {
   auditTabs,
   closeTab as closeTabAction,
+  closeTabsMatching,
+  discardTab as discardTabAction,
+  duplicateTab as duplicateTabAction,
   grantOrigin,
   hasSessionsPermission,
   listGrants,
+  moveTab as moveTabAction,
   openSearch as openSearchAction,
   openUrl as openUrlAction,
   originOf,
   readActiveTab,
   readTab,
   readTabs,
+  reloadTab as reloadTabAction,
   requestSessionsPermission,
   revokeOrigin,
+  setMuted as setMutedAction,
+  setPinned as setPinnedAction,
   undoTabAction,
   type Snapshot,
   type TabActionKind,
@@ -44,6 +51,10 @@ const roleLabels: Record<string, string> = {
 
 function roleLabel(role: string) {
   return roleLabels[role] ?? "Message";
+}
+
+function isCloseAction(kind: TabActionKind) {
+  return kind === "close_tab" || kind === "close_tabs_matching";
 }
 
 type BridgeState =
@@ -76,6 +87,7 @@ export function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [openUrlValue, setOpenUrlValue] = useState("");
   const [pendingClose, setPendingClose] = useState<number | null>(null);
+  const [pendingCloseOrigin, setPendingCloseOrigin] = useState<string | null>(null);
   const [lastAction, setLastAction] = useState<{
     id: string;
     kind: TabActionKind;
@@ -265,6 +277,85 @@ export function App() {
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
+    }
+  }
+
+  async function runRowAction(tab: TabInfo, action: string) {
+    setBrowserError(null);
+    try {
+      if (action === "pin") {
+        const pinned = !tab.pinned;
+        const result = await setPinnedAction(tab, pinned, pinned ? "Pin tab" : "Unpin tab");
+        setLastAction({
+          id: result.actionId,
+          kind: "pin_tab",
+          label: `${pinned ? "Pinned" : "Unpinned"} ${tab.title || tab.url}`,
+        });
+      } else if (action === "mute") {
+        const muted = !tab.muted;
+        const result = await setMutedAction(tab, muted, muted ? "Mute tab" : "Unmute tab");
+        setLastAction({
+          id: result.actionId,
+          kind: "mute_tab",
+          label: `${muted ? "Muted" : "Unmuted"} ${tab.title || tab.url}`,
+        });
+      } else if (action === "reload") {
+        const result = await reloadTabAction(tab, "Reload tab");
+        setLastAction({
+          id: result.actionId,
+          kind: "reload_tab",
+          label: `Reloaded ${tab.title || tab.url}`,
+        });
+      } else if (action === "duplicate") {
+        const result = await duplicateTabAction(tab, "Duplicate tab");
+        setLastAction({
+          id: result.actionId,
+          kind: "duplicate_tab",
+          label: `Duplicated ${tab.title || tab.url}`,
+        });
+      } else if (action === "move") {
+        const result = await moveTabAction(tab, "Move tab to a new window");
+        setLastAction({
+          id: result.actionId,
+          kind: "move_tab",
+          label: `Moved ${tab.title || tab.url} to a new window`,
+        });
+      } else if (action === "discard") {
+        const result = await discardTabAction(tab, "Discard tab");
+        setLastAction({
+          id: result.actionId,
+          kind: "discard_tab",
+          label: `Discarded ${tab.title || tab.url}`,
+        });
+      } else if (action === "close-origin") {
+        const origin = originOf(tab.url);
+        if (origin) setPendingCloseOrigin(origin);
+        return;
+      } else {
+        return;
+      }
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function closeOriginNow() {
+    const origin = pendingCloseOrigin;
+    if (!origin) return;
+    setBrowserError(null);
+    try {
+      const result = await closeTabsMatching(origin, "Close matching tabs");
+      setLastAction({
+        id: result.actionId,
+        kind: "close_tabs_matching",
+        label: `Closed ${result.count} tabs from ${origin}`,
+      });
+      setPendingCloseOrigin(null);
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+      setPendingCloseOrigin(null);
     }
   }
 
@@ -608,15 +699,15 @@ export function App() {
         {lastAction ? (
           <div className="undo-bar" role="status">
             <span>{lastAction.label}</span>
-            {lastAction.kind === "close_tab" && !sessionsGranted ? (
+            {isCloseAction(lastAction.kind) && !sessionsGranted ? (
               <span className="undo-note">Session restore is off. This reopens the URL.</span>
             ) : null}
             <button type="button" data-action="undo-tab-action" onClick={() => void undoLast()}>
-              {lastAction.kind === "close_tab" && !sessionsGranted
+              {isCloseAction(lastAction.kind) && !sessionsGranted
                 ? "Reopen last closed tab"
                 : "Undo"}
             </button>
-            {lastAction.kind === "close_tab" && !sessionsGranted ? (
+            {isCloseAction(lastAction.kind) && !sessionsGranted ? (
               <button
                 type="button"
                 data-action="enable-session-undo"
@@ -625,6 +716,25 @@ export function App() {
                 Enable full undo
               </button>
             ) : null}
+          </div>
+        ) : null}
+        {pendingCloseOrigin ? (
+          <div className="undo-bar" role="alert">
+            <span>Close all tabs from {pendingCloseOrigin}?</span>
+            <button
+              type="button"
+              data-action="confirm-close-origin"
+              onClick={() => void closeOriginNow()}
+            >
+              Confirm close
+            </button>
+            <button
+              type="button"
+              data-action="cancel-close-origin"
+              onClick={() => setPendingCloseOrigin(null)}
+            >
+              Cancel
+            </button>
           </div>
         ) : null}
         {tabsLoaded && tabs.length === 0 ? <p>No tabs found.</p> : null}
@@ -682,6 +792,29 @@ export function App() {
                       Close
                     </button>
                   )}
+                  <select
+                    data-action="tab-more"
+                    aria-label={`Actions for ${tab.title || "tab"}`}
+                    defaultValue=""
+                    onChange={(event) => {
+                      const action = event.target.value;
+                      event.target.value = "";
+                      void runRowAction(tab, action);
+                    }}
+                  >
+                    <option value="" disabled>
+                      More
+                    </option>
+                    <option value="pin">{tab.pinned ? "Unpin" : "Pin"}</option>
+                    <option value="mute">{tab.muted ? "Unmute" : "Mute"}</option>
+                    <option value="reload">Reload</option>
+                    <option value="duplicate">Duplicate</option>
+                    <option value="move">Move to new window</option>
+                    {!tab.discarded ? (
+                      <option value="discard">Discard</option>
+                    ) : null}
+                    {origin ? <option value="close-origin">Close all from this origin</option> : null}
+                  </select>
                 </li>
               );
             })}

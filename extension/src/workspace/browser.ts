@@ -7,9 +7,11 @@ export type TabInfo = {
   url: string;
   active: boolean;
   pinned: boolean;
+  muted: boolean;
   discarded: boolean;
   incognito: boolean;
   groupId: number;
+  index: number;
 };
 
 export type Snapshot = {
@@ -44,9 +46,11 @@ function toTabInfo(tab: chrome.tabs.Tab): TabInfo | null {
     url: tab.url ?? "",
     active: tab.active,
     pinned: tab.pinned,
+    muted: tab.mutedInfo?.muted ?? false,
     discarded: tab.discarded,
     incognito: tab.incognito,
     groupId: tab.groupId ?? -1,
+    index: tab.index ?? 0,
   };
 }
 
@@ -135,7 +139,18 @@ export async function readActiveTab(): Promise<Snapshot> {
   return capture(info, "activeTab");
 }
 
-export type TabActionKind = "open_url" | "open_search" | "close_tab" | "restore_closed_tab";
+export type TabActionKind =
+  | "open_url"
+  | "open_search"
+  | "close_tab"
+  | "close_tabs_matching"
+  | "move_tab"
+  | "pin_tab"
+  | "mute_tab"
+  | "reload_tab"
+  | "discard_tab"
+  | "duplicate_tab"
+  | "restore_closed_tab";
 
 export type TabActionRecord = {
   actionId: string;
@@ -146,6 +161,10 @@ export type UndoResult = {
   restored?: boolean;
   reopened?: number;
   closed?: boolean;
+  moved?: boolean;
+  pinned?: boolean;
+  muted?: boolean;
+  reloaded?: boolean;
 };
 
 async function beginTabAction(
@@ -273,12 +292,197 @@ export async function reopenUrls(
   return { actionId, tabIds };
 }
 
+export async function moveTab(
+  tab: TabInfo,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const { actionId } = await beginTabAction("move_tab", { tabId: tab.id }, reason, true);
+  try {
+    await chrome.windows.create({ tabId: tab.id });
+  } catch (error) {
+    await completeTabAction(actionId, { moved: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(
+    actionId,
+    { moved: true },
+    { tabId: tab.id, windowId: tab.windowId, index: tab.index },
+  );
+  return { actionId };
+}
+
+export async function setPinned(
+  tab: TabInfo,
+  pinned: boolean,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const { actionId } = await beginTabAction(
+    "pin_tab",
+    { tabId: tab.id, pinned },
+    reason,
+    true,
+  );
+  try {
+    await chrome.tabs.update(tab.id, { pinned });
+  } catch (error) {
+    await completeTabAction(actionId, { pinned, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(actionId, { pinned }, { tabId: tab.id, pinned: !pinned });
+  return { actionId };
+}
+
+export async function setMuted(
+  tab: TabInfo,
+  muted: boolean,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const { actionId } = await beginTabAction(
+    "mute_tab",
+    { tabId: tab.id, muted },
+    reason,
+    true,
+  );
+  try {
+    await chrome.tabs.update(tab.id, { muted });
+  } catch (error) {
+    await completeTabAction(actionId, { muted, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(actionId, { muted }, { tabId: tab.id, muted: !muted });
+  return { actionId };
+}
+
+export async function reloadTab(
+  tab: TabInfo,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const { actionId } = await beginTabAction("reload_tab", { tabId: tab.id }, reason, true);
+  try {
+    await chrome.tabs.reload(tab.id);
+  } catch (error) {
+    await completeTabAction(actionId, { reloaded: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(actionId, { reloaded: true }, { tabId: tab.id, url: tab.url });
+  return { actionId };
+}
+
+export async function duplicateTab(
+  tab: TabInfo,
+  reason: string,
+): Promise<{ actionId: string; tabId: number }> {
+  const { actionId } = await beginTabAction(
+    "duplicate_tab",
+    { tabId: tab.id },
+    reason,
+    true,
+  );
+  let copy: chrome.tabs.Tab | undefined;
+  try {
+    copy = await chrome.tabs.duplicate(tab.id);
+  } catch (error) {
+    await completeTabAction(actionId, { duplicated: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  const tabId = copy?.id;
+  if (tabId === undefined) {
+    await completeTabAction(actionId, { duplicated: false, error: "no tab id" }, {}).catch(
+      () => undefined,
+    );
+    throw new Error("Chrome did not return the duplicated tab");
+  }
+  await completeTabAction(
+    actionId,
+    { duplicated: true, tabId },
+    { tabId, url: tab.url },
+  );
+  return { actionId, tabId };
+}
+
+export async function discardTab(
+  tab: TabInfo,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const { actionId } = await beginTabAction(
+    "discard_tab",
+    { tabId: tab.id },
+    reason,
+    true,
+  );
+  try {
+    await chrome.tabs.discard(tab.id);
+  } catch (error) {
+    await completeTabAction(actionId, { discarded: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(actionId, { discarded: true }, { tabId: tab.id, url: tab.url });
+  return { actionId };
+}
+
+export async function closeTabsMatching(
+  origin: string,
+  reason: string,
+): Promise<{ actionId: string; count: number }> {
+  const tabs = await readTabs();
+  const matches = tabs.filter((tab) => originOf(tab.url) === origin);
+  if (matches.length === 0) throw new Error("No tabs match this origin");
+  const urls = matches.map((tab) => tab.url);
+  const { actionId } = await beginTabAction(
+    "close_tabs_matching",
+    { origin, tabIds: matches.map((tab) => tab.id), urls },
+    reason,
+    true,
+  );
+  try {
+    await chrome.tabs.remove(matches.map((tab) => tab.id));
+  } catch (error) {
+    await completeTabAction(
+      actionId,
+      { closed: false, error: String(error) },
+      { urls },
+    ).catch(() => undefined);
+    throw error;
+  }
+  await completeTabAction(actionId, { closed: matches.length }, { urls });
+  return { actionId, count: matches.length };
+}
+
 export async function hasSessionsPermission(): Promise<boolean> {
   return chrome.permissions.contains({ permissions: ["sessions"] });
 }
 
 export async function requestSessionsPermission(): Promise<boolean> {
   return chrome.permissions.request({ permissions: ["sessions"] });
+}
+
+async function undoClosedUrls(urls: string[]): Promise<UndoResult> {
+  if (await hasSessionsPermission()) {
+    const sessions = await chrome.sessions.getRecentlyClosed({ maxResults: 25 });
+    const match =
+      sessions.find((session) => session.tab?.url && urls.includes(session.tab.url)) ??
+      sessions.find((session) =>
+        session.window?.tabs?.some((tab) => tab.url && urls.includes(tab.url)),
+      );
+    if (match) {
+      await chrome.sessions.restore(match.tab?.sessionId ?? match.window?.sessionId);
+      return { restored: true };
+    }
+  }
+  const reopened = await reopenUrls(urls, "Reopen last closed tab");
+  return { reopened: reopened.tabIds.length };
 }
 
 export async function undoTabAction(actionId: string): Promise<UndoResult> {
@@ -313,27 +517,49 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
       await chrome.tabs.remove(closable).catch(() => undefined);
       result = { closed: true };
     }
-  } else if (record.kind === "close_tab") {
+  } else if (record.kind === "close_tab" || record.kind === "close_tabs_matching") {
     const urls = Array.isArray(record.undo.urls)
       ? record.undo.urls.filter((url): url is string => typeof url === "string")
       : [];
-    if (await hasSessionsPermission()) {
-      const sessions = await chrome.sessions.getRecentlyClosed({ maxResults: 25 });
-      const match =
-        sessions.find((session) => session.tab?.url && urls.includes(session.tab.url)) ??
-        sessions.find((session) =>
-          session.window?.tabs?.some((tab) => tab.url && urls.includes(tab.url)),
-        );
-      if (match) {
-        await chrome.sessions.restore(match.tab?.sessionId ?? match.window?.sessionId);
-        result = { restored: true };
-      } else {
-        const reopened = await reopenUrls(urls, "Reopen last closed tab");
-        result = { reopened: reopened.tabIds.length };
+    result = await undoClosedUrls(urls);
+  } else if (record.kind === "move_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const windowId = typeof record.undo.windowId === "number" ? record.undo.windowId : null;
+    const index = typeof record.undo.index === "number" ? record.undo.index : -1;
+    if (tabId !== null && windowId !== null) {
+      await chrome.tabs.move(tabId, { windowId, index }).catch(() => undefined);
+      result = { moved: true };
+    }
+  } else if (record.kind === "pin_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const pinned = record.undo.pinned === true;
+    if (tabId !== null) {
+      await chrome.tabs.update(tabId, { pinned }).catch(() => undefined);
+      result = { pinned };
+    }
+  } else if (record.kind === "mute_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const muted = record.undo.muted === true;
+    if (tabId !== null) {
+      await chrome.tabs.update(tabId, { muted }).catch(() => undefined);
+      result = { muted };
+    }
+  } else if (record.kind === "reload_tab" || record.kind === "discard_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const url = typeof record.undo.url === "string" ? record.undo.url : null;
+    if (tabId !== null && url !== null) {
+      await chrome.tabs.update(tabId, { url }).catch(() => undefined);
+      result = { reloaded: true };
+    }
+  } else if (record.kind === "duplicate_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const url = typeof record.undo.url === "string" ? record.undo.url : null;
+    if (tabId !== null) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab && (url === null || tab.url === url)) {
+        await chrome.tabs.remove(tabId).catch(() => undefined);
+        result = { closed: true };
       }
-    } else {
-      const reopened = await reopenUrls(urls, "Reopen last closed tab");
-      result = { reopened: reopened.tabIds.length };
     }
   }
   await request("tab-action-undo-complete", { actionId, result });

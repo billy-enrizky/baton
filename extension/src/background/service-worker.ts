@@ -3,6 +3,7 @@ const WORKSPACE_PATH = "workspace.html";
 type Pending = {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 const pending = new Map<number, Pending>();
@@ -21,13 +22,17 @@ function connectNative() {
       const waiter = pending.get(message.id);
       if (!waiter) return;
       pending.delete(message.id);
+      clearTimeout(waiter.timer);
       waiter.resolve(message);
     });
     port.onDisconnect.addListener(() => {
       const detail = chrome.runtime.lastError?.message ?? "native host disconnected";
       nativePort = null;
       lastError = detail;
-      for (const waiter of pending.values()) waiter.reject(new Error(detail));
+      for (const waiter of pending.values()) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(detail));
+      }
       pending.clear();
     });
   } catch (error) {
@@ -43,10 +48,15 @@ function request(request: Record<string, unknown>) {
   const id = typeof request.id === "number" ? request.id : nextId++;
   const message = { ...request, id };
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
+    const timer = setTimeout(() => {
+      if (!pending.delete(id)) return;
+      reject(new Error("native host timed out"));
+    }, 3000);
+    pending.set(id, { resolve, reject, timer });
     try {
       nativePort?.postMessage(message);
     } catch (error) {
+      clearTimeout(timer);
       pending.delete(id);
       reject(error);
     }

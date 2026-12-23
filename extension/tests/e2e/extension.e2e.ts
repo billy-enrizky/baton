@@ -684,6 +684,12 @@ try {
     .locator(".transcript")
     .getByText("Codex local reply")
     .waitFor({ timeout: 15000 });
+  const environment = await workspace
+    .locator("[data-environment]")
+    .textContent();
+  if (environment?.trim() !== "Local host") {
+    throw new Error(`unexpected environment pill: ${environment}`);
+  }
   await workspace.locator(".sidebar__search input").fill("no such thread");
   await workspace.waitForFunction(
     () => document.querySelectorAll(".thread-row").length === 0,
@@ -703,6 +709,30 @@ try {
     .locator(".transcript")
     .getByText("Imported local reply")
     .waitFor({ timeout: 15000 });
+
+  // Sidebar history: Back returns to the imported Codex thread, Forward returns.
+  await workspace.locator('[data-action="history-back"]').click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Codex local prompt")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="history-forward"]').click();
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+
+  // Brand/home returns the workspace to the top without changing the thread.
+  await workspace.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await workspace.locator('[data-action="home"]').click();
+  await workspace.waitForFunction(() => window.scrollY === 0, undefined, {
+    timeout: 15000,
+  });
+  await workspace
+    .locator(".transcript")
+    .getByText("Imported local prompt")
+    .waitFor({ timeout: 15000 });
+
   const harnessCount = await workspace.locator("[data-harness]").count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
   await workspace.locator('[data-harness="codex"]').click();

@@ -1080,11 +1080,47 @@ textarea:focus-visible {
 
 .sidebar__header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
-.sidebar__header h2 {
+.sidebar__brand {
+  font-weight: 600;
+}
+
+.environment-pill {
+  margin-left: auto;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.environment-pill[data-environment="connected"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent);
+}
+
+.sidebar__history {
+  display: flex;
+  flex-basis: 100%;
+  gap: 6px;
+}
+
+.sidebar__history button {
+  flex: 1;
+}
+
+.sidebar__subheader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.sidebar__subheader h2 {
   flex: 1;
   margin: 0;
   font-size: 15px;

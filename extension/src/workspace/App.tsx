@@ -1045,7 +1045,7 @@ export function App() {
     });
   }
 
-  function startNewThread() {
+  function resetThread() {
     setThread(null);
     setMessages([]);
     setLive("");
@@ -1058,6 +1058,15 @@ export function App() {
     setPolling(false);
     void chrome.storage.local.remove("thread");
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+  }
+
+  function startNewThread() {
+    resetThread();
+    window.history.pushState({ batonThread: null }, "");
+  }
+
+  function goHome() {
+    window.scrollTo({ top: 0 });
   }
 
   function closePalette(restoreFocus: boolean) {
@@ -1124,7 +1133,7 @@ export function App() {
     }
   }
 
-  function openThread(summary: ThreadSummary) {
+  function openThread(summary: ThreadSummary, recordHistory = true) {
     const next: Thread = {
       id: summary.id,
       title: summary.title,
@@ -1150,6 +1159,29 @@ export function App() {
     void refreshChanges(summary.id);
     void refreshUsage(summary.id);
     void refreshWorktrees(summary.id);
+    if (recordHistory) {
+      window.history.pushState({ batonThread: summary.id }, "");
+    }
+  }
+
+  async function openThreadById(threadId: string, recordHistory: boolean) {
+    const existing = threads.find((entry) => entry.id === threadId);
+    if (existing) {
+      openThread(existing, recordHistory);
+      return;
+    }
+    try {
+      const listed = await request<{ threads: ThreadSummary[] }>("threads");
+      setThreads(listed.threads);
+      const summary = listed.threads.find((entry) => entry.id === threadId);
+      if (!summary) {
+        setError("The history thread is no longer available");
+        return;
+      }
+      openThread(summary, recordHistory);
+    } catch (caught) {
+      setError(String(caught));
+    }
   }
 
   async function openImportedThread(threadId: string) {
@@ -1516,6 +1548,20 @@ export function App() {
   }
 
   useEffect(() => {
+    const onPopState = (event: PopStateEvent) => {
+      const threadId =
+        typeof event.state?.batonThread === "string" ? event.state.batonThread : null;
+      if (threadId) {
+        void openThreadById(threadId, false);
+      } else {
+        resetThread();
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [threads]);
+
+  useEffect(() => {
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
         event.preventDefault();
@@ -1528,6 +1574,14 @@ export function App() {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setPaletteOpen((current) => !current);
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "[") {
+        event.preventDefault();
+        window.history.back();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === "]") {
+        event.preventDefault();
+        window.history.forward();
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
@@ -1742,6 +1796,12 @@ export function App() {
       : bridge.kind === "connected"
         ? "Baton host reachable"
         : "Baton host not reachable";
+  const environmentLabel =
+    bridge.kind === "connected"
+      ? "Local host"
+      : bridge.kind === "connecting"
+        ? "Connecting"
+        : "Host offline";
 
   return (
     <div className="workspace-shell">
@@ -1793,6 +1853,42 @@ export function App() {
         style={{ width: sidebarWidth }}
       >
         <div className="sidebar__header">
+          <button
+            type="button"
+            className="sidebar__brand"
+            data-action="home"
+            aria-label="Baton home"
+            onClick={goHome}
+          >
+            Baton
+          </button>
+          <span
+            className="environment-pill"
+            data-environment={bridge.kind}
+            title={status}
+          >
+            {environmentLabel}
+          </span>
+          <div className="sidebar__history" aria-label="History">
+            <button
+              type="button"
+              data-action="history-back"
+              aria-label="Back"
+              onClick={() => window.history.back()}
+            >
+              Back
+            </button>
+            <button
+              type="button"
+              data-action="history-forward"
+              aria-label="Forward"
+              onClick={() => window.history.forward()}
+            >
+              Forward
+            </button>
+          </div>
+        </div>
+        <div className="sidebar__subheader">
           <h2>Threads</h2>
           <div className="sidebar__actions">
             <button
@@ -2593,6 +2689,7 @@ export function App() {
         <ul className="grant-list" data-shortcuts>
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>
           <li><span>Command palette</span><span className="tab-origin">Ctrl+K or Cmd+K</span></li>
+          <li><span>History back/forward</span><span className="tab-origin">Ctrl+[ / Ctrl+] or Cmd+[ / Cmd+]</span></li>
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>

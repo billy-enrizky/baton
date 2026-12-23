@@ -314,7 +314,7 @@ def run_model_harness_checks(
         pump(master, 1.2, transcript)
         model_screen = screen_text(transcript, width, height)
         normalized_models = " ".join(model_screen.split())
-        for value in ["models |", "enter", first_model]:
+        for value in ["Model:", "enter", first_model]:
             if value not in normalized_models:
                 missing.append(f"{command} {harness} models: {value}")
         if model_screen.count("❯") != 1:

@@ -35669,6 +35669,14 @@ fn draw_agents_picker(
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &[
+            "↑↓ select  enter expand  y copy  esc close",
+            "↑↓  enter  y  esc",
+        ],
+        width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -35698,14 +35706,13 @@ fn draw_command_list(
         None => "all turns".to_string(),
     };
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "tool calls | {scope} | {} | ↑↓ select | enter expand | y copy | esc close",
-            commands.len()
-        ),
-        Style::default().fg(COLORS.muted),
+        format!("Tool calls: {scope}, {}", commands.len()),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
     )];
     let extra = if expanded { 4 } else { 0 };
-    let visible = area.height.saturating_sub(3 + extra) as usize;
+    let visible = area.height.saturating_sub(4 + extra) as usize;
     let visible = visible.max(1);
     let selected = selected.min(commands.len().saturating_sub(1));
     let start = if commands.len() <= visible {
@@ -35719,7 +35726,7 @@ fn draw_command_list(
         let marker = if index == selected { "›" } else { " " };
         let provider = message.provider.as_deref().unwrap_or("-");
         let text = format!(
-            "{marker} turn {} | {provider} | {}",
+            "{marker} turn {}, {provider}, {}",
             message.turn, message.text
         );
         let style = if index == selected {
@@ -35749,7 +35756,7 @@ fn draw_command_list(
                 .any(|candidate| candidate.role == "diff" && candidate.turn == message.turn)
             {
                 lines.push(Line::styled(
-                    format!("diff available | /review {}", message.turn),
+                    format!("diff available, run /review {}", message.turn),
                     Style::default().fg(COLORS.secondary),
                 ));
             }
@@ -72994,9 +73001,16 @@ exit 1
             _ => panic!("expected the command list"),
         }
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("tool calls | all turns | 2"), "{text}");
+        assert!(text.contains("Tool calls: all turns, 2"), "{text}");
         assert!(text.contains("turn 1"), "{text}");
         assert!(text.contains("cargo test"), "{text}");
+        let narrow = buffer_lines(&render_state(&state, 60, 30)).join("\n");
+        assert!(narrow.contains("Tool calls: all turns, 2"), "{narrow}");
+        for line in narrow.lines() {
+            if line.contains("Tool calls:") || line.contains("↑↓") {
+                assert!(!line.contains('|'), "{line}");
+            }
+        }
     }
 
     #[test]

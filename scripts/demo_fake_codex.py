@@ -3,6 +3,7 @@
 
 import json
 import os
+import select
 import sys
 import time
 
@@ -23,6 +24,31 @@ def edit():
     body = "".join(f"probe line {index:03d}\n" for index in range(1, 61))
     with open(target, "w", encoding="utf-8") as handle:
         handle.write(body)
+
+
+def steer_window(seconds):
+    """Answers steer and interrupt requests while the turn stays open."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        ready, _, _ = select.select([sys.stdin], [], [], max(0, deadline - time.time()))
+        if not ready:
+            return None
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        method = frame.get("method")
+        request_id = frame.get("id")
+        if method == "turn/interrupt":
+            if request_id is not None:
+                send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            return "interrupted"
+        if request_id is not None:
+            send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    return None
 
 
 for line in sys.stdin:
@@ -49,13 +75,29 @@ for line in sys.stdin:
         )]
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": data, "nextCursor": None}})
     elif method == "turn/start":
-        if "slow" in json.dumps(frame.get("params", {})).lower():
+        params_text = json.dumps(frame.get("params", {})).lower()
+        if "slow" in params_text:
             time.sleep(float(os.environ.get("BATON_DEMO_SLOW_SECONDS", "5")))
         send({
             "jsonrpc": "2.0",
             "id": request_id,
             "result": {"turn": {"id": "demo-turn", "status": "inProgress"}},
         })
+        interrupted = None
+        if "steer" in params_text:
+            interrupted = steer_window(
+                float(os.environ.get("BATON_DEMO_STEER_WINDOW_SECONDS", "5"))
+            )
+        if interrupted:
+            send({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "demo-thread",
+                    "turn": {"id": "demo-turn", "status": "interrupted", "items": []},
+                },
+            })
+            continue
         edit()
         if os.environ.get("BATON_DEMO_STREAM"):
             send({

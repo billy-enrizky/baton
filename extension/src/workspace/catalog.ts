@@ -89,6 +89,29 @@ export type QueueDrainResult = {
   queue_id?: number;
   text?: string;
 };
+export type SteerResult = {
+  thread_id: string;
+  accepted: boolean;
+  delivered: boolean;
+  rejected: boolean;
+  pending: boolean;
+  reason: string | null;
+  replayed?: boolean;
+};
+
+export type SteerStatus = {
+  thread_id: string;
+  pending: boolean;
+  delivered: boolean;
+  rejected: boolean;
+  reason: string | null;
+};
+
+export type InterruptResult = {
+  thread_id: string;
+  accepted: boolean;
+  replayed?: boolean;
+};
 
 let nextId = 1;
 

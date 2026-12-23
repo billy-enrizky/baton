@@ -172,6 +172,12 @@ body {
   opacity: 0.5;
 }
 
+.composer__turn-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .composer button[data-action="send"] {
   border-color: CanvasText;
   background: CanvasText;

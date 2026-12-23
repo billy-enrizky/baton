@@ -186,6 +186,7 @@ const host = Bun.spawn([batonBin, "serve"], {
     BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
     BATON_DEMO_STREAM: "1",
     BATON_DEMO_SLOW_SECONDS: "10",
+    BATON_DEMO_STEER_WINDOW_SECONDS: "5",
     PATH: `${fakeBin}:/usr/bin:/bin`,
   },
   stdin: "pipe",
@@ -538,6 +539,54 @@ try {
       document.querySelectorAll('.transcript [data-role="assistant"]').length >= 2,
     undefined,
     { timeout: 30000 },
+  );
+
+  // Steer and interrupt controls act on the running turn.
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("steer target");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForTimeout(1000);
+  await workspace.locator('textarea[name="prompt"]').fill("change direction");
+  await workspace.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-action="steer"]',
+      );
+      return button !== null && !button.disabled;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="steer"]').click();
+  await workspace
+    .locator('.transcript [data-role="user"]')
+    .getByText("change direction")
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator("[data-turn-notice]")
+    .getByText("Steer delivered")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="interrupt"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+      "Send prompt",
+    undefined,
+    { timeout: 15000 },
   );
 
   await workspace.locator('[data-action="open-terminal"]').click();

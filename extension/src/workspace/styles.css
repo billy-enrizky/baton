@@ -903,9 +903,46 @@ body {
   font-weight: 600;
 }
 
+.app-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 72px;
+  padding: 8px 6px;
+  border-right: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+}
+
+.app-rail button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: CanvasText;
+  padding: 8px 4px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.app-rail button:hover,
+.app-rail button:focus-visible {
+  background: color-mix(in srgb, CanvasText 10%, transparent);
+}
+
+.status-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  min-height: 24px;
+  padding: 4px 12px;
+  border-top: 1px solid color-mix(in srgb, CanvasText 15%, transparent);
+  font-size: 12px;
+  opacity: 0.8;
+}
+
 .workspace-shell {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto auto minmax(0, 1fr);
   max-width: 1200px;
   margin: 0 auto;
 }
@@ -1137,6 +1174,10 @@ body {
 @media (max-width: 800px) {
   .workspace-shell {
     grid-template-columns: 1fr;
+  }
+
+  .app-rail {
+    display: none;
   }
 
   .sidebar {

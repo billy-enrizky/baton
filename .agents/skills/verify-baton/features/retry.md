@@ -27,7 +27,7 @@ The probe creates an isolated Git repository and thread, seeds failed turns 1 an
 The fake harness records the prompt line it receives. It requires exact
 `/retry 1 ` and `/retry 10 ` completion rows, then types the exact `/retry 1`
 form to prove it wins over the `/retry 10` prefix collision. It requires the picker
-to show the failed turn, error, `current mode default`,
+to show the failed turn, error, `Current mode default`,
 `claude/claude-sonnet-5-5`, and `session through turn 0`, presses Enter, and
 checks the fake Claude args for `--resume fake-session` and its captured stdin
 for the stored prompt. It then checks the durable store for a completed turn

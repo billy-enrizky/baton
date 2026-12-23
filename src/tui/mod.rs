@@ -44126,16 +44126,24 @@ fn draw_retry_picker(
         .map(|choice| choice.permission_mode)
         .unwrap_or(state.permission_mode);
     let mut lines = vec![
-        Line::styled(
-            format!(
-                "retry one turn | enter confirms | {}/{} | esc cancel",
-                selected.saturating_add(1).min(choices.len()),
-                choices.len()
+        Line::from(vec![
+            Span::styled(
+                format!(
+                    "Retry one turn: {}/{}",
+                    selected.saturating_add(1).min(choices.len()),
+                    choices.len()
+                ),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default().fg(COLORS.muted),
-        ),
+            Span::styled(
+                ", ↑↓ select, enter confirms, esc cancel",
+                Style::default().fg(COLORS.muted),
+            ),
+        ]),
         Line::styled(
-            format!("current mode {permission_mode} | {current_provider}/{current_model}"),
+            format!("Current mode {permission_mode}, {current_provider}/{current_model}"),
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -44158,7 +44166,7 @@ fn draw_retry_picker(
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
             format!(
-                "{cursor} turn {} {} | {}/{} | {context} | {preview}",
+                "{cursor} turn {} {}, {}/{}, {context}, {preview}",
                 choice.turn,
                 choice.phase.as_str(),
                 choice.provider,
@@ -48286,11 +48294,17 @@ mod tests {
             .iter()
             .all(|choice| choice.prompt_preview != "completed prompt"));
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(screen.contains("retry one turn"), "{screen}");
+        assert!(screen.contains("Retry one turn"), "{screen}");
         assert!(screen.contains("unverified prompt"), "{screen}");
         assert!(screen.contains("session through turn 0"), "{screen}");
-        assert!(screen.contains("current mode acceptEdits"), "{screen}");
-        assert!(screen.contains("retry one turn"), "{screen}");
+        assert!(screen.contains("Current mode acceptEdits"), "{screen}");
+        assert!(
+            screen
+                .lines()
+                .filter(|line| line.contains("Retry one turn") || line.contains("Current mode"))
+                .all(|line| !line.contains('|')),
+            "retry header rows keep pipes: {screen}"
+        );
 
         handle_key(
             &mut state,
@@ -49140,7 +49154,7 @@ mod tests {
         assert_eq!(choices.len(), 1);
         assert!(!choices[0].same_provider);
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(screen.contains("current mode default"), "{screen}");
+        assert!(screen.contains("Current mode default"), "{screen}");
         assert!(screen.contains("claude/claude-test-model"), "{screen}");
         assert!(
             screen.contains("retry on claude with a handoff"),
@@ -49458,8 +49472,8 @@ mod tests {
         assert!(narrow.contains("error: first e"), "{narrow}");
         assert_eq!(narrow.matches("error:").count(), 1, "{narrow}");
         let narrow = buffer_lines(&render_state(&state, 80, 24)).join("\n");
-        assert!(narrow.contains("retry one turn"), "{narrow}");
-        assert!(narrow.contains("current mode default"), "{narrow}");
+        assert!(narrow.contains("Retry one turn"), "{narrow}");
+        assert!(narrow.contains("Current mode default"), "{narrow}");
         assert!(narrow.contains("claude/claude-test-model"), "{narrow}");
         assert!(narrow.contains("no session; prompt only"), "{narrow}");
     }

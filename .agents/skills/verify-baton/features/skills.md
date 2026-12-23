@@ -79,7 +79,7 @@ uv run --no-project python scripts/skills_probe.py \
   --evidence-dir local_docs/verification/evidence
 ```
 
-The slash probe creates isolated `CLAUDE_CONFIG_DIR` and `CODEX_HOME` trees with one skill each and a real `SKILL.md`. It requires `skills (2)`, `enter insert`, the install, update, and remove hints, both source rows with project/global labels, selects the Codex row with Down, presses Enter, requires the insertion notice plus the source and orchestrate warnings, and checks the composer line itself for `$codex-demo `. The skills probe starts from a global-only skill, installs it with `i`, changes the global source, reopens the picker on the project row, updates with `u`, verifies the project `SKILL.md` changed from version one to version two, then reopens the picker, removes the project copy with `d` and `y`, and verifies the global copy remains.
+The slash probe creates isolated `CLAUDE_CONFIG_DIR` and `CODEX_HOME` trees with one skill each and a real `SKILL.md`. It requires `Skills: 2`, `enter insert`, the install, update, and remove hints, both source rows with project/global labels, selects the Codex row with Down, presses Enter, requires the insertion notice plus the source and orchestrate warnings, and checks the composer line itself for `$codex-demo `. The skills probe starts from a global-only skill, installs it with `i`, changes the global source, reopens the picker on the project row, updates with `u`, verifies the project `SKILL.md` changed from version one to version two, then reopens the picker, removes the project copy with `d` and `y`, and verifies the global copy remains.
 
 ### Unit proof
 

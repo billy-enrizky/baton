@@ -50,7 +50,7 @@ COMMANDS = [
     ("/files", ["files |"]),
     ("/links", ["links | enter open"]),
     ("/grep zzz", ['grep: no matches for "zzz"']),
-    ("/skills demo", ["skills", "claude-demo", "codex-demo", "type to filter", "esc clear"]),
+    ("/skills demo", ["Skills", "claude-demo", "codex-demo", "type to filter", "esc clear"]),
     # These commands only read the empty store, so they run before any
     # command that can persist the draft row or change the harness.
     ("/btw", ["nothing to side-chat yet; send a message first"]),

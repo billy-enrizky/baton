@@ -391,7 +391,7 @@ def main() -> int:
         pump(master, 0.8, transcript)
         skills_picker = screen_text(transcript, args.width, args.height)
         skills_required = [
-            "skills (4)",
+            "Skills: 4",
             "Claude (3)",
             "Codex (1)",
             "enter insert",

@@ -203,6 +203,7 @@ dependencies = [
  "unicode-width",
  "uuid",
  "vt100",
+ "wezterm-bidi",
  "windows-sys 0.61.2",
 ]
 

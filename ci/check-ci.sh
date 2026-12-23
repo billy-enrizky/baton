@@ -414,6 +414,65 @@ def without_baseline_guard_body(steps)
   end
 end
 
+# The selection job may recompute the same immutable base and head SHAs that
+# `changes` read. The old shape diffed the refreshed `refs/pull` merge checkout
+# against the event base, which a shallow checkout can no longer resolve after
+# main advances. Both shapes classify the same event and compare the result
+# with the changed outputs, so only the classification prefix normalizes; the
+# expected block and every guard after it stay exactly comparable.
+SELECTION_GATES_STEP = "Recompute gates and guard commands".freeze
+SELECTION_PLAN_STEP = "Recompute test plan".freeze
+
+def selection_step(steps, name)
+  Array(steps).find { |step| step["name"].to_s == name }
+end
+
+def normalize_selection_classification(steps)
+  gates = selection_step(steps, SELECTION_GATES_STEP)
+  immutable_pair = !gates.nil? && gates["run"].to_s.include?("event-files.txt")
+  Array(steps).map do |step|
+    case step["name"].to_s
+    when SELECTION_GATES_STEP
+      run = step["run"].to_s
+      prefix = run[/\A.*?(?=^expected=)/m]
+      next step if prefix.nil?
+      unless prefix.include?("classify-paths.sh") && prefix.match?(/budget\.sh"? 30/)
+        fail!("CI020", "selection must classify changed paths under its budget")
+      end
+      if prefix.include?("--files")
+        unless prefix.include?("github.event.pull_request.base.sha") &&
+               prefix.include?("github.event.pull_request.head.sha")
+          fail!("CI020", "selection classifies a file list without the immutable event pair")
+        end
+        if prefix.include?("refs/pull/")
+          fail!("CI020", "selection reads refs/pull/, which is refreshed asynchronously")
+        end
+      elsif !prefix.include?("--event")
+        fail!("CI020", "selection must name its file list or event")
+      end
+      step.merge("run" => run.sub(/\A.*?(?=^expected=)/m, "<selection-classify>\n"))
+    when SELECTION_PLAN_STEP
+      run = step["run"].to_s
+      prefix = run[/\A.*?(?=^expected_plan=)/m]
+      next step if prefix.nil?
+      unless prefix.include?("select-tests.sh") && prefix.match?(/budget\.sh"? 30/)
+        fail!("CI020", "selection must recompute the test plan under its budget")
+      end
+      if prefix.include?("--files")
+        needs = immutable_pair ? "event-files.txt" : "plan-files.txt"
+        unless prefix.include?(needs)
+          fail!("CI020", "selection must plan from the same file list it classified")
+        end
+      elsif !prefix.include?("--event")
+        fail!("CI020", "selection must name its file list or event")
+      end
+      step.merge("run" => run.sub(/\A.*?(?=^expected_plan=)/m, "<selection-plan>\n"))
+    else
+      step
+    end
+  end
+end
+
 def validate_fetch_step(name, step)
   return unless step["name"].to_s.start_with?("Fetch trusted base tools")
   run = step["run"].to_s
@@ -631,6 +690,8 @@ elsif File.file?(base_path)
       base_job = base_job.merge("steps" => normalize_check_debt_layout(base_job["steps"]))
     end
     if name == "selection"
+      head_job = head_job.merge("steps" => normalize_selection_classification(head_job["steps"]))
+      base_job = base_job.merge("steps" => normalize_selection_classification(base_job["steps"]))
       head_guard = baseline_guard_step(head_job["steps"])
       if head_guard && head_guard["run"].to_s.match?(BASELINE_GUARD_RUN)
         head_job = head_job.merge("steps" => without_baseline_guard_body(head_job["steps"]))

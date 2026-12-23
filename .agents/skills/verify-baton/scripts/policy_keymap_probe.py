@@ -165,7 +165,7 @@ def main() -> int:
             raise RuntimeError("the keymap picker does not show the lock")
         text = screen_text(args.width, args.height, transcript)
         (evidence / "screen-keymap.txt").write_text(text + "\n")
-        if "open the command palette | ctrl+x" not in text:
+        if "open the command palette  ctrl+x" not in text:
             raise RuntimeError("the picker does not show the policy binding")
         if "ctrl+z" in text:
             raise RuntimeError("the ignored user binding reached the picker")
@@ -184,7 +184,7 @@ def main() -> int:
             raise RuntimeError("the rebind refusal did not name the policy")
         text = screen_text(args.width, args.height, transcript)
         (evidence / "screen-refused.txt").write_text(text + "\n")
-        if "keymap |" not in text:
+        if "Keymap:" not in text:
             raise RuntimeError("the keymap picker closed after a locked rebind")
 
         os.write(master, b"\x1b")

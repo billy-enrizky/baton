@@ -12,7 +12,7 @@
 - An older config that already binds Ctrl+B to expand diffs or the palette keeps that binding; unset `open_terminal` moves to the first free default letter
 - If the terminal cannot fit beside the transcript, the action opens it full screen instead of focusing a hidden pane
 - The action is ignored while a review, activity, or orchestration report covers the screen
-- The picker names its position as `n/7` and windows the rows around the selection on a short terminal
+- The picker reads `Keymap: n/7`, uses two-space columns, and windows the rows around the selection on a short terminal
 - The four navigation actions run the same command path as `/model`, `/switch`, `/threads`, and `/new`
 
 ## How to get to it (user POV)
@@ -24,14 +24,14 @@ Type `/keymap`, move with Up and Down, press Enter, then press `ctrl+<letter>`.
   --binary target/debug/baton \
   --command /keymap \
   --after-escape \
-  --expect "keymap |" \
-  --expect "expand or collapse long diffs | ctrl+t" \
-  --expect "open the command palette | ctrl+k" \
-  --expect "open or focus the terminal pane | ctrl+b" \
-  --expect "open the model picker | ctrl+p" \
-  --expect "open the harness switch picker | ctrl+e" \
-  --expect "open the thread picker | ctrl+r" \
-  --expect "start a new thread | ctrl+n" \
+  --expect "Keymap:" \
+  --expect "expand or collapse long diffs  ctrl+t" \
+  --expect "open the command palette  ctrl+k" \
+  --expect "open or focus the terminal pane  ctrl+b" \
+  --expect "open the model picker  ctrl+p" \
+  --expect "open the harness switch picker  ctrl+e" \
+  --expect "open the thread picker  ctrl+r" \
+  --expect "start a new thread  ctrl+n" \
   --evidence-dir local_docs/verification/evidence
 ```
 

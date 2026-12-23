@@ -2,6 +2,7 @@
 
 ## Sub-features
 - `/task` opens a picker of open issues from the `origin` repository and starts the selected issue as a task.
+- The GitHub and Linear pickers use `Issues: N` or `Linear issues: N` accent titles, a repo or assignment line, two-space columns without pipe joins, and a responsive `↑↓ select, enter start, esc close` footer.
 - `/task <number>` reads that issue directly and starts it.
 - `baton task <number> [--json]` creates the same worktree from the CLI and runs a trusted `baton.json` setup in it.
 - Starting a task creates a worktree under `~/.baton/worktrees/<id>/issue-<number>` on a `baton/<id>/issue-<number>` branch, switches to a new single-harness thread there, and prefills the composer with the issue title, URL, and a bounded body.
@@ -27,10 +28,12 @@ The worktree is created at HEAD; the TUI thread stops before sending so the prom
 ## Driving it with the unit and CLI harness
 ```sh
 cargo test --locked --lib -- tasks:: task_ issue_picker
+cargo test --locked --lib issue_picker_lists_the_number_title_and_labels
 cargo test --locked --test core task_cli_
+uv run --no-project python .agents/skills/verify-baton/scripts/linear_picker_probe.py --binary target/debug/baton
 ```
 
-The tests prove that an open issue is read and bound to `origin`, a closed issue and a missing origin are refused, the prompt bounds a long body and marks the cut, the issue list parses labels, the worktree lands under `baton home` on an `issue-<n>` branch, `/task <n>` switches to a single-harness thread with a prefilled composer, the picker's Enter starts the selected issue, an error or empty list returns to the composer with the issue-number path, and a running turn or a non-number argument is refused. The CLI tests prove a trusted setup runs in the new checkout and records a `local_cli` audit row, an untrusted config is skipped without running, a failed setup command exits nonzero and records the failure, and a live host claim still leaves the created worktree visible with setup marked skipped.
+The tests prove that an open issue is read and bound to `origin`, a closed issue and a missing origin are refused, the prompt bounds a long body and marks the cut, the issue list parses labels, the worktree lands under `baton home` on an `issue-<n>` branch, `/task <n>` switches to a single-harness thread with a prefilled composer, the picker renders the title, repo, number, title, labels, and footer at 120 and 30 columns, Enter starts the selected issue, an error or empty list returns to the composer with the issue-number path, and a running turn or a non-number argument is refused. The Linear render test and the 18-check `linear_picker_probe.py` check the same title, assignment line, identifier, title, state, and footer on the GraphQL path; the latest probe passed 18/18 at `linear-picker-1798050548`. The CLI tests prove a trusted setup runs in the new checkout and records a `local_cli` audit row, an untrusted config is skipped without running, a failed setup command exits nonzero and records the failure, and a live host claim still leaves the created worktree visible with setup marked skipped.
 
 The CLI was exercised with a fake `gh` and a real git fixture: `baton task 12 --json` created `/tmp/.../worktrees/<id>/issue-12` on `baton/<id>/issue-12`, and `baton task 12` printed the same path and the issue URL.
 

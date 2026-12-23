@@ -157,7 +157,7 @@ def main() -> int:
         checks.append(
             (
                 "picker heading",
-                wait_for_screen(master, "linear issues | 2 assigned", args.timeout, transcript, args.width, args.height),
+                wait_for_screen(master, "Linear issues: 2", args.timeout, transcript, args.width, args.height),
             )
         )
         pump(master, 0.4, transcript)
@@ -166,9 +166,11 @@ def main() -> int:
         checks.append(("first title", "Fix parser" in picker))
         checks.append(("second identifier", "ENG-124" in picker))
         checks.append(("second title", "Write tests" in picker))
-        checks.append(("state label", "[Todo]" in picker))
+        checks.append(("assignment line", "assigned to you" in picker))
+        checks.append(("state label", "Todo" in picker))
         checks.append(("settled issue hidden", "ENG-125" not in picker))
-        checks.append(("actions visible", "↑↓ select | enter start | esc close" in picker))
+        checks.append(("actions visible", "↑↓ select, enter start, esc close" in picker))
+        checks.append(("no pipe joins", "linear issues |" not in picker and "[Todo]" not in picker))
         (evidence / "picker-screen.txt").write_text(picker + "\n")
 
         os.write(master, b"\x1b[B")

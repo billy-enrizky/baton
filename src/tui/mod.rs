@@ -30882,22 +30882,26 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 }
             }
             Overlay::IssuePicker {
-                issues, loading, ..
+                issues,
+                loading,
+                error,
+                ..
             } => {
-                if *loading {
-                    7
-                } else {
-                    issues.len().min(10) + 5
-                }
+                let status_rows = usize::from(*loading)
+                    + usize::from(error.is_some())
+                    + usize::from(!*loading && error.is_none() && issues.is_empty());
+                issues.len().min(10) + 5 + status_rows
             }
             Overlay::LinearIssuePicker {
-                issues, loading, ..
+                issues,
+                loading,
+                error,
+                ..
             } => {
-                if *loading {
-                    7
-                } else {
-                    issues.len().min(10) + 5
-                }
+                let status_rows = usize::from(*loading)
+                    + usize::from(error.is_some())
+                    + usize::from(!*loading && error.is_none() && issues.is_empty());
+                issues.len().min(10) + 5 + status_rows
             }
             Overlay::CheckpointPicker { checkpoints, .. } => checkpoints.len().min(8) + 4,
             Overlay::DirtyConfirm { .. } => 5,
@@ -40411,46 +40415,38 @@ fn draw_issue_picker(
     loading: bool,
     error: Option<&str>,
 ) {
-    let visible = issues.len().min(10);
-    let selected = selected.min(issues.len().saturating_sub(1));
-    let start = if issues.len() <= visible {
-        0
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let repo = if repo.trim().is_empty() {
+        "origin".to_string()
     } else {
-        selected
-            .saturating_sub(visible / 2)
-            .min(issues.len() - visible)
+        crate::sanitize::sanitize_single_line(repo)
     };
-    let repo = crate::sanitize::sanitize_terminal_text(repo);
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "issues | {} | {} open | ↑↓ select | enter start | esc close",
-            if repo.is_empty() {
-                "origin"
-            } else {
-                repo.as_ref()
-            },
-            issues.len()
+    let selected = selected.min(issues.len().saturating_sub(1));
+    let muted = Style::default().fg(COLORS.muted);
+    let mut lines = vec![
+        Line::styled(
+            format!("Issues: {}", issues.len()),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
         ),
-        Style::default().fg(COLORS.muted),
-    )];
+        Line::styled(format!("repo: {repo}"), muted),
+    ];
     if loading {
-        lines.push(Line::styled(
-            "loading open issues…",
-            Style::default().fg(COLORS.muted),
-        ));
+        lines.push(Line::styled("loading open issues", muted));
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error).into_owned(),
+            crate::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.warning),
         ));
     }
     if !loading && error.is_none() && issues.is_empty() {
-        lines.push(Line::styled(
-            "no open issues",
-            Style::default().fg(COLORS.muted),
-        ));
+        lines.push(Line::styled("no open issues", muted));
     }
+    let rows_room = inner_height.saturating_sub(lines.len() + 1).max(1);
+    let (start, visible) = picker_window(issues.len(), selected, rows_room.min(10));
     for (index, issue) in issues.iter().enumerate().skip(start).take(visible) {
         let cursor = if index == selected { "❯" } else { " " };
         let style = if index == selected {
@@ -40458,19 +40454,36 @@ fn draw_issue_picker(
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(COLORS.muted)
+            muted
         };
-        let title = crate::sanitize::sanitize_terminal_text(&issue.title);
+        let title = crate::sanitize::sanitize_single_line(&issue.title);
+        let label = format!("#{}  {title}", issue.number);
+        let detail = issue
+            .labels
+            .iter()
+            .map(|label| crate::sanitize::sanitize_single_line(label))
+            .collect::<Vec<_>>()
+            .join(", ");
         lines.push(Line::styled(
-            format!(
-                "{cursor} #{:<4} {}{}",
-                issue.number,
-                title,
-                issue.label_summary()
-            ),
+            fit_labeled_row(cursor, &label, &detail, inner_width),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter start, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    while lines.len() + 1 < inner_height {
+        lines.push(Line::raw(""));
+    }
+    if lines.len() + 1 > inner_height {
+        lines.truncate(inner_height.saturating_sub(1));
+    }
+    lines.push(Line::styled(footer, muted));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -40485,40 +40498,33 @@ fn draw_linear_issue_picker(
     loading: bool,
     error: Option<&str>,
 ) {
-    let visible = issues.len().min(10);
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let inner_height = area.height.saturating_sub(2) as usize;
     let selected = selected.min(issues.len().saturating_sub(1));
-    let start = if issues.len() <= visible {
-        0
-    } else {
-        selected
-            .saturating_sub(visible / 2)
-            .min(issues.len() - visible)
-    };
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "linear issues | {} assigned | ↑↓ select | enter start | esc close",
-            issues.len()
+    let muted = Style::default().fg(COLORS.muted);
+    let mut lines = vec![
+        Line::styled(
+            format!("Linear issues: {}", issues.len()),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
         ),
-        Style::default().fg(COLORS.muted),
-    )];
+        Line::styled("assigned to you", muted),
+    ];
     if loading {
-        lines.push(Line::styled(
-            "loading assigned issues…",
-            Style::default().fg(COLORS.muted),
-        ));
+        lines.push(Line::styled("loading assigned issues", muted));
     }
     if let Some(error) = error {
         lines.push(Line::styled(
-            crate::sanitize::sanitize_terminal_text(error).into_owned(),
+            crate::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.warning),
         ));
     }
     if !loading && error.is_none() && issues.is_empty() {
-        lines.push(Line::styled(
-            "no open assigned issues",
-            Style::default().fg(COLORS.muted),
-        ));
+        lines.push(Line::styled("no open assigned issues", muted));
     }
+    let rows_room = inner_height.saturating_sub(lines.len() + 1).max(1);
+    let (start, visible) = picker_window(issues.len(), selected, rows_room.min(10));
     for (index, issue) in issues.iter().enumerate().skip(start).take(visible) {
         let cursor = if index == selected { "❯" } else { " " };
         let style = if index == selected {
@@ -40526,24 +40532,41 @@ fn draw_linear_issue_picker(
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(COLORS.muted)
+            muted
         };
-        let title = crate::sanitize::sanitize_terminal_text(&issue.title);
+        let identifier = crate::sanitize::sanitize_single_line(&issue.identifier);
+        let title = crate::sanitize::sanitize_single_line(&issue.title);
         let state = if issue.state_name.is_empty() {
             issue.state_type.as_str()
         } else {
             issue.state_name.as_str()
         };
+        let state = crate::sanitize::sanitize_single_line(state);
         lines.push(Line::styled(
-            format!(
-                "{cursor} {:<10} {} [{}]",
-                crate::sanitize::sanitize_terminal_text(&issue.identifier),
-                title,
-                crate::sanitize::sanitize_terminal_text(state)
+            fit_labeled_row(
+                cursor,
+                &format!("{identifier}  {title}"),
+                &state,
+                inner_width,
             ),
             style,
         ));
     }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter start, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    while lines.len() + 1 < inner_height {
+        lines.push(Line::raw(""));
+    }
+    if lines.len() + 1 > inner_height {
+        lines.truncate(inner_height.saturating_sub(1));
+    }
+    lines.push(Line::styled(footer, muted));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -81716,13 +81739,19 @@ exit 1
             error: None,
         };
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("linear issues | 2 assigned"), "{text}");
-        assert!(text.contains("❯ ENG-123"), "{text}");
-        assert!(text.contains("Fix parser"), "{text}");
-        assert!(text.contains("[Todo]"), "{text}");
+        assert!(text.contains("Linear issues: 2"), "{text}");
+        assert!(text.contains("assigned to you"), "{text}");
+        assert!(text.contains("❯ ENG-123  Fix parser  Todo"), "{text}");
+        assert!(text.contains("↑↓ select, enter start, esc close"), "{text}");
+        assert!(!text.contains("linear issues |"), "{text}");
+        assert!(!text.contains("[Todo]"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 30, 30)).join("\n");
+        assert!(narrow.contains("Linear issues: 2"), "{narrow}");
+        assert!(narrow.contains("↑↓, enter, esc"), "{narrow}");
         assert!(
-            text.contains("↑↓ select | enter start | esc close"),
-            "{text}"
+            narrow.lines().all(|line| line.chars().count() <= 30),
+            "no Linear issue row paints past the border: {narrow}"
         );
     }
 
@@ -81973,6 +82002,35 @@ exit 1
         assert_eq!(state.thread.title, "#12 Fix the parser");
         assert!(state.input.contains("Work on issue #12"));
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn issue_picker_lists_the_number_title_and_labels() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::IssuePicker {
+            selected: 0,
+            issues: vec![task_issue()],
+            root: None,
+            repo: "example/repo".to_string(),
+            loading: false,
+            error: None,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Issues: 1"), "{text}");
+        assert!(text.contains("repo: example/repo"), "{text}");
+        assert!(text.contains("❯ #12  Fix the parser  bug"), "{text}");
+        assert!(text.contains("↑↓ select, enter start, esc close"), "{text}");
+        assert!(!text.contains("issues |"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 30, 30)).join("\n");
+        assert!(narrow.contains("Issues: 1"), "{narrow}");
+        assert!(narrow.contains("↑↓, enter, esc"), "{narrow}");
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 30),
+            "no issue row paints past the border: {narrow}"
+        );
     }
 
     #[test]

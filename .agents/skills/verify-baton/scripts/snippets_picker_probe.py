@@ -65,7 +65,7 @@ def main() -> int:
             args.evidence_dir,
             [
                 "--expect",
-                "snippets (1)",
+                "Snippets:",
                 "--expect",
                 "/deploy",
                 "--expect",

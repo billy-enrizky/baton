@@ -33492,20 +33492,12 @@ fn draw_roles_picker(
 ) {
     let selected_role = roles.get(selected);
     let inner_width = area.width.saturating_sub(2) as usize;
-    let full = format!(
-        "roles ({}) | ↑↓ select | enter details | e edit prompt | h edit hooks | esc close",
-        roles.len()
-    );
-    let compact = format!(
-        "roles ({}) | ↑↓ enter | e prompt | h hooks | esc",
-        roles.len()
-    );
-    let minimal = format!("roles ({}) | ↑↓ enter | esc", roles.len());
-    let header = fit_picker_header(
-        &[full.as_str(), compact.as_str(), minimal.as_str()],
-        inner_width,
-    );
-    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("Roles: {}", roles.len()),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
     for (index, role) in roles.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -33522,7 +33514,7 @@ fn draw_roles_picker(
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
             format!(
-                "{cursor} {} | {}/{}{effort} | config {} | prompt {}",
+                "{cursor} {}  {}/{}{effort}  config {}  prompt {}",
                 role.id.as_str(),
                 role.provider,
                 role.model,
@@ -33540,6 +33532,15 @@ fn draw_roles_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
+    let footer = fit_picker_header(
+        &[
+            "↑↓ select, enter details, e edit prompt, h edit hooks, esc close",
+            "↑↓ select, enter, e prompt, h hooks, esc",
+            "↑↓, enter, e, h, esc",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -33957,33 +33958,19 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             .saturating_sub(visible - 1)
             .min(commands.len() - visible)
     };
-    let position = if commands.len() > visible {
-        format!(" | {}/{}", selected + 1, commands.len())
-    } else {
-        String::new()
-    };
     let inner_width = area.width.saturating_sub(2) as usize;
-    let mut header_rows: Vec<String> = if commands.is_empty() {
-        vec!["snippets | no snippets yet | a add | esc close".to_string()]
-    } else {
-        fit_header_rows(
-            &format!(
-                "snippets ({}){position} | ↑↓ select | enter insert | a add | d remove | esc close",
-                commands.len()
-            ),
-            &format!(
-                "snippets ({}){position} | ↑↓ | enter | a add | d remove | esc",
-                commands.len()
-            ),
-            &format!("snippets ({}){position} | ↑↓ | enter | esc", commands.len()),
-            "a add | d remove",
-            inner_width,
-        )
-    };
-    let mut lines: Vec<Line> = header_rows
-        .drain(..)
-        .map(|row| Line::styled(row, Style::default().fg(COLORS.muted)))
-        .collect();
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("Snippets: {}", commands.len()),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if commands.is_empty() {
+        lines.push(Line::styled(
+            "no snippets yet",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     for (index, command) in commands.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
             Style::default()
@@ -34014,6 +34001,19 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             Style::default().fg(COLORS.muted),
         ));
     }
+    let footer = if commands.is_empty() {
+        fit_picker_header(&["a add, esc close", "a, esc"], inner_width)
+    } else {
+        fit_picker_header(
+            &[
+                "↑↓ select, enter insert, a add, d remove, esc close",
+                "↑↓ select, enter, a add, d remove, esc",
+                "↑↓, enter, a, d, esc",
+            ],
+            inner_width,
+        )
+    };
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -34038,7 +34038,7 @@ fn draw_snippet_remove_confirm(frame: &mut ratatui::Frame, area: Rect, name: &st
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            "the snippet file is deleted | y remove | esc cancel",
+            "the snippet file is deleted, y remove, esc cancel",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -67956,12 +67956,8 @@ exit 1
         assert!(matches!(state.overlay, Overlay::SnippetsPicker { .. }));
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            narrow.contains("snippets (1) | ↑↓ | enter | esc"),
-            "the compact header keeps selection, insert, and close: {narrow}"
-        );
-        assert!(
-            narrow.contains("a add | d remove"),
-            "the action row keeps add and remove discoverable: {narrow}"
+            narrow.contains("↑↓ select, enter, a add, d remove, esc"),
+            "the compact footer keeps selection, insert, add, remove, and close: {narrow}"
         );
         assert!(
             narrow.contains("ship {{args…"),
@@ -70613,7 +70609,7 @@ exit 1
             ],
         };
         check(&mut state, "roles", "reviewer");
-        check_narrow_header(&mut state, "roles", 50, "roles (2) | ↑↓ enter");
+        check_narrow_header(&mut state, "roles", 50, "Roles: 2");
 
         state.overlay = Overlay::ModePicker { selected: 1 };
         check(&mut state, "mode", "acceptEdits");
@@ -92897,13 +92893,13 @@ exit 1
 
         handle_command(&mut state, &store, &engine_command_sender, "/roles");
         let screen = buffer_lines(&render_state(&state, 120, 34)).join("\n");
-        assert!(screen.contains("roles (4)"), "{screen}");
+        assert!(screen.contains("Roles: 4"), "{screen}");
         assert!(
-            screen.contains("orchestrator | codex/deepseek-v4.1-flash | config user"),
+            screen.contains("orchestrator  codex/deepseek-v4.1-flash  config user"),
             "{screen}"
         );
         assert!(
-            screen.contains("implementor | codex/deepseek-v4.1-flash"),
+            screen.contains("implementor  codex/deepseek-v4.1-flash"),
             "{screen}"
         );
         assert!(screen.contains("enter details"), "{screen}");
@@ -92914,8 +92910,8 @@ exit 1
             "long role rows and the config path are elided: {narrow}"
         );
         assert!(
-            narrow.contains("roles (4) | ↑↓ enter | e prompt | h hooks | esc"),
-            "the compact header keeps every action at seventy columns: {narrow}"
+            narrow.contains("↑↓ select, enter details, e edit prompt, h edit hooks, esc close"),
+            "the footer keeps every action at seventy columns: {narrow}"
         );
         assert!(
             narrow.contains("config file:") && narrow.contains("roles.json"),

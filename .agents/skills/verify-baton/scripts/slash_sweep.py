@@ -74,7 +74,7 @@ COMMANDS = [
     ("/schedule", ["no schedules | add one with baton schedule add"]),
     ("/sessions", ["sessions |", "esc close"]),
     ("/resume", ["sessions |", "esc close"]),
-    ("/snippets", ["snippets |", "no snippets yet", "esc close"]),
+    ("/snippets", ["Snippets", "no snippets yet", "esc close"]),
     ("/tab", ["usage: /tab close|move left|right"]),
     ("/workers", ["no orchestration workers; start /orchestrate first"]),
     ("/worktrees", ["worktrees |", "no managed worktrees for this project", "esc"]),

@@ -157,6 +157,9 @@ export function App() {
   const [usageBusy, setUsageBusy] = useState(false);
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [worktreesBusy, setWorktreesBusy] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
@@ -209,7 +212,11 @@ export function App() {
           "thread",
           "sidebarOpen",
           "sidebarWidth",
+          "drafts",
         ]);
+        if (active && stored.drafts && typeof stored.drafts === "object") {
+          setDrafts(stored.drafts as Record<string, string>);
+        }
         if (active && stored.terminalOpen === true) setTerminalOpen(true);
         if (active) {
           if (stored.sidebarOpen === false) setSidebarOpen(false);
@@ -418,6 +425,31 @@ export function App() {
     } finally {
       setThreadsLoaded(true);
     }
+  }
+
+  function saveDraft(threadId: string, text: string) {
+    setDrafts((current) => {
+      const next = { ...current };
+      if (text) next[threadId] = text;
+      else delete next[threadId];
+      void chrome.storage.local.set({ drafts: next });
+      return next;
+    });
+  }
+
+  function clearDraft(threadId: string) {
+    saveDraft(threadId, "");
+  }
+
+  function discardDraft(threadId: string) {
+    clearDraft(threadId);
+    if (thread?.id === threadId) setPrompt("");
+  }
+
+  function openDraft(threadId: string) {
+    const summary = threads.find((entry) => entry.id === threadId);
+    if (summary) openThread(summary);
+    setPrompt(drafts[threadId] ?? "");
   }
 
   async function refreshQueue(threadId: string) {
@@ -831,6 +863,26 @@ export function App() {
     }
   }
 
+  function cycleThread(delta: number) {
+    if (threads.length === 0) return;
+    const index = threads.findIndex((entry) => entry.id === thread?.id);
+    const next = index < 0 ? 0 : (index + delta + threads.length) % threads.length;
+    const summary = threads[next];
+    if (summary) openThread(summary);
+  }
+
+  function openThreadAt(index: number) {
+    const summary = threads[index];
+    if (summary) openThread(summary);
+  }
+
+  function popOut() {
+    void chrome.windows.create({
+      url: chrome.runtime.getURL("workspace.html"),
+      type: "normal",
+    });
+  }
+
   function toggleSidebar() {
     setSidebarOpen((current) => {
       const next = !current;
@@ -843,7 +895,7 @@ export function App() {
     setThread(null);
     setMessages([]);
     setLive("");
-    setPrompt("");
+    setPrompt(drafts.new ?? "");
     setQueue([]);
     setRetryable([]);
     setHandoff(null);
@@ -932,6 +984,7 @@ export function App() {
     setLive("");
     setQueue([]);
     setHandoff(null);
+    setPrompt(drafts[summary.id] ?? "");
     setTurnRunning(summary.running_turns > 0);
     setTurnNotice(null);
     setThread(next);
@@ -1215,7 +1268,9 @@ export function App() {
       setLive("");
       setThread(target);
       void chrome.storage.local.set({ thread: target });
+      clearDraft("new");
     }
+    clearDraft(target.id);
     setTurnNotice(null);
     setRetryable([]);
     if (turnRunning || polling || queue.length > 0) {
@@ -1305,6 +1360,22 @@ export function App() {
         event.preventDefault();
         setPaletteOpen((current) => !current);
       }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        setFindOpen(true);
+      }
+      if (event.altKey && event.key === "ArrowRight") {
+        event.preventDefault();
+        cycleThread(1);
+      }
+      if (event.altKey && event.key === "ArrowLeft") {
+        event.preventDefault();
+        cycleThread(-1);
+      }
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && /^[1-9]$/.test(event.key)) {
+        event.preventDefault();
+        openThreadAt(Number(event.key) - 1);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -1348,6 +1419,14 @@ export function App() {
       label: "Resume local session",
       action: () => void loadSessions(),
     },
+    {
+      id: "find",
+      label: "Find in transcript",
+      action: () => setFindOpen(true),
+    },
+    { id: "next-thread", label: "Next thread", action: () => cycleThread(1) },
+    { id: "previous-thread", label: "Previous thread", action: () => cycleThread(-1) },
+    { id: "pop-out", label: "Open workspace in a new window", action: popOut },
     {
       id: "focus-open-url",
       label: "Open URL",
@@ -1452,6 +1531,34 @@ export function App() {
             }}
           />
         </label>
+        {Object.keys(drafts).length > 0 ? (
+          <section className="drafts" aria-label="Drafts" data-drafts>
+            <h3>Drafts</h3>
+            <ul className="thread-list">
+              {Object.entries(drafts).map(([threadId, text]) => (
+                <li key={threadId} data-draft-id={threadId}>
+                  <button
+                    type="button"
+                    className="thread-row"
+                    onClick={() => openDraft(threadId)}
+                  >
+                    <span className="thread-row__title">
+                      {threads.find((entry) => entry.id === threadId)?.title ?? "New thread"}
+                    </span>
+                    <span className="thread-row__provider">{text.slice(0, 60)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-action="discard-draft"
+                    onClick={() => discardDraft(threadId)}
+                  >
+                    Discard
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
         {threadsError ? <p className="sidebar__error">{threadsError}</p> : null}
         {!threadsLoaded ? <div className="sidebar__skeleton" aria-hidden="true" /> : null}
         {threadsLoaded && visibleThreads.length === 0 ? (
@@ -1502,6 +1609,9 @@ export function App() {
           </button>
           <h1>Baton</h1>
           <span className="workspace__version">v{version}</span>
+          <button type="button" data-action="pop-out" onClick={popOut}>
+            Pop out
+          </button>
         </header>
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
@@ -1754,7 +1864,11 @@ export function App() {
             name="prompt"
             rows={4}
             value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
+            onChange={(event) => {
+              const text = event.target.value;
+              setPrompt(text);
+              saveDraft(thread?.id ?? "new", text);
+            }}
           />
         </label>
         <button
@@ -2222,7 +2336,44 @@ export function App() {
       </section>
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading">Transcript</h2>
-        {messages.map((message) => (
+        {findOpen ? (
+          <div className="find-bar" data-find>
+            <input
+              type="search"
+              name="findQuery"
+              aria-label="Find in transcript"
+              value={findQuery}
+              onChange={(event) => setFindQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  setFindOpen(false);
+                  setFindQuery("");
+                }
+              }}
+            />
+            <span>
+              {findQuery
+                ? `${messages.filter((message) => message.text.toLowerCase().includes(findQuery.toLowerCase())).length} match(es)`
+                : "Type to filter"}
+            </span>
+            <button
+              type="button"
+              data-action="close-find"
+              onClick={() => {
+                setFindOpen(false);
+                setFindQuery("");
+              }}
+            >
+              Close
+            </button>
+          </div>
+        ) : null}
+        {(findQuery
+          ? messages.filter((message) =>
+              message.text.toLowerCase().includes(findQuery.toLowerCase()),
+            )
+          : messages
+        ).map((message) => (
           <article key={message.id} data-role={message.role}>
             <h3>{roleLabel(message.role)}</h3>
             <MessageBody text={message.text} role={message.role} />

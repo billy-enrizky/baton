@@ -154,9 +154,9 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
                     "turn 1 failed",
                     "retry seed",
                     "fixture failure",
-                    "current mode default",
+                    "Current mode default",
                     "claude/claude-sonnet-5-5",
-                    "retry one turn",
+                    "Retry one turn",
                     "session through turn 0",
                 ]
             ):

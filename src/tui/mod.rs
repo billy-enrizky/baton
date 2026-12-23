@@ -12182,7 +12182,7 @@ fn create_git_merge(
                 }),
             ));
             state.notice = Some(git_line(&format!(
-                "merged {} #{} ({} method) | {}{note}",
+                "merged {} #{} with {}. {}{note}",
                 plan.forge.request_noun(),
                 plan.number,
                 plan.method.as_str(),
@@ -12255,7 +12255,7 @@ fn create_git_review(
                     )
                 }
             };
-            state.notice = Some(git_line(&format!("{notice} | {}{note}", plan.url)));
+            state.notice = Some(git_line(&format!("{notice}. {}{note}", plan.url)));
             state.overlay = Overlay::None;
         }
         Err(error) => {
@@ -12298,7 +12298,7 @@ fn create_git_pr(
                 .map(|number| format!(" #{number}"))
                 .unwrap_or_default();
             state.notice = Some(git_line(&format!(
-                "opened {}{number} | {}{note}",
+                "opened {}{number}. {}{note}",
                 outcome.forge.request_noun(),
                 outcome.url
             )));
@@ -12337,7 +12337,7 @@ fn commit_git_plan(
                 }),
             ));
             state.notice = Some(git_line(&format!(
-                "committed {} | {} file(s) | {}{note}",
+                "committed {}: {} file(s), {}{note}",
                 outcome.sha, outcome.files, outcome.message
             )));
             state.overlay = Overlay::None;
@@ -12433,7 +12433,7 @@ fn push_git_plan(
             let upstream = if outcome.upstream {
                 String::new()
             } else {
-                " | upstream unchanged".to_string()
+                ", upstream unchanged".to_string()
             };
             state.notice = Some(git_line(&format!(
                 "pushed {} to {}/{}{upstream}{note}",
@@ -78981,7 +78981,7 @@ exit 1
                 .notice
                 .as_deref()
                 .unwrap_or("")
-                .contains("merged pull request #42 (squash method)"),
+                .contains("merged pull request #42 with squash"),
             "{:?}",
             state.notice
         );

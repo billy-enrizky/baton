@@ -54,6 +54,7 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
+import { formatRelativeTime } from "./relativeTime";
 import {
   composerSendState,
   resolveComposerSelection,
@@ -703,6 +704,11 @@ export function App() {
             ) : null}
             {entry.archived ? (
               <span className="thread-row__state">Archived</span>
+            ) : null}
+            {entry.updated_at ? (
+              <time className="thread-row__time" dateTime={entry.updated_at}>
+                {formatRelativeTime(entry.updated_at)}
+              </time>
             ) : null}
           </span>
           <span className="thread-row__title">{entry.title}</span>

@@ -1934,6 +1934,10 @@ try {
   // Pinned and active thread sections.
   const firstThreadRow = workspace.locator(".thread-row-wrap").first();
   await firstThreadRow.waitFor({ timeout: 15000 });
+  const rowTime = (await firstThreadRow.locator(".thread-row__time").textContent()) ?? "";
+  if (!/^(now|\d+[mhd])$/.test(rowTime.trim())) {
+    throw new Error(`thread row is missing a relative updated time: ${rowTime}`);
+  }
   await firstThreadRow.locator('[data-action="pin-thread"]').click();
   await workspace
     .locator('[data-thread-section="pinned"] .thread-row-wrap')

@@ -4218,6 +4218,40 @@ button:active:not(:disabled) {
   color: color-mix(in srgb, var(--canvas-text) 42%, transparent);
 }
 
+.composer__auth-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid color-mix(in srgb, #e8b339 36%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, #e8b339 10%, transparent);
+  color: var(--canvas-text);
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.composer__auth-banner > svg {
+  flex: 0 0 auto;
+  color: #e8b339;
+}
+
+.composer__auth-message {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.composer .composer__auth-banner button {
+  flex: 0 0 auto;
+  align-self: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
 .composer__attachments {
   display: flex;
   flex-wrap: wrap;

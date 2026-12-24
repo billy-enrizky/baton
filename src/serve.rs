@@ -2024,6 +2024,7 @@ fn handle_socket_line_with_pty(
             | "trust-request"
             | "thread-create"
             | "thread-config"
+            | "thread-permission"
             | "thread-archive"
             | "thread-unarchive"
             | "pty-open"
@@ -3223,14 +3224,7 @@ fn handle_socket_line_with_pty(
     }
     if command == "thread-create" {
         let grant = grant.expect("thread-create requires a verified grant");
-        return crate::host_commands::create_thread(
-            home,
-            store,
-            engine,
-            &grant.grant_id,
-            id,
-            &value,
-        );
+        return crate::host_commands::create_thread(home, store, engine, &grant, id, &value);
     }
     if command == "submit" {
         let grant = grant.expect("submit requires a verified grant");
@@ -3239,6 +3233,10 @@ fn handle_socket_line_with_pty(
     if command == "thread-config" {
         let grant = grant.expect("thread-config requires a verified grant");
         return thread_config_request(store, home, engine, &grant, id, &value);
+    }
+    if command == "thread-permission" {
+        let grant = grant.expect("thread-permission requires a verified grant");
+        return thread_permission_request(store, engine, &grant, id, &value);
     }
     if command == "thread-archive" || command == "thread-unarchive" {
         let grant = grant.expect("thread archive requires a verified grant");
@@ -3934,6 +3932,108 @@ fn thread_config_request(
                 "model": model,
                 "effort": effort,
             }
+        }),
+    )
+}
+
+fn thread_permission_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match value.get("args") {
+        Some(Value::Object(args)) => args,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "thread-permission args must be an object",
+            )
+        }
+    };
+    let Some(thread_id) = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|thread| !thread.is_empty())
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "thread-permission args.thread must be a non-empty string",
+        );
+    };
+    let Some(mode) = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .and_then(crate::types::PermissionMode::parse)
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "thread-permission args.mode must be plan, default, acceptEdits, or bypassPermissions",
+        );
+    };
+    let thread = match store.get_thread(thread_id) {
+        Ok(Some(thread)) => thread,
+        Ok(None) => {
+            return error_response(id, "not_found", format!("no thread matches {thread_id}"))
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    let Some(ceiling) = crate::types::PermissionMode::parse(&grant.permission_ceiling) else {
+        return error_response(
+            id,
+            "ceiling",
+            "the grant carries an unknown permission ceiling",
+        );
+    };
+    if !mode.within_ceiling(ceiling) {
+        return error_response(
+            id,
+            "ceiling",
+            format!("{mode} is above the grant ceiling {ceiling}"),
+        );
+    }
+    let previous = thread.permission_mode;
+    let changed = previous != mode;
+    if changed {
+        if let Err(error) = store.set_thread_permission_mode(&thread.id, mode) {
+            return error_response(id, "internal", error.to_string());
+        }
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::ThreadPermission,
+            &json!({
+                "thread_id": thread.id,
+                "previous": previous.as_str(),
+                "mode": mode.as_str(),
+            }),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+    }
+    response(
+        id,
+        json!({
+            "thread": {"id": thread.id, "permission_mode": mode.as_str()},
+            "changed": changed,
         }),
     )
 }
@@ -6363,6 +6463,23 @@ fn claim_json(claim: &HostClaimRow) -> Value {
     })
 }
 
+fn grant_status_fields(grant: &crate::store::GrantSummary) -> Value {
+    json!({
+        "permission_ceiling": grant.permission_ceiling,
+        "scopes": grant.scopes,
+    })
+}
+
+fn with_grant_status(payload: &mut Value, grant: Option<&crate::store::GrantSummary>) {
+    let Some(grant) = grant else { return };
+    let fields = grant_status_fields(grant);
+    if let (Some(target), Some(source)) = (payload.as_object_mut(), fields.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 fn status(
     store: &BatonStore,
     args: Option<&Value>,
@@ -6398,26 +6515,24 @@ fn status(
                     ));
                 }
             }
-            Ok(response(
-                Value::Null,
-                json!({
-                    "scope": "thread",
-                    "threads": 1,
-                    "running_turns": store.count_open_turns(Some(thread))?,
-                }),
-            ))
+            let mut payload = json!({
+                "scope": "thread",
+                "threads": 1,
+                "running_turns": store.count_open_turns(Some(thread))?,
+            });
+            with_grant_status(&mut payload, grant);
+            Ok(response(Value::Null, payload))
         }
         None => {
             let scoped = grant.is_some_and(|grant| !grant.project_allowlist.is_empty());
             if !scoped {
-                return Ok(response(
-                    Value::Null,
-                    json!({
-                        "scope": "host",
-                        "threads": store.list_threads(None)?.len(),
-                        "running_turns": store.count_open_turns(None)?,
-                    }),
-                ));
+                let mut payload = json!({
+                    "scope": "host",
+                    "threads": store.list_threads(None)?.len(),
+                    "running_turns": store.count_open_turns(None)?,
+                });
+                with_grant_status(&mut payload, grant);
+                return Ok(response(Value::Null, payload));
             }
             let grant = grant.expect("a scoped status carries its grant");
             let rows: Vec<_> = store
@@ -6434,14 +6549,13 @@ fn status(
             for row in &rows {
                 running_turns += store.count_open_turns(Some(&row.id))?;
             }
-            Ok(response(
-                Value::Null,
-                json!({
-                    "scope": "host",
-                    "threads": rows.len(),
-                    "running_turns": running_turns,
-                }),
-            ))
+            let mut payload = json!({
+                "scope": "host",
+                "threads": rows.len(),
+                "running_turns": running_turns,
+            });
+            with_grant_status(&mut payload, Some(grant));
+            Ok(response(Value::Null, payload))
         }
     }
 }
@@ -6581,6 +6695,7 @@ fn threads(
             "provider": row.provider_key.as_str(),
             "model": row.current_model,
             "effort": row.reasoning_effort,
+            "permission_mode": row.permission_mode.as_str(),
             "running_turns": store.count_open_turns(Some(&row.id))?,
             "archived": row.archived_at.is_some(),
             "updated_at": row.updated_at,
@@ -8477,6 +8592,151 @@ mod tests {
             && event.thread_id.as_deref() == Some(&thread.id)));
         assert!(audit.iter().any(|event| event.action == "thread.unarchive"
             && event.thread_id.as_deref() == Some(&thread.id)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_permission_respects_the_grant_ceiling_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use crate::types::PermissionMode;
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let mut accept_request = GrantRequest::new(vec![Scope::Read, Scope::Operate]);
+        accept_request.permission_ceiling = PermissionMode::AcceptEdits;
+        let accept = mint(&store, home.path(), &accept_request).unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(
+            &read,
+            1,
+            "thread-permission",
+            json!({"thread": &thread.id, "mode": "plan"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, "thread-permission", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let bad_mode = request(
+            &operate,
+            3,
+            "thread-permission",
+            json!({"thread": &thread.id, "mode": "yolo"}),
+        );
+        assert_eq!(bad_mode["error"]["code"], "malformed_line");
+        let unknown = request(
+            &operate,
+            4,
+            "thread-permission",
+            json!({"thread": "missing", "mode": "plan"}),
+        );
+        assert_eq!(unknown["error"]["code"], "not_found");
+        let above = request(
+            &operate,
+            5,
+            "thread-permission",
+            json!({"thread": &thread.id, "mode": "acceptEdits"}),
+        );
+        assert_eq!(above["error"]["code"], "ceiling");
+
+        let plan = request(
+            &operate,
+            6,
+            "thread-permission",
+            json!({"thread": &thread.id, "mode": "plan"}),
+        );
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(plan["result"]["thread"]["permission_mode"], "plan");
+        assert_eq!(plan["result"]["changed"], true);
+        let again = request(
+            &operate,
+            7,
+            "thread-permission",
+            json!({"thread": &thread.id, "mode": "plan"}),
+        );
+        assert_eq!(again["result"]["changed"], false);
+
+        let status = request(&operate, 8, "status", json!({}));
+        assert_eq!(status["result"]["permission_ceiling"], "default");
+        assert!(status["result"]["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|scope| scope == "operate"));
+        let listed = request(&operate, 9, "threads", json!({}));
+        let row = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == thread.id.as_str())
+            .expect("thread row");
+        assert_eq!(row["permission_mode"], "plan");
+
+        let created = request(
+            &operate,
+            10,
+            "thread-create",
+            json!({
+                "cwd": work.path().to_string_lossy(),
+                "provider": "codex",
+                "permission_mode": "plan",
+            }),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["thread"]["permission_mode"], "plan");
+        let refused = request(
+            &operate,
+            11,
+            "thread-create",
+            json!({
+                "cwd": work.path().to_string_lossy(),
+                "provider": "codex",
+                "permission_mode": "bypassPermissions",
+            }),
+        );
+        assert_eq!(refused["error"]["code"], "ceiling");
+
+        let audit = store.list_audit_events(40).unwrap();
+        assert!(audit.iter().any(|event| event.action == "thread.permission"
+            && event.thread_id.as_deref() == Some(&thread.id)));
+
+        let accepted = request(
+            &accept,
+            12,
+            "thread-permission",
+            json!({"thread": &thread.id, "mode": "acceptEdits"}),
+        );
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        assert_eq!(
+            accepted["result"]["thread"]["permission_mode"],
+            "acceptEdits"
+        );
     }
 
     #[cfg(unix)]

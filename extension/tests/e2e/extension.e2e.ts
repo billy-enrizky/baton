@@ -1479,6 +1479,64 @@ try {
     .waitFor({ timeout: 15000 });
   await settledToggle.click();
 
+  // Permission chip: the real grant ceiling gates the modes, a pick persists
+  // through the host, and the host writes a thread.permission audit row.
+  const permissionTrigger = workspace.locator('[data-action="open-permission-menu"]');
+  await permissionTrigger.waitFor({ timeout: 15000 });
+  if ((await permissionTrigger.getAttribute("data-permission")) !== "default") {
+    throw new Error(
+      `unexpected starting permission mode: ${await permissionTrigger.getAttribute("data-permission")}`,
+    );
+  }
+  await permissionTrigger.click();
+  await workspace.locator("[data-permission-menu]").waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_PERMISSION_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_PERMISSION_SCREENSHOT });
+  }
+  const fullAccessOption = workspace.locator('[data-permission-option="bypassPermissions"]');
+  if (!(await fullAccessOption.isDisabled())) {
+    throw new Error("Full access should sit above the native host grant ceiling");
+  }
+  const ceilingReason = await fullAccessOption.getAttribute("data-disabled-reason");
+  if (!ceilingReason?.includes("grant ceiling")) {
+    throw new Error(`missing grant ceiling reason: ${ceilingReason}`);
+  }
+  await workspace.locator('[data-permission-option="plan"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-permission-menu"]')
+        ?.getAttribute("data-permission") === "plan",
+    undefined,
+    { timeout: 15000 },
+  );
+  const permissionAudit = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9912,
+        command: "audit",
+        args: { limit: 100 },
+      },
+    });
+    return (reply?.response?.result?.events ?? []) as { action: string }[];
+  });
+  if (!permissionAudit.some((event) => event.action === "thread.permission")) {
+    throw new Error("missing thread.permission audit row");
+  }
+  await permissionTrigger.click();
+  await workspace.locator('[data-permission-option="default"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-permission-menu"]')
+        ?.getAttribute("data-permission") === "default",
+    undefined,
+    { timeout: 15000 },
+  );
+
   // Brand/home returns the workspace to the top without changing the thread.
   await workspace.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await workspace.locator('[data-action="home"]').click();

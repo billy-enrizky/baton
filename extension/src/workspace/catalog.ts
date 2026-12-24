@@ -64,6 +64,7 @@ export type Thread = {
   provider: string;
   model: string | null;
   effort: string | null;
+  permission_mode?: string;
 };
 
 export type ThreadSummary = {
@@ -73,6 +74,7 @@ export type ThreadSummary = {
   provider: string;
   model?: string | null;
   effort?: string | null;
+  permission_mode?: string;
   running_turns: number;
   archived: boolean;
   updated_at?: string;

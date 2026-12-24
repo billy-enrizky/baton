@@ -59,7 +59,9 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
+import { PermissionChip } from "./PermissionChip";
 import { SurfaceLauncher } from "./SurfaceLauncher";
+import type { PermissionMode } from "./permissions";
 import { filterProjects } from "./projects";
 import { formatRelativeTime } from "./relativeTime";
 import {
@@ -409,6 +411,9 @@ export function App() {
   const [apiKey, setApiKey] = useState("");
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [draftPermission, setDraftPermission] = useState("default");
+  const [grantCeiling, setGrantCeiling] = useState("default");
+  const [permissionBusy, setPermissionBusy] = useState(false);
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
   const [thread, setThread] = useState<Thread | null>(null);
@@ -945,7 +950,11 @@ export function App() {
         }
         type BridgeReply = {
           ok?: boolean;
-          response?: { ok?: boolean; error?: { message?: string } };
+          response?: {
+            ok?: boolean;
+            result?: { permission_ceiling?: string };
+            error?: { message?: string };
+          };
           error?: string;
         };
         let reply: BridgeReply | null = null;
@@ -964,6 +973,8 @@ export function App() {
         if (!active) return;
         if (reply?.ok && reply.response?.ok) {
           setBridge({ kind: "connected" });
+          const ceiling = reply.response.result?.permission_ceiling;
+          if (typeof ceiling === "string" && ceiling) setGrantCeiling(ceiling);
           void refreshThreads();
         } else {
           setBridge({
@@ -2000,6 +2011,7 @@ export function App() {
 
   function resetThread() {
     setThread(null);
+    setDraftPermission("default");
     setMessages([]);
     setLive("");
     setPrompt(drafts.new ?? "");
@@ -2293,6 +2305,7 @@ export function App() {
       provider: summary.provider,
       model: summary.model ?? null,
       effort: summary.effort ?? null,
+      permission_mode: summary.permission_mode ?? "default",
     };
     cursor.current = 0;
     setMessages([]);
@@ -2459,6 +2472,32 @@ export function App() {
       void refreshThreads();
     } catch (caught) {
       setError(String(caught));
+    }
+  }
+
+  async function changePermission(mode: PermissionMode) {
+    if (!thread) {
+      setDraftPermission(mode);
+      return;
+    }
+    setPermissionBusy(true);
+    setError(null);
+    try {
+      const result = await request<{
+        thread: { id: string; permission_mode: string };
+        changed: boolean;
+      }>("thread-permission", { thread: thread.id, mode });
+      setThread((current) => {
+        if (!current || current.id !== result.thread.id) return current;
+        const next = { ...current, permission_mode: result.thread.permission_mode };
+        void chrome.storage.local.set({ thread: next });
+        return next;
+      });
+      void refreshThreads();
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setPermissionBusy(false);
     }
   }
 
@@ -2728,6 +2767,7 @@ export function App() {
         provider: selected,
         model: model || undefined,
         effort: effort || undefined,
+        permission_mode: draftPermission,
         title: "Browser thread",
       });
       target = created.thread;
@@ -6449,6 +6489,14 @@ export function App() {
             )}
             <span className="sr-only">{sendControl.label}</span>
           </button>
+        </div>
+        <div className="composer__meta">
+          <PermissionChip
+            mode={thread?.permission_mode ?? draftPermission}
+            ceiling={grantCeiling}
+            busy={permissionBusy}
+            onSelect={(mode) => void changePermission(mode)}
+          />
         </div>
         {!homeView ? (
           <details

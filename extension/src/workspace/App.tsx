@@ -64,6 +64,7 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
+import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
 import { TasksPage } from "./TasksPage";
 import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
@@ -134,6 +135,8 @@ import {
   type QueueEntry,
   type HandoffPreview,
   type LatestDiff,
+  type ReviewNote,
+  type ReviewNotesPage,
   type QueuePage,
   type QuestionRequest,
   type RetryableTurn,
@@ -500,6 +503,9 @@ export function App() {
   const [latestDiff, setLatestDiff] = useState<LatestDiff | null>(null);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [checkpointDiff, setCheckpointDiff] = useState<CheckpointDiff | null>(null);
+  const [reviewNotes, setReviewNotes] = useState<ReviewNote[]>([]);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [changesBusy, setChangesBusy] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
   const [fileResults, setFileResults] = useState<string[]>([]);
@@ -1865,16 +1871,81 @@ export function App() {
     if (!threadId) return;
     setChangesBusy(true);
     try {
-      const [diff, checkpointPage] = await Promise.all([
+      const [diff, checkpointPage, reviewPage] = await Promise.all([
         request<LatestDiff>("latest-diff", { thread: threadId }),
         request<{ checkpoints: Checkpoint[] }>("checkpoints", { thread: threadId }),
+        request<ReviewNotesPage>("review-notes", { thread: threadId }),
       ]);
       setLatestDiff(diff);
       setCheckpoints(checkpointPage.checkpoints);
+      setReviewNotes(reviewPage.notes);
     } catch (caught) {
       setError(String(caught));
     } finally {
       setChangesBusy(false);
+    }
+  }
+
+  async function addReviewNote(
+    anchor: { path: string; line: number; added: boolean },
+    body: string,
+  ) {
+    if (!thread) return;
+    setReviewBusy(true);
+    setError(null);
+    try {
+      const result = await request<{ note: ReviewNote }>("review-note-add", {
+        thread: thread.id,
+        path: anchor.path,
+        line: anchor.line,
+        added: anchor.added,
+        body,
+      });
+      setReviewNotes((current) => [...current, result.note]);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setReviewBusy(false);
+    }
+  }
+
+  async function deleteReviewNote(id: number) {
+    if (!thread) return;
+    setReviewBusy(true);
+    setError(null);
+    try {
+      await request("review-note-delete", { thread: thread.id, ids: [id] });
+      setReviewNotes((current) => current.filter((note) => note.id !== id));
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setReviewBusy(false);
+    }
+  }
+
+  async function sendReviewNotes() {
+    if (!thread || reviewNotes.length === 0) return;
+    setReviewBusy(true);
+    setError(null);
+    setReviewNotice(null);
+    try {
+      const result = await request<{ count: number; steering: boolean }>(
+        "review-notes-send",
+        { thread: thread.id },
+      );
+      setReviewNotes([]);
+      setReviewNotice(
+        `Sent ${countLabel(result.count, "review note")}${
+          result.steering ? " into the running turn" : ""
+        }.`,
+      );
+      setTurnRunning(true);
+      if (!result.steering) setPolling(true);
+      void refreshThreads();
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setReviewBusy(false);
     }
   }
 
@@ -3771,7 +3842,34 @@ export function App() {
         </div>
         <h3>Latest diff</h3>
         {latestDiff?.diff ? (
-          <pre data-latest-diff>{latestDiff.diff}</pre>
+          <>
+            <div className="review-bar" data-review-bar>
+              <span>
+                Review notes: {reviewNotes.length}
+                {latestDiff.turn ? ` on turn ${latestDiff.turn}` : ""}
+              </span>
+              <button
+                type="button"
+                data-action="send-review-notes"
+                onClick={() => void sendReviewNotes()}
+                disabled={reviewNotes.length === 0 || reviewBusy}
+              >
+                Send review notes
+              </button>
+            </div>
+            <DiffView
+              diff={latestDiff.diff}
+              notes={reviewNotes}
+              busy={reviewBusy}
+              onAddNote={(anchor, body) => void addReviewNote(anchor, body)}
+              onDeleteNote={(id) => void deleteReviewNote(id)}
+            />
+            {reviewNotice ? (
+              <p className="workspace__detail" role="status" data-review-notice>
+                {reviewNotice}
+              </p>
+            ) : null}
+          </>
         ) : (
           <p className="workspace__detail">No diff recorded.</p>
         )}

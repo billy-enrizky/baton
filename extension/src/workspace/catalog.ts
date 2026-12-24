@@ -284,6 +284,22 @@ export type LatestDiff = {
   diff: string | null;
 };
 
+export type ReviewNote = {
+  id: number;
+  path: string;
+  line: number;
+  added: boolean;
+  body: string;
+  created_at?: string;
+};
+
+export type ReviewNotesPage = {
+  thread_id: string;
+  turn: number | null;
+  diff_fingerprint: string | null;
+  notes: ReviewNote[];
+};
+
 export type Checkpoint = {
   turn: number;
   git_ref: string;

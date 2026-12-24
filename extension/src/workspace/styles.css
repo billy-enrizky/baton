@@ -668,6 +668,203 @@ body {
   font-size: 12px;
 }
 
+.review-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.review-bar button {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 4px 9px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.review-bar button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.diff-view {
+  display: grid;
+  max-height: 420px;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.diff-row {
+  display: grid;
+  grid-template-columns: 40px 14px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 6px;
+  padding: 0 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-row__num {
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  user-select: none;
+}
+
+.diff-row__sign {
+  color: var(--muted);
+  user-select: none;
+}
+
+.diff-row__text {
+  min-width: 0;
+}
+
+.diff-row--file {
+  display: block;
+  background: color-mix(in srgb, var(--canvas-text) 6%, transparent);
+  color: var(--canvas-text);
+  font-weight: 600;
+  padding: 4px 8px;
+}
+
+.diff-row--hunk {
+  display: block;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+  font-size: 10.5px;
+  padding: 1px 8px;
+}
+
+.diff-row--added {
+  background: color-mix(in srgb, var(--diff-add) 12%, transparent);
+}
+
+.diff-row--added .diff-row__sign {
+  color: var(--diff-add);
+}
+
+.diff-row--removed {
+  background: color-mix(in srgb, var(--diff-del) 12%, transparent);
+}
+
+.diff-row--removed .diff-row__sign {
+  color: var(--diff-del);
+}
+
+.diff-row--meta {
+  color: var(--muted);
+}
+
+.diff-row__note {
+  align-self: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 1px 6px;
+  font-size: 10px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease-standard);
+}
+
+.diff-row:hover .diff-row__note,
+.diff-row__note:focus-visible {
+  opacity: 1;
+}
+
+.diff-row__note:hover {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.diff-note {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  font-family:
+    "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+  font-size: 12px;
+  padding: 6px 10px 6px 66px;
+}
+
+.diff-note__ref {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.diff-note__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.diff-note button,
+.diff-note-composer button {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 2px 7px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.diff-note-composer {
+  display: grid;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-raised);
+  padding: 8px 10px 8px 66px;
+}
+
+.diff-note-composer textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.diff-note-composer__actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.diff-notes-orphan {
+  display: grid;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .diff-row__note {
+    transition: none;
+  }
+}
+
 .worktrees {
   padding-top: 24px;
 }

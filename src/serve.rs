@@ -2047,6 +2047,9 @@ fn handle_socket_line_with_pty(
             | "thread-archive"
             | "thread-unarchive"
             | "task-start"
+            | "review-note-add"
+            | "review-note-delete"
+            | "review-notes-send"
             | "pty-open"
             | "pty-write"
             | "pty-close"
@@ -3601,6 +3604,22 @@ fn handle_socket_line_with_pty(
     if command == "latest-diff" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         return latest_diff_request(store, grant, id, &value);
+    }
+    if command == "review-notes" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return review_notes_request(store, grant, id, &value);
+    }
+    if command == "review-note-add" {
+        let grant = grant.expect("review-note-add requires a verified grant");
+        return review_note_add_request(store, engine, &grant, id, &value);
+    }
+    if command == "review-note-delete" {
+        let grant = grant.expect("review-note-delete requires a verified grant");
+        return review_note_delete_request(store, engine, &grant, id, &value);
+    }
+    if command == "review-notes-send" {
+        let grant = grant.expect("review-notes-send requires a verified grant");
+        return review_notes_send_request(store, engine, &grant, id, &value);
     }
     if command == "checkpoints" {
         let grant = grant.as_ref().expect("a read command verified its grant");
@@ -6364,6 +6383,339 @@ fn latest_diff_request(
             "thread_id": thread.id,
             "turn": diff.as_ref().map(|message| message.turn),
             "diff": diff.as_ref().map(|message| message.text.clone()),
+        }),
+    )
+}
+
+fn review_note_json(note: &crate::store::ReviewNoteRow) -> Value {
+    json!({
+        "id": note.id,
+        "path": note.path,
+        "line": note.line,
+        "added": note.added,
+        "body": note.body,
+        "created_at": note.created_at,
+    })
+}
+
+/// The latest diff message of a thread with the review fingerprint the store
+/// keys unsent notes to. `None` when the thread has no diff message yet.
+fn latest_review_diff(
+    store: &BatonStore,
+    thread_id: &str,
+) -> Result<Option<(crate::store::MessageRow, String)>, String> {
+    let messages = store
+        .list_messages(thread_id)
+        .map_err(|error| error.to_string())?;
+    let Some(diff) = messages
+        .into_iter()
+        .rev()
+        .find(|message| message.role == "diff")
+    else {
+        return Ok(None);
+    };
+    let fingerprint = crate::tui::diff_render::fingerprint(&diff.text);
+    Ok(Some((diff, fingerprint)))
+}
+
+fn escape_review_comment(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn review_notes_prompt(turn: i64, notes: &[crate::store::ReviewNoteRow]) -> String {
+    let mut text = format!("Review the following line-anchored notes from turn {turn}:\n\n");
+    for note in notes {
+        text.push_str(&format!(
+            "File: {}\nLine: {}\nChange: {}\nUser comment: \"{}\"\n\n",
+            note.path,
+            note.line,
+            if note.added { "added" } else { "removed" },
+            escape_review_comment(&note.body)
+        ));
+    }
+    text.trim_end().to_string()
+}
+
+fn review_notes_request(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, _) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let latest = match latest_review_diff(store, &thread.id) {
+        Ok(latest) => latest,
+        Err(error) => return error_response(id, "internal", error),
+    };
+    let Some((diff, fingerprint)) = latest else {
+        return response(
+            id,
+            json!({
+                "thread_id": thread.id,
+                "turn": null,
+                "diff_fingerprint": null,
+                "notes": [],
+            }),
+        );
+    };
+    let notes = match store.list_unsent_review_notes(&thread.id, diff.turn, &fingerprint) {
+        Ok(notes) => notes,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "turn": diff.turn,
+            "diff_fingerprint": fingerprint,
+            "notes": notes.iter().map(review_note_json).collect::<Vec<_>>(),
+        }),
+    )
+}
+
+fn review_note_add_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(path) = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| {
+            !path.is_empty() && path.chars().count() <= 1024 && !path.chars().any(char::is_control)
+        })
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "review-note-add args.path must be a non-empty path",
+        );
+    };
+    let Some(line) = args
+        .get("line")
+        .and_then(Value::as_u64)
+        .filter(|line| *line >= 1 && *line <= 10_000_000)
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "review-note-add args.line must be a positive line number",
+        );
+    };
+    let added = args.get("added").and_then(Value::as_bool).unwrap_or(false);
+    let Some(body) = args
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|body| !body.is_empty() && body.chars().count() <= 1000)
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "review-note-add args.body must be 1 to 1000 characters",
+        );
+    };
+    let latest = match latest_review_diff(store, &thread.id) {
+        Ok(latest) => latest,
+        Err(error) => return error_response(id, "internal", error),
+    };
+    let Some((diff, fingerprint)) = latest else {
+        return error_response(id, "conflict", "there is no diff to review on this thread");
+    };
+    let in_diff = diff
+        .text
+        .lines()
+        .any(|row| row == format!("+++ b/{path}") || row == format!("--- a/{path}"));
+    if !in_diff {
+        return error_response(
+            id,
+            "not_found",
+            format!("{path} is not part of the latest diff"),
+        );
+    }
+    let note = crate::store::NewReviewNote {
+        path,
+        line: line as usize,
+        added,
+        body,
+        diff_fingerprint: &fingerprint,
+    };
+    let note_id = match store.add_review_note(&thread.id, diff.turn, &note) {
+        Ok(note_id) => note_id,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::ReviewNoteAdd,
+        &json!({
+            "turn": diff.turn,
+            "path": path,
+            "line": line,
+            "added": added,
+            "chars": body.chars().count(),
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "turn": diff.turn,
+            "note": {
+                "id": note_id,
+                "path": path,
+                "line": line,
+                "added": added,
+                "body": body,
+            },
+        }),
+    )
+}
+
+fn review_note_delete_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let ids: Vec<i64> = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    if ids.is_empty() || ids.len() > 100 {
+        return error_response(
+            id,
+            "malformed_line",
+            "review-note-delete args.ids must be 1 to 100 note ids",
+        );
+    }
+    if let Err(error) = store.delete_review_notes(&thread.id, &ids) {
+        return error_response(id, "internal", error.to_string());
+    }
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::ReviewNoteDelete,
+        &json!({"ids": ids, "count": ids.len()}),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(id, json!({"thread_id": thread.id, "deleted": ids.len()}))
+}
+
+fn review_notes_send_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(engine) = engine else {
+        return error_response(
+            id,
+            "not_implemented",
+            "this host has no engine; start baton serve without --stdio",
+        );
+    };
+    let (thread, _) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let latest = match latest_review_diff(store, &thread.id) {
+        Ok(latest) => latest,
+        Err(error) => return error_response(id, "internal", error),
+    };
+    let Some((diff, fingerprint)) = latest else {
+        return error_response(id, "conflict", "there is no diff to review on this thread");
+    };
+    let notes = match store.list_unsent_review_notes(&thread.id, diff.turn, &fingerprint) {
+        Ok(notes) => notes,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    if notes.is_empty() {
+        return error_response(id, "conflict", "no review notes to send");
+    }
+    let text = review_notes_prompt(diff.turn, &notes);
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    let link = match engine.engine_for(&cwd) {
+        Ok(link) => link,
+        Err(error) => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("cannot use project {}: {error}", cwd.display()),
+            )
+        }
+    };
+    let steering = store.count_open_turns(Some(&thread.id)).unwrap_or(0) > 0;
+    if steering {
+        if !link.steer(&thread.id, &text) {
+            return error_response(id, "internal", "the host engine is not running");
+        }
+    } else {
+        let accepted = link.submit(&thread.id, &text, thread.permission_mode);
+        let _ = store.clear_live_reply(&thread.id);
+        if !accepted {
+            return error_response(id, "conflict", "the engine refused the turn");
+        }
+    }
+    let ids: Vec<i64> = notes.iter().map(|note| note.id).collect();
+    if let Err(error) = store.mark_review_notes_sent(&thread.id, &ids) {
+        return error_response(id, "internal", error.to_string());
+    }
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &engine.environment(),
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::ReviewNoteSend,
+        &json!({
+            "turn": diff.turn,
+            "count": ids.len(),
+            "steering": steering,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(
+        id,
+        json!({
+            "thread_id": thread.id,
+            "turn": diff.turn,
+            "count": ids.len(),
+            "steering": steering,
+            "text": text,
         }),
     )
 }
@@ -9573,6 +9925,149 @@ exit 1
         store.archive_thread(&thread.id).unwrap();
         let archived = request(&operate, 7, "schedule-trigger", json!({"id": &schedule.id}));
         assert_eq!(archived["error"]["code"], "conflict");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_notes_anchor_to_the_latest_diff_and_send() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let diff = "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1,2 +1,2 @@\n old\n-removed line\n+added line\n";
+        store
+            .add_message(&thread.id, 1, "diff", None, None, diff)
+            .unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                Some(&pool),
+                &pty,
+            )
+        };
+
+        let listed = request(&read, 1, "review-notes", json!({"thread": &thread.id}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["turn"], 1);
+        assert_eq!(listed["result"]["notes"].as_array().unwrap().len(), 0);
+
+        let denied = request(
+            &read,
+            2,
+            "review-note-add",
+            json!({"thread": &thread.id, "path": "demo.txt", "line": 2, "added": true, "body": "rename this"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(
+            &operate,
+            3,
+            "review-note-add",
+            json!({"thread": &thread.id}),
+        );
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let wrong_path = request(
+            &operate,
+            4,
+            "review-note-add",
+            json!({"thread": &thread.id, "path": "other.txt", "line": 1, "added": true, "body": "x"}),
+        );
+        assert_eq!(wrong_path["error"]["code"], "not_found");
+        let empty_body = request(
+            &operate,
+            5,
+            "review-note-add",
+            json!({"thread": &thread.id, "path": "demo.txt", "line": 2, "added": true, "body": "   "}),
+        );
+        assert_eq!(empty_body["error"]["code"], "malformed_line");
+
+        let added = request(
+            &operate,
+            6,
+            "review-note-add",
+            json!({"thread": &thread.id, "path": "demo.txt", "line": 2, "added": true, "body": "rename this \"flag\""}),
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        let note_id = added["result"]["note"]["id"].as_i64().unwrap();
+        assert_eq!(added["result"]["note"]["path"], "demo.txt");
+        let listed = request(&read, 7, "review-notes", json!({"thread": &thread.id}));
+        assert_eq!(listed["result"]["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["result"]["notes"][0]["id"], note_id);
+
+        let deleted = request(
+            &operate,
+            8,
+            "review-note-delete",
+            json!({"thread": &thread.id, "ids": [99999]}),
+        );
+        assert_eq!(deleted["ok"], true, "{deleted}");
+
+        let sent = request(
+            &operate,
+            9,
+            "review-notes-send",
+            json!({"thread": &thread.id}),
+        );
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["result"]["count"], 1);
+        assert_eq!(sent["result"]["steering"], false);
+        let text = sent["result"]["text"].as_str().unwrap();
+        assert!(text.contains("File: demo.txt"), "{text}");
+        assert!(text.contains("Line: 2"), "{text}");
+        assert!(text.contains("Change: added"), "{text}");
+        assert!(
+            text.contains("User comment: \"rename this \\\"flag\\\"\""),
+            "{text}"
+        );
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit {
+                text: submitted, ..
+            }) => {
+                assert_eq!(submitted, text)
+            }
+            other => panic!("expected a review notes submit, got {:?}", other.is_ok()),
+        }
+        let after = request(&read, 10, "review-notes", json!({"thread": &thread.id}));
+        assert_eq!(
+            after["result"]["notes"].as_array().unwrap().len(),
+            0,
+            "sent notes are cleared"
+        );
+        let again = request(
+            &operate,
+            11,
+            "review-notes-send",
+            json!({"thread": &thread.id}),
+        );
+        assert_eq!(again["error"]["code"], "conflict");
+        let audit = store.list_audit_events(20).unwrap();
+        for action in ["review.note.add", "review.note.delete", "review.note.send"] {
+            assert!(
+                audit.iter().any(|event| event.action == action),
+                "missing {action}: {audit:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

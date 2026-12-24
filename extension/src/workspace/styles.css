@@ -45,9 +45,15 @@ body {
 }
 
 .workspace__header h1 {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 48ch;
   margin: 0;
+  overflow: hidden;
   font-size: 20px;
   letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .workspace__version {

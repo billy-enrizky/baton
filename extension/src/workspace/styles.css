@@ -5106,6 +5106,38 @@ button:active:not(:disabled) {
   gap: 14px;
 }
 
+.automations__tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.automations__tabs button {
+  margin-bottom: -1px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 6px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    color var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard);
+}
+
+.automations__tabs button:hover,
+.automations__tabs button:focus-visible {
+  color: var(--canvas-text);
+}
+
+.automations__tabs button[aria-selected="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--canvas-text);
+  font-weight: 600;
+}
+
 .automations__summary {
   display: flex;
   flex-wrap: wrap;

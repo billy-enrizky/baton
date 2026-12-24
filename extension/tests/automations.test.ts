@@ -4,6 +4,7 @@ import {
   filterSchedules,
   formatScheduleTimestamp,
   scheduleCounts,
+  scheduleRunSource,
   scheduleThreadLabel,
   validateScheduleForm,
 } from "../src/workspace/automations";
@@ -71,5 +72,27 @@ describe("automations surface", () => {
     expect(scheduleThreadLabel(schedules[1]!, [])).toBe("thread-2");
     expect(formatScheduleTimestamp(null)).toBe("Never");
     expect(formatScheduleTimestamp("not-a-date")).toBe("not-a-date");
+  });
+
+  test("names the schedule a run came from and tolerates a removed one", () => {
+    const run = {
+      id: "run-1",
+      schedule_id: "one",
+      thread_id: "thread-1",
+      trigger: "manual",
+      status: "submitted",
+      fired_for: null,
+      error: null,
+      created_at: "2026-12-24T02:00:00.000Z",
+    };
+    expect(scheduleRunSource(run, schedules)).toEqual({
+      exists: true,
+      prompt: "Run the nightly tests",
+      expression: "0 2 * * *",
+      threadTitle: "Checkout work",
+    });
+    expect(
+      scheduleRunSource({ ...run, schedule_id: "gone" }, schedules),
+    ).toEqual({ exists: false, prompt: "", expression: "", threadTitle: "" });
   });
 });

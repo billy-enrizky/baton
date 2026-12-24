@@ -1445,6 +1445,25 @@ try {
       `unexpected run trigger: ${await runRow.getAttribute("data-run-trigger")}`,
     );
   }
+  // Runs tab: the automation page also lists recent runs across schedules.
+  await workspace.locator('[data-action="automations-tab"][data-tab="runs"]').click();
+  const allRuns = workspace.locator("[data-automation-runs]");
+  await allRuns.waitFor({ timeout: 15000 });
+  const allRunRow = allRuns.locator("[data-automation-run]").first();
+  await allRunRow.waitFor({ timeout: 15000 });
+  if ((await allRunRow.getAttribute("data-run-trigger")) !== "manual") {
+    throw new Error(
+      `runs tab showed the wrong trigger: ${await allRunRow.getAttribute("data-run-trigger")}`,
+    );
+  }
+  if (!(await allRunRow.textContent())?.includes("check the scheduled tests")) {
+    throw new Error(`runs tab did not name the automation: ${await allRunRow.textContent()}`);
+  }
+  if (process.env.BATON_E2E_AUTOMATION_RUNS_TAB_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_AUTOMATION_RUNS_TAB_SCREENSHOT });
+  }
+  await workspace.locator('[data-action="automations-tab"][data-tab="automations"]').click();
+  await scheduleRow.waitFor({ timeout: 15000 });
   if (process.env.BATON_E2E_AUTOMATION_RUNS_SCREENSHOT) {
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });

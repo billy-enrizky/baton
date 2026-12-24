@@ -1,4 +1,4 @@
-import type { ScheduleRow, ThreadSummary } from "./catalog";
+import type { ScheduleRow, ScheduleRun, ThreadSummary } from "./catalog";
 
 export type ScheduleForm = {
   thread: string;
@@ -42,6 +42,18 @@ export function scheduleThreadLabel(
   if (schedule.thread_title?.trim()) return schedule.thread_title.trim();
   const thread = threads.find((entry) => entry.id === schedule.thread_id);
   return thread?.title ?? schedule.thread_id.slice(0, 8);
+}
+
+/// Looks up the schedule a run belongs to so the Runs view can name the
+/// prompt and cron even when that schedule was later removed.
+export function scheduleRunSource(run: ScheduleRun, schedules: ScheduleRow[]) {
+  const schedule = schedules.find((entry) => entry.id === run.schedule_id);
+  return {
+    exists: Boolean(schedule),
+    prompt: schedule?.prompt ?? "",
+    expression: schedule?.expression ?? "",
+    threadTitle: schedule?.thread_title ?? "",
+  };
 }
 
 export function formatScheduleTimestamp(value: string | null) {

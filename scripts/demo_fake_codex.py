@@ -186,7 +186,7 @@ for line in sys.stdin:
                 "method": "item/agentMessage/delta",
                 "params": {"threadId": "demo-thread", "delta": "rewrote "},
             })
-            time.sleep(0.5)
+            time.sleep(float(os.environ.get("BATON_DEMO_STREAM_HOLD_SECONDS", "0.5")))
             send({
                 "jsonrpc": "2.0",
                 "method": "item/agentMessage/delta",

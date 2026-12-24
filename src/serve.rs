@@ -2031,6 +2031,7 @@ fn handle_socket_line_with_pty(
             | "pty-write"
             | "pty-close"
             | "pty-resize"
+            | "attach-stage"
             | "local-import"
             | "mcp-sync"
             | "skill-publish"
@@ -3221,6 +3222,53 @@ fn handle_socket_line_with_pty(
     if command == "profile-use" {
         let grant = grant.expect("profile-use requires a verified grant");
         return crate::host_commands::use_profile(home, store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "attach-stage" {
+        let grant = grant.expect("attach-stage requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(name) = args
+            .and_then(|args| args.get("name"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "attach-stage args.name is required");
+        };
+        let Some(data) = args
+            .and_then(|args| args.get("data"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "attach-stage args.data is required");
+        };
+        return match crate::attachments::stage_upload(home, name, data) {
+            Ok(staged) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    None,
+                    None,
+                    crate::audit::AuditAction::AttachmentStage,
+                    &json!({
+                        "name": staged.name,
+                        "kind": staged.kind,
+                        "bytes": staged.bytes,
+                    }),
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(
+                    id,
+                    json!({
+                        "path": staged.path.display().to_string(),
+                        "name": staged.name,
+                        "kind": staged.kind,
+                        "bytes": staged.bytes,
+                    }),
+                )
+            }
+            Err(error) => error_response(id, "malformed_line", error.to_string()),
+        };
     }
     if command == "thread-create" {
         let grant = grant.expect("thread-create requires a verified grant");
@@ -8736,6 +8784,81 @@ mod tests {
         assert_eq!(
             accepted["result"]["thread"]["permission_mode"],
             "acceptEdits"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_stage_writes_an_upload_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "attach-stage",
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, json!({"name": "notes.txt", "data": "aGVsbG8="}));
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, json!({"name": "notes.txt"}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let bad_name = request(
+            &operate,
+            3,
+            json!({"name": "../escape.txt", "data": "aGVsbG8="}),
+        );
+        assert_eq!(bad_name["error"]["code"], "malformed_line");
+        let bad_data = request(&operate, 4, json!({"name": "notes.txt", "data": "%%%"}));
+        assert_eq!(bad_data["error"]["code"], "malformed_line");
+
+        let staged = request(
+            &operate,
+            5,
+            json!({"name": "report.pdf", "data": "aGVsbG8="}),
+        );
+        assert_eq!(staged["ok"], true, "{staged}");
+        assert_eq!(staged["result"]["name"], "report.pdf");
+        assert_eq!(staged["result"]["kind"], "file");
+        assert_eq!(staged["result"]["bytes"], 5);
+        let path = staged["result"]["path"].as_str().expect("staged path");
+        assert!(path.contains("/attachments/upload-"), "{path}");
+        assert_eq!(std::fs::read(path).unwrap(), b"hello");
+
+        let image = request(&operate, 6, json!({"name": "shot.PNG", "data": "cG5n"}));
+        assert_eq!(image["ok"], true, "{image}");
+        assert_eq!(image["result"]["kind"], "image");
+        assert_eq!(image["result"]["name"], "shot.png");
+
+        let audit = store.list_audit_events(20).unwrap();
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|event| event.action == "attachment.stage")
+                .count(),
+            2
         );
     }
 

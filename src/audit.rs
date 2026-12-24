@@ -68,6 +68,7 @@ pub enum AuditAction {
     PtyOpen,
     PtyWrite,
     PtyClose,
+    AttachmentStage,
     TabMetadataRead,
     TabSnapshotRead,
     TabGrantCreate,
@@ -136,6 +137,7 @@ impl AuditAction {
             AuditAction::PtyOpen => "pty.open",
             AuditAction::PtyWrite => "pty.write",
             AuditAction::PtyClose => "pty.close",
+            AuditAction::AttachmentStage => "attachment.stage",
             AuditAction::TabMetadataRead => "tab.metadata.read",
             AuditAction::TabSnapshotRead => "tab.snapshot.read",
             AuditAction::TabGrantCreate => "tab.grant.create",
@@ -221,7 +223,8 @@ impl AuditAction {
             | AuditAction::ThreadUnarchive
             | AuditAction::PtyOpen
             | AuditAction::PtyWrite
-            | AuditAction::PtyClose => OPERATE_SCOPE,
+            | AuditAction::PtyClose
+            | AuditAction::AttachmentStage => OPERATE_SCOPE,
             AuditAction::TabMetadataRead | AuditAction::TabSnapshotRead => READ_SCOPE,
             AuditAction::TabGrantCreate | AuditAction::TabGrantRevoke => SETTINGS_SCOPE,
             AuditAction::TabAction

@@ -47667,7 +47667,7 @@ mod tests {
     use crate::types::QuestionOption;
     use ratatui::backend::TestBackend;
 
-    static EDITOR_ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_support::ENV_LOCK as EDITOR_ENV_LOCK;
 
     fn render_state(state: &TuiState, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

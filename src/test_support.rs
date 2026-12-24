@@ -3,6 +3,11 @@
 use std::path::Path;
 use std::time::Duration;
 
+/// Serializes tests that mutate process-wide env vars other tests read, such
+/// as `BATON_GH_BIN` and editor overrides.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Writes and makes a fake executable, then renames it into place. A path that
 /// was open for writing cannot be executed on Linux (`ETXTBSY`), so the rename
 /// removes that window. A loaded overlay filesystem can still refuse the first

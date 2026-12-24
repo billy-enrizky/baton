@@ -9694,6 +9694,7 @@ mod tests {
         use crate::grants::{mint, GrantRequest, Scope};
         use std::os::unix::fs::PermissionsExt;
 
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
         let (_dir, store) = claimed_store();
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();

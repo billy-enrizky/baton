@@ -2745,6 +2745,14 @@ button:active:not(:disabled) {
   font-size: 11px;
 }
 
+.thread-row__time {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
 .thread-row .project-mark {
   width: 16px;
   height: 16px;

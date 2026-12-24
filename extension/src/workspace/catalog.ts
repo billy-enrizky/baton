@@ -75,6 +75,7 @@ export type ThreadSummary = {
   effort?: string | null;
   running_turns: number;
   archived: boolean;
+  updated_at?: string;
 };
 
 export type Message = {

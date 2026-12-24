@@ -6466,6 +6466,7 @@ fn threads(
             "effort": row.reasoning_effort,
             "running_turns": store.count_open_turns(Some(&row.id))?,
             "archived": row.archived_at.is_some(),
+            "updated_at": row.updated_at,
         }));
     }
     Ok(response(Value::Null, json!({ "threads": listed })))

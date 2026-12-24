@@ -63,6 +63,21 @@ pub fn fetch_issues(home: &Path) -> Result<Vec<LinearIssue>> {
         .map_err(|_| anyhow::anyhow!("Linear request thread panicked"))?
 }
 
+/// True when a Linear key is available from the environment or a key command,
+/// so callers can skip the network when Linear is not set up.
+pub fn is_configured(home: &Path) -> bool {
+    let config = crate::config::load_config_file_strict(home)
+        .ok()
+        .flatten()
+        .map(|file| file.linear)
+        .unwrap_or_default();
+    let variable = config.api_key_env.as_deref().unwrap_or(DEFAULT_KEY_ENV);
+    if std::env::var(variable).is_ok_and(|value| !value.trim().is_empty()) {
+        return true;
+    }
+    !config.api_key_command.is_empty()
+}
+
 fn request_config(home: &Path) -> Result<(String, String)> {
     let config = crate::config::load_config_file_strict(home)?
         .map(|file| file.linear)

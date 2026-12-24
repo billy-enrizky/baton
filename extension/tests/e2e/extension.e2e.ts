@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -79,6 +80,29 @@ echo "npx $*"
 `,
 );
 chmodSync(join(fakeBin, "npx"), 0o755);
+
+writeFileSync(
+  join(fakeBin, "gh"),
+  `#!/bin/sh
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\\n' '{"nameWithOwner":"billy-enrizky/baton-task-fixture"}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '[{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]},{"number":7,"title":"Add the task page","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/7","body":"","state":"OPEN","labels":[]}]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  case "$3" in
+    12) printf '%s\\n' '{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]}' ;;
+    *) exit 1 ;;
+  esac
+  exit 0
+fi
+exit 1
+`,
+);
+chmodSync(join(fakeBin, "gh"), 0o755);
 
 const unpack = process.platform === "win32"
   ? Bun.spawnSync(["tar", "-xf", archive, "-C", unpacked])
@@ -2625,6 +2649,31 @@ try {
   // Files and content search: the demo file is discoverable and readable.
   Bun.spawnSync(["git", "init", "-q"], { cwd: projectDir });
   Bun.spawnSync(["git", "add", "-A"], { cwd: projectDir });
+  Bun.spawnSync(
+    [
+      "git",
+      "-c",
+      "user.email=baton@example.com",
+      "-c",
+      "user.name=Baton Test",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "fixture",
+    ],
+    { cwd: projectDir },
+  );
+  Bun.spawnSync(
+    [
+      "git",
+      "remote",
+      "add",
+      "origin",
+      "https://github.com/billy-enrizky/baton-task-fixture.git",
+    ],
+    { cwd: projectDir },
+  );
   await workspace.locator('[data-rail="files"]').click();
   await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
   await workspace.locator('input[name="fileQuery"]').fill("demo");
@@ -3954,6 +4003,58 @@ try {
     throw new Error("an archived thread stayed in the active filter");
   }
 
+  // Tasks: GitHub issues through the host gh reader, Linear reported as
+  // unconfigured, search, and starting a task creates a worktree thread.
+  await workspace.locator('[data-rail="tasks"]').click();
+  await workspace.locator("[data-tasks]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace.locator('[data-task-issue="12"]').waitFor({ timeout: 30000 });
+  const taskSummary = await workspace
+    .locator("[data-tasks-summary]")
+    .evaluate((element) => ({
+      repo: element.getAttribute("data-repo"),
+      github: element.getAttribute("data-github-count"),
+      linear: element.getAttribute("data-linear-count"),
+    }));
+  if (
+    taskSummary.repo !== "billy-enrizky/baton-task-fixture" ||
+    taskSummary.github !== "2" ||
+    taskSummary.linear !== "0"
+  ) {
+    throw new Error(`unexpected task summary: ${JSON.stringify(taskSummary)}`);
+  }
+  await workspace.locator('[data-tasks-error="linear"]').waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_TASKS_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_TASKS_SCREENSHOT });
+  }
+  await workspace.locator('input[name="taskQuery"]').fill("task page");
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-task-issue]").length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="clear-task-query"]').click();
+  await workspace.locator('[data-task-issue="12"] [data-action="start-task"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector("h1")?.textContent?.includes("Fix the tab broker"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const taskPrompt = await workspace.locator('textarea[name="prompt"]').inputValue();
+  if (!taskPrompt.includes("Work on issue #12: Fix the tab broker")) {
+    throw new Error(`task prompt was not prefilled: ${taskPrompt}`);
+  }
+  await workspace
+    .locator(".sidebar [data-thread-id]", { hasText: "Fix the tab broker" })
+    .first()
+    .waitFor({ timeout: 15000 });
+  const issueWorktrees = readdirSync(join(batonHome, "worktrees")).flatMap((short) =>
+    readdirSync(join(batonHome, "worktrees", short)),
+  );
+  if (!issueWorktrees.includes("issue-12")) {
+    throw new Error(`task worktree missing: ${issueWorktrees.join(", ")}`);
+  }
+
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db
     .query("select action from audit_events where action like 'pty.%'")
@@ -3976,7 +4077,13 @@ try {
   const attachmentStages = db
     .query("select action from audit_events where action = 'attachment.stage'")
     .all() as { action: string }[];
+  const taskStarts = db
+    .query("select action from audit_events where action = 'task.start'")
+    .all() as { action: string }[];
   db.close();
+  if (taskStarts.length < 1) {
+    throw new Error("missing task.start audit row");
+  }
   if (attachmentStages.length < 2) {
     throw new Error(`missing attachment.stage audit rows: ${attachmentStages.length}`);
   }

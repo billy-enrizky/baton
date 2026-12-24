@@ -17,6 +17,7 @@ type WorkspaceSection =
   | "files"
   | "skills"
   | "automations"
+  | "tasks"
   | "usage"
   | "settings"
   | "openbrowser"
@@ -31,6 +32,7 @@ import {
   ArrowUpIcon,
   ChatBubbleIcon,
   CheckIcon,
+  CheckboxIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -63,6 +65,8 @@ import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
 import { PermissionChip } from "./PermissionChip";
+import { TasksPage } from "./TasksPage";
+import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
 import {
   attachmentKindForName,
   attachmentSupport,
@@ -450,6 +454,12 @@ export function App() {
   const [attachBusy, setAttachBusy] = useState(false);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const [draftPermission, setDraftPermission] = useState("default");
+  const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
+  const [tasksBusy, setTasksBusy] = useState(false);
+  const [taskQuery, setTaskQuery] = useState("");
+  const [taskStarting, setTaskStarting] = useState<string | null>(null);
+  const [taskNotice, setTaskNotice] = useState<string | null>(null);
+  const [tasksLoadedCwd, setTasksLoadedCwd] = useState("");
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [composerExpanded, setComposerExpanded] = useState(false);
@@ -683,6 +693,12 @@ export function App() {
     : thread?.title?.trim() || "New thread";
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const activeCwd = (thread?.cwd ?? cwd).trim();
+  const taskCwd = (
+    projectScope ||
+    activeCwd ||
+    threads.find((entry) => !entry.archived)?.cwd ||
+    ""
+  ).trim();
   const activeProjectSettings = projectSettings[activeCwd];
   const projectLabel =
     activeProjectSettings?.name?.trim() || workspaceName(activeCwd);
@@ -1189,6 +1205,12 @@ export function App() {
   }, [projectPopoverOpen]);
 
   useEffect(() => {
+    if (homeView || workspaceSection !== "tasks" || !taskCwd) return;
+    if (tasksLoadedCwd === taskCwd) return;
+    void refreshTasks();
+  }, [homeView, workspaceSection, taskCwd, tasksLoadedCwd]);
+
+  useEffect(() => {
     if (homeView || workspaceSection !== "skills") return;
     if (skillTargets === null) {
       void refreshSkillTargets();
@@ -1384,6 +1406,63 @@ export function App() {
       setSkillPublishNotice({ key, tone: "error", message: String(caught) });
     } finally {
       setSkillPublishBusy(false);
+    }
+  }
+
+  async function refreshTasks() {
+    const cwdForTasks = taskCwd;
+    if (!cwdForTasks) return;
+    setTasksBusy(true);
+    setError(null);
+    try {
+      const report = await request<TaskReport>("tasks-list", { cwd: cwdForTasks });
+      setTaskReport(report);
+      setTasksLoadedCwd(cwdForTasks);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setTasksBusy(false);
+    }
+  }
+
+  async function startTask(target: TaskStart) {
+    if (!selected || !taskCwd || taskStarting) return;
+    const key = taskKey(target);
+    setTaskStarting(key);
+    setError(null);
+    setTaskNotice(null);
+    try {
+      const result = await request<{
+        thread: Thread;
+        prompt: string;
+        branch: string;
+        path: string;
+      }>("task-start", {
+        cwd: taskCwd,
+        provider: selected,
+        model: model || undefined,
+        effort: effort || undefined,
+        ...target,
+      });
+      openThread({
+        id: result.thread.id,
+        title: result.thread.title,
+        cwd: result.thread.cwd,
+        provider: result.thread.provider,
+        model: result.thread.model,
+        effort: result.thread.effort,
+        permission_mode: result.thread.permission_mode,
+        running_turns: 0,
+        archived: false,
+      });
+      setPrompt(result.prompt);
+      saveDraft(result.thread.id, result.prompt);
+      setTaskNotice(`Started ${taskStartLabel(target)} on branch ${result.branch}`);
+      await refreshThreads();
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setTaskStarting(null);
     }
   }
 
@@ -3141,6 +3220,10 @@ export function App() {
         event.preventDefault();
         revealWorkspace("automations", "automations-heading");
       }
+      if (event.altKey && event.code === "KeyK") {
+        event.preventDefault();
+        revealWorkspace("tasks", "tasks-heading");
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -3187,6 +3270,11 @@ export function App() {
       id: "automations",
       label: "/automations",
       action: () => revealWorkspace("automations", "automations-heading"),
+    },
+    {
+      id: "tasks",
+      label: "/tasks",
+      action: () => revealWorkspace("tasks", "tasks-heading"),
     },
     {
       id: "settings",
@@ -3330,6 +3418,11 @@ export function App() {
       id: "open-automations",
       label: "Open automations",
       action: () => revealWorkspace("automations", "automations-heading"),
+    },
+    {
+      id: "open-tasks",
+      label: "Open tasks",
+      action: () => revealWorkspace("tasks", "tasks-heading"),
     },
     {
       id: "switch-account",
@@ -3916,6 +4009,17 @@ export function App() {
           >
             <ClockIcon aria-hidden width={16} height={16} />
             <span className="rail-label">Automations</span>
+          </button>
+          <button
+            type="button"
+            data-rail="tasks"
+            aria-current={workspaceSection === "tasks" ? "page" : undefined}
+            aria-label="Tasks"
+            title="Tasks"
+            onClick={() => revealWorkspace("tasks")}
+          >
+            <CheckboxIcon aria-hidden width={16} height={16} />
+            <span className="rail-label">Tasks</span>
           </button>
           <button
             type="button"
@@ -5454,6 +5558,18 @@ export function App() {
         </p>
       </section>
       ) : null}
+      {!homeView && workspaceSection === "tasks" ? (
+        <TasksPage
+          report={taskReport}
+          busy={tasksBusy}
+          query={taskQuery}
+          starting={taskStarting}
+          notice={taskNotice}
+          onQuery={setTaskQuery}
+          onRefresh={() => void refreshTasks()}
+          onStart={(target) => void startTask(target)}
+        />
+      ) : null}
       {!homeView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
         <div className="section-header">
@@ -5913,6 +6029,7 @@ export function App() {
           <li><span>Toggle terminal</span><span className="tab-origin">Alt+T</span></li>
           <li><span>Open Skills and MCP</span><span className="tab-origin">Alt+I</span></li>
           <li><span>Open automations</span><span className="tab-origin">Alt+O</span></li>
+          <li><span>Open tasks</span><span className="tab-origin">Alt+K</span></li>
           <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
         </ul>
       </section>

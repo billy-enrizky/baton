@@ -2027,6 +2027,7 @@ fn handle_socket_line_with_pty(
             | "thread-permission"
             | "thread-archive"
             | "thread-unarchive"
+            | "task-start"
             | "pty-open"
             | "pty-write"
             | "pty-close"
@@ -3223,6 +3224,14 @@ fn handle_socket_line_with_pty(
         let grant = grant.expect("profile-use requires a verified grant");
         return crate::host_commands::use_profile(home, store, engine, &grant.grant_id, id, &value);
     }
+    if command == "tasks-list" {
+        let grant = grant.expect("tasks-list requires a verified grant");
+        return tasks_list_request(home, &grant, id, &value);
+    }
+    if command == "task-start" {
+        let grant = grant.expect("task-start requires a verified grant");
+        return task_start_request(store, home, engine, &grant, id, &value);
+    }
     if command == "attach-stage" {
         let grant = grant.expect("attach-stage requires a verified grant");
         let args = value.get("args").and_then(Value::as_object);
@@ -3980,6 +3989,296 @@ fn thread_config_request(
                 "model": model,
                 "effort": effort,
             }
+        }),
+    )
+}
+
+fn tasks_list_request(
+    home: &Path,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = value.get("args").and_then(Value::as_object);
+    let raw_cwd = args
+        .and_then(|args| args.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty());
+    let cwd = match raw_cwd {
+        Some(cwd) => PathBuf::from(cwd),
+        None => std::env::current_dir().unwrap_or_else(|_| home.to_path_buf()),
+    };
+    let cwd = match std::fs::canonicalize(&cwd) {
+        Ok(cwd) if cwd.is_dir() => cwd,
+        _ => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("{} is not a directory", cwd.display()),
+            )
+        }
+    };
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    let limit = args
+        .and_then(|args| args.get("limit"))
+        .and_then(Value::as_u64)
+        .unwrap_or(30)
+        .clamp(1, crate::tasks::MAX_TASK_ISSUES as u64) as usize;
+    let (repo, issues, github_error) = match crate::tasks::list_open_issues(&cwd, limit) {
+        Ok(list) => (
+            list.repo,
+            list.issues
+                .iter()
+                .map(|issue| {
+                    json!({
+                        "number": issue.number,
+                        "title": issue.title,
+                        "url": issue.url,
+                        "state": issue.state,
+                        "labels": issue.labels,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            None,
+        ),
+        Err(error) => (String::new(), Vec::new(), Some(error.to_string())),
+    };
+    let (linear, linear_error) = if crate::linear::is_configured(home) {
+        match crate::linear::fetch_issues(home) {
+            Ok(rows) => (
+                rows.iter()
+                    .map(|issue| {
+                        json!({
+                            "identifier": issue.identifier,
+                            "title": issue.title,
+                            "url": issue.url,
+                            "state_name": issue.state_name,
+                            "state_type": issue.state_type,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                None,
+            ),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        }
+    } else {
+        (
+            Vec::new(),
+            Some("Linear API key missing; set LINEAR_API_KEY or linear.apiKeyCommand".to_string()),
+        )
+    };
+    response(
+        id,
+        json!({
+            "cwd": cwd.display().to_string(),
+            "repo": repo,
+            "issues": issues,
+            "linear": linear,
+            "github_error": github_error,
+            "linear_error": linear_error,
+        }),
+    )
+}
+
+fn task_start_request(
+    store: &BatonStore,
+    home: &Path,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match value.get("args") {
+        Some(Value::Object(args)) => args,
+        _ => return error_response(id, "malformed_line", "task-start args must be an object"),
+    };
+    let Some(raw_cwd) = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    else {
+        return error_response(id, "malformed_line", "task-start args.cwd is required");
+    };
+    let cwd = match std::fs::canonicalize(raw_cwd) {
+        Ok(cwd) if cwd.is_dir() => cwd,
+        _ => return error_response(id, "wrong_project", format!("{raw_cwd} is not a directory")),
+    };
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    let Some(provider_key) = args
+        .get("provider")
+        .and_then(Value::as_str)
+        .and_then(crate::types::ProviderKey::parse)
+    else {
+        return error_response(id, "malformed_line", "task-start args.provider is required");
+    };
+    let number = args.get("number").and_then(Value::as_u64);
+    let linear = args
+        .get("linear")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|identifier| !identifier.is_empty());
+    let (root, branch, title, prompt) = match (number, linear) {
+        (Some(number), _) => match crate::tasks::plan_task(&cwd, number) {
+            Ok(plan) => (
+                plan.root,
+                format!("issue-{}", plan.issue.number),
+                format!("#{} {}", plan.issue.number, plan.issue.title),
+                plan.issue.prompt(),
+            ),
+            Err(error) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("cannot read issue #{number}: {error}"),
+                )
+            }
+        },
+        (None, Some(identifier)) => match crate::linear::fetch_issue(home, identifier) {
+            Ok(issue) => {
+                if issue.is_settled() {
+                    return error_response(
+                        id,
+                        "conflict",
+                        format!(
+                            "Linear issue {} is settled; only open issues become tasks",
+                            issue.identifier
+                        ),
+                    );
+                }
+                let root = match crate::worktree::repo_root(&cwd) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            "wrong_project",
+                            format!("task-start needs a git repository: {error}"),
+                        )
+                    }
+                };
+                (
+                    root,
+                    format!("linear-{}", issue.identifier.to_ascii_lowercase()),
+                    format!("{} {}", issue.identifier, issue.title),
+                    issue.prompt(),
+                )
+            }
+            Err(error) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("cannot read Linear issue {identifier}: {error}"),
+                )
+            }
+        },
+        (None, None) => {
+            return error_response(
+                id,
+                "malformed_line",
+                "task-start needs args.number or args.linear",
+            )
+        }
+    };
+    let worktree = match crate::tasks::create_branch_worktree(home, &root, &branch) {
+        Ok(worktree) => worktree,
+        Err(error) => {
+            return error_response(
+                id,
+                "conflict",
+                format!("cannot create task worktree: {error}"),
+            )
+        }
+    };
+    let builtin = provider_key.builtin();
+    let model = match args.get("model").and_then(Value::as_str) {
+        Some(model) if !model.is_empty() && model.chars().count() <= 256 => Some(model.to_string()),
+        Some(_) => return error_response(id, "malformed_line", "task-start args.model is invalid"),
+        None => match builtin {
+            Some(provider) => Some(
+                crate::config::resolve_config(home, &cwd)
+                    .for_provider(provider)
+                    .model
+                    .clone(),
+            ),
+            None => crate::config::configured_agents(home)
+                .ok()
+                .and_then(|agents| {
+                    agents
+                        .get(&provider_key)
+                        .and_then(|agent| agent.model.clone())
+                }),
+        },
+    };
+    let effort = match args.get("effort").and_then(Value::as_str) {
+        Some(effort) if crate::types::effort_values(&provider_key).contains(&effort) => {
+            Some(effort.to_string())
+        }
+        Some(_) => {
+            return error_response(
+                id,
+                "malformed_line",
+                "task-start args.effort is not offered by this harness",
+            )
+        }
+        None => None,
+    };
+    let thread = match store.create_thread(crate::store::NewThread {
+        title: title.clone(),
+        cwd: worktree.path.to_string_lossy().to_string(),
+        current_provider: builtin.unwrap_or(crate::types::ProviderId::Codex),
+        provider_key: Some(provider_key.clone()),
+        current_model: model,
+    }) {
+        Ok(thread) => thread,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    if let Some(effort) = effort.as_deref() {
+        if let Err(error) = store.set_thread_effort(&thread.id, Some(effort)) {
+            return error_response(id, "internal", error.to_string());
+        }
+    }
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::TaskStart,
+        &json!({
+            "provider": provider_key.as_str(),
+            "number": number,
+            "linear": linear,
+            "branch": worktree.branch,
+            "path": worktree.path.display().to_string(),
+            "title": title,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    let mut thread = thread;
+    thread.reasoning_effort = effort;
+    response(
+        id,
+        json!({
+            "thread": crate::host_commands::thread_json(&thread),
+            "prompt": prompt,
+            "branch": worktree.branch,
+            "path": worktree.path.display().to_string(),
         }),
     )
 }
@@ -8860,6 +9159,155 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tasks_list_and_start_create_a_worktree_thread_and_audit() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "task@example.com"]);
+        git(&["config", "user.name", "task"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("README.md"), "# task\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/repo.git",
+        ]);
+        let gh = repo.path().join("fake-gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"nameWithOwner":"example/repo"}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  printf '%s\n' '[{"number":12,"title":"Fix the parser","url":"https://github.com/example/repo/issues/12","body":"The parser drops tokens.","state":"OPEN","labels":[{"name":"bug"}]}]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"number":12,"title":"Fix the parser","url":"https://github.com/example/repo/issues/12","body":"The parser drops tokens.","state":"OPEN","labels":[{"name":"bug"}]}'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+        let cwd = repo.path().to_string_lossy().to_string();
+
+        std::env::set_var("BATON_GH_BIN", &gh);
+        let listed = request(&read, 1, "tasks-list", json!({"cwd": cwd}));
+        std::env::remove_var("BATON_GH_BIN");
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["repo"], "example/repo");
+        assert_eq!(listed["result"]["issues"][0]["number"], 12);
+        assert_eq!(listed["result"]["issues"][0]["labels"][0], "bug");
+        assert!(listed["result"]["linear"].as_array().unwrap().is_empty());
+
+        let missing_cwd = request(&read, 2, "tasks-list", json!({"cwd": "/no/such/dir"}));
+        assert_eq!(missing_cwd["error"]["code"], "wrong_project");
+        let denied = request(
+            &read,
+            3,
+            "task-start",
+            json!({"cwd": cwd, "provider": "codex", "number": 12}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(
+            &operate,
+            4,
+            "task-start",
+            json!({"cwd": cwd, "provider": "codex"}),
+        );
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let unknown = request(
+            &operate,
+            5,
+            "task-start",
+            json!({"cwd": cwd, "provider": "codex", "number": 99}),
+        );
+        assert_eq!(unknown["error"]["code"], "not_found");
+
+        std::env::set_var("BATON_GH_BIN", &gh);
+        let started = request(
+            &operate,
+            6,
+            "task-start",
+            json!({"cwd": cwd, "provider": "codex", "number": 12, "effort": "high"}),
+        );
+        std::env::remove_var("BATON_GH_BIN");
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["result"]["thread"]["title"], "#12 Fix the parser");
+        assert!(
+            started["result"]["branch"]
+                .as_str()
+                .unwrap()
+                .ends_with("/issue-12"),
+            "{started}"
+        );
+        assert!(started["result"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Work on issue #12"));
+        assert!(started["result"]["thread"]["cwd"]
+            .as_str()
+            .unwrap()
+            .contains("/worktrees/"));
+        assert_eq!(started["result"]["thread"]["effort"], "high");
+        assert_eq!(started["result"]["thread"]["provider"], "codex");
+        let thread_id = started["result"]["thread"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit.iter().any(|event| event.action == "task.start"
+            && event.thread_id.as_deref() == Some(thread_id.as_str())));
     }
 
     #[cfg(unix)]

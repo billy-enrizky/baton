@@ -1,7 +1,7 @@
 const WORKSPACE_PATH = "workspace.html";
 const DEFAULT_TIMEOUT_MS = 15000;
 const LONG_TIMEOUT_MS = 120000;
-const LONG_COMMANDS = new Set(["local-import", "openbrowser-install"]);
+const LONG_COMMANDS = new Set(["local-import", "openbrowser-install", "tasks-list", "task-start"]);
 
 type Pending = {
   resolve: (value: unknown) => void;

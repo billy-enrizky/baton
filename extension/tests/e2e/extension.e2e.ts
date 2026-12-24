@@ -4197,6 +4197,49 @@ try {
     { timeout: 15000 },
   );
 
+  // Auth banner: a signed-out harness shows the Orca-style banner above the
+  // composer, its action opens Settings accounts, and clearing the marker
+  // hides the banner.
+  const authDb = new Database(join(batonHome, "baton.sqlite"));
+  authDb.exec("PRAGMA busy_timeout = 5000");
+  authDb
+    .query(
+      "insert or replace into profile_sign_outs (provider, profile, signed_out_at) values ('codex', '', ?)",
+    )
+    .run(new Date().toISOString());
+  authDb.close();
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace
+    .locator('.sidebar .thread-row-wrap:has(.thread-row__provider:text-is("codex")) .thread-row')
+    .first()
+    .click();
+  const authBanner = workspace.locator("[data-auth-banner]");
+  await authBanner.waitFor({ timeout: 15000 });
+  if ((await authBanner.getAttribute("data-auth-banner")) !== "signed-out") {
+    throw new Error(
+      `unexpected auth banner: ${await authBanner.getAttribute("data-auth-banner")}`,
+    );
+  }
+  if (!(await authBanner.textContent())?.includes("isn't signed in")) {
+    throw new Error(`auth banner text is wrong: ${await authBanner.textContent()}`);
+  }
+  if (process.env.BATON_E2E_AUTH_BANNER_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_AUTH_BANNER_SCREENSHOT });
+  }
+  await authBanner.locator('[data-action="auth-banner-action"]').click();
+  await workspace.locator("#settings-accounts").waitFor({ timeout: 15000 });
+  const clearAuthDb = new Database(join(batonHome, "baton.sqlite"));
+  clearAuthDb.exec("PRAGMA busy_timeout = 5000");
+  clearAuthDb.query("delete from profile_sign_outs").run();
+  clearAuthDb.close();
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-auth-banner]').waitFor({ state: "detached", timeout: 15000 });
+  await workspace.locator('[data-rail="threads"]').click();
+
   // Tasks: GitHub issues through the host gh reader, Linear reported as
   // unconfigured, search, and starting a task creates a worktree thread.
   await workspace.locator('[data-rail="tasks"]').click();

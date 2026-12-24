@@ -68,6 +68,7 @@ import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
+import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { TasksPage } from "./TasksPage";
 import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
 import {
@@ -716,6 +717,10 @@ export function App() {
     ? "Baton"
     : thread?.title?.trim() || "New thread";
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
+  const activeProviderProfiles = profileCatalog?.providers.find(
+    (entry) => entry.id === selected,
+  );
+  const authNotice = harnessAuthNotice(selectedHarness, activeProviderProfiles);
   const activeCwd = (thread?.cwd ?? cwd).trim();
   const taskCwd = (
     projectScope ||
@@ -2391,6 +2396,18 @@ export function App() {
     setProjectSettings(next);
     await chrome.storage.local.set({ projectSettings: next });
     setProjectSaved(true);
+  }
+
+  function resolveAuthNotice(notice: HarnessAuthNotice) {
+    if (notice.action === "api-key" && !homeView) {
+      setSessionSettingsOpen(true);
+      void chrome.storage.local.set({ sessionSettingsOpen: true });
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLInputElement>('input[name="apiKey"]')?.focus(),
+      );
+      return;
+    }
+    revealWorkspace("settings", "settings-accounts");
   }
 
   function revealWorkspace(section: WorkspaceSection, target?: string) {
@@ -6967,6 +6984,23 @@ export function App() {
         aria-labelledby="composer-heading"
       >
         <h2 id="composer-heading">New turn</h2>
+        {authNotice ? (
+          <div
+            className="composer__auth-banner"
+            role="status"
+            data-auth-banner={authNotice.kind}
+          >
+            <ExclamationTriangleIcon aria-hidden width={14} height={14} />
+            <span className="composer__auth-message">{authNotice.message}</span>
+            <button
+              type="button"
+              data-action="auth-banner-action"
+              onClick={() => resolveAuthNotice(authNotice)}
+            >
+              {authNotice.actionLabel}
+            </button>
+          </div>
+        ) : null}
         {attachments.length > 0 ? (
           <ul className="composer__attachments" data-attachments aria-label="Attachments">
             {attachments.map((attachment) => (

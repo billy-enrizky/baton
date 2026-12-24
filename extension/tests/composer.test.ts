@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  composerTriggerLabel,
+  filterModelOptions,
   pickComposerValue,
   resolveComposerSelection,
 } from "../src/workspace/composer";
@@ -51,5 +53,22 @@ describe("composer selection", () => {
     });
     expect(pickComposerValue(["default"], null)).toBe("default");
     expect(pickComposerValue([], "high")).toBe("high");
+  });
+
+  test("filters picker models by case-insensitive substring", () => {
+    const models = ["gpt-6.3-astra", "gpt-6.1-sol", "claude-opus-5-5"];
+    expect(filterModelOptions(models, "  SOL ")).toEqual(["gpt-6.1-sol"]);
+    expect(filterModelOptions(models, "gpt")).toEqual(["gpt-6.3-astra", "gpt-6.1-sol"]);
+    expect(filterModelOptions(models, "")).toBe(models);
+    expect(filterModelOptions(models, "missing")).toEqual([]);
+  });
+
+  test("formats the picker trigger labels", () => {
+    expect(
+      composerTriggerLabel({ harness: "Codex", model: "gpt-6.3-astra", effort: "high" }),
+    ).toEqual({ harness: "Codex", model: "gpt-6.3-astra", effort: "high" });
+    expect(
+      composerTriggerLabel({ harness: "", model: "", effort: "default" }),
+    ).toEqual({ harness: "Harness", model: "Default model", effort: "" });
   });
 });

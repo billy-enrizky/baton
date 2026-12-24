@@ -46,3 +46,22 @@ export function resolveComposerSelection(
     effort: pickComposerValue(catalog.efforts, preferred.effort),
   };
 }
+
+export function filterModelOptions(models: string[], query: string) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return models;
+  return models.filter((model) => model.toLowerCase().includes(needle));
+}
+
+export function composerTriggerLabel(input: {
+  harness: string;
+  model: string;
+  effort: string;
+}) {
+  return {
+    harness: input.harness || "Harness",
+    model: input.model || "Default model",
+    effort:
+      input.effort && input.effort !== "default" ? input.effort : "",
+  };
+}

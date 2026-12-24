@@ -111,6 +111,7 @@ import {
   filterSchedules,
   formatScheduleTimestamp,
   scheduleCounts,
+  scheduleRunSource,
   scheduleThreadLabel,
   validateScheduleForm,
   type ScheduleForm,
@@ -632,6 +633,12 @@ export function App() {
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [schedulesBusy, setSchedulesBusy] = useState(false);
   const [scheduleQuery, setScheduleQuery] = useState("");
+  const [automationTab, setAutomationTab] = useState<"automations" | "runs">(
+    "automations",
+  );
+  const [allScheduleRuns, setAllScheduleRuns] = useState<ScheduleRun[]>([]);
+  const [allRunsBusy, setAllRunsBusy] = useState(false);
+  const [allRunsLoaded, setAllRunsLoaded] = useState(false);
   const [scheduleForm, setScheduleForm] = useState<ScheduleForm>({
     thread: "",
     cron: "",
@@ -1215,6 +1222,9 @@ export function App() {
 
   useEffect(() => {
     if (homeView || workspaceSection !== "automations") return;
+    if (automationTab === "runs" && !allRunsLoaded && !allRunsBusy) {
+      void refreshAllScheduleRuns();
+    }
     if (!schedulesLoaded && !schedulesBusy) {
       void refreshSchedules();
     }
@@ -1563,6 +1573,22 @@ export function App() {
       setSchedulesLoaded(true);
     } finally {
       setSchedulesBusy(false);
+    }
+  }
+
+  async function refreshAllScheduleRuns() {
+    setAllRunsBusy(true);
+    setError(null);
+    try {
+      const page = await request<{ runs: ScheduleRun[] }>("schedule-runs", {
+        limit: 20,
+      });
+      setAllScheduleRuns(page.runs);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setAllRunsBusy(false);
+      setAllRunsLoaded(true);
     }
   }
 
@@ -5756,6 +5782,35 @@ export function App() {
             </button>
           </div>
         </div>
+        <div className="automations__tabs" role="tablist" aria-label="Automations views">
+          <button
+            type="button"
+            role="tab"
+            id="automations-tab-list"
+            aria-selected={automationTab === "automations"}
+            aria-controls="automations-panel-list"
+            data-action="automations-tab"
+            data-tab="automations"
+            onClick={() => setAutomationTab("automations")}
+          >
+            Automations
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="automations-tab-runs"
+            aria-selected={automationTab === "runs"}
+            aria-controls="automations-panel-runs"
+            data-action="automations-tab"
+            data-tab="runs"
+            onClick={() => {
+              setAutomationTab("runs");
+              void refreshAllScheduleRuns();
+            }}
+          >
+            Runs
+          </button>
+        </div>
         <p className="workspace__detail">
           Run a prompt on a five-field cron schedule in the host's local time.
           The Baton host owns scheduling and records every change in the audit
@@ -5772,7 +5827,13 @@ export function App() {
           <div><strong>{scheduleStats.paused}</strong><span>Paused</span></div>
           <div><strong>{scheduleStats.total}</strong><span>Total</span></div>
         </div>
-        <div className="automations__grid">
+        {automationTab === "automations" ? (
+        <div
+          className="automations__grid"
+          role="tabpanel"
+          id="automations-panel-list"
+          aria-labelledby="automations-tab-list"
+        >
           <section
             className="automations__panel"
             aria-labelledby="automation-create-heading"
@@ -6024,6 +6085,59 @@ export function App() {
             )}
           </section>
         </div>
+        ) : (
+          <section
+            className="automations__panel"
+            role="tabpanel"
+            id="automations-panel-runs"
+            aria-labelledby="automations-tab-runs"
+            data-automation-runs
+          >
+            <div className="automations__panel-head">
+              <h3>Recent runs</h3>
+              <span>
+                {allScheduleRuns.length === 0
+                  ? "No runs"
+                  : countLabel(allScheduleRuns.length, "run")}
+              </span>
+            </div>
+            {allRunsBusy && !allRunsLoaded ? (
+              <p className="automations__empty">Loading runs...</p>
+            ) : allScheduleRuns.length === 0 ? (
+              <p className="automations__empty">
+                No automation runs yet. Run one now from the Automations tab or
+                wait for its next cron tick.
+              </p>
+            ) : (
+              <ul className="automations__list" data-automation-run-list>
+                {allScheduleRuns.map((run) => {
+                  const source = scheduleRunSource(run, schedules);
+                  return (
+                    <li key={run.id} data-automation-run={run.id} data-run-trigger={run.trigger}>
+                      <div className="automations__item-head">
+                        <strong title={source.prompt}>
+                          {source.prompt || "(automation removed)"}
+                        </strong>
+                        <span
+                          className="automations__run-status"
+                          data-run-status={run.status}
+                        >
+                          {run.status}
+                        </span>
+                      </div>
+                      <div className="automations__meta">
+                        {source.expression ? <code>{source.expression}</code> : null}
+                        <span>{run.trigger}</span>
+                        <span>{formatScheduleTimestamp(run.created_at)}</span>
+                        {run.error ? <span>{run.error}</span> : null}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
         {scheduleNotice ? (
           <p className="workspace__detail" role="status" data-schedule-notice>
             {scheduleNotice}

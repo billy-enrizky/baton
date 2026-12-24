@@ -26,17 +26,22 @@ const TerminalPane = lazy(() =>
 import {
   ActivityLogIcon,
   ChatBubbleIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CodeIcon,
   ColumnsIcon,
+  ExternalLinkIcon,
   FileIcon,
   GearIcon,
   GlobeIcon,
   HamburgerMenuIcon,
   LayersIcon,
+  MagnifyingGlassIcon,
   PaperPlaneIcon,
   PlusIcon,
   ReaderIcon,
   RocketIcon,
+  SewingPinIcon,
 } from "@radix-ui/react-icons";
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
@@ -171,7 +176,13 @@ function roleLabel(role: string) {
   return roleLabels[role] ?? "Message";
 }
 
-function TranscriptMessage({ message }: { message: Message }) {
+function TranscriptMessage({
+  message,
+  workedFor,
+}: {
+  message: Message;
+  workedFor?: string | null;
+}) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed" | "unavailable">(
     "idle",
   );
@@ -211,11 +222,22 @@ function TranscriptMessage({ message }: { message: Message }) {
           ? "Copy unavailable"
           : "Copy";
   const copyAccessibleLabel = copyState === "idle" ? "Copy assistant message" : copyLabel;
+  const isConversational = message.role === "user" || message.role === "assistant";
   return (
-    <article data-role={message.role}>
-      <div className="transcript__message-header">
-        <h3>{roleLabel(message.role)}</h3>
-        {message.role === "assistant" ? (
+    <article
+      className={`transcript__message transcript__message--${message.role}`}
+      data-role={message.role}
+    >
+      {message.role === "assistant" ? (
+        <div className="transcript__assistant-head">
+          {workedFor ? (
+            <span className="transcript__worked">
+              Worked for {workedFor}
+              <ChevronRightIcon aria-hidden width={12} height={12} />
+            </span>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             className="message-copy"
@@ -227,8 +249,15 @@ function TranscriptMessage({ message }: { message: Message }) {
           >
             {copyLabel}
           </button>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
+      {isConversational ? (
+        <h3 className="sr-only">{roleLabel(message.role)}</h3>
+      ) : (
+        <div className="transcript__message-header">
+          <h3>{roleLabel(message.role)}</h3>
+        </div>
+      )}
       <MessageBody text={message.text} role={message.role} />
     </article>
   );
@@ -240,6 +269,62 @@ function isCloseAction(kind: TabActionKind) {
 
 function countLabel(count: number, singular: string, plural = `${singular}s`) {
   return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function workspaceName(path: string) {
+  const clean = path.trim().replace(/[\\/]+$/, "");
+  if (!clean) return "Workspace";
+  const segment = clean.split(/[\\/]/).pop();
+  return segment || clean;
+}
+
+function projectInitials(name: string) {
+  const parts = name
+    .replace(/[^a-zA-Z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const first = parts[0]?.[0] ?? "W";
+  const second = parts[1]?.[0] ?? "";
+  return `${first}${second}`.toUpperCase();
+}
+
+function formatWorkDuration(milliseconds: number) {
+  const seconds = Math.max(1, Math.round(milliseconds / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return remainder === 0 ? `${minutes}m` : `${minutes}m ${remainder}s`;
+}
+
+function workedForTurn(messages: Message[], message: Message) {
+  if (message.role !== "assistant") return null;
+  const sameTurn = messages.filter(
+    (entry) => entry.turn === message.turn && entry.id <= message.id,
+  );
+  if (sameTurn[0]?.role === "assistant" && sameTurn[0]?.id !== message.id) return null;
+  const firstAssistant = sameTurn.find((entry) => entry.role === "assistant");
+  if (firstAssistant?.id !== message.id) return null;
+  const times = messages
+    .filter((entry) => entry.turn === message.turn)
+    .map((entry) => Date.parse(entry.created_at))
+    .filter(Number.isFinite);
+  if (times.length < 2) return null;
+  const elapsed = Math.max(...times) - Math.min(...times);
+  return elapsed >= 500 ? formatWorkDuration(elapsed) : null;
+}
+
+function diffStats(diff: string | null) {
+  if (!diff) return { files: 0, additions: 0, deletions: 0 };
+  let files = 0;
+  let additions = 0;
+  let deletions = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("diff --git ")) files += 1;
+    else if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) deletions += 1;
+  }
+  return { files, additions, deletions };
 }
 
 type BridgeState =
@@ -314,8 +399,8 @@ export function App() {
   const [quickCommands, setQuickCommands] = useState<
     { id: string; label: string; command: string }[]
   >([]);
-  const [theme, setTheme] = useState("system");
-  const [accent, setAccent] = useState("#2dd4bf");
+  const [theme, setTheme] = useState("dark");
+  const [accent, setAccent] = useState("#6c9ef8");
   const [customColors, setCustomColors] = useState(false);
   const [themeBg, setThemeBg] = useState("#ffffff");
   const [themeText, setThemeText] = useState("#000000");
@@ -432,6 +517,18 @@ export function App() {
     ? "Baton"
     : thread?.title?.trim() || "New thread";
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
+  const activeCwd = (thread?.cwd ?? cwd).trim();
+  const activeProjectSettings = projectSettings[activeCwd];
+  const projectLabel =
+    activeProjectSettings?.name?.trim() || workspaceName(activeCwd);
+  const projectMark = projectInitials(projectLabel);
+  const activeWorktree =
+    worktrees.find((entry) => entry.path === activeCwd) ??
+    worktrees.find((entry) => entry.path === thread?.cwd);
+  const branchLabel =
+    activeWorktree?.branch ?? (activeWorktree?.detached ? "detached HEAD" : "");
+  const changeStats = diffStats(latestDiff?.diff ?? null);
+  const providerLabel = selectedHarness?.name ?? thread?.provider ?? "Harness";
   const configuredHarnessCount = localImport
     ? localImport.settings.filter((settings) => settings.configured).length
     : 0;
@@ -468,33 +565,66 @@ export function App() {
   const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
   const running = unpinned.filter((entry) => entry.running_turns > 0);
   const idle = unpinned.filter((entry) => entry.running_turns === 0);
-  const renderThreadRow = (entry: ThreadSummary, index: number) => (
-    <li key={entry.id} className="thread-row-wrap">
-      <button
-        type="button"
-        className="thread-row"
-        data-thread-id={entry.id}
-        data-thread-index={index}
-        aria-current={thread?.id === entry.id ? "true" : undefined}
-        onClick={() => openThread(entry)}
-        onKeyDown={(event) => threadKey(event, index)}
+  const renderThreadRow = (entry: ThreadSummary, index: number) => {
+    const entryProject =
+      projectSettings[entry.cwd]?.name?.trim() || workspaceName(entry.cwd);
+    const isPinned = pinnedThreads.includes(entry.id);
+    return (
+      <li
+        key={entry.id}
+        className="thread-row-wrap"
+        data-running={entry.running_turns > 0 ? "true" : "false"}
       >
-        <span className="thread-row__title">{entry.title}</span>
-        <span className="thread-row__provider">
-          {entry.archived ? `${entry.provider}, archived` : entry.provider}
-        </span>
-      </button>
-      <button
-        type="button"
-        className="thread-pin"
-        data-action="pin-thread"
-        data-thread-id={entry.id}
-        onClick={() => togglePin(entry.id)}
-      >
-        {pinnedThreads.includes(entry.id) ? "Unpin" : "Pin"}
-      </button>
-    </li>
-  );
+        <button
+          type="button"
+          className="thread-row"
+          data-thread-id={entry.id}
+          data-thread-index={index}
+          aria-current={thread?.id === entry.id ? "true" : undefined}
+          onClick={() => openThread(entry)}
+          onKeyDown={(event) => threadKey(event, index)}
+        >
+          <span className="thread-row__eyebrow">
+            <span className="project-mark" aria-hidden="true">
+              {projectInitials(entryProject)}
+            </span>
+            <span className="thread-row__project">{entryProject}</span>
+            {entry.running_turns > 0 ? (
+              <span className="thread-row__state">
+                <span className="live-dot" aria-hidden="true" />
+                Running
+              </span>
+            ) : null}
+            {entry.archived ? (
+              <span className="thread-row__state">Archived</span>
+            ) : null}
+          </span>
+          <span className="thread-row__title">{entry.title}</span>
+          <span className="thread-row__meta">
+            <span className="thread-row__provider">
+              {entry.archived
+                ? `${entry.provider}, archived`
+                : entry.id === thread?.id && branchLabel
+                  ? branchLabel
+                  : entry.provider}
+            </span>
+            {isPinned ? <span className="thread-row__pinned">Pinned</span> : null}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="thread-pin"
+          data-action="pin-thread"
+          data-thread-id={entry.id}
+          aria-label={`${isPinned ? "Unpin" : "Pin"} ${entry.title}`}
+          title={isPinned ? "Unpin thread" : "Pin thread"}
+          onClick={() => togglePin(entry.id)}
+        >
+          <SewingPinIcon aria-hidden width={13} height={13} />
+        </button>
+      </li>
+    );
+  };
 
   useEffect(() => {
     const root = document.documentElement;
@@ -2987,85 +3117,103 @@ export function App() {
             type="button"
             data-rail="workspaces"
             aria-expanded={workspaceListOpen}
+            aria-label="Workspaces"
+            title="Workspaces"
             onClick={() => {
               openThreads();
               toggleWorkspaceList();
             }}
           >
             <LayersIcon aria-hidden width={16} height={16} />
-            Workspaces
+            <span className="rail-label">Workspaces</span>
           </button>
           <button
             type="button"
             data-rail="threads"
             aria-current={workspaceSection === "threads" ? "page" : undefined}
+            aria-label="Threads"
+            title="Threads"
             onClick={openThreads}
           >
             <ChatBubbleIcon aria-hidden width={16} height={16} />
-            Threads
+            <span className="rail-label">Threads</span>
           </button>
           <button
             type="button"
             data-rail="activity"
             aria-current={workspaceSection === "activity" ? "page" : undefined}
+            aria-label="Activity"
+            title="Activity"
             onClick={() => revealWorkspace("activity")}
           >
             <ActivityLogIcon aria-hidden width={16} height={16} />
-            Activity
+            <span className="rail-label">Activity</span>
           </button>
           <button
             type="button"
             data-rail="changes"
             aria-current={workspaceSection === "changes" ? "page" : undefined}
+            aria-label="Changes"
+            title="Changes"
             onClick={() => revealWorkspace("changes")}
           >
             <CodeIcon aria-hidden width={16} height={16} />
-            Changes
+            <span className="rail-label">Changes</span>
           </button>
           <button
             type="button"
             data-rail="files"
             aria-current={workspaceSection === "files" ? "page" : undefined}
+            aria-label="Files"
+            title="Files"
             onClick={() => revealWorkspace("files")}
           >
             <FileIcon aria-hidden width={16} height={16} />
-            Files
+            <span className="rail-label">Files</span>
           </button>
           <button
             type="button"
             data-rail="usage"
             aria-current={workspaceSection === "usage" ? "page" : undefined}
+            aria-label="Usage"
+            title="Usage"
             onClick={() => revealWorkspace("usage")}
           >
             <ReaderIcon aria-hidden width={16} height={16} />
-            Usage
+            <span className="rail-label">Usage</span>
           </button>
           <button
             type="button"
             data-rail="browser"
             aria-current={workspaceSection === "browser" ? "page" : undefined}
+            aria-label="Browser"
+            title="Browser"
             onClick={() => revealWorkspace("browser")}
           >
             <GlobeIcon aria-hidden width={16} height={16} />
-            Browser
+            <span className="rail-label">Browser</span>
           </button>
           <button
             type="button"
             data-rail="openbrowser"
             aria-current={workspaceSection === "openbrowser" ? "page" : undefined}
+            aria-label="OpenBrowser"
+            title="OpenBrowser"
             onClick={() => revealWorkspace("openbrowser")}
           >
             <RocketIcon aria-hidden width={16} height={16} />
-            OpenBrowser
+            <span className="rail-label">OpenBrowser</span>
           </button>
           <button
             type="button"
             data-rail="settings"
             aria-current={workspaceSection === "settings" ? "page" : undefined}
+            aria-label="Settings"
+            title="Settings"
             onClick={() => revealWorkspace("settings")}
           >
             <GearIcon aria-hidden width={16} height={16} />
-            Settings
+            <span className="rail-label">Settings</span>
           </button>
         </nav>
       ) : null}
@@ -3084,51 +3232,73 @@ export function App() {
             aria-label="Baton home"
             onClick={goHome}
           >
-            Baton
+            <span className="brand-mark" aria-hidden="true">
+              B
+            </span>
+            <span>Baton</span>
           </button>
           <span
             className="environment-pill"
             data-environment={bridge.kind}
             title={status}
           >
-            {environmentLabel}
+            <span className="environment-dot" aria-hidden="true" />{environmentLabel}
           </span>
           <div className="sidebar__history" aria-label="History">
             <button
               type="button"
               data-action="history-back"
               aria-label="Back"
+              title="Back"
               onClick={() => window.history.back()}
             >
-              Back
+              <ChevronLeftIcon aria-hidden width={14} height={14} />
+              <span className="sr-only">Back</span>
             </button>
             <button
               type="button"
               data-action="history-forward"
               aria-label="Forward"
+              title="Forward"
               onClick={() => window.history.forward()}
             >
-              Forward
+              <ChevronRightIcon aria-hidden width={14} height={14} />
+              <span className="sr-only">Forward</span>
             </button>
           </div>
+          <button
+            type="button"
+            className="sidebar__collapse"
+            data-action="collapse-sidebar"
+            aria-label="Collapse sidebar"
+            title="Collapse sidebar (Ctrl+B)"
+            onClick={toggleSidebar}
+          >
+            <ChevronLeftIcon aria-hidden width={14} height={14} />
+          </button>
         </div>
         <div className="sidebar__subheader">
-          <h2>Threads</h2>
+          <h2 className="sr-only">Threads</h2>
           <div className="sidebar__actions">
             <button
               type="button"
               data-action="resume-session"
+              aria-label="Resume local session"
+              title="Resume local session"
               onClick={() => void loadSessions()}
             >
-              Resume
+              <ReaderIcon aria-hidden width={14} height={14} />
+              <span className="sidebar__action-label">Resume</span>
             </button>
             <button
               type="button"
               data-action="new-thread"
+              aria-label="New thread"
+              title="New thread"
               onClick={startNewThread}
             >
               <PlusIcon aria-hidden width={14} height={14} />
-              New thread
+              <span className="sidebar__action-label">New thread</span>
             </button>
           </div>
         </div>
@@ -3168,10 +3338,12 @@ export function App() {
           </section>
         ) : null}
         <label className="sidebar__search">
-          Search threads
+          <MagnifyingGlassIcon aria-hidden width={15} height={15} />
           <input
             ref={searchRef}
             type="search"
+            placeholder="Search threads"
+            aria-label="Search threads"
             value={threadQuery}
             onChange={(event) => setThreadQuery(event.target.value)}
             onKeyDown={(event) => {
@@ -3184,37 +3356,43 @@ export function App() {
             }}
           />
         </label>
-        <label className="sidebar__scope">
-          Project
-          <select
-            name="projectScope"
-            value={projectScope}
-            onChange={(event) => setProjectScope(event.target.value)}
-          >
-            <option value="">All projects</option>
-            {projects.map((cwd) => (
-              <option key={cwd} value={cwd}>
-                {cwd}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="sidebar__scope">
-          Status
-          <select
-            name="threadStatus"
-            value={threadStatus}
-            onChange={(event) => {
-              const next = event.target.value as "active" | "archived" | "all";
-              setThreadStatus(next);
-              void chrome.storage.local.set({ threadStatus: next });
-            }}
-          >
-            <option value="active">Active</option>
-            <option value="archived">Archived</option>
-            <option value="all">All</option>
-          </select>
-        </label>
+        <div className="sidebar__scopes">
+          <label className="sidebar__scope">
+            <span className="sr-only">Project</span>
+            <select
+              name="projectScope"
+              aria-label="Project scope"
+              title="Project scope"
+              value={projectScope}
+              onChange={(event) => setProjectScope(event.target.value)}
+            >
+              <option value="">All projects</option>
+              {projects.map((cwd) => (
+                <option key={cwd} value={cwd}>
+                  {cwd}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="sidebar__scope">
+            <span className="sr-only">Status</span>
+            <select
+              name="threadStatus"
+              aria-label="Thread status"
+              title="Thread status"
+              value={threadStatus}
+              onChange={(event) => {
+                const next = event.target.value as "active" | "archived" | "all";
+                setThreadStatus(next);
+                void chrome.storage.local.set({ threadStatus: next });
+              }}
+            >
+              <option value="active">Active</option>
+              <option value="archived">Archived</option>
+              <option value="all">All</option>
+            </select>
+          </label>
+        </div>
         {workspaceListOpen ? (
           <section
             className="workspace-list"
@@ -3310,21 +3488,39 @@ export function App() {
         ) : null}
         {pinned.length > 0 ? (
           <section data-thread-section="pinned">
-            <h3>Pinned</h3>
+            <h3>
+              <span>Pinned</span>
+              <span>{pinned.length}</span>
+            </h3>
             <ul className="thread-list">
               {pinned.map((entry, index) => renderThreadRow(entry, index))}
             </ul>
           </section>
         ) : null}
         <section data-thread-section={running.length > 0 ? "active" : "threads"}>
-          <h3>{running.length > 0 ? "Active" : "Threads"}</h3>
+          <h3>
+            <span>{running.length > 0 ? "Active" : "Threads"}</span>
+            <span>{running.length > 0 ? running.length : idle.length}</span>
+          </h3>
           <ul className="thread-list">
-            {running.map((entry, index) => renderThreadRow(entry, index))}
-            {idle.map((entry, index) =>
-              renderThreadRow(entry, running.length + index),
+            {(running.length > 0 ? running : idle).map((entry, index) =>
+              renderThreadRow(entry, index),
             )}
           </ul>
         </section>
+        {running.length > 0 && idle.length > 0 ? (
+          <section data-thread-section="settled">
+            <h3>
+              <span>Settled</span>
+              <span>{idle.length}</span>
+            </h3>
+            <ul className="thread-list">
+              {idle.map((entry, index) =>
+                renderThreadRow(entry, running.length + index),
+              )}
+            </ul>
+          </section>
+        ) : null}
         <div
           className="sidebar__resize"
           role="separator"
@@ -3341,23 +3537,32 @@ export function App() {
           <button
             type="button"
             data-action="footer-activity"
+            aria-label="Activity"
+            title="Activity"
             onClick={() => revealWorkspace("activity", "activity-heading")}
           >
-            Activity
+            <ActivityLogIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Activity</span>
           </button>
           <button
             type="button"
             data-action="footer-usage"
+            aria-label="Usage"
+            title="Usage"
             onClick={() => revealWorkspace("usage", "usage-heading")}
           >
-            Usage
+            <ReaderIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Usage</span>
           </button>
           <button
             type="button"
             data-action="footer-settings"
+            aria-label="Settings"
+            title="Settings"
             onClick={() => revealWorkspace("settings", "settings-heading")}
           >
-            Settings
+            <GearIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Settings</span>
           </button>
         </div>
       </aside>
@@ -3369,35 +3574,66 @@ export function App() {
             data-action="toggle-sidebar"
             aria-expanded={sidebarOpen}
             aria-controls="thread-sidebar"
+            aria-label="Toggle sidebar"
+            title="Toggle sidebar (Ctrl+B)"
             onClick={toggleSidebar}
           >
             <HamburgerMenuIcon aria-hidden width={16} height={16} />
-            Threads
+            <span className="sr-only">Threads</span>
           </button>
-          <h1 title={workspaceTitle}>{workspaceTitle}</h1>
+          {homeView ? (
+            <h1 title={workspaceTitle}>{workspaceTitle}</h1>
+          ) : (
+            <div className="workspace__crumbs">
+              <span className="project-mark" aria-hidden="true">
+                {projectMark}
+              </span>
+              <span
+                className="workspace__project-name"
+                title={activeCwd || "Workspace"}
+              >
+                {projectLabel}
+              </span>
+              <span className="workspace__crumb-sep" aria-hidden="true">
+                /
+              </span>
+              <h1 title={workspaceTitle}>{workspaceTitle}</h1>
+            </div>
+          )}
           {!homeView ? (
             <div className="workspace__actions">
-              <span className="workspace__version">v{version}</span>
+              <span className="workspace__version sr-only">v{version}</span>
               <button
                 type="button"
                 data-action="open-terminal"
                 aria-expanded={rightPanelOpen && rightPanelTab === "terminal"}
+                aria-label="Open terminal"
                 title="Open terminal (Alt+T)"
                 onClick={openTerminalPanel}
               >
-                Terminal
+                <CodeIcon aria-hidden width={16} height={16} />
+                <span className="sr-only">Terminal</span>
               </button>
               <button
                 type="button"
                 data-action="toggle-right-panel"
                 aria-expanded={rightPanelOpen}
+                aria-label="Toggle right panel"
+                title="Toggle right panel"
                 onClick={toggleRightPanel}
               >
                 <ColumnsIcon aria-hidden width={16} height={16} />
-                Panel
+                <span className="sr-only">Panel</span>
               </button>
-              <button type="button" data-action="pop-out" onClick={popOut}>
-                Pop out
+              <button
+                type="button"
+                data-action="pop-out"
+                aria-label="Open in new window"
+                title="Open in new window"
+                onClick={popOut}
+              >
+                <ExternalLinkIcon aria-hidden width={16} height={16} />
+                <span className="sr-only">Pop out</span>
               </button>
             </div>
           ) : null}
@@ -3531,95 +3767,181 @@ export function App() {
           {error}
         </p>
       ) : null}
-      {approvals.length > 0 ? (
-        <section className="interactions" aria-labelledby="approvals-heading" data-approvals>
-          <h2 id="approvals-heading">Approvals</h2>
-          {approvals.map((approval) => (
-            <article key={approval.request_id} data-approval-id={approval.request_id}>
-              <h3>{approval.kind}</h3>
-              <p>{approval.summary}</p>
-              <div className="section-header__actions">
-                {approval.choices.map((choice) => (
-                  <button
-                    key={choice.id}
-                    type="button"
-                    data-action="approval-choice"
-                    data-choice={choice.id}
-                    disabled={interactionBusy}
-                    onClick={() => void respondApproval(approval.request_id, choice.id)}
-                  >
-                    {choice.label}
-                  </button>
-                ))}
+      {!homeView ? (
+        <div className="thread-inspector" data-thread-inspector>
+          {workspaceSection === "threads" ? (
+            <aside
+              className="context-card"
+              data-context-card
+              aria-label="Project context"
+            >
+              <div className="context-card__head">
+                <span className="project-mark" aria-hidden="true">
+                  {projectMark}
+                </span>
+                <div className="context-card__identity">
+                  <strong title={projectLabel}>{projectLabel}</strong>
+                  <span>{providerLabel}</span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-button"
+                  data-action="context-settings"
+                  aria-label="Project settings"
+                  title="Project settings"
+                  onClick={() => revealWorkspace("settings", "settings-heading")}
+                >
+                  <GearIcon aria-hidden width={15} height={15} />
+                </button>
               </div>
-            </article>
-          ))}
-        </section>
-      ) : null}
-      {questions.length > 0 ? (
-        <section className="interactions" aria-labelledby="questions-heading" data-questions>
-          <h2 id="questions-heading">Questions</h2>
-          {questions.map((question) => (
-            <article key={question.request_id} data-question-id={question.request_id}>
-              {question.questions.map((prompt) => (
-                <fieldset key={prompt.id}>
-                  <legend>{prompt.header}</legend>
-                  <p>{prompt.question}</p>
+              <dl className="context-card__facts">
+                <div>
+                  <dt>Workspace</dt>
+                  <dd title={activeCwd || "No workspace selected"}>
+                    {activeCwd || "No workspace selected"}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Branch</dt>
+                  <dd>{branchLabel || "Default branch"}</dd>
+                </div>
+                <div>
+                  <dt>Model</dt>
+                  <dd>{model || thread?.model || "Harness default"}</dd>
+                </div>
+              </dl>
+              <div className="context-card__actions">
+                <button
+                  type="button"
+                  data-action="context-files"
+                  onClick={() => openRightPanel("files")}
+                >
+                  <FileIcon aria-hidden width={14} height={14} />
+                  Files
+                </button>
+                <button
+                  type="button"
+                  data-action="context-terminal"
+                  onClick={openTerminalPanel}
+                >
+                  <CodeIcon aria-hidden width={14} height={14} />
+                  Terminal
+                </button>
+                <button
+                  type="button"
+                  data-action="context-diff"
+                  onClick={() => openRightPanel("changes")}
+                >
+                  <span>Diff</span>
+                  {changeStats.files > 0 ? (
+                    <span className="context-card__diff">
+                      <span className="diff-add">+{changeStats.additions}</span>
+                      <span className="diff-del">-{changeStats.deletions}</span>
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+            </aside>
+          ) : null}
+          {approvals.length > 0 ? (
+            <section
+              className="interactions interaction-card"
+              aria-labelledby="approvals-heading"
+              data-approvals
+            >
+              <h2 id="approvals-heading">Approval needed</h2>
+              {approvals.map((approval) => (
+                <article key={approval.request_id} data-approval-id={approval.request_id}>
+                  <h3>{approval.kind}</h3>
+                  <p>{approval.summary}</p>
                   <div className="section-header__actions">
-                    {prompt.options.map((option) => (
+                    {approval.choices.map((choice) => (
                       <button
-                        key={option.id}
+                        key={choice.id}
                         type="button"
-                        data-action="question-option"
-                        data-prompt={prompt.id}
-                        data-option={option.id}
-                        aria-pressed={
-                          answers[question.request_id]?.[prompt.id] === option.id
-                        }
-                        onClick={() =>
-                          setQuestionAnswer(question.request_id, prompt.id, option.id)
-                        }
+                        data-action="approval-choice"
+                        data-choice={choice.id}
+                        disabled={interactionBusy}
+                        onClick={() => void respondApproval(approval.request_id, choice.id)}
                       >
-                        {option.label}
+                        {choice.label}
                       </button>
                     ))}
                   </div>
-                  {prompt.allow_custom ? (
-                    <label>
-                      Custom answer
-                      <input
-                        type={prompt.secret ? "password" : "text"}
-                        data-action="question-custom"
-                        data-prompt={prompt.id}
-                        value={answers[question.request_id]?.[prompt.id] ?? ""}
-                        onChange={(event) =>
-                          setQuestionAnswer(
-                            question.request_id,
-                            prompt.id,
-                            event.target.value,
-                          )
-                        }
-                      />
-                    </label>
-                  ) : null}
-                </fieldset>
+                </article>
               ))}
-              <button
-                type="button"
-                data-action="answer-question"
-                disabled={
-                  interactionBusy ||
-                  question.questions.some(
-                    (prompt) => !answers[question.request_id]?.[prompt.id],
-                  )
-                }
-                onClick={() => void submitAnswers(question)}
-              >
-                Submit answers
-              </button>
-            </article>
-          ))}
-        </section>
+            </section>
+          ) : null}
+          {questions.length > 0 ? (
+            <section
+              className="interactions interaction-card"
+              aria-labelledby="questions-heading"
+              data-questions
+            >
+              <h2 id="questions-heading">Question</h2>
+              {questions.map((question) => (
+                <article key={question.request_id} data-question-id={question.request_id}>
+                  {question.questions.map((prompt) => (
+                    <fieldset key={prompt.id}>
+                      <legend>{prompt.header}</legend>
+                      <p>{prompt.question}</p>
+                      <div className="section-header__actions">
+                        {prompt.options.map((option) => (
+                          <button
+                            key={option.id}
+                            type="button"
+                            data-action="question-option"
+                            data-prompt={prompt.id}
+                            data-option={option.id}
+                            aria-pressed={
+                              answers[question.request_id]?.[prompt.id] === option.id
+                            }
+                            onClick={() =>
+                              setQuestionAnswer(question.request_id, prompt.id, option.id)
+                            }
+                          >
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                      {prompt.allow_custom ? (
+                        <label>
+                          Custom answer
+                          <input
+                            type={prompt.secret ? "password" : "text"}
+                            data-action="question-custom"
+                            data-prompt={prompt.id}
+                            value={answers[question.request_id]?.[prompt.id] ?? ""}
+                            onChange={(event) =>
+                              setQuestionAnswer(
+                                question.request_id,
+                                prompt.id,
+                                event.target.value,
+                              )
+                            }
+                          />
+                        </label>
+                      ) : null}
+                    </fieldset>
+                  ))}
+                  <button
+                    type="button"
+                    data-action="answer-question"
+                    disabled={
+                      interactionBusy ||
+                      question.questions.some(
+                        (prompt) => !answers[question.request_id]?.[prompt.id],
+                      )
+                    }
+                    onClick={() => void submitAnswers(question)}
+                  >
+                    Submit answers
+                  </button>
+                </article>
+              ))}
+            </section>
+          ) : null}
+        </div>
       ) : null}
       {!homeView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
@@ -4395,7 +4717,7 @@ export function App() {
       ) : null}
       {!homeView && workspaceSection === "threads" ? (
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
-        <h2 id="transcript-heading">Transcript</h2>
+        <h2 id="transcript-heading" className="sr-only">Transcript</h2>
         {findOpen ? (
           <div className="find-bar" data-find>
             <input
@@ -4434,13 +4756,48 @@ export function App() {
             )
           : messages
         ).map((message) => (
-          <TranscriptMessage key={message.id} message={message} />
+          <TranscriptMessage
+            key={message.id}
+            message={message}
+            workedFor={workedForTurn(messages, message)}
+          />
         ))}
         {live ? (
-          <article data-role="assistant" data-live="true">
-            <h3>Assistant</h3>
+          <article
+            className="transcript__message transcript__message--assistant transcript__message--live"
+            data-role="assistant"
+            data-live="true"
+          >
+            <div className="transcript__assistant-head">
+              <span className="transcript__worked transcript__worked--live">
+                <span className="live-spinner" aria-hidden="true" />
+                Working
+              </span>
+            </div>
+            <h3 className="sr-only">Assistant</h3>
             <MessageBody text={live} role="assistant" live />
           </article>
+        ) : turnRunning ? (
+          <div className="transcript__working" data-working>
+            <span className="live-dot" aria-hidden="true" />
+            Working...
+          </div>
+        ) : null}
+        {changeStats.files > 0 ? (
+          <section className="change-summary" data-change-summary>
+            <div className="change-summary__stat">
+              <strong>{countLabel(changeStats.files, "changed file")}</strong>
+              <span className="diff-add">+{changeStats.additions}</span>
+              <span className="diff-del">-{changeStats.deletions}</span>
+            </div>
+            <button
+              type="button"
+              data-action="open-diff"
+              onClick={() => openRightPanel("changes")}
+            >
+              Open diff
+            </button>
+          </section>
         ) : null}
       </section>
       ) : null}
@@ -4481,7 +4838,12 @@ export function App() {
         </section>
       ) : null}
       {thread ? (
-        <section className="queue" aria-labelledby="queue-heading" data-queue>
+        <section
+          className="queue"
+          aria-labelledby="queue-heading"
+          data-queue
+          data-empty={queue.length === 0 ? "true" : "false"}
+        >
           <div className="section-header">
             <h2 id="queue-heading">
               Queue{queue.length > 0 ? ` (${queue.length})` : ""}
@@ -4594,8 +4956,8 @@ export function App() {
         aria-labelledby="composer-heading"
       >
         <h2 id="composer-heading">New turn</h2>
-        <label>
-          Prompt
+        <label className="composer__prompt">
+          <span className="sr-only">Prompt</span>
           <div
             className="composer__field"
             data-composer-input
@@ -4605,7 +4967,7 @@ export function App() {
               name="prompt"
               rows={composerExpanded ? 8 : 1}
               value={prompt}
-              placeholder="Ask anything..."
+              placeholder="Ask anything, @ files, $ skills, / commands"
               onFocus={() => setComposerExpanded(true)}
               onBlur={() => {
                 if (!prompt.trim()) setComposerExpanded(false);
@@ -4657,59 +5019,83 @@ export function App() {
             ))}
           </ul>
         ) : null}
-        <div className="composer__controls">
-          <label>
-            Harness
-            <select
-              name="harness"
-              value={selected}
-              onChange={(event) => {
-                const harness = harnesses.find(
-                  (entry) => entry.id === event.target.value,
-                );
-                if (!harness) return;
-                setSelected(harness.id);
-                void loadHarness(harness);
-              }}
-            >
-              {harnesses.length === 0 ? <option value="">Loading...</option> : null}
-              {harnesses.map((harness) => (
-                <option key={harness.id} value={harness.id}>
-                  {harness.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Model
-            <select
-              name="model"
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-            >
-              {models.length === 0 ? <option value="">Loading...</option> : null}
-              {models.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Effort
-            <select
-              name="effort"
-              value={effort}
-              onChange={(event) => setEffort(event.target.value)}
-            >
-              {efforts.length === 0 ? <option value="">Loading...</option> : null}
-              {efforts.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </label>
+        <div className="composer__footer">
+          <div className="composer__controls">
+            <label title="Harness">
+              <span className="sr-only">Harness</span>
+              <select
+                name="harness"
+                title="Harness"
+                value={selected}
+                onChange={(event) => {
+                  const harness = harnesses.find(
+                    (entry) => entry.id === event.target.value,
+                  );
+                  if (!harness) return;
+                  setSelected(harness.id);
+                  void loadHarness(harness);
+                }}
+              >
+                {harnesses.length === 0 ? <option value="">Loading...</option> : null}
+                {harnesses.map((harness) => (
+                  <option key={harness.id} value={harness.id}>
+                    {harness.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label title="Model">
+              <span className="sr-only">Model</span>
+              <select
+                name="model"
+                title="Model"
+                value={model}
+                onChange={(event) => setModel(event.target.value)}
+              >
+                {models.length === 0 ? <option value="">Loading...</option> : null}
+                {models.map((entry) => (
+                  <option key={entry} value={entry}>
+                    {entry}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label title="Effort">
+              <span className="sr-only">Effort</span>
+              <select
+                name="effort"
+                title="Effort"
+                value={effort}
+                onChange={(event) => setEffort(event.target.value)}
+              >
+                {efforts.length === 0 ? <option value="">Loading...</option> : null}
+                {efforts.map((entry) => (
+                  <option key={entry} value={entry}>
+                    {entry}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <button
+            type="button"
+            data-action="send"
+            onClick={() => void send()}
+            disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
+          >
+            <PaperPlaneIcon aria-hidden width={14} height={14} />
+            {handoffBusy
+              ? "Checking handoff..."
+              : sending
+                ? "Starting..."
+                : turnRunning
+                  ? prompt.trim()
+                    ? "Queue prompt"
+                    : "Turn running..."
+                  : queue.length > 0
+                    ? "Queue prompt"
+                    : "Send prompt"}
+          </button>
         </div>
         {!homeView ? (
           <details
@@ -4770,25 +5156,6 @@ export function App() {
             </div>
           </details>
         ) : null}
-        <button
-          type="button"
-          data-action="send"
-          onClick={() => void send()}
-          disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
-        >
-          <PaperPlaneIcon aria-hidden width={14} height={14} />
-          {handoffBusy
-            ? "Checking handoff..."
-            : sending
-              ? "Starting..."
-              : turnRunning
-              ? prompt.trim()
-                ? "Queue prompt"
-                : "Turn running..."
-              : queue.length > 0
-                ? "Queue prompt"
-                : "Send prompt"}
-        </button>
         {retryFirst && !turnRunning ? (
           <div className="composer__retry">
             <button

@@ -2,8 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { renderMarkdown } from "./markdown";
 import { sanitizeHtml } from "./sanitize";
 
-export const COLLAPSED_ROWS = 12;
-const COLLAPSED_HEIGHT_PX = 320;
+export const COLLAPSED_ROWS = 24;
+const COLLAPSED_HEIGHT_PX = 480;
 const LONG_TEXT_CHARS = 2000;
 
 export function shouldStartCollapsed(text: string, role: string) {

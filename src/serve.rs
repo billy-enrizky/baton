@@ -2024,6 +2024,8 @@ fn handle_socket_line_with_pty(
             | "trust-request"
             | "thread-create"
             | "thread-config"
+            | "thread-archive"
+            | "thread-unarchive"
             | "pty-open"
             | "pty-write"
             | "pty-close"
@@ -3237,6 +3239,100 @@ fn handle_socket_line_with_pty(
     if command == "thread-config" {
         let grant = grant.expect("thread-config requires a verified grant");
         return thread_config_request(store, home, engine, &grant, id, &value);
+    }
+    if command == "thread-archive" || command == "thread-unarchive" {
+        let grant = grant.expect("thread archive requires a verified grant");
+        let archive = command == "thread-archive";
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(thread_id) = args
+            .and_then(|args| args.get("thread"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                if archive {
+                    "thread-archive args.thread is required"
+                } else {
+                    "thread-unarchive args.thread is required"
+                },
+            );
+        };
+        let thread = match store.get_thread(thread_id) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => {
+                return error_response(id, "not_found", format!("no thread matches {thread_id}"))
+            }
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+        if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+            return error_response(
+                id,
+                "not_permitted",
+                format!("the grant does not allow project {}", cwd.display()),
+            );
+        }
+        let outcome = if archive {
+            store.archive_thread(&thread.id)
+        } else {
+            store.unarchive_thread(&thread.id)
+        };
+        return match outcome {
+            Ok(outcome) => {
+                use crate::store::ArchiveOutcome;
+                let (archived, changed) = match outcome {
+                    ArchiveOutcome::Archived => (true, true),
+                    ArchiveOutcome::Unarchived => (false, true),
+                    ArchiveOutcome::AlreadyArchived => (true, false),
+                    ArchiveOutcome::NotArchived => (false, false),
+                    ArchiveOutcome::RunningTurn => {
+                        return error_response(
+                            id,
+                            "conflict",
+                            "a running thread cannot be archived",
+                        )
+                    }
+                    ArchiveOutcome::NotFound => {
+                        return error_response(
+                            id,
+                            "not_found",
+                            format!("no thread matches {thread_id}"),
+                        )
+                    }
+                };
+                if changed {
+                    let environment = engine
+                        .map(EnginePool::environment)
+                        .unwrap_or_else(|| "unclaimed".into());
+                    let action = if archive {
+                        crate::audit::AuditAction::ThreadArchive
+                    } else {
+                        crate::audit::AuditAction::ThreadUnarchive
+                    };
+                    if let Ok(event) = crate::audit::grant_event(
+                        &grant.grant_id,
+                        &environment,
+                        Some(&thread.id),
+                        Some(&thread.id),
+                        action,
+                        &json!({"archived": archived}),
+                    ) {
+                        let _ = store.append_audit_event(&event);
+                    }
+                }
+                response(
+                    id,
+                    json!({
+                        "thread": {"id": thread.id, "archived": archived},
+                        "changed": changed,
+                    }),
+                )
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
     }
     if command == "trust" {
         let grant = grant.expect("trust requires a verified grant");
@@ -8316,6 +8412,71 @@ mod tests {
         assert_eq!(unknown_target["error"]["code"], "malformed_line");
         let audit = store.list_audit_events(20).unwrap();
         assert!(!audit.iter().any(|event| event.action == "skill.publish"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_archive_requires_operate_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, "thread-archive", json!({"thread": &thread.id}));
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, "thread-archive", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let unknown = request(&operate, 3, "thread-archive", json!({"thread": "missing"}));
+        assert_eq!(unknown["error"]["code"], "not_found");
+
+        let archived = request(&operate, 4, "thread-archive", json!({"thread": &thread.id}));
+        assert_eq!(archived["ok"], true, "{archived}");
+        assert_eq!(archived["result"]["thread"]["archived"], true);
+        assert_eq!(archived["result"]["changed"], true);
+        let again = request(&operate, 5, "thread-archive", json!({"thread": &thread.id}));
+        assert_eq!(again["result"]["changed"], false);
+        let unarchived = request(
+            &operate,
+            6,
+            "thread-unarchive",
+            json!({"thread": &thread.id}),
+        );
+        assert_eq!(unarchived["result"]["thread"]["archived"], false);
+        assert_eq!(unarchived["result"]["changed"], true);
+
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit.iter().any(|event| event.action == "thread.archive"
+            && event.thread_id.as_deref() == Some(&thread.id)));
+        assert!(audit.iter().any(|event| event.action == "thread.unarchive"
+            && event.thread_id.as_deref() == Some(&thread.id)));
     }
 
     #[cfg(unix)]

@@ -2943,7 +2943,7 @@ button:active:not(:disabled) {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding-right: 21px;
+  padding-right: 56px;
   color: var(--muted);
   font-size: 11px;
 }
@@ -3052,6 +3052,34 @@ button:active:not(:disabled) {
   color: var(--canvas-text);
 }
 
+.thread-archive {
+  position: absolute;
+  top: 6px;
+  right: 29px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 0;
+  opacity: 0.5;
+}
+
+.thread-row-wrap:hover .thread-archive,
+.thread-archive:focus-visible,
+.thread-row-wrap:has(> .thread-row[aria-current="true"]) .thread-archive {
+  opacity: 1;
+}
+
+.thread-archive:hover {
+  background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
+  color: var(--canvas-text);
+}
+
 .workspace-list {
   gap: 2px;
   margin-top: 4px;
@@ -3075,9 +3103,63 @@ button:active:not(:disabled) {
   font-size: 11px;
 }
 
+.sidebar__settled-list {
+  border-bottom: 1px solid var(--border);
+  padding: 4px 0 8px;
+}
+
+.sidebar__settled-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: auto;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  padding: 8px 8px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.sidebar__settled-toggle:hover,
+.sidebar__settled-toggle:focus-visible {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.sidebar__settled-label {
+  flex: 1 1 auto;
+}
+
+.sidebar__settled-count {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.sidebar__settled-chevron {
+  flex: 0 0 auto;
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.sidebar__settled-toggle[aria-expanded="true"] .sidebar__settled-chevron {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar__settled-chevron {
+    transition: none;
+  }
+}
+
 .sidebar__footer {
   gap: 3px;
-  margin-top: auto;
+  margin-top: 4px;
   padding: 8px 2px 0;
   border-top: 1px solid var(--border);
 }

@@ -246,6 +246,9 @@ pub fn install(
                     crate::skills::SkillPublishOutcome::Published(destination) => {
                         (destination, false, false)
                     }
+                    crate::skills::SkillPublishOutcome::Updated(destination) => {
+                        (destination, false, true)
+                    }
                     crate::skills::SkillPublishOutcome::AlreadyPublished(destination) => {
                         (destination, true, false)
                     }

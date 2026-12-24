@@ -4891,6 +4891,14 @@ button:active:not(:disabled) {
   opacity: 0.55;
 }
 
+.skills-mcp__publish-replace {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .skills-mcp__publish-confirm {
   display: flex;
   flex-wrap: wrap;

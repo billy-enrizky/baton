@@ -151,6 +151,9 @@ export function skillPublishSummary(
   targetLabel: (id: string) => string,
 ) {
   const label = targetLabel(result.to);
+  if (result.updated) {
+    return `Updated ${result.skill} in ${label}: ${result.destination}`;
+  }
   if (result.published) {
     return `Published ${result.skill} to ${label}: ${result.destination}`;
   }

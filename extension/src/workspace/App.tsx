@@ -53,6 +53,7 @@ import {
 } from "@radix-ui/react-icons";
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
+import { ComposerPicker } from "./ComposerPicker";
 import { resolveComposerSelection, type ComposerCatalog } from "./composer";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
@@ -6177,60 +6178,18 @@ export function App() {
         ) : null}
         <div className="composer__footer">
           <div className="composer__controls">
-            <label title="Harness">
-              <span className="sr-only">Harness</span>
-              <select
-                name="harness"
-                title="Harness"
-                value={selected}
-                onChange={(event) => {
-                  const harness = harnesses.find(
-                    (entry) => entry.id === event.target.value,
-                  );
-                  if (!harness) return;
-                  void switchHarness(harness);
-                }}
-              >
-                {harnesses.length === 0 ? <option value="">Loading...</option> : null}
-                {harnesses.map((harness) => (
-                  <option key={harness.id} value={harness.id}>
-                    {harness.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label title="Model">
-              <span className="sr-only">Model</span>
-              <select
-                name="model"
-                title="Model"
-                value={model}
-                onChange={(event) => changeModel(event.target.value)}
-              >
-                {models.length === 0 ? <option value="">Loading...</option> : null}
-                {models.map((entry) => (
-                  <option key={entry} value={entry}>
-                    {entry}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label title="Effort">
-              <span className="sr-only">Effort</span>
-              <select
-                name="effort"
-                title="Effort"
-                value={effort}
-                onChange={(event) => changeEffort(event.target.value)}
-              >
-                {efforts.length === 0 ? <option value="">Loading...</option> : null}
-                {efforts.map((entry) => (
-                  <option key={entry} value={entry}>
-                    {entry}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <ComposerPicker
+              harnesses={harnesses}
+              harness={selected}
+              model={model}
+              models={models}
+              effort={effort}
+              efforts={efforts}
+              effortSupported={selectedHarness?.effort.supported ?? true}
+              onHarness={(harness) => void switchHarness(harness)}
+              onModel={changeModel}
+              onEffort={changeEffort}
+            />
           </div>
           <button
             type="button"

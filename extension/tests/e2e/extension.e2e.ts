@@ -563,14 +563,54 @@ async function assertComposerContained(page: import("playwright").Page) {
   }
 }
 
+async function openComposerPicker(page: import("playwright").Page) {
+  const trigger = page.locator('[data-action="open-composer-picker"]');
+  await trigger.waitFor({ timeout: 15000 });
+  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
+    await trigger.click();
+  }
+  await page.locator("[data-composer-picker]").waitFor({ timeout: 15000 });
+}
+
+async function composerTrigger(
+  page: import("playwright").Page,
+  attr: "harness" | "model" | "effort",
+) {
+  const value = await page
+    .locator('[data-action="open-composer-picker"]')
+    .getAttribute(`data-${attr}`);
+  return value ?? "";
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
-  const select = page.locator('select[name="harness"]');
-  await select.waitFor({ timeout: 15000 });
-  await select.locator(`option[value="${id}"]`).waitFor({
-    state: "attached",
-    timeout: 15000,
-  });
-  await select.selectOption(id);
+  await openComposerPicker(page);
+  const option = page.locator(`[data-picker-harness="${id}"]`);
+  await option.waitFor({ timeout: 15000 });
+  await option.click();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(
+    (expected) =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-harness") === expected,
+    id,
+    { timeout: 15000 },
+  );
+}
+
+async function selectModel(page: import("playwright").Page, model: string) {
+  await openComposerPicker(page);
+  const option = page.locator(`[data-picker-model="${model}"]`);
+  await option.waitFor({ timeout: 15000 });
+  await option.click();
+  await page.waitForFunction(
+    (expected) =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-model") === expected,
+    model,
+    { timeout: 15000 },
+  );
 }
 
 async function openSessionSettings(page: import("playwright").Page) {
@@ -729,9 +769,16 @@ try {
   if (!existsSync(join(batonHome, "native-host", "credentials.json"))) {
     throw new Error("native host did not bootstrap its grant");
   }
-  await workspace
-    .locator('select[name="harness"] option[value="codex"]')
-    .waitFor({ state: "attached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      Boolean(
+        document
+          .querySelector('[data-action="open-composer-picker"]')
+          ?.getAttribute("data-harness"),
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator("[data-local-import]").waitFor({ timeout: 15000 });
   const localImport = await workspace.locator("[data-local-import]").textContent();
   if (
@@ -1318,11 +1365,13 @@ try {
   }
   // Opening a thread selects its harness and that harness's model catalog.
   await workspace.waitForFunction(
-    () =>
-      (document.querySelector('select[name="harness"]') as HTMLSelectElement | null)
-        ?.value === "claude" &&
-      (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
-        ?.value === "claude-fixture",
+    () => {
+      const trigger = document.querySelector('[data-action="open-composer-picker"]');
+      return (
+        trigger?.getAttribute("data-harness") === "claude" &&
+        trigger?.getAttribute("data-model") === "claude-fixture"
+      );
+    },
     undefined,
     { timeout: 15000 },
   );
@@ -1350,26 +1399,50 @@ try {
     .getByText("Imported local prompt")
     .waitFor({ timeout: 15000 });
 
-  const harnessCount = await workspace
-    .locator('select[name="harness"] option')
-    .count();
+  await openComposerPicker(workspace);
+  const harnessCount = await workspace.locator("[data-picker-harness]").count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
   // Switching harness switches the model catalog, keeps the configured
   // current model selectable, persists to the open thread, and remembers the
   // last model per harness.
   await selectHarness(workspace, "codex");
   await workspace.waitForFunction(
-    () => {
-      const model = document.querySelector(
-        'select[name="model"]',
-      ) as HTMLSelectElement | null;
-      if (!model) return false;
-      const values = Array.from(model.options).map((option) => option.value);
-      return model.value === "gpt-fixture" && values.includes("gpt-6.3-astra");
-    },
+    () =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-model") === "gpt-fixture",
     undefined,
     { timeout: 15000 },
   );
+  await openComposerPicker(workspace);
+  const codexModels = await workspace
+    .locator("[data-picker-model]")
+    .evaluateAll((options) =>
+      options.map((option) => option.getAttribute("data-picker-model") ?? ""),
+    );
+  if (
+    !codexModels.includes("gpt-6.3-astra") ||
+    !codexModels.includes("gpt-fixture")
+  ) {
+    throw new Error(`codex model catalog is missing models: ${codexModels}`);
+  }
+  if (process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
   const readThreadRow = async () => {
     const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
     try {
@@ -1401,7 +1474,7 @@ try {
       `harness switch did not persist to the thread: ${JSON.stringify(switchedRow)}`,
     );
   }
-  await workspace.locator('select[name="model"]').selectOption("gpt-6.3-astra");
+  await selectModel(workspace, "gpt-6.3-astra");
   let persistedModel: string | null = null;
   const modelDeadline = Date.now() + 15000;
   while (Date.now() < modelDeadline) {
@@ -1414,24 +1487,31 @@ try {
   }
   await selectHarness(workspace, "claude");
   await workspace.waitForFunction(
-    () =>
-      (document.querySelector('select[name="harness"]') as HTMLSelectElement | null)
-        ?.value === "claude" &&
-      (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
-        ?.value === "claude-fixture",
+    () => {
+      const trigger = document.querySelector('[data-action="open-composer-picker"]');
+      return (
+        trigger?.getAttribute("data-harness") === "claude" &&
+        trigger?.getAttribute("data-model") === "claude-fixture"
+      );
+    },
     undefined,
     { timeout: 15000 },
   );
   await selectHarness(workspace, "codex");
   await workspace.waitForFunction(
     () =>
-      (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
-        ?.value === "gpt-6.3-astra",
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-model") === "gpt-6.3-astra",
     undefined,
     { timeout: 15000 },
   );
-  await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
-  const modelCount = await workspace.locator('select[name="model"] option').count();
+  await openComposerPicker(workspace);
+  const modelCount = await workspace.locator("[data-picker-model]").count();
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
   if (modelCount < 1) throw new Error("no models loaded for codex");
   await openSessionSettings(workspace);
   await workspace.locator('input[name="apiKey"]').fill("test-key");
@@ -3097,7 +3177,7 @@ try {
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
   await selectHarness(workspace, "codex");
-  await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="open-composer-picker"]').waitFor({ timeout: 15000 });
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.locator('textarea[name="prompt"]').fill("slow turn");
   await workspace.locator('[data-action="send"]').click();
@@ -3306,12 +3386,11 @@ try {
   )?.trim();
   if (!savedProjectKey) throw new Error("project key missing before save");
   await workspace.locator('[data-rail="threads"]').click();
-  const savedProjectModel = await workspace
-    .locator('select[name="model"]')
-    .inputValue();
-  const savedProjectEffort = await workspace
-    .locator('select[name="effort"]')
-    .inputValue();
+  const savedProjectModel = await composerTrigger(workspace, "model");
+  const savedProjectEffort = await composerTrigger(workspace, "effort");
+  if (!savedProjectModel) {
+    throw new Error("no composer model was selected before saving project settings");
+  }
   await workspace.locator('[data-rail="settings"]').click();
   await workspace.locator('input[name="projectName"]').fill("Fixture project");
   await workspace.locator('input[name="projectModel"]').fill(savedProjectModel);
@@ -3346,42 +3425,38 @@ try {
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(
     (expected) => {
-      const harness = document.querySelector(
-        'select[name="harness"]',
-      ) as HTMLSelectElement | null;
-      const model = document.querySelector(
-        'select[name="model"]',
-      ) as HTMLSelectElement | null;
-      if (!harness || !model) return false;
-      const values = Array.from(model.options).map((option) => option.value);
+      const trigger = document.querySelector('[data-action="open-composer-picker"]');
       return (
-        harness.value === "codex" &&
-        model.value === expected &&
-        values.includes("gpt-6.3-astra")
+        trigger?.getAttribute("data-harness") === "codex" &&
+        trigger?.getAttribute("data-model") === expected
       );
     },
     savedProjectModel,
     { timeout: 15000 },
   );
+  await openComposerPicker(workspace);
+  await workspace
+    .locator('[data-picker-model="gpt-6.3-astra"]')
+    .waitFor({ timeout: 15000 });
   const modelOptions = await workspace
-    .locator('select[name="model"] option')
-    .evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value));
-  const otherModel = modelOptions.find((value) => value !== savedProjectModel);
-  if (otherModel) {
-    await workspace.locator('select[name="model"]').selectOption(otherModel);
-    await workspace.waitForFunction(
-      (expected) =>
-        (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
-          ?.value === expected,
-      otherModel,
-      { timeout: 15000 },
+    .locator("[data-picker-model]")
+    .evaluateAll((options) =>
+      options.map((option) => option.getAttribute("data-picker-model") ?? ""),
     );
+  const otherModel = modelOptions.find((value) => value !== savedProjectModel);
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  if (otherModel) {
+    await selectModel(workspace, otherModel);
   }
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(
     (expected) =>
-      (document.querySelector('select[name="model"]') as HTMLSelectElement)
-        ?.value === expected,
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-model") === expected,
     savedProjectModel,
     { timeout: 15000 },
   );

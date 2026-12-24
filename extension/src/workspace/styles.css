@@ -4997,6 +4997,45 @@ button:active:not(:disabled) {
   gap: 6px;
 }
 
+.automations__runs {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 6px 0 0;
+  list-style: none;
+  border-top: 1px dashed var(--border);
+}
+
+.automations__runs > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.automations__run-status {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  padding: 1px 6px;
+  font-size: 10px;
+  text-transform: capitalize;
+}
+
+.automations__run-status[data-run-status="submitted"] {
+  border-color: color-mix(in srgb, var(--diff-add) 35%, transparent);
+  color: var(--diff-add);
+}
+
+.automations__run-status[data-run-status="refused"],
+.automations__run-status[data-run-status="skipped"] {
+  border-color: color-mix(in srgb, var(--diff-del) 35%, transparent);
+  color: var(--diff-del);
+}
+
 .automations__empty,
 .automations__hint,
 .automations__footnote {

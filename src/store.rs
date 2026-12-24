@@ -26,6 +26,18 @@ pub struct ScheduleRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRunRow {
+    pub id: String,
+    pub schedule_id: String,
+    pub thread_id: String,
+    pub trigger: String,
+    pub status: String,
+    pub fired_for: Option<String>,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingResumeRow {
     pub thread_id: String,
     pub turn: i64,
@@ -809,6 +821,19 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
     })
 }
 
+fn schedule_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRunRow> {
+    Ok(ScheduleRunRow {
+        id: row.get(0)?,
+        schedule_id: row.get(1)?,
+        thread_id: row.get(2)?,
+        trigger: row.get(3)?,
+        status: row.get(4)?,
+        fired_for: row.get(5)?,
+        error: row.get(6)?,
+        created_at: row.get(7)?,
+    })
+}
+
 #[derive(Clone)]
 enum ForkBoundary {
     Whole,
@@ -1317,6 +1342,17 @@ CREATE TABLE IF NOT EXISTS schedules (
   claimed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS schedules_next_run_idx ON schedules (enabled, next_run_at);
+CREATE TABLE IF NOT EXISTS schedule_runs (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  status TEXT NOT NULL,
+  fired_for TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedule_runs_schedule_idx ON schedule_runs (schedule_id, created_at);
 CREATE TABLE IF NOT EXISTS pending_resumes (
   thread_id TEXT PRIMARY KEY,
   turn INTEGER NOT NULL,
@@ -1421,9 +1457,10 @@ SELECT
     queue_edit_drafts.updated_at,
     subagents.effort,
     schedules.claimed_at,
+    schedule_runs.id,
     browser_tab_grants.origin,
     browser_tab_actions.id
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, schedule_runs, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -2862,6 +2899,69 @@ impl BatonStore {
         )?;
         let rows = statement
             .query_map([], schedule_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Records one automation run: a fired cron tick, a skipped missed tick,
+    /// or a manual Run now. Rows are listed newest first.
+    pub fn add_schedule_run(
+        &self,
+        schedule_id: &str,
+        thread_id: &str,
+        trigger: &str,
+        status: &str,
+        fired_for: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<ScheduleRunRow> {
+        let tx = self.write()?;
+        let row = ScheduleRunRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            schedule_id: schedule_id.to_string(),
+            thread_id: thread_id.to_string(),
+            trigger: trigger.to_string(),
+            status: status.to_string(),
+            fired_for: fired_for.map(str::to_string),
+            error: error.map(str::to_string),
+            created_at: now_iso(),
+        };
+        tx.execute(
+            "INSERT INTO schedule_runs (id, schedule_id, thread_id, trigger, status, fired_for, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                row.id,
+                row.schedule_id,
+                row.thread_id,
+                row.trigger,
+                row.status,
+                row.fired_for,
+                row.error,
+                row.created_at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn list_schedule_runs(
+        &self,
+        schedule_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduleRunRow>> {
+        let limit = limit.clamp(1, 50) as i64;
+        if let Some(schedule_id) = schedule_id {
+            let mut statement = self.db.prepare(
+                "SELECT id, schedule_id, thread_id, trigger, status, fired_for, error, created_at FROM schedule_runs WHERE schedule_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            )?;
+            let rows = statement
+                .query_map(params![schedule_id, limit], schedule_run_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            return Ok(rows);
+        }
+        let mut statement = self.db.prepare(
+            "SELECT id, schedule_id, thread_id, trigger, status, fired_for, error, created_at FROM schedule_runs ORDER BY created_at DESC, id DESC LIMIT ?",
+        )?;
+        let rows = statement
+            .query_map(params![limit], schedule_run_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

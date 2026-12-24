@@ -1337,6 +1337,29 @@ try {
     .waitFor({ timeout: 15000 });
   await workspace.locator('[data-action="clear-automation-query"]').click();
   await scheduleRow.waitFor({ timeout: 15000 });
+  await scheduleRow.locator('[data-action="run-schedule"]').click();
+  await scheduleRow.locator("[data-schedule-last-run]").waitFor({ timeout: 15000 });
+  if (
+    (await scheduleRow
+      .locator("[data-schedule-last-run] [data-run-status]")
+      .getAttribute("data-run-status")) !== "submitted"
+  ) {
+    throw new Error("Run now did not record a submitted run");
+  }
+  await scheduleRow.locator('[data-action="toggle-schedule-runs"]').click();
+  const runRow = scheduleRow.locator("[data-schedule-runs] [data-run-id]").first();
+  await runRow.waitFor({ timeout: 15000 });
+  if ((await runRow.getAttribute("data-run-trigger")) !== "manual") {
+    throw new Error(
+      `unexpected run trigger: ${await runRow.getAttribute("data-run-trigger")}`,
+    );
+  }
+  if (process.env.BATON_E2E_AUTOMATION_RUNS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_AUTOMATION_RUNS_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   await scheduleRow.locator('[data-action="pause-schedule"]').click();
   await workspace.waitForFunction(
     () =>
@@ -1373,6 +1396,7 @@ try {
   });
   for (const action of [
     "schedule.add",
+    "schedule.trigger",
     "schedule.pause",
     "schedule.resume",
     "schedule.remove",

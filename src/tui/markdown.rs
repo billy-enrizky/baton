@@ -458,7 +458,7 @@ fn bidi_layout_enabled() -> bool {
 fn bidi_control(character: char) -> bool {
     matches!(
         character as u32,
-        0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
+        0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069
     )
 }
 
@@ -485,29 +485,150 @@ fn mirrored_character(character: char) -> char {
 
 /// Marks the characters of a URL token so bidi resolution treats it as one
 /// left-to-right literal and never moves it across shell or sentence marks.
-fn url_mask(text: &str) -> Vec<bool> {
-    let chars = text.chars().collect::<Vec<_>>();
+fn url_mask(chars: &[char]) -> Vec<bool> {
+    const SCHEMES: [&str; 3] = ["https://", "http://", "www."];
     let mut mask = vec![false; chars.len()];
     let mut index = 0usize;
     while index < chars.len() {
-        let scheme = ["https://", "http://", "www."].into_iter().find(|token| {
-            let token = token.chars().collect::<Vec<_>>();
-            chars[index..].len() >= token.len() && chars[index..index + token.len()] == token[..]
+        let scheme = SCHEMES.iter().find_map(|scheme| {
+            let token = scheme.chars().collect::<Vec<_>>();
+            let end = index + token.len();
+            let boundary = index == 0 || !chars[index - 1].is_alphanumeric();
+            (boundary && end <= chars.len() && chars[index..end] == token[..])
+                .then_some(token.len())
         });
-        let Some(scheme) = scheme else {
+        let Some(scheme_len) = scheme else {
             index += 1;
             continue;
         };
-        let mut end = index + scheme.chars().count();
-        while end < chars.len() && !chars[end].is_whitespace() && !")]}>\"'".contains(chars[end]) {
+        let mut end = index + scheme_len;
+        let mut parentheses = 0usize;
+        while end < chars.len() {
+            let character = chars[end];
+            if character.is_whitespace() || matches!(character, ']' | '}' | '>' | '"' | '\'') {
+                break;
+            }
+            match character {
+                '(' => parentheses += 1,
+                ')' if parentheses == 0 => break,
+                ')' => parentheses -= 1,
+                _ => {}
+            }
             end += 1;
+        }
+        while end > index + scheme_len
+            && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?')
+        {
+            end -= 1;
         }
         for slot in &mut mask[index..end] {
             *slot = true;
         }
-        index = end;
+        index = end.max(index + 1);
     }
     mask
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopyLine {
+    pub logical: String,
+    /// Maps each displayed character index to its source index in `logical`.
+    /// `None` means the visual order matches the logical order.
+    pub visual_to_logical: Option<Vec<usize>>,
+}
+
+impl CopyLine {
+    pub(super) fn identity(logical: String) -> Self {
+        Self {
+            logical,
+            visual_to_logical: None,
+        }
+    }
+
+    pub(super) fn indented(&self, spaces: usize) -> Self {
+        if spaces == 0 {
+            return self.clone();
+        }
+        let prefix = " ".repeat(spaces);
+        let mut logical = String::with_capacity(prefix.len() + self.logical.len());
+        logical.push_str(&prefix);
+        logical.push_str(&self.logical);
+        let visual_to_logical = self.visual_to_logical.as_ref().map(|map| {
+            let mut shifted = Vec::with_capacity(map.len() + spaces);
+            shifted.extend(0..spaces);
+            shifted.extend(map.iter().map(|index| index + spaces));
+            shifted
+        });
+        Self {
+            logical,
+            visual_to_logical,
+        }
+    }
+
+    pub(super) fn selected(&self, from: usize, to: usize) -> String {
+        let chars = self.logical.chars().collect::<Vec<_>>();
+        let from = from.min(chars.len());
+        let to = to.min(chars.len());
+        if to <= from {
+            return String::new();
+        }
+        match &self.visual_to_logical {
+            None => chars[from..to].iter().collect(),
+            Some(map) => {
+                let from = from.min(map.len());
+                let to = to.min(map.len());
+                let mut indices = map
+                    .get(from..to)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .filter(|index| *index < chars.len())
+                    .collect::<Vec<_>>();
+                indices.sort_unstable();
+                indices.dedup();
+                indices.into_iter().map(|index| chars[index]).collect()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RenderedLine {
+    line: Line<'static>,
+    copy: CopyLine,
+}
+
+impl RenderedLine {
+    fn identity(line: Line<'static>) -> Self {
+        let logical = spans_plain_text(&line.spans);
+        Self {
+            line,
+            copy: CopyLine::identity(logical),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RenderedDocument {
+    pub lines: Vec<Line<'static>>,
+    pub copy: Vec<CopyLine>,
+}
+
+fn spans_plain_text(spans: &[Span<'_>]) -> String {
+    spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect::<String>()
+}
+
+fn push_styled_char(spans: &mut Vec<Span<'static>>, character: char, style: Style) {
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.content.to_mut().push(character);
+            return;
+        }
+    }
+    spans.push(Span::styled(character.to_string(), style));
 }
 
 /// Splits a wrapped row at its synthetic prefix or hanging indent, in display
@@ -550,109 +671,183 @@ fn split_at_width(
     (prefix, content)
 }
 
-/// Reorders the content spans into visual order when they contain a strong
-/// right-to-left character. Inline code and URLs stay left-to-right literals.
-fn reorder_bidi_spans(spans: &[Span<'static>]) -> Option<Vec<Span<'static>>> {
-    if !spans
-        .iter()
-        .any(|span| span.content.chars().any(rtl_character))
-        || spans
-            .iter()
-            .any(|span| span.content.chars().any(bidi_control))
-    {
-        return None;
-    }
-    let mut items: Vec<(String, Style, bool)> = Vec::new();
-    for span in spans {
-        let code = span.style.bg == Some(COLORS.code_bg);
-        let mask = if code {
-            vec![true; span.content.chars().count()]
-        } else {
-            url_mask(&span.content)
-        };
-        let mut character_index = 0usize;
-        for grapheme in span.content.graphemes(true) {
-            let count = grapheme.chars().count();
-            let masked = mask
-                .get(character_index..character_index + count)
-                .is_some_and(|slice| slice.iter().all(|value| *value));
-            items.push((grapheme.to_string(), span.style, masked));
-            character_index += count;
-        }
-    }
-    if items.is_empty() {
-        return None;
-    }
-    let classes = items
-        .iter()
-        .map(|(text, _, masked)| {
-            if *masked {
-                'a'
-            } else {
-                text.chars().next().unwrap_or('a')
-            }
-        })
-        .collect::<Vec<_>>();
-    let mut context = BidiContext::new();
-    context.set_reorder_non_spacing_marks(true);
-    context.resolve_paragraph(&classes, ParagraphDirectionHint::AutoLeftToRight);
-    let (levels, order) = context.reorder_line(0..classes.len());
-    if order.len() != items.len() {
-        return None;
-    }
-    let mut result: Vec<Span<'static>> = Vec::new();
-    let mut current: Option<(Style, String)> = None;
-    for logical in order {
-        let (text, style, _) = &items[logical];
-        let mut symbol = text.clone();
-        let level = levels.get(logical).copied().unwrap_or_default();
-        if level.direction() == Direction::RightToLeft {
-            if let Some(first) = symbol.chars().next() {
-                let mirrored = mirrored_character(first);
-                if mirrored != first {
-                    symbol = format!("{mirrored}{}", &symbol[first.len_utf8()..]);
+struct BidiParagraph {
+    context: BidiContext,
+    chars: Vec<char>,
+}
+
+impl BidiParagraph {
+    fn resolve(spans: &[Span<'static>]) -> Option<Self> {
+        let mut has_rtl = false;
+        let mut has_control = false;
+        for span in spans {
+            for character in span.content.chars() {
+                if bidi_control(character) {
+                    has_control = true;
+                    break;
+                }
+                if rtl_character(character) {
+                    has_rtl = true;
                 }
             }
-        }
-        match &mut current {
-            Some((current_style, buffer)) if *current_style == *style => buffer.push_str(&symbol),
-            Some((current_style, buffer)) => {
-                result.push(Span::styled(std::mem::take(buffer), *current_style));
-                *current_style = *style;
-                buffer.push_str(&symbol);
+            if has_control {
+                break;
             }
-            None => current = Some((*style, symbol)),
+        }
+        if !has_rtl || has_control {
+            return None;
+        }
+        let chars = spans
+            .iter()
+            .flat_map(|span| span.content.chars())
+            .collect::<Vec<_>>();
+        let code_mask = spans
+            .iter()
+            .flat_map(|span| {
+                let is_code = span.style.bg == Some(COLORS.code_bg);
+                std::iter::repeat_n(is_code, span.content.chars().count())
+            })
+            .collect::<Vec<_>>();
+        let masked_urls = url_mask(&chars);
+        let classes = chars
+            .iter()
+            .enumerate()
+            .map(|(index, character)| {
+                if code_mask[index] || masked_urls[index] {
+                    'a'
+                } else {
+                    *character
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut context = BidiContext::new();
+        context.set_reorder_non_spacing_marks(true);
+        context.resolve_paragraph(&classes, ParagraphDirectionHint::AutoLeftToRight);
+        Some(Self { context, chars })
+    }
+}
+
+fn locate_row_chars(paragraph: &[char], row: &[char], cursor: &mut usize) -> Option<Vec<usize>> {
+    if row.is_empty() {
+        return Some(Vec::new());
+    }
+    let start = *cursor;
+    if start <= paragraph.len() && row.len() <= paragraph.len().saturating_sub(start) {
+        if let Some(offset) = paragraph[start..]
+            .windows(row.len())
+            .position(|window| window == row)
+        {
+            if paragraph[start..start + offset]
+                .iter()
+                .all(|character| character.is_whitespace())
+            {
+                let found = start + offset;
+                *cursor = found + row.len();
+                return Some((found..found + row.len()).collect());
+            }
         }
     }
-    if let Some((style, buffer)) = current {
-        result.push(Span::styled(buffer, style));
+    let mut indices = Vec::with_capacity(row.len());
+    let mut position = start;
+    for character in row {
+        while position < paragraph.len() && paragraph[position] != *character {
+            if !paragraph[position].is_whitespace() {
+                return None;
+            }
+            position += 1;
+        }
+        if position >= paragraph.len() {
+            return None;
+        }
+        indices.push(position);
+        position += 1;
     }
-    Some(result)
+    *cursor = position;
+    Some(indices)
 }
 
-fn reorder_bidi_cell(spans: Vec<Span<'static>>, bidi: bool) -> Vec<Span<'static>> {
-    if !bidi {
-        return spans;
+fn reorder_bidi_row(
+    prefix: Vec<Span<'static>>,
+    content: Vec<Span<'static>>,
+    paragraph: &BidiParagraph,
+    globals: &[usize],
+    original: Line<'static>,
+) -> RenderedLine {
+    let content_items = content
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .chars()
+                .map(|character| (character, span.style))
+        })
+        .collect::<Vec<_>>();
+    if content_items.len() != globals.len() {
+        return RenderedLine::identity(original);
     }
-    reorder_bidi_spans(&spans).unwrap_or(spans)
-}
-
-fn apply_bidi_line(line: Line<'static>, indent: usize, enabled: bool) -> Line<'static> {
-    if !enabled {
-        return line;
+    let prefix_text = spans_plain_text(&prefix);
+    let prefix_chars = prefix_text.chars().count();
+    let content_text = content_items
+        .iter()
+        .map(|(character, _)| *character)
+        .collect::<String>();
+    let logical = format!("{prefix_text}{content_text}");
+    if content_items.is_empty() {
+        return RenderedLine {
+            line: original,
+            copy: CopyLine::identity(logical),
+        };
     }
-    let line_style = line.style;
-    let alignment = line.alignment;
-    let (prefix, content) = split_at_width(line.spans, indent);
+    let range_start = globals[0];
+    let range_end = globals[globals.len() - 1] + 1;
+    if globals.windows(2).any(|pair| pair[0] >= pair[1]) || range_end > paragraph.chars.len() {
+        return RenderedLine::identity(original);
+    }
+    let (levels, order) = paragraph.context.reorder_line(range_start..range_end);
+    let mut lookup = vec![None; range_end - range_start];
+    for (local, global) in globals.iter().enumerate() {
+        lookup[*global - range_start] = Some(local);
+    }
+    let mut visual_content = Vec::new();
+    let mut visual_map = (0..prefix_chars).collect::<Vec<_>>();
+    let mut seen = vec![false; content_items.len()];
+    for global in order {
+        let Some(local) = global
+            .checked_sub(range_start)
+            .and_then(|index| lookup.get(index).copied().flatten())
+        else {
+            continue;
+        };
+        if seen[local] {
+            return RenderedLine::identity(original);
+        }
+        seen[local] = true;
+        let (character, style) = content_items[local];
+        let level = levels[global - range_start];
+        let character = if level.direction() == Direction::RightToLeft {
+            mirrored_character(character)
+        } else {
+            character
+        };
+        push_styled_char(&mut visual_content, character, style);
+        visual_map.push(prefix_chars + local);
+    }
+    if seen.iter().any(|value| !*value) {
+        return RenderedLine::identity(original);
+    }
+    let visual_content_text = spans_plain_text(&visual_content);
+    let visual_to_logical = (visual_content_text != content_text).then_some(visual_map);
     let mut spans = prefix;
-    match reorder_bidi_spans(&content) {
-        Some(reordered) => spans.extend(reordered),
-        None => spans.extend(content),
+    spans.extend(visual_content);
+    let mut line = Line::from(spans);
+    line.style = original.style;
+    line.alignment = original.alignment;
+    RenderedLine {
+        line,
+        copy: CopyLine {
+            logical,
+            visual_to_logical,
+        },
     }
-    let mut result = Line::from(spans);
-    result.style = line_style;
-    result.alignment = alignment;
-    result
 }
 
 fn wrap_prose(
@@ -660,18 +855,40 @@ fn wrap_prose(
     width: usize,
     indent: usize,
     bidi: bool,
-) -> Vec<Line<'static>> {
-    wrap_spans_with_indent(spans, width, indent)
-        .into_iter()
-        .map(|line| apply_bidi_line(line, indent, bidi))
+) -> Vec<RenderedLine> {
+    let paragraph = if bidi
+        && spans
+            .iter()
+            .any(|span| span.content.chars().any(rtl_character))
+    {
+        let (_, content) = split_at_width(spans.clone(), indent);
+        BidiParagraph::resolve(&content)
+    } else {
+        None
+    };
+    let rows = wrap_spans_with_indent(spans, width, indent);
+    let Some(paragraph) = paragraph else {
+        return rows.into_iter().map(RenderedLine::identity).collect();
+    };
+    let mut cursor = 0usize;
+    rows.into_iter()
+        .map(|row| {
+            let original = row.clone();
+            let (prefix, content) = split_at_width(row.spans, indent);
+            let row_chars = content
+                .iter()
+                .flat_map(|span| span.content.chars())
+                .collect::<Vec<_>>();
+            let Some(globals) = locate_row_chars(&paragraph.chars, &row_chars, &mut cursor) else {
+                return RenderedLine::identity(original);
+            };
+            reorder_bidi_row(prefix, content, &paragraph, &globals, original)
+        })
         .collect()
 }
 
-fn wrap_plain_prose(spans: Vec<Span<'static>>, width: usize, bidi: bool) -> Vec<Line<'static>> {
-    wrap_spans(spans, width)
-        .into_iter()
-        .map(|line| apply_bidi_line(line, 0, bidi))
-        .collect()
+fn wrap_plain_prose(spans: Vec<Span<'static>>, width: usize, bidi: bool) -> Vec<RenderedLine> {
+    wrap_prose(spans, width, 0, bidi)
 }
 
 /// Wraps prose at whitespace boundaries and carries `subsequent_indent`
@@ -767,11 +984,6 @@ pub(super) fn wrap_spans_with_indent(
             )
         })
         .collect()
-}
-
-/// Wraps prose at whitespace boundaries without a hanging indent.
-fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
-    wrap_spans_with_indent(spans, width, 0)
 }
 
 /// Splits styled spans into rows no wider than `width` cells. This is the
@@ -1542,17 +1754,18 @@ fn colored_paragraph_lines(
     base: Style,
     width: usize,
     start: SgrStyle,
-) -> (Vec<Line<'static>>, SgrStyle) {
+    bidi: bool,
+) -> (Vec<RenderedLine>, SgrStyle) {
     match sgr_segments(line, start) {
         Some((segments, end)) => {
             let mut spans = Vec::new();
             for (style, text) in segments {
                 spans.extend(inline_spans(&text, style.apply(base)));
             }
-            (wrap_spans(spans, width), end)
+            (wrap_prose(spans, width, 0, bidi), end)
         }
         None => (
-            wrap_spans(inline_spans(line, start.apply(base)), width),
+            wrap_prose(inline_spans(line, start.apply(base)), width, 0, bidi),
             start,
         ),
     }
@@ -1655,44 +1868,55 @@ fn cell_spans(text: &str, base: Style) -> Vec<Span<'static>> {
     }
 }
 
-/// Wraps one table cell into styled rows. Inline markers are removed before
-/// the cell is measured, so a code span or a link cannot collapse a column or
-/// spill the table past its width.
-fn cell_lines(text: &str, width: usize, base: Style) -> Vec<Vec<Span<'static>>> {
-    wrap_spans_with_indent(cell_spans(text, base), width.max(1), 0)
-        .into_iter()
-        .map(|line| line.spans)
-        .collect()
+struct PaddedCell {
+    spans: Vec<Span<'static>>,
+    logical: String,
+    visual_to_logical: Vec<usize>,
 }
 
-fn pad_cell(
-    spans: Vec<Span<'static>>,
-    width: usize,
-    align: ColumnAlign,
-    base: Style,
-) -> Vec<Span<'static>> {
-    let used = spans.iter().map(|span| span.content.width()).sum::<usize>();
-    if used >= width {
-        return spans;
+fn pad_cell(cell: RenderedLine, width: usize, align: ColumnAlign, base: Style) -> PaddedCell {
+    let used = cell
+        .line
+        .spans
+        .iter()
+        .map(|span| span.content.width())
+        .sum::<usize>();
+    let padding = width.saturating_sub(used);
+    let (left, right) = match align {
+        ColumnAlign::Left => (0, padding),
+        ColumnAlign::Right => (padding, 0),
+        ColumnAlign::Center => (padding / 2, padding - padding / 2),
+    };
+    let visual_chars = cell
+        .line
+        .spans
+        .iter()
+        .map(|span| span.content.chars().count())
+        .sum::<usize>();
+    let mut spans = Vec::new();
+    let mut logical = String::new();
+    let mut map = Vec::new();
+    if left > 0 {
+        spans.push(Span::styled(" ".repeat(left), base));
+        logical.push_str(&" ".repeat(left));
+        map.extend(0..left);
     }
-    let padding = width - used;
-    let spaces = || Span::styled(" ".repeat(padding), base);
-    match align {
-        ColumnAlign::Left => spans.into_iter().chain([spaces()]).collect(),
-        ColumnAlign::Right => std::iter::once(spaces()).chain(spans).collect(),
-        ColumnAlign::Center => {
-            let left = padding / 2;
-            let right = padding - left;
-            let mut out = Vec::with_capacity(spans.len() + 2);
-            if left > 0 {
-                out.push(Span::styled(" ".repeat(left), base));
-            }
-            out.extend(spans);
-            if right > 0 {
-                out.push(Span::styled(" ".repeat(right), base));
-            }
-            out
-        }
+    spans.extend(cell.line.spans);
+    logical.push_str(&cell.copy.logical);
+    match &cell.copy.visual_to_logical {
+        Some(mapping) => map.extend(mapping.iter().map(|index| left + index)),
+        None => map.extend((0..visual_chars).map(|index| left + index)),
+    }
+    if right > 0 {
+        let start = logical.chars().count();
+        spans.push(Span::styled(" ".repeat(right), base));
+        logical.push_str(&" ".repeat(right));
+        map.extend(start..start + right);
+    }
+    PaddedCell {
+        spans,
+        logical,
+        visual_to_logical: map,
     }
 }
 
@@ -1702,18 +1926,18 @@ fn table_row(
     aligns: &[ColumnAlign],
     style: Style,
     bidi: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<RenderedLine> {
     let wrapped = widths
         .iter()
         .enumerate()
         .map(|(index, width)| {
-            cell_lines(
-                cells.get(index).map(String::as_str).unwrap_or(""),
-                *width,
-                style,
+            wrap_prose(
+                cell_spans(cells.get(index).map(String::as_str).unwrap_or(""), style),
+                (*width).max(1),
+                0,
+                bidi,
             )
             .into_iter()
-            .map(|spans| reorder_bidi_cell(spans, bidi))
             .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
@@ -1721,14 +1945,35 @@ fn table_row(
     let mut lines = Vec::new();
     for row in 0..height {
         let mut spans = Vec::new();
+        let mut logical = String::new();
+        let mut visual_map = Vec::new();
         for (column, width) in widths.iter().enumerate() {
             if column > 0 {
-                spans.push(Span::styled(" │ ", Style::default().fg(COLORS.border)));
+                let separator = " │ ";
+                spans.push(Span::styled(separator, Style::default().fg(COLORS.border)));
+                let start = logical.chars().count();
+                logical.push_str(separator);
+                visual_map.extend(start..start + separator.chars().count());
             }
-            let cell = wrapped[column].get(row).cloned().unwrap_or_default();
-            spans.extend(pad_cell(cell, *width, aligns[column], style));
+            let cell = wrapped[column]
+                .get(row)
+                .cloned()
+                .unwrap_or_else(|| RenderedLine::identity(Line::default()));
+            let padded = pad_cell(cell, *width, aligns[column], style);
+            let offset = logical.chars().count();
+            logical.push_str(&padded.logical);
+            visual_map.extend(padded.visual_to_logical.iter().map(|index| offset + index));
+            spans.extend(padded.spans);
         }
-        lines.push(Line::from(spans));
+        let visual = spans_plain_text(&spans);
+        let visual_to_logical = (visual != logical).then_some(visual_map);
+        lines.push(RenderedLine {
+            line: Line::from(spans),
+            copy: CopyLine {
+                logical,
+                visual_to_logical,
+            },
+        });
     }
     lines
 }
@@ -1741,7 +1986,7 @@ fn render_table_records(
     rows: &[Vec<String>],
     width: usize,
     bidi: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<RenderedLine> {
     if header.is_empty() {
         return Vec::new();
     }
@@ -1771,17 +2016,13 @@ fn render_table_records(
                 Span::styled(": ", Style::default().fg(COLORS.border)),
             ];
             spans.extend(inline_spans(value, Style::default().fg(COLORS.text)));
-            fields.extend(
-                wrap_spans_with_indent(spans, width, hanging)
-                    .into_iter()
-                    .map(|line| apply_bidi_line(line, hanging, bidi)),
-            );
+            fields.extend(wrap_prose(spans, width, hanging, bidi));
         }
         if fields.is_empty() {
             continue;
         }
         if !first_record {
-            lines.push(Line::default());
+            lines.push(RenderedLine::identity(Line::default()));
         }
         lines.extend(fields);
         first_record = false;
@@ -1795,7 +2036,7 @@ fn render_table(
     rows: &[Vec<String>],
     width: usize,
     bidi: bool,
-) -> Option<Vec<Line<'static>>> {
+) -> Option<Vec<RenderedLine>> {
     let columns = header.len();
     if columns == 0 {
         return None;
@@ -1837,7 +2078,10 @@ fn render_table(
         }
         separator.push_str(&"─".repeat(*width));
     }
-    lines.push(Line::styled(separator, Style::default().fg(COLORS.border)));
+    lines.push(RenderedLine::identity(Line::styled(
+        separator,
+        Style::default().fg(COLORS.border),
+    )));
     for row in rows {
         lines.extend(table_row(
             row,
@@ -1853,16 +2097,20 @@ fn render_table(
 /// Renders Markdown into terminal lines. Fence markers are removed, code keeps
 /// its own tinted background, and every returned row is at most `width` cells.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
-    render_with_bidi(text, width, bidi_layout_enabled())
+    render_document_with_bidi(text, width, bidi_layout_enabled()).lines
 }
 
-fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> {
+pub(super) fn render_document(text: &str, width: usize) -> RenderedDocument {
+    render_document_with_bidi(text, width, bidi_layout_enabled())
+}
+
+pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) -> RenderedDocument {
     let width = width.max(1);
     let raw_lines = text
         .split('\n')
         .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
         .collect::<Vec<_>>();
-    let mut lines = Vec::new();
+    let mut output: Vec<RenderedLine> = Vec::new();
     let mut in_code = false;
     let mut fence_kind = CodeLanguage::Other;
     // Color carries across lines, as a terminal keeps its current SGR state.
@@ -1880,24 +2128,28 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
             } else {
                 in_code = true;
                 fence_kind = code_language(language);
-                lines.push(code_header_line(language, width));
+                output.push(RenderedLine::identity(code_header_line(language, width)));
             }
             index += 1;
             continue;
         }
         if in_code {
             if source.contains('\u{1b}') || carried != SgrStyle::default() {
-                let (rendered, end) = colored_code_body_lines(source, width, carried);
-                lines.extend(rendered);
+                let (body, end) = colored_code_body_lines(source, width, carried);
+                output.extend(body.into_iter().map(RenderedLine::identity));
                 carried = end;
             } else {
-                lines.extend(code_body_lines(line, fence_kind, width));
+                output.extend(
+                    code_body_lines(line, fence_kind, width)
+                        .into_iter()
+                        .map(RenderedLine::identity),
+                );
             }
             index += 1;
             continue;
         }
         if line.trim().is_empty() {
-            lines.push(Line::default());
+            output.push(RenderedLine::identity(Line::default()));
             index += 1;
             continue;
         }
@@ -1913,7 +2165,7 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
                                 .unwrap_or(ColumnAlign::Left)
                         })
                         .collect::<Vec<_>>();
-                    let mut rows = Vec::new();
+                    let mut table_rows = Vec::new();
                     let mut cursor = index + 2;
                     while cursor < raw_lines.len() {
                         let Some(cells) = table_cells(raw_lines[cursor]) else {
@@ -1922,16 +2174,16 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
                         if table_separator(&cells) {
                             break;
                         }
-                        rows.push(cells);
+                        table_rows.push(cells);
                         cursor += 1;
                     }
-                    if let Some(table) = render_table(&header, &aligns, &rows, width, bidi) {
-                        lines.extend(table);
+                    if let Some(table) = render_table(&header, &aligns, &table_rows, width, bidi) {
+                        output.extend(table);
                         index = cursor;
                         continue;
                     }
-                    if !rows.is_empty() {
-                        lines.extend(render_table_records(&header, &rows, width, bidi));
+                    if !table_rows.is_empty() {
+                        output.extend(render_table_records(&header, &table_rows, width, bidi));
                         index = cursor;
                         continue;
                     }
@@ -1939,10 +2191,10 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
             }
         }
         if horizontal_rule(line) {
-            lines.push(Line::styled(
+            output.push(RenderedLine::identity(Line::styled(
                 "─".repeat(width),
                 Style::default().fg(COLORS.border),
-            ));
+            )));
             index += 1;
             continue;
         }
@@ -1957,14 +2209,14 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
                 content,
                 Style::default().fg(text_color).add_modifier(Modifier::BOLD),
             );
-            lines.extend(wrap_prose(spans, width, 0, bidi));
+            output.extend(wrap_prose(spans, width, 0, bidi));
             index += 1;
             continue;
         }
         if let Some(content) = trimmed.strip_prefix("> ") {
             let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.border))];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.muted)));
-            lines.extend(wrap_prose(spans, width, 2, bidi));
+            output.extend(wrap_prose(spans, width, 2, bidi));
             index += 1;
             continue;
         }
@@ -1978,14 +2230,19 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
             let prefix_width = prefix.width();
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
-            lines.extend(wrap_prose(spans, width, prefix_width, bidi));
+            output.extend(wrap_prose(spans, width, prefix_width, bidi));
             index += 1;
             continue;
         }
         if source.contains('\u{1b}') || carried != SgrStyle::default() {
-            let (rendered, end) =
-                colored_paragraph_lines(source, Style::default().fg(COLORS.text), width, carried);
-            lines.extend(rendered);
+            let (paragraph, end) = colored_paragraph_lines(
+                source,
+                Style::default().fg(COLORS.text),
+                width,
+                carried,
+                bidi,
+            );
+            output.extend(paragraph);
             carried = end;
             index += 1;
             continue;
@@ -2001,52 +2258,58 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
             paragraph.push_str(raw_lines[index].trim());
             index += 1;
         }
-        lines.extend(wrap_plain_prose(
+        output.extend(wrap_plain_prose(
             inline_spans(&paragraph, Style::default().fg(COLORS.text)),
             width,
             bidi,
         ));
     }
-    if lines.is_empty() {
-        lines.push(Line::default());
+    if output.is_empty() {
+        output.push(RenderedLine::identity(Line::default()));
     }
-    lines
+    let mut lines = Vec::with_capacity(output.len());
+    let mut copy = Vec::with_capacity(output.len());
+    for row in output {
+        lines.push(row.line);
+        copy.push(row.copy);
+    }
+    RenderedDocument { lines, copy }
 }
 
 struct MarkdownCacheEntry {
     text: String,
     width: usize,
-    lines: Rc<Vec<Line<'static>>>,
+    document: Rc<RenderedDocument>,
 }
 
 #[derive(Default)]
-pub struct MarkdownCache {
+pub(super) struct MarkdownCache {
     entries: Vec<MarkdownCacheEntry>,
 }
 
 impl MarkdownCache {
-    pub fn render(&mut self, text: &str, width: usize) -> Rc<Vec<Line<'static>>> {
+    pub(super) fn render(&mut self, text: &str, width: usize) -> Rc<RenderedDocument> {
         if let Some(index) = self
             .entries
             .iter()
             .position(|entry| entry.width == width && entry.text == text)
         {
             let entry = self.entries.remove(index);
-            let lines = entry.lines.clone();
+            let document = entry.document.clone();
             self.entries.insert(0, entry);
-            return lines;
+            return document;
         }
-        let lines = Rc::new(render(text, width));
+        let document = Rc::new(render_document(text, width));
         self.entries.insert(
             0,
             MarkdownCacheEntry {
                 text: text.to_string(),
                 width,
-                lines: lines.clone(),
+                document: document.clone(),
             },
         );
         self.entries.truncate(16);
-        lines
+        document
     }
 }
 
@@ -2065,6 +2328,10 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> {
+        render_document_with_bidi(text, width, bidi).lines
     }
 
     #[test]
@@ -2811,5 +3078,110 @@ mod tests {
             text(&render_with_bidi("plain text", 80, true)),
             "plain text"
         );
+    }
+
+    #[test]
+    fn bidi_copy_keeps_logical_text_and_maps_visual_columns() {
+        let doc = render_document_with_bidi("שלום עולם", 80, true);
+        assert_eq!(text(&doc.lines), "םלוע םולש");
+        assert_eq!(doc.copy[0].logical, "שלום עולם");
+        assert_eq!(doc.copy[0].selected(0, 9), "שלום עולם");
+        assert_eq!(
+            doc.copy[0].selected(0, 4),
+            "עולם",
+            "a visual RTL run must map back to logical order"
+        );
+
+        let off = render_document_with_bidi("שלום עולם", 80, false);
+        assert_eq!(off.copy[0].logical, "שלום עולם");
+        assert!(off.copy[0].visual_to_logical.is_none());
+    }
+
+    #[test]
+    fn a_list_prefix_stays_left_and_copy_remains_logical() {
+        let doc = render_document_with_bidi("- שלום", 80, true);
+        assert_eq!(text(&doc.lines), "• םולש");
+        assert_eq!(doc.copy[0].logical, "• שלום");
+        assert_eq!(doc.copy[0].selected(0, 6), "• שלום");
+        let indented = doc.copy[0].indented(2);
+        assert_eq!(indented.logical, "  • שלום");
+        assert_eq!(indented.selected(0, 8), "  • שלום");
+    }
+
+    #[test]
+    fn a_wrapped_paragraph_keeps_its_rtl_base_direction_on_ltr_rows() {
+        let doc = render_document_with_bidi("שלום עולם abc.", 10, true);
+        assert_eq!(text(&doc.lines), "םלוע םולש\n.abc");
+        assert_eq!(doc.copy[1].logical, "abc.");
+        assert_eq!(doc.copy[1].selected(0, 4), "abc.");
+        let off = render_document_with_bidi("שלום עולם abc.", 10, false);
+        assert_eq!(text(&off.lines), "שלום עולם\nabc.");
+    }
+
+    #[test]
+    fn a_wrapped_url_fragment_keeps_its_identity_and_paragraph_direction() {
+        let doc = render_document_with_bidi("שלום https://example.com/path/abc עולם", 22, true);
+        assert_eq!(
+            text(&doc.lines),
+            "םולש\nhttps://example.com/pa\nםלוע th/abc"
+        );
+        assert_eq!(doc.copy[2].logical, "th/abc עולם");
+        assert_eq!(doc.copy[2].selected(0, 11), "th/abc עולם");
+    }
+
+    #[test]
+    fn url_mask_tracks_balanced_parentheses_and_trailing_punctuation() {
+        let chars = "https://example.com/Foo_(bar))."
+            .chars()
+            .collect::<Vec<_>>();
+        let mask = url_mask(&chars);
+        let inside = "https://example.com/Foo_(bar)".chars().count();
+        assert!(mask[..inside].iter().all(|masked| *masked));
+        assert!(
+            !mask[inside],
+            "an unmatched close parenthesis is sentence punctuation"
+        );
+        assert!(
+            !mask[inside + 1],
+            "a trailing period is sentence punctuation"
+        );
+    }
+
+    #[test]
+    fn an_arabic_letter_mark_refuses_the_pass() {
+        let input = "שלום \u{061C}abc";
+        assert_eq!(text(&render_with_bidi(input, 80, true)), input);
+    }
+
+    #[test]
+    fn an_sgr_colored_paragraph_is_reordered_and_keeps_its_color() {
+        let input = "\x1b[31mשלום עולם\x1b[0m";
+        let doc = render_document_with_bidi(input, 80, true);
+        assert_eq!(text(&doc.lines), "םלוע םולש");
+        assert_eq!(doc.copy[0].logical, "שלום עולם");
+        assert!(doc.lines[0]
+            .spans
+            .iter()
+            .any(|span| span.style.fg == Some(Color::Red)));
+    }
+
+    #[test]
+    fn table_cell_copy_keeps_logical_order() {
+        let input = "| N | V |\n| --- | --- |\n| שלום | abc |";
+        let doc = render_document_with_bidi(input, 80, true);
+        let copy = doc
+            .copy
+            .iter()
+            .find(|copy| copy.logical.contains("שלום"))
+            .expect("RTL table row copy");
+        assert_eq!(copy.selected(0, copy.logical.chars().count()), copy.logical);
+
+        let narrow = render_document_with_bidi(input, 8, true);
+        let copy = narrow
+            .copy
+            .iter()
+            .find(|copy| copy.logical.contains("שלום"))
+            .expect("narrow RTL table row copy");
+        assert_eq!(copy.selected(0, copy.logical.chars().count()), copy.logical);
     }
 }

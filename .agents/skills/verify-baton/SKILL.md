@@ -216,6 +216,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Cooling profile advance after a usage limit | `scripts/profile_cooldown_probe.py` | zero, seeded store and the real TUI; `/profile` labels and refuses the cooling row, Enter applies the next profile, `/new` advances `activeProfiles`, and CLI `baton new` advances it too |
 | Keyboard transcript selection | `scripts/transcript_select_probe.py` | zero, fake Claude; seeds three reply lines, then proves F7 selection, a one-line copy, and an anchored two-line copy in the real TUI |
 | Keyboard URL opener | `scripts/url_opener_probe.py` | zero, fake Claude and a fake opener; seeds a reply with a link, opens F7, presses `o`, proves the override received the exact trimmed URL, then proves `y` still copies the line |
+| Bidi transcript display and logical copy | `scripts/bidi_transcript_probe.py` | zero, fake Claude; seeds Hebrew prose and a balanced-parenthesis URL under `BATON_BIDI=1`, checks the screen is reordered, copies with F7, and requires the clipboard to keep the logical order with no visual-order text |
 | Store page reclaim | `scripts/store_vacuum_probe.py` | zero, creates a fresh store, fills 20 rows of 32 KiB, runs `baton rewind`, and requires incremental auto-vacuum, a zero freelist, and a smaller database file |
 | Command palette | `scripts/palette_probe.py` | zero |
 | Snippets picker and insertion | `scripts/snippets_picker_probe.py` | zero, drives `/snippets` with a project command |

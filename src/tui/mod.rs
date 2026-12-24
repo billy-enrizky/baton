@@ -1483,10 +1483,10 @@ struct TranscriptViewport {
     content_start: usize,
     content_rows: usize,
     total: usize,
-    /// The cached banner and history text, followed by the live suffix.
-    static_plain: std::rc::Rc<Vec<String>>,
+    /// The cached banner and history copy data, followed by the live suffix.
+    static_copy: std::rc::Rc<Vec<markdown::CopyLine>>,
     static_len: usize,
-    live_plain: Vec<String>,
+    live_copy: Vec<markdown::CopyLine>,
     worker_rows: Vec<WorkerRowHit>,
     /// The live coordinator block, as absolute transcript lines. A click
     /// anywhere in it toggles the tool detail.
@@ -1501,14 +1501,16 @@ struct WorkerRowHit {
 }
 
 impl TranscriptViewport {
-    fn plain_line(&self, index: usize) -> Option<&str> {
+    fn copy_line(&self, index: usize) -> Option<&markdown::CopyLine> {
         if index < self.static_len {
-            self.static_plain.get(index).map(String::as_str)
+            self.static_copy.get(index)
         } else {
-            self.live_plain
-                .get(index - self.static_len)
-                .map(String::as_str)
+            self.live_copy.get(index - self.static_len)
         }
+    }
+
+    fn plain_line(&self, index: usize) -> Option<&str> {
+        self.copy_line(index).map(|copy| copy.logical.as_str())
     }
 }
 
@@ -2329,7 +2331,7 @@ struct CachedTranscript {
     lines: Vec<Line<'static>>,
     /// Message id to the first rendered line of that message in `lines`.
     message_lines: Vec<(i64, usize)>,
-    plain: std::rc::Rc<Vec<String>>,
+    copy: std::rc::Rc<Vec<markdown::CopyLine>>,
 }
 
 /// The active transcript plus a small set of inactive threads. Alternating
@@ -5426,22 +5428,19 @@ fn transcript_selection_text(state: &TuiState) -> Option<(String, usize, usize)>
     end.line = end.line.min(last_line);
     let mut parts = Vec::new();
     for line in start.line..=end.line {
-        let chars: Vec<char> = view.plain_line(line)?.chars().collect();
+        let copy = view.copy_line(line)?;
+        let chars = copy.logical.chars().count();
         let from = if line == start.line {
-            start.column.min(chars.len())
+            start.column.min(chars)
         } else {
             0
         };
         let to = if line == end.line {
-            end.column.min(chars.len())
+            end.column.min(chars)
         } else {
-            chars.len()
+            chars
         };
-        parts.push(if to > from {
-            chars[from..to].iter().collect::<String>()
-        } else {
-            String::new()
-        });
+        parts.push(copy.selected(from, to));
     }
     let text = parts.join("\n");
     if text.is_empty() {
@@ -43205,6 +43204,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     // Live turn activity flows right after the newest message, in the
     // transcript itself rather than a separate panel above the composer.
     let mut live: Vec<Line<'static>> = Vec::new();
+    let mut streaming_copy: Option<(usize, Vec<markdown::CopyLine>)> = None;
     let mut worker_line_hits: Vec<(usize, usize, String)> = Vec::new();
     let mut planner_live_range: Option<(usize, usize)> = None;
     if state.running
@@ -43295,11 +43295,17 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             live.extend(assistant_identity_lines(&label, width));
         }
         let streaming = crate::sanitize::sanitize_for_markdown(&state.streaming_text);
-        live.extend(
-            markdown::render(&streaming, width.saturating_sub(4).max(1))
+        let rendered = markdown::render_document(&streaming, width.saturating_sub(4).max(1));
+        let start = live.len();
+        live.extend(rendered.lines.into_iter().map(indent_assistant_line));
+        streaming_copy = Some((
+            start,
+            rendered
+                .copy
                 .into_iter()
-                .map(indent_assistant_line),
-        );
+                .map(|copy| copy.indented(2))
+                .collect(),
+        ));
     }
     if state.shell_running {
         if let Some(command) = &state.shell_command {
@@ -43498,18 +43504,18 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         live.push(Line::from(vec![Span::raw(" ")]));
     }
 
-    let (static_plain, static_len, total, visible, content_start, scroll_offset) = {
+    let (static_copy, static_len, total, visible, content_start, scroll_offset) = {
         let mut cache = state.transcript_cache.borrow_mut();
         if !cache.activate(&key) {
-            let (lines, message_lines) = state.transcript_static_lines(&banner, width);
-            let plain = std::rc::Rc::new(lines.iter().map(line_plain_text).collect());
+            let (lines, message_lines, copy) = state.transcript_static_lines(&banner, width);
+            let copy = std::rc::Rc::new(copy);
             let static_len = lines.len();
             cache.replace_current(CachedTranscript {
                 key,
                 static_len,
                 lines,
                 message_lines,
-                plain,
+                copy,
             });
             #[cfg(test)]
             {
@@ -43519,7 +43525,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         let cached = cache
             .current()
             .expect("the active transcript was just checked or built");
-        let static_plain = cached.plain.clone();
+        let static_copy = cached.copy.clone();
         let static_len = cached.static_len;
         let total = static_len + live.len();
         let viewport = area.height as usize;
@@ -43595,7 +43601,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             }
         }
         (
-            static_plain,
+            static_copy,
             static_len,
             total,
             visible,
@@ -43604,7 +43610,17 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         )
     };
 
-    let live_plain: Vec<String> = live.iter().map(line_plain_text).collect();
+    let mut live_copy = live
+        .iter()
+        .map(|line| markdown::CopyLine::identity(line_plain_text(line)))
+        .collect::<Vec<_>>();
+    if let Some((start, replacement)) = streaming_copy {
+        for (offset, copy) in replacement.into_iter().enumerate() {
+            if let Some(slot) = live_copy.get_mut(start + offset) {
+                *slot = copy;
+            }
+        }
+    }
     let content_rows = visible.len();
     let worker_rows = worker_line_hits
         .into_iter()
@@ -43626,9 +43642,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         content_start,
         content_rows,
         total,
-        static_plain,
+        static_copy,
         static_len,
-        live_plain,
+        live_copy,
         worker_rows,
         planner_rows,
     });
@@ -46087,7 +46103,7 @@ fn draw_secondary_body(
                     .markdown_cache
                     .borrow_mut()
                     .render(&sanitized, width.saturating_sub(2));
-                lines.extend(rendered.iter().cloned());
+                lines.extend(rendered.lines.iter().cloned());
                 lines.push(Line::raw(" "));
             }
         }
@@ -46842,9 +46858,14 @@ impl TuiState {
         &self,
         banner: &[Line<'static>],
         width: usize,
-    ) -> (Vec<Line<'static>>, Vec<(i64, usize)>) {
+    ) -> (
+        Vec<Line<'static>>,
+        Vec<(i64, usize)>,
+        Vec<markdown::CopyLine>,
+    ) {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
+        let mut rendered_copies: Vec<(usize, std::rc::Rc<markdown::RenderedDocument>)> = Vec::new();
         if self.history_older.is_some() {
             all_lines.push(Line::styled(
                 "… older messages | press Up at the top to load",
@@ -47081,7 +47102,9 @@ impl TuiState {
                     .markdown_cache
                     .borrow_mut()
                     .render(&sanitized, width.saturating_sub(4).max(1));
-                all_lines.extend(rendered.iter().cloned().map(indent_assistant_line));
+                let start = all_lines.len();
+                all_lines.extend(rendered.lines.iter().cloned().map(indent_assistant_line));
+                rendered_copies.push((start, rendered));
                 if last_assistant_by_turn.get(&message.turn) == Some(&message.id) {
                     let started = self
                         .history
@@ -47102,7 +47125,18 @@ impl TuiState {
             }
             all_lines.push(Line::from(vec![Span::raw(" ")]));
         }
-        (all_lines, message_lines)
+        let mut copy = all_lines
+            .iter()
+            .map(|line| markdown::CopyLine::identity(line_plain_text(line)))
+            .collect::<Vec<_>>();
+        for (start, rendered) in rendered_copies {
+            for (offset, row_copy) in rendered.copy.iter().enumerate() {
+                if let Some(slot) = copy.get_mut(start + offset) {
+                    *slot = row_copy.indented(2);
+                }
+            }
+        }
+        (all_lines, message_lines, copy)
     }
 
     fn banner_lines(&self) -> Vec<Line<'static>> {
@@ -55073,12 +55107,12 @@ mod tests {
             content_start: 0,
             content_rows: 2,
             total: 2,
-            static_plain: std::rc::Rc::new(vec![
-                "alpha beta".to_string(),
-                "gamma delta".to_string(),
+            static_copy: std::rc::Rc::new(vec![
+                markdown::CopyLine::identity("alpha beta".to_string()),
+                markdown::CopyLine::identity("gamma delta".to_string()),
             ]),
             static_len: 2,
-            live_plain: Vec::new(),
+            live_copy: Vec::new(),
             worker_rows: Vec::new(),
             planner_rows: None,
         });
@@ -55097,6 +55131,65 @@ mod tests {
         )));
         let (reversed, _, _) = transcript_selection_text(&state).expect("reversed selection");
         assert_eq!(reversed, text, "a reverse drag copies the same range");
+    }
+
+    #[test]
+    fn transcript_selection_maps_bidi_visual_columns_to_logical_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        let copy = markdown::render_document_with_bidi("שלום עולם", 80, true)
+            .copy
+            .into_iter()
+            .next()
+            .expect("bidi copy line");
+        *state.transcript_view.borrow_mut() = Some(TranscriptViewport {
+            area: Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: 1,
+            },
+            content_top: 0,
+            content_start: 0,
+            content_rows: 1,
+            total: 1,
+            static_copy: std::rc::Rc::new(vec![copy]),
+            static_len: 1,
+            live_copy: Vec::new(),
+            worker_rows: Vec::new(),
+            planner_rows: None,
+        });
+        state.transcript_total.set(1);
+        state.transcript_viewport.set(1);
+        assert_eq!(
+            state
+                .transcript_view
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.plain_line(0).map(str::to_string)),
+            Some("שלום עולם".to_string())
+        );
+
+        state.transcript_selection.set(Some((
+            TranscriptPoint { line: 0, column: 0 },
+            TranscriptPoint { line: 0, column: 9 },
+        )));
+        let (text, lines, chars) =
+            transcript_selection_text(&state).expect("logical RTL selection");
+        assert_eq!(text, "שלום עולם");
+        assert_eq!(lines, 1);
+        assert_eq!(chars, 9);
+
+        state.transcript_selection.set(Some((
+            TranscriptPoint { line: 0, column: 0 },
+            TranscriptPoint { line: 0, column: 4 },
+        )));
+        let (partial, _, _) = transcript_selection_text(&state).expect("partial RTL selection");
+        assert_eq!(
+            partial, "עולם",
+            "visual columns must map back to logical characters"
+        );
     }
 
     fn transcript_select_view(
@@ -55119,9 +55212,14 @@ mod tests {
             content_start,
             content_rows,
             total,
-            static_plain: std::rc::Rc::new(lines.iter().map(|line| (*line).to_string()).collect()),
+            static_copy: std::rc::Rc::new(
+                lines
+                    .iter()
+                    .map(|line| markdown::CopyLine::identity((*line).to_string()))
+                    .collect(),
+            ),
             static_len: total,
-            live_plain: Vec::new(),
+            live_copy: Vec::new(),
             worker_rows: Vec::new(),
             planner_rows: None,
         });
@@ -65733,7 +65831,7 @@ JSON
 
         state.history = rows;
         state.history_older = older;
-        let (hinted, _) = state.transcript_static_lines(&[], 80);
+        let (hinted, _, _) = state.transcript_static_lines(&[], 80);
         assert!(
             hinted
                 .iter()
@@ -65746,7 +65844,7 @@ JSON
         assert_eq!(state.history.first().unwrap().text, "msg-0001");
         assert_eq!(state.history_older, None);
         assert_eq!(state.scroll_offset, usize::MAX);
-        let (full, _) = state.transcript_static_lines(&[], 80);
+        let (full, _, _) = state.transcript_static_lines(&[], 80);
         assert!(
             !full
                 .iter()
@@ -92745,13 +92843,18 @@ exit 1
         let _ = render_state(&state, width, 30);
         let view = state.transcript_view.borrow();
         let view = view.as_ref().expect("the transcript viewports its rows");
-        for line in view.static_plain.iter() {
+        for line in view.static_copy.iter().map(|copy| &copy.logical) {
             assert!(
                 text_width(line) <= width as usize,
                 "transcript row {line:?} is wider than {width}"
             );
         }
-        let text = view.static_plain.join("\n");
+        let text = view
+            .static_copy
+            .iter()
+            .map(|copy| copy.logical.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             text.contains("MODEL_TAIL"),
             "the model label must wrap: {text}"
@@ -92806,13 +92909,18 @@ exit 1
         let view = view
             .as_ref()
             .expect("the transcript viewports its live rows");
-        for line in &view.live_plain {
+        for line in view.live_copy.iter().map(|copy| &copy.logical) {
             assert!(
                 text_width(line) <= width as usize,
                 "live row {line:?} is wider than {width}"
             );
         }
-        let text = view.live_plain.join("\n");
+        let text = view
+            .live_copy
+            .iter()
+            .map(|copy| copy.logical.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         for tail in [
             "PLANNER_MODEL_TAIL",
             "PLANNER_TAIL",

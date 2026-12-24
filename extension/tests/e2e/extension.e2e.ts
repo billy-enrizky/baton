@@ -1071,6 +1071,108 @@ try {
     throw new Error("a no-op MCP sync rewrote the backup");
   }
 
+  // Skill publish: default target is the other primary harness, the copy lands
+  // in the target global skills root, a repeat publish leaves it untouched,
+  // an explicit target writes that harness root, and every result is audited.
+  const publishRow = workspace.locator(
+    '[data-skill-name="local-fixture"][data-skill-source="claude"]',
+  );
+  const sourceSkillPath = join(claudeConfigDir, "skills", "local-fixture", "SKILL.md");
+  const sourceSkill = readFileSync(sourceSkillPath, "utf8");
+  await publishRow.locator('[data-action="open-skill-publish"]').click();
+  const publishConfirm = publishRow.locator(".skills-mcp__publish-confirm");
+  await publishConfirm.waitFor({ timeout: 15000 });
+  const publishSelect = publishConfirm.locator('select[name="skillPublishTarget"]');
+  const targetValues = await publishSelect
+    .locator("option")
+    .evaluateAll((options) =>
+      options.map((option) => (option as HTMLOptionElement).value),
+    );
+  for (const expected of ["claude", "codex", "cursor", "antigravity"]) {
+    if (!targetValues.includes(expected)) {
+      throw new Error(`skill publish targets are missing ${expected}: ${targetValues}`);
+    }
+  }
+  if ((await publishSelect.inputValue()) !== "codex") {
+    throw new Error(
+      `skill publish default target drifted: ${await publishSelect.inputValue()}`,
+    );
+  }
+  await publishConfirm.locator('[data-action="confirm-skill-publish"]').click();
+  const publishResult = publishRow.locator("[data-skill-publish-result]");
+  await publishResult.waitFor({ timeout: 30000 });
+  const firstPublish = (await publishResult.textContent()) ?? "";
+  if (!firstPublish.includes("Published local-fixture to Codex")) {
+    throw new Error(`skill publish result is wrong: ${firstPublish}`);
+  }
+  const publishedSkill = join(codexHome, "skills", "local-fixture", "SKILL.md");
+  if (!existsSync(publishedSkill)) {
+    throw new Error("skill publish did not write the Codex skill root");
+  }
+  if (readFileSync(publishedSkill, "utf8") !== sourceSkill) {
+    throw new Error("skill publish copied different content");
+  }
+  if (process.env.BATON_E2E_SKILL_PUBLISH_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SKILL_PUBLISH_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  // Change the source, then publish again: the existing copy must stay put.
+  writeFileSync(sourceSkillPath, `${sourceSkill}\nchanged-after-publish\n`);
+  await publishRow.locator('[data-action="open-skill-publish"]').click();
+  await publishConfirm.waitFor({ timeout: 15000 });
+  await publishConfirm.locator('[data-action="confirm-skill-publish"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        document.querySelector(
+          '[data-skill-name="local-fixture"] [data-skill-publish-result]',
+        )?.textContent ?? ""
+      ).includes("already published in Codex"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const secondPublish = (await publishResult.textContent()) ?? "";
+  if (!secondPublish.includes("existing copy left untouched")) {
+    throw new Error(`second skill publish is wrong: ${secondPublish}`);
+  }
+  if (readFileSync(publishedSkill, "utf8") !== sourceSkill) {
+    throw new Error("an existing published skill was overwritten");
+  }
+  writeFileSync(sourceSkillPath, sourceSkill);
+  // Publish to an explicit secondary target: the Antigravity global root.
+  await publishRow.locator('[data-action="open-skill-publish"]').click();
+  await publishConfirm.waitFor({ timeout: 15000 });
+  await publishSelect.selectOption("antigravity");
+  await publishConfirm.locator('[data-action="confirm-skill-publish"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        document.querySelector(
+          '[data-skill-name="local-fixture"] [data-skill-publish-result]',
+        )?.textContent ?? ""
+      ).includes("Published local-fixture"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const antigravitySkill = join(
+    geminiHome,
+    "config",
+    "skills",
+    "local-fixture",
+    "SKILL.md",
+  );
+  if (!existsSync(antigravitySkill)) {
+    throw new Error("skill publish did not write the Antigravity skill root");
+  }
+  if (readFileSync(antigravitySkill, "utf8") !== sourceSkill) {
+    throw new Error("skill publish to Antigravity copied different content");
+  }
+
   // Automations page: create, list, search, pause, resume, remove, and audit.
   await workspace.locator('[data-rail="automations"]').click();
   await workspace.locator("[data-automations]").waitFor({ timeout: 15000 });
@@ -3412,12 +3514,18 @@ try {
   const mcpSyncs = db
     .query("select action from audit_events where action = 'mcp.sync'")
     .all() as { action: string }[];
+  const skillPublishes = db
+    .query("select action from audit_events where action = 'skill.publish'")
+    .all() as { action: string }[];
   db.close();
   if (localImports.length === 0) {
     throw new Error("missing local.import audit row");
   }
   if (mcpSyncs.length < 2) {
     throw new Error(`missing mcp.sync audit rows: ${mcpSyncs.length}`);
+  }
+  if (skillPublishes.length < 3) {
+    throw new Error(`missing skill.publish audit rows: ${skillPublishes.length}`);
   }
   if (openBrowserInstalls.length < 3) {
     throw new Error("missing openbrowser.install audit rows");

@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { LocalImportReport, McpSyncResult } from "../src/workspace/catalog";
+import type {
+  LocalImportReport,
+  McpSyncResult,
+  SkillTarget,
+} from "../src/workspace/catalog";
 import {
   defaultMcpSyncHarnesses,
+  defaultSkillPublishTarget,
   filterHarnessConfigs,
   filterLocalSkills,
   filterMcpServers,
@@ -9,6 +14,7 @@ import {
   mcpAdoptionSource,
   mcpSyncHarnessLabel,
   mcpSyncSummary,
+  skillPublishSummary,
 } from "../src/workspace/skills";
 
 const report: LocalImportReport = {
@@ -152,5 +158,55 @@ describe("skills and MCP surface", () => {
       tone: "error",
       message: "Synced 1 server (failed: Codex (refusing to edit symlink))",
     });
+  });
+
+  test("defaults skill publish to the other primary harness", () => {
+    const targets: SkillTarget[] = [
+      { id: "claude", root: "/home/.claude/skills" },
+      { id: "codex", root: "/home/.codex/skills" },
+      { id: "cursor", root: "/home/.cursor/skills" },
+    ];
+    expect(defaultSkillPublishTarget("claude", targets)).toBe("codex");
+    expect(defaultSkillPublishTarget("codex", targets)).toBe("claude");
+    expect(defaultSkillPublishTarget("cursor", targets)).toBe("claude");
+    expect(
+      defaultSkillPublishTarget("claude", [
+        { id: "claude", root: "/home/.claude/skills" },
+        { id: "cursor", root: "/home/.cursor/skills" },
+      ]),
+    ).toBe("cursor");
+    expect(defaultSkillPublishTarget("claude", [])).toBe("");
+  });
+
+  test("summarizes published and already published skills", () => {
+    const label = (id: string) => (id === "codex" ? "Codex" : id);
+    expect(
+      skillPublishSummary(
+        {
+          skill: "local-fixture",
+          from: "claude",
+          to: "codex",
+          destination: "/home/.codex/skills/local-fixture",
+          published: true,
+          already_published: false,
+        },
+        label,
+      ),
+    ).toBe("Published local-fixture to Codex: /home/.codex/skills/local-fixture");
+    expect(
+      skillPublishSummary(
+        {
+          skill: "local-fixture",
+          from: "claude",
+          to: "codex",
+          destination: "/home/.codex/skills/local-fixture",
+          published: false,
+          already_published: true,
+        },
+        label,
+      ),
+    ).toBe(
+      "local-fixture is already published in Codex; existing copy left untouched (/home/.codex/skills/local-fixture)",
+    );
   });
 });

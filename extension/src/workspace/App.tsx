@@ -56,6 +56,7 @@ import { MessageBody } from "./MessageBody";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
   defaultMcpSyncHarnesses,
+  defaultSkillPublishTarget,
   filterHarnessConfigs,
   filterLocalSkills,
   filterMcpServers,
@@ -63,6 +64,7 @@ import {
   mcpAdoptionSource,
   mcpSyncHarnessChoices,
   mcpSyncSummary,
+  skillPublishSummary,
   type McpSyncHarnessId,
 } from "./skills";
 import {
@@ -105,6 +107,9 @@ import {
   type RetryableTurn,
   type ScheduleRow,
   type SchedulesPage,
+  type SkillPublishResult,
+  type SkillTargetsPage,
+  type SkillTarget,
   type SessionSummary,
   type SteerResult,
   type SteerStatus,
@@ -500,6 +505,18 @@ export function App() {
   );
   const [mcpSyncBusy, setMcpSyncBusy] = useState(false);
   const [mcpSyncNotice, setMcpSyncNotice] = useState<{
+    tone: "ok" | "error";
+    message: string;
+  } | null>(null);
+  const [skillTargets, setSkillTargets] = useState<SkillTarget[] | null>(null);
+  const [skillPublish, setSkillPublish] = useState<{
+    name: string;
+    source: string;
+  } | null>(null);
+  const [skillPublishTarget, setSkillPublishTarget] = useState("");
+  const [skillPublishBusy, setSkillPublishBusy] = useState(false);
+  const [skillPublishNotice, setSkillPublishNotice] = useState<{
+    key: string;
     tone: "ok" | "error";
     message: string;
   } | null>(null);
@@ -1004,6 +1021,13 @@ export function App() {
     scheduleForm.thread,
   ]);
 
+  useEffect(() => {
+    if (homeView || workspaceSection !== "skills") return;
+    if (skillTargets === null) {
+      void refreshSkillTargets();
+    }
+  }, [homeView, workspaceSection, skillTargets]);
+
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
     setProfileForms(
@@ -1139,6 +1163,60 @@ export function App() {
       setMcpSyncNotice({ tone: "error", message: String(caught) });
     } finally {
       setMcpSyncBusy(false);
+    }
+  }
+
+  async function refreshSkillTargets() {
+    try {
+      const page = await request<SkillTargetsPage>("skill-targets", {});
+      setSkillTargets(page.targets);
+    } catch (caught) {
+      setSkillTargets([]);
+      setError(String(caught));
+    }
+  }
+
+  function skillTargetLabel(id: string) {
+    return harnesses.find((harness) => harness.id === id)?.name ?? id;
+  }
+
+  function openSkillPublish(skill: { name: string; source: string }) {
+    setSkillPublish({ name: skill.name, source: skill.source });
+    setSkillPublishTarget(defaultSkillPublishTarget(skill.source, skillTargets ?? []));
+    setSkillPublishNotice(null);
+  }
+
+  async function publishSkill() {
+    if (skillPublishBusy || !skillPublish) return;
+    const key = `${skillPublish.source}:${skillPublish.name}`;
+    if (!skillPublishTarget) {
+      setSkillPublishNotice({
+        key,
+        tone: "error",
+        message: "Choose a target harness first.",
+      });
+      return;
+    }
+    setSkillPublishBusy(true);
+    setError(null);
+    try {
+      const result = await request<SkillPublishResult>("skill-publish", {
+        skill: skillPublish.name,
+        from: skillPublish.source,
+        to: skillPublishTarget,
+        cwd: thread?.cwd || cwd || undefined,
+      });
+      setSkillPublishNotice({
+        key,
+        tone: "ok",
+        message: skillPublishSummary(result, skillTargetLabel),
+      });
+      setSkillPublish(null);
+      await refreshLocalImport();
+    } catch (caught) {
+      setSkillPublishNotice({ key, tone: "error", message: String(caught) });
+    } finally {
+      setSkillPublishBusy(false);
     }
   }
 
@@ -4321,20 +4399,101 @@ export function App() {
                   </p>
                 ) : (
                   <ul className="skills-mcp__list">
-                    {visibleSkills.map((skill) => (
-                      <li
-                        key={`${skill.source}:${skill.path}`}
-                        data-skill-name={skill.name}
-                        data-skill-source={skill.source}
-                      >
-                        <div className="skills-mcp__item-head">
-                          <strong>{skill.name}</strong>
-                          <span className="skills-mcp__pill">{skill.source}</span>
-                        </div>
-                        {skill.description ? <p>{skill.description}</p> : null}
-                        <code title={skill.path}>{skill.path}</code>
-                      </li>
-                    ))}
+                    {visibleSkills.map((skill) => {
+                      const key = `${skill.source}:${skill.name}`;
+                      const publishing =
+                        skillPublish?.name === skill.name &&
+                        skillPublish?.source === skill.source;
+                      const notice =
+                        skillPublishNotice?.key === key ? skillPublishNotice : null;
+                      return (
+                        <li
+                          key={`${skill.source}:${skill.path}`}
+                          data-skill-name={skill.name}
+                          data-skill-source={skill.source}
+                        >
+                          <div className="skills-mcp__item-head">
+                            <strong>{skill.name}</strong>
+                            <span className="skills-mcp__pill">{skill.source}</span>
+                          </div>
+                          {skill.description ? <p>{skill.description}</p> : null}
+                          <code title={skill.path}>{skill.path}</code>
+                          <div className="skills-mcp__item-actions">
+                            {publishing ? (
+                              <div
+                                className="skills-mcp__publish-confirm"
+                                role="group"
+                                aria-label={`Publish ${skill.name}`}
+                              >
+                                <label>
+                                  <span>Publish to</span>
+                                  <select
+                                    name="skillPublishTarget"
+                                    value={skillPublishTarget}
+                                    onChange={(event) =>
+                                      setSkillPublishTarget(event.target.value)
+                                    }
+                                    disabled={skillPublishBusy}
+                                  >
+                                    {(skillTargets ?? []).map((target) => (
+                                      <option key={target.id} value={target.id}>
+                                        {skillTargetLabel(target.id)}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <button
+                                  type="button"
+                                  data-action="confirm-skill-publish"
+                                  onClick={() => void publishSkill()}
+                                  disabled={skillPublishBusy}
+                                >
+                                  {skillPublishBusy
+                                    ? "Publishing..."
+                                    : "Confirm publish"}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-action="cancel-skill-publish"
+                                  onClick={() => {
+                                    setSkillPublish(null);
+                                    setSkillPublishNotice(null);
+                                  }}
+                                  disabled={skillPublishBusy}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                data-action="open-skill-publish"
+                                data-skill-publish={skill.name}
+                                onClick={() => openSkillPublish(skill)}
+                                disabled={(skillTargets?.length ?? 0) === 0}
+                                title="Copy this skill into another harness global skills root. An existing copy is left untouched."
+                              >
+                                <DownloadIcon aria-hidden width={13} height={13} />
+                                Publish
+                              </button>
+                            )}
+                          </div>
+                          {notice ? (
+                            <p
+                              className={
+                                notice.tone === "error"
+                                  ? "workspace__error"
+                                  : "skills-mcp__sync-result"
+                              }
+                              role={notice.tone === "error" ? "alert" : "status"}
+                              data-skill-publish-result={skill.name}
+                            >
+                              {notice.message}
+                            </p>
+                          ) : null}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </section>

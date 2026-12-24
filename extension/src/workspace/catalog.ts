@@ -419,3 +419,21 @@ export type McpSyncResult = {
   harnesses: McpSyncHarnessResult[];
   skipped: { name: string; reason: string; keep_existing: boolean }[];
 };
+
+export type SkillTarget = {
+  id: string;
+  root: string;
+};
+
+export type SkillTargetsPage = {
+  targets: SkillTarget[];
+};
+
+export type SkillPublishResult = {
+  skill: string;
+  from: string;
+  to: string;
+  destination: string;
+  published: boolean;
+  already_published: boolean;
+};

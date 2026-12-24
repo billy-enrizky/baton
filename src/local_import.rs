@@ -324,6 +324,108 @@ pub fn import_local(
     Ok(report)
 }
 
+/// A harness whose global skill root Baton can publish into.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SkillTarget {
+    pub id: String,
+    pub root: String,
+}
+
+/// The result of publishing one discovered skill into another harness.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SkillPublishReport {
+    pub skill: String,
+    pub from: String,
+    pub to: String,
+    pub destination: String,
+    pub published: bool,
+    pub already_published: bool,
+}
+
+/// Every global skill root Baton can publish into. The host resolves these,
+/// so the extension never names a filesystem path.
+pub fn skill_targets() -> Vec<SkillTarget> {
+    sync::global_skill_targets()
+        .into_iter()
+        .map(|(id, root)| SkillTarget {
+            id,
+            root: root.to_string_lossy().to_string(),
+        })
+        .collect()
+}
+
+/// Resolves a skill the host itself discovered. The caller names the skill
+/// and its discovered source; the host scans its own roots and returns the
+/// directory, so the extension never supplies a filesystem path.
+pub fn resolve_local_skill(
+    cwd: &Path,
+    sources: &LocalSources,
+    name: &str,
+    from: &str,
+) -> Option<PathBuf> {
+    let extras: Vec<(PathBuf, &str)> = sources
+        .extra_skill_roots
+        .iter()
+        .map(|(path, source)| (path.clone(), source.as_str()))
+        .collect();
+    sync::scan_skills_from_roots(
+        cwd,
+        &sources.claude_skills_root,
+        &sources.codex_skills_root,
+        &extras,
+        &sources.claude_config_dir,
+    )
+    .into_iter()
+    .find(|skill| skill.name == name && skill.source == from)
+    .map(|skill| skill.path)
+}
+
+/// Publishes one discovered skill directory into an explicit global skill
+/// root. An existing copy is left untouched.
+pub fn publish_skill_to_root(
+    path: &Path,
+    from: &str,
+    to: &str,
+    root: &Path,
+) -> anyhow::Result<SkillPublishReport> {
+    use crate::skills::{publish_skill, SkillPublishOutcome};
+
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    match publish_skill(path, root)? {
+        SkillPublishOutcome::Published(destination) => Ok(SkillPublishReport {
+            skill: name,
+            from: from.to_string(),
+            to: to.to_string(),
+            destination: destination.to_string_lossy().to_string(),
+            published: true,
+            already_published: false,
+        }),
+        SkillPublishOutcome::AlreadyPublished(destination) => Ok(SkillPublishReport {
+            skill: name,
+            from: from.to_string(),
+            to: to.to_string(),
+            destination: destination.to_string_lossy().to_string(),
+            published: false,
+            already_published: true,
+        }),
+    }
+}
+
+/// Publishes one discovered skill directory into the global skill root for
+/// the named harness. An unknown harness is refused before any read.
+pub fn publish_local_skill(
+    path: &Path,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<SkillPublishReport> {
+    let root = sync::global_skill_root(to)?;
+    publish_skill_to_root(path, from, to, &root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,6 +716,68 @@ mod tests {
                 .iter()
                 .any(|(source, error)| *source == "codex" && *error == "unclosed frontmatter"),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn resolving_a_discovered_skill_requires_name_and_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources.codex_skills_root.join("publish-fixture/SKILL.md"),
+            "---\nname: publish-fixture\ndescription: Publish fixture\n---\n",
+        );
+
+        let resolved = resolve_local_skill(&cwd, &sources, "publish-fixture", "codex")
+            .expect("the discovered skill resolves");
+        assert_eq!(resolved, sources.codex_skills_root.join("publish-fixture"));
+        assert!(resolve_local_skill(&cwd, &sources, "publish-fixture", "claude").is_none());
+        assert!(resolve_local_skill(&cwd, &sources, "missing-skill", "codex").is_none());
+    }
+
+    #[test]
+    fn publishing_a_skill_copies_once_and_never_overwrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_root = temp.path().join("codex/skills/publish-fixture");
+        write(
+            &source_root.join("SKILL.md"),
+            "---\nname: publish-fixture\ndescription: First copy\n---\n",
+        );
+        write(&source_root.join("reference/note.md"), "keep\n");
+        let target_root = temp.path().join("claude/skills");
+
+        let first = publish_skill_to_root(&source_root, "codex", "claude", &target_root).unwrap();
+        assert!(first.published);
+        assert!(!first.already_published);
+        assert_eq!(first.skill, "publish-fixture");
+        assert_eq!(first.from, "codex");
+        assert_eq!(first.to, "claude");
+        let destination = target_root.join("publish-fixture");
+        assert_eq!(first.destination, destination.to_string_lossy());
+        assert_eq!(
+            std::fs::read_to_string(destination.join("reference/note.md")).unwrap(),
+            "keep\n"
+        );
+
+        write(
+            &source_root.join("SKILL.md"),
+            "---\nname: publish-fixture\ndescription: Changed source\n---\n",
+        );
+        let second = publish_skill_to_root(&source_root, "codex", "claude", &target_root).unwrap();
+        assert!(!second.published);
+        assert!(second.already_published);
+        assert!(std::fs::read_to_string(destination.join("SKILL.md"))
+            .unwrap()
+            .contains("First copy"));
+
+        let unknown = publish_local_skill(&source_root, "codex", "nope").unwrap_err();
+        assert!(
+            unknown.to_string().contains("unknown skill harness"),
+            "{unknown}"
         );
     }
 }

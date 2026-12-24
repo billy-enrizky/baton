@@ -2022,6 +2022,7 @@ fn handle_socket_line_with_pty(
             | "pty-resize"
             | "local-import"
             | "mcp-sync"
+            | "skill-publish"
             | "openbrowser-install"
             | "schedule-add"
             | "schedule-pause"
@@ -2188,6 +2189,95 @@ fn handle_socket_line_with_pty(
                     None,
                     None,
                     crate::audit::AuditAction::LocalImport,
+                    &payload,
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(id, json!(report))
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "skill-targets" {
+        return response(id, json!({"targets": crate::local_import::skill_targets()}));
+    }
+    if command == "skill-publish" {
+        let grant = grant.expect("skill-publish requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(skill) = args
+            .and_then(|args| args.get("skill"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "skill-publish args.skill is required");
+        };
+        if !crate::skills::is_safe_skill_name(skill) {
+            return error_response(
+                id,
+                "malformed_line",
+                "skill-publish args.skill is not a safe skill name",
+            );
+        }
+        let Some(from) = args
+            .and_then(|args| args.get("from"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "skill-publish args.from is required");
+        };
+        let Some(to) = args
+            .and_then(|args| args.get("to"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "skill-publish args.to is required");
+        };
+        if !crate::local_import::skill_targets()
+            .iter()
+            .any(|target| target.id == to)
+        {
+            return error_response(
+                id,
+                "malformed_line",
+                format!("unsupported skill target {to}"),
+            );
+        }
+        let cwd = args
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.to_path_buf());
+        let sources = crate::local_import::LocalSources::from_environment();
+        let Some(path) = crate::local_import::resolve_local_skill(&cwd, &sources, skill, from)
+        else {
+            return error_response(
+                id,
+                "not_found",
+                format!("skill {skill} from {from} was not found"),
+            );
+        };
+        return match crate::local_import::publish_local_skill(&path, from, to) {
+            Ok(report) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                let payload = json!({
+                    "skill": &report.skill,
+                    "from": &report.from,
+                    "to": &report.to,
+                    "destination": &report.destination,
+                    "published": report.published,
+                    "already_published": report.already_published,
+                });
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    Some(&report.destination),
+                    None,
+                    crate::audit::AuditAction::SkillPublish,
                     &payload,
                 ) {
                     let _ = store.append_audit_event(&event);
@@ -7825,6 +7915,85 @@ mod tests {
         .to_string();
         let denied = handle_socket_line_with_pty(&store, home.path(), &request, None, &pty);
         assert_eq!(denied["error"]["code"], "not_permitted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_publish_requires_operate_and_valid_args() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let targets = request(&read, 1, "skill-targets", json!({}));
+        assert_eq!(targets["ok"], true, "{targets}");
+        let ids: Vec<&str> = targets["result"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"claude"), "{ids:?}");
+        assert!(ids.contains(&"codex"), "{ids:?}");
+
+        let denied = request(
+            &read,
+            2,
+            "skill-publish",
+            json!({"skill": "fixture", "from": "claude", "to": "codex"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 3, "skill-publish", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let unsafe_name = request(
+            &operate,
+            4,
+            "skill-publish",
+            json!({"skill": "../escape", "from": "claude", "to": "codex"}),
+        );
+        assert_eq!(unsafe_name["error"]["code"], "malformed_line");
+        let missing_from = request(
+            &operate,
+            5,
+            "skill-publish",
+            json!({"skill": "fixture", "to": "codex"}),
+        );
+        assert_eq!(missing_from["error"]["code"], "malformed_line");
+        let unknown_target = request(
+            &operate,
+            6,
+            "skill-publish",
+            json!({"skill": "fixture", "from": "claude", "to": "nope"}),
+        );
+        assert_eq!(unknown_target["error"]["code"], "malformed_line");
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(!audit.iter().any(|event| event.action == "skill.publish"));
     }
 
     #[cfg(unix)]

@@ -2334,6 +2334,62 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_FOOTER_SCREENSHOT });
   }
 
+  // Rail customize menu: hiding a destination removes it from the rail and the
+  // choice persists across reloads; auto-hide collapses the rail to a 10px lip
+  // that peeks over the content on hover.
+  await workspace.locator('[data-action="rail-customize"]').click();
+  const railMenu = workspace.locator("[data-rail-menu]");
+  await railMenu.waitFor({ timeout: 15000 });
+  await railMenu.locator('input[name="railVisible"][value="files"]').uncheck();
+  await workspace
+    .locator('[data-rail="files"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+  if (process.env.BATON_E2E_RAIL_MENU_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_RAIL_MENU_SCREENSHOT });
+  }
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="rail-customize"]').waitFor({ timeout: 15000 });
+  if ((await workspace.locator('[data-rail="files"]').count()) > 0) {
+    throw new Error("a hidden rail destination came back after reload");
+  }
+  await workspace.locator('[data-action="rail-customize"]').click();
+  await railMenu.waitFor({ timeout: 15000 });
+  await railMenu.locator('input[name="railVisible"][value="files"]').check();
+  await workspace.locator('[data-rail="files"]').waitFor({ timeout: 15000 });
+  await railMenu.locator('input[name="railAutoHide"]').check();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(".workspace-shell")?.getAttribute("data-rail-auto-hide") ===
+      "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  const hiddenRailWidth = await workspace
+    .locator(".app-rail")
+    .evaluate((element) => element.getBoundingClientRect().width);
+  if (hiddenRailWidth > 12) {
+    throw new Error(`auto-hide rail did not collapse: ${hiddenRailWidth}px`);
+  }
+  await workspace.locator(".app-rail").hover();
+  const peekRailWidth = await workspace
+    .locator(".app-rail__inner")
+    .evaluate((element) => element.getBoundingClientRect().left);
+  if (peekRailWidth < 0) {
+    throw new Error(`auto-hide rail did not peek on hover: left ${peekRailWidth}px`);
+  }
+  await railMenu.locator('input[name="railAutoHide"]').uncheck();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(".workspace-shell")?.getAttribute("data-rail-auto-hide") ===
+      "false",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.keyboard.press("Escape");
+  await railMenu.waitFor({ state: "detached", timeout: 15000 });
+
   // Drafts: a composer draft persists, restores from the sidebar, and discards.
   await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator('textarea[name="prompt"]').fill("draft note");

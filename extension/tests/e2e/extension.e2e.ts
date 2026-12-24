@@ -630,6 +630,20 @@ async function waitForUndoClear(page: import("playwright").Page) {
   );
 }
 
+async function waitForSendState(
+  page: import("playwright").Page,
+  state: "ready" | "queue" | "running" | "handoff" | "sending",
+) {
+  await page.waitForFunction(
+    (expected) =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.getAttribute("data-send-state") === expected,
+    state,
+    { timeout: 30000 },
+  );
+}
+
 function watch(page: import("playwright").Page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -2050,6 +2064,7 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await waitForSendState(workspace, "ready");
   await workspace.locator('textarea[name="prompt"]').fill("slow queue target");
   await workspace.locator('[data-action="send"]').click();
   await workspace.waitForFunction(
@@ -2057,6 +2072,21 @@ try {
       document
         .querySelector('[data-action="send"]')
         ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        '[data-action="send"]',
+      );
+      return (
+        button !== null &&
+        button.disabled &&
+        button.getAttribute("data-send-state") === "running" &&
+        button.getAttribute("aria-label") === "Turn running..."
+      );
+    },
     undefined,
     { timeout: 15000 },
   );
@@ -2069,6 +2099,7 @@ try {
       return (
         button !== null &&
         !button.disabled &&
+        button.getAttribute("data-send-state") === "queue" &&
         button.textContent?.includes("Queue prompt") === true
       );
     },

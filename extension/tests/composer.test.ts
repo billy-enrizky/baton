@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  composerSendState,
   composerTriggerLabel,
   filterModelOptions,
   pickComposerValue,
@@ -70,5 +71,56 @@ describe("composer selection", () => {
     expect(
       composerTriggerLabel({ harness: "", model: "", effort: "default" }),
     ).toEqual({ harness: "Harness", model: "Default model", effort: "" });
+  });
+
+  test("resolves the primary send state and label", () => {
+    const base = {
+      prompt: "",
+      sending: false,
+      handoffBusy: false,
+      handoffPending: false,
+      turnRunning: false,
+      queueLength: 0,
+    };
+    expect(composerSendState(base)).toEqual({
+      state: "ready",
+      label: "Send prompt",
+      disabled: true,
+    });
+    expect(composerSendState({ ...base, prompt: "hi" })).toEqual({
+      state: "ready",
+      label: "Send prompt",
+      disabled: false,
+    });
+    expect(composerSendState({ ...base, turnRunning: true })).toEqual({
+      state: "running",
+      label: "Turn running...",
+      disabled: true,
+    });
+    expect(composerSendState({ ...base, turnRunning: true, prompt: "more" })).toEqual({
+      state: "queue",
+      label: "Queue prompt",
+      disabled: false,
+    });
+    expect(composerSendState({ ...base, queueLength: 1, prompt: "more" })).toEqual({
+      state: "queue",
+      label: "Queue prompt",
+      disabled: false,
+    });
+    expect(composerSendState({ ...base, prompt: "hi", handoffBusy: true })).toEqual({
+      state: "handoff",
+      label: "Checking handoff...",
+      disabled: true,
+    });
+    expect(composerSendState({ ...base, prompt: "hi", sending: true })).toEqual({
+      state: "sending",
+      label: "Starting...",
+      disabled: true,
+    });
+    expect(composerSendState({ ...base, prompt: "hi", handoffPending: true })).toEqual({
+      state: "ready",
+      label: "Send prompt",
+      disabled: true,
+    });
   });
 });

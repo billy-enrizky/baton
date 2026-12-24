@@ -1027,6 +1027,40 @@ try {
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
 
+  const threadFlow = await workspace.evaluate(() => {
+    const transcript = document.querySelector(".transcript");
+    const composer = document.querySelector(".composer");
+    const quickCommands = document.querySelector("[data-quick-commands]");
+    if (!transcript || !composer || !quickCommands) return null;
+    const follows = (left: Element, right: Element) =>
+      Boolean(left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const composerRect = composer.getBoundingClientRect();
+    return {
+      transcriptBeforeComposer: follows(transcript, composer),
+      quickCommandsBeforeComposer: follows(quickCommands, composer),
+      composerPosition: getComputedStyle(composer).position,
+      composerBottom: composerRect.bottom,
+      viewportHeight: window.innerHeight,
+    };
+  });
+  if (!threadFlow?.transcriptBeforeComposer) {
+    throw new Error("transcript does not precede the composer");
+  }
+  if (!threadFlow.quickCommandsBeforeComposer) {
+    throw new Error("quick commands does not precede the composer");
+  }
+  if (threadFlow.composerPosition !== "sticky") {
+    throw new Error(`thread composer is not sticky: ${threadFlow.composerPosition}`);
+  }
+  if (
+    threadFlow.composerBottom > threadFlow.viewportHeight + 1 ||
+    threadFlow.composerBottom < threadFlow.viewportHeight - 96
+  ) {
+    throw new Error(
+      `thread composer is not visible at the bottom: ${JSON.stringify(threadFlow)}`,
+    );
+  }
+
   // Codex-style output: the fenced reply has a language header and a Copy
   // control that works by pointer and keyboard and writes the code.
   await workspace.waitForFunction(

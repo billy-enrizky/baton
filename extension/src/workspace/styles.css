@@ -1910,6 +1910,20 @@ button:active:not(:disabled) {
   opacity: 0.65;
 }
 
+.workspace-shell[data-home="false"][data-section="threads"] .workspace {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+}
+
+.workspace-shell[data-home="false"][data-section="threads"] .composer {
+  position: sticky;
+  bottom: 16px;
+  z-index: 5;
+  margin-top: auto;
+  background: var(--canvas);
+}
+
 .home-hero button {
   border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 999px;

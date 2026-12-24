@@ -43,6 +43,7 @@ import {
   GearIcon,
   GlobeIcon,
   HamburgerMenuIcon,
+  InputIcon,
   LayersIcon,
   MagnifyingGlassIcon,
   PauseIcon,
@@ -4440,6 +4441,44 @@ export function App() {
                   <GearIcon aria-hidden width={15} height={15} />
                 </button>
               </div>
+              <div className="context-card__rows">
+                <button
+                  type="button"
+                  className="context-card__row"
+                  data-action="context-files"
+                  onClick={() => openRightPanel("files")}
+                >
+                  <FileIcon aria-hidden width={14} height={14} />
+                  <span className="context-card__row-label">Files</span>
+                  <ChevronRightIcon aria-hidden width={12} height={12} />
+                </button>
+                <button
+                  type="button"
+                  className="context-card__row"
+                  data-action="context-terminal"
+                  onClick={openTerminalPanel}
+                >
+                  <InputIcon aria-hidden width={14} height={14} />
+                  <span className="context-card__row-label">Terminal</span>
+                  <kbd>Alt+T</kbd>
+                </button>
+                <button
+                  type="button"
+                  className="context-card__row"
+                  data-action="context-diff"
+                  onClick={() => openRightPanel("changes")}
+                >
+                  <CodeIcon aria-hidden width={14} height={14} />
+                  <span className="context-card__row-label">Changes</span>
+                  {changeStats.files > 0 ? (
+                    <span className="context-card__diff">
+                      <span className="diff-add">+{changeStats.additions}</span>
+                      <span className="diff-del">-{changeStats.deletions}</span>
+                    </span>
+                  ) : null}
+                  <ChevronRightIcon aria-hidden width={12} height={12} />
+                </button>
+              </div>
               <dl className="context-card__facts">
                 <div>
                   <dt>Workspace</dt>
@@ -4456,37 +4495,6 @@ export function App() {
                   <dd>{model || thread?.model || "Harness default"}</dd>
                 </div>
               </dl>
-              <div className="context-card__actions">
-                <button
-                  type="button"
-                  data-action="context-files"
-                  onClick={() => openRightPanel("files")}
-                >
-                  <FileIcon aria-hidden width={14} height={14} />
-                  Files
-                </button>
-                <button
-                  type="button"
-                  data-action="context-terminal"
-                  onClick={openTerminalPanel}
-                >
-                  <CodeIcon aria-hidden width={14} height={14} />
-                  Terminal
-                </button>
-                <button
-                  type="button"
-                  data-action="context-diff"
-                  onClick={() => openRightPanel("changes")}
-                >
-                  <span>Diff</span>
-                  {changeStats.files > 0 ? (
-                    <span className="context-card__diff">
-                      <span className="diff-add">+{changeStats.additions}</span>
-                      <span className="diff-del">-{changeStats.deletions}</span>
-                    </span>
-                  ) : null}
-                </button>
-              </div>
             </aside>
           ) : null}
           {approvals.length > 0 ? (

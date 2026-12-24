@@ -3362,13 +3362,66 @@ button:active:not(:disabled) {
   font-size: 11px;
 }
 
+.context-card__rows {
+  display: grid;
+  gap: 2px;
+}
+
+.context-card__row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: color-mix(in srgb, var(--canvas-text) 86%, transparent);
+  padding: 7px 8px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard);
+}
+
+.context-card__row:hover,
+.context-card__row:focus-visible {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.context-card__row > svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.context-card__row-label {
+  overflow: hidden;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-card__row kbd {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  padding: 1px 5px;
+  font: inherit;
+  font-size: 10px;
+}
+
 .context-card__facts {
   display: grid;
   gap: 7px;
   margin: 0;
   border-top: 1px solid var(--border);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 0;
+  padding: 10px 2px 0;
 }
 
 .context-card__facts > div {
@@ -3394,36 +3447,12 @@ button:active:not(:disabled) {
   white-space: nowrap;
 }
 
-.context-card__actions {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.context-card__actions button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface-raised);
-  color: var(--muted);
-  padding: 7px 5px;
-  font-size: 11px;
-}
-
-.context-card__actions button:hover,
-.context-card__actions button:focus-visible {
-  border-color: var(--border-strong);
-  color: var(--canvas-text);
-}
-
 .context-card__diff {
   display: inline-flex;
+  flex: 0 0 auto;
   gap: 3px;
   font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Transcript: centered reading column, right-aligned user bubble, clean assistant prose. */

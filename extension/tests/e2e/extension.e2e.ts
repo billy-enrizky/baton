@@ -1420,6 +1420,15 @@ try {
     { timeout: 15000 },
   );
 
+  const contextRowActions = await workspace
+    .locator("[data-context-card] .context-card__row")
+    .evaluateAll((rows) => rows.map((row) => row.getAttribute("data-action")));
+  for (const expected of ["context-files", "context-terminal", "context-diff"]) {
+    if (!contextRowActions.includes(expected)) {
+      throw new Error(`context card is missing ${expected}: ${contextRowActions}`);
+    }
+  }
+
   // Sidebar history: Back returns to the imported Codex thread, Forward returns.
   await workspace.locator('[data-action="history-back"]').click();
   await workspace

@@ -171,6 +171,69 @@ function roleLabel(role: string) {
   return roleLabels[role] ?? "Message";
 }
 
+function TranscriptMessage({ message }: { message: Message }) {
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed" | "unavailable">(
+    "idle",
+  );
+  const copyTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    },
+    [],
+  );
+  const flash = (state: "copied" | "failed" | "unavailable") => {
+    setCopyState(state);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    copyTimer.current = window.setTimeout(() => {
+      setCopyState("idle");
+      copyTimer.current = null;
+    }, 1500);
+  };
+  const copy = async () => {
+    if (!navigator.clipboard) {
+      flash("unavailable");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(message.text);
+      flash("copied");
+    } catch {
+      flash("failed");
+    }
+  };
+  const copyLabel =
+    copyState === "copied"
+      ? "Copied"
+      : copyState === "failed"
+        ? "Copy failed"
+        : copyState === "unavailable"
+          ? "Copy unavailable"
+          : "Copy";
+  const copyAccessibleLabel = copyState === "idle" ? "Copy assistant message" : copyLabel;
+  return (
+    <article data-role={message.role}>
+      <div className="transcript__message-header">
+        <h3>{roleLabel(message.role)}</h3>
+        {message.role === "assistant" ? (
+          <button
+            type="button"
+            className="message-copy"
+            data-action="copy-message"
+            data-message-id={message.id}
+            aria-label={copyAccessibleLabel}
+            aria-live="polite"
+            onClick={() => void copy()}
+          >
+            {copyLabel}
+          </button>
+        ) : null}
+      </div>
+      <MessageBody text={message.text} role={message.role} />
+    </article>
+  );
+}
+
 function isCloseAction(kind: TabActionKind) {
   return kind === "close_tab" || kind === "close_tabs_matching";
 }
@@ -2495,10 +2558,7 @@ export function App() {
             <p className="workspace__detail">No messages.</p>
           ) : (
             sideMessages.map((message) => (
-              <article key={message.id} data-role={message.role}>
-                <h3>{roleLabel(message.role)}</h3>
-                <MessageBody text={message.text} role={message.role} />
-              </article>
+              <TranscriptMessage key={message.id} message={message} />
             ))
           )}
         </section>
@@ -4374,10 +4434,7 @@ export function App() {
             )
           : messages
         ).map((message) => (
-          <article key={message.id} data-role={message.role}>
-            <h3>{roleLabel(message.role)}</h3>
-            <MessageBody text={message.text} role={message.role} />
-          </article>
+          <TranscriptMessage key={message.id} message={message} />
         ))}
         {live ? (
           <article data-role="assistant" data-live="true">

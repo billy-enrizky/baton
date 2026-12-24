@@ -245,11 +245,45 @@ body {
   padding: 12px 0;
 }
 
-.transcript h3 {
-  margin: 0 0 6px;
+.transcript__message-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.transcript__message-header h3 {
+  margin: 0;
   font-size: 12px;
   font-weight: 600;
   opacity: 0.65;
+}
+
+.message-copy {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--canvas-text);
+  padding: 3px 9px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.message-copy:hover {
+  border-color: color-mix(in srgb, var(--canvas-text) 40%, transparent);
+  background: color-mix(in srgb, var(--canvas-text) 6%, transparent);
+  opacity: 1;
+}
+
+.message-copy:focus-visible {
+  opacity: 1;
 }
 
 .message-body__content[data-collapsed="true"] {

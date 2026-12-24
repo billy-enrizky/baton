@@ -2996,55 +2996,35 @@ fn main_result(started: Instant) -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(paths::codex_global_home)
                 .join("sessions");
-            let mut sessions =
-                scanner::scan_claude_sessions(&claude_dir, scanner::SESSION_SCAN_LIMIT);
-            sessions.extend(scanner::scan_codex_sessions(
-                &codex_home,
-                scanner::SESSION_SCAN_LIMIT,
-            ));
             let cursor_home = cli
                 .cursor_home
                 .clone()
                 .map(PathBuf::from)
                 .unwrap_or_else(paths::cursor_global_home);
-            sessions.extend(scanner::scan_cursor_sessions(
-                &cursor_home,
-                scanner::SESSION_SCAN_LIMIT,
-            ));
             let grok_home = cli
                 .grok_home
                 .clone()
                 .map(PathBuf::from)
                 .unwrap_or_else(paths::grok_global_home);
-            sessions.extend(scanner::scan_grok_sessions(
-                &grok_home,
-                scanner::SESSION_SCAN_LIMIT,
-            ));
-            sessions.extend(scanner::scan_antigravity_sessions(
-                &paths::gemini_global_home(),
-                scanner::SESSION_SCAN_LIMIT,
-            ));
+            let gemini_home = paths::gemini_global_home();
             let opencode = scanner::opencode_binary();
-            sessions.extend(scanner::scan_opencode_sessions(
-                &opencode,
-                scanner::SESSION_SCAN_LIMIT,
-            ));
-            sessions.sort_by_key(|session| std::cmp::Reverse(session.last_active_ms));
-            let mut unimported = Vec::new();
-            let mut skipped = 0;
-            for session in sessions {
-                if store
-                    .find_thread_by_native_session(session.provider, &session.native_session_id)?
-                    .is_some()
-                {
-                    skipped += 1;
-                    continue;
-                }
-                unimported.push(session);
-            }
-            unimported.truncate(cli.limit);
+            let imported_keys = store.native_session_keys()?;
+            let sessions = scanner::recent_sessions_with_imported(
+                &imported_keys,
+                scanner::SessionSources {
+                    claude_projects: &claude_dir,
+                    codex_sessions: &codex_home,
+                    cursor_home: Some(&cursor_home),
+                    grok_home: Some(&grok_home),
+                    gemini_home: Some(&gemini_home),
+                    opencode_bin: Some(&opencode),
+                },
+                None,
+                cli.limit,
+            )?;
             let mut imported = 0;
-            for mut session in unimported {
+            let mut skipped = 0;
+            for mut session in sessions {
                 if cli.dry_run {
                     println!(
                         "[dry-run] {} {}  {}",
@@ -3078,7 +3058,11 @@ fn main_result(started: Instant) -> Result<()> {
                 );
             }
             if !cli.dry_run {
-                println!("imported {imported}, skipped {skipped} already present");
+                if skipped == 0 {
+                    println!("imported {imported}");
+                } else {
+                    println!("imported {imported}, skipped {skipped}");
+                }
             }
             Ok(())
         }

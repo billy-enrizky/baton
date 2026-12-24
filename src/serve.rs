@@ -4256,24 +4256,44 @@ fn tasks_list_request(
         .and_then(Value::as_u64)
         .unwrap_or(30)
         .clamp(1, crate::tasks::MAX_TASK_ISSUES as u64) as usize;
-    let (repo, issues, github_error) = match crate::tasks::list_open_issues(&cwd, limit) {
-        Ok(list) => (
-            list.repo,
-            list.issues
-                .iter()
-                .map(|issue| {
-                    json!({
-                        "number": issue.number,
-                        "title": issue.title,
-                        "url": issue.url,
-                        "state": issue.state,
-                        "labels": issue.labels,
-                    })
-                })
-                .collect::<Vec<_>>(),
-            None,
-        ),
-        Err(error) => (String::new(), Vec::new(), Some(error.to_string())),
+    let issue_json = |issue: &crate::tasks::Issue| {
+        json!({
+            "number": issue.number,
+            "title": issue.title,
+            "url": issue.url,
+            "state": issue.state,
+            "labels": issue.labels,
+        })
+    };
+    let is_gitlab = crate::tasks::origin_is_gitlab(&cwd);
+    let mut repo = String::new();
+    let (issues, github_error) = if is_gitlab {
+        (
+            Vec::new(),
+            Some("the origin remote is a GitLab repository".to_string()),
+        )
+    } else {
+        match crate::tasks::list_open_issues(&cwd, limit) {
+            Ok(list) => {
+                repo = list.repo;
+                (list.issues.iter().map(issue_json).collect::<Vec<_>>(), None)
+            }
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        }
+    };
+    let (gitlab, gitlab_error) = if is_gitlab {
+        match crate::tasks::list_gitlab_issues(&cwd, limit) {
+            Ok(list) => {
+                repo = list.repo;
+                (list.issues.iter().map(issue_json).collect::<Vec<_>>(), None)
+            }
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        }
+    } else {
+        (
+            Vec::new(),
+            Some("the origin remote is not a GitLab repository".to_string()),
+        )
     };
     let (linear, linear_error) = if crate::linear::is_configured(home) {
         match crate::linear::fetch_issues(home) {
@@ -4305,8 +4325,10 @@ fn tasks_list_request(
             "cwd": cwd.display().to_string(),
             "repo": repo,
             "issues": issues,
+            "gitlab": gitlab,
             "linear": linear,
             "github_error": github_error,
+            "gitlab_error": gitlab_error,
             "linear_error": linear_error,
         }),
     )
@@ -4351,13 +4373,14 @@ fn task_start_request(
         return error_response(id, "malformed_line", "task-start args.provider is required");
     };
     let number = args.get("number").and_then(Value::as_u64);
+    let gitlab = args.get("gitlab").and_then(Value::as_u64);
     let linear = args
         .get("linear")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|identifier| !identifier.is_empty());
-    let (root, branch, title, prompt) = match (number, linear) {
-        (Some(number), _) => match crate::tasks::plan_task(&cwd, number) {
+    let (root, branch, title, prompt) = if let Some(number) = number {
+        match crate::tasks::plan_task(&cwd, number) {
             Ok(plan) => (
                 plan.root,
                 format!("issue-{}", plan.issue.number),
@@ -4371,8 +4394,25 @@ fn task_start_request(
                     format!("cannot read issue #{number}: {error}"),
                 )
             }
-        },
-        (None, Some(identifier)) => match crate::linear::fetch_issue(home, identifier) {
+        }
+    } else if let Some(iid) = gitlab {
+        match crate::tasks::plan_gitlab_task(&cwd, iid) {
+            Ok(plan) => (
+                plan.root,
+                format!("gitlab-issue-{}", plan.issue.number),
+                format!("#{} {}", plan.issue.number, plan.issue.title),
+                plan.issue.prompt(),
+            ),
+            Err(error) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("cannot read GitLab issue #{iid}: {error}"),
+                )
+            }
+        }
+    } else if let Some(identifier) = linear {
+        match crate::linear::fetch_issue(home, identifier) {
             Ok(issue) => {
                 if issue.is_settled() {
                     return error_response(
@@ -4408,14 +4448,13 @@ fn task_start_request(
                     format!("cannot read Linear issue {identifier}: {error}"),
                 )
             }
-        },
-        (None, None) => {
-            return error_response(
-                id,
-                "malformed_line",
-                "task-start needs args.number or args.linear",
-            )
         }
+    } else {
+        return error_response(
+            id,
+            "malformed_line",
+            "task-start needs args.number, args.gitlab, or args.linear",
+        );
     };
     let worktree = match crate::tasks::create_branch_worktree(home, &root, &branch) {
         Ok(worktree) => worktree,
@@ -4487,6 +4526,7 @@ fn task_start_request(
         &json!({
             "provider": provider_key.as_str(),
             "number": number,
+            "gitlab": gitlab,
             "linear": linear,
             "branch": worktree.branch,
             "path": worktree.path.display().to_string(),
@@ -10360,6 +10400,132 @@ exit 1
         assert!(audit
             .iter()
             .any(|event| event.action == "mcp.restore" && event.actor == operate.summary.grant_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tasks_list_and_start_support_gitlab_origins() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous_glab = std::env::var_os("BATON_GLAB_BIN");
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "task@example.com"]);
+        git(&["config", "user.name", "task"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("README.md"), "# task\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/group/project.git",
+        ]);
+        let glab = repo.path().join("fake-glab");
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"path_with_namespace":"group/project"}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  printf '%s\n' '[{"iid":21,"title":"Fix the uploader","web_url":"https://gitlab.com/group/project/-/issues/21","description":"uploader drops bytes","state":"opened","labels":["bug"]}]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"iid":21,"title":"Fix the uploader","web_url":"https://gitlab.com/group/project/-/issues/21","description":"uploader drops bytes","state":"opened","labels":["bug"]}'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&glab, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("BATON_GLAB_BIN", &glab);
+
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+        let cwd = repo.path().to_string_lossy().to_string();
+        let listed = request(&read, 1, "tasks-list", json!({"cwd": cwd}));
+        let missing_target = request(
+            &operate,
+            2,
+            "task-start",
+            json!({"cwd": cwd, "provider": "codex"}),
+        );
+        let started = request(
+            &operate,
+            3,
+            "task-start",
+            json!({"cwd": cwd, "provider": "codex", "gitlab": 21}),
+        );
+        match previous_glab {
+            Some(value) => std::env::set_var("BATON_GLAB_BIN", value),
+            None => std::env::remove_var("BATON_GLAB_BIN"),
+        }
+
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["repo"], "group/project");
+        assert_eq!(listed["result"]["gitlab"][0]["number"], 21);
+        assert_eq!(listed["result"]["gitlab"][0]["title"], "Fix the uploader");
+        assert_eq!(listed["result"]["gitlab"][0]["labels"][0], "bug");
+        assert!(listed["result"]["issues"].as_array().unwrap().is_empty());
+        assert!(listed["result"]["github_error"]
+            .as_str()
+            .unwrap()
+            .contains("GitLab"));
+        assert_eq!(listed["result"]["gitlab_error"], Value::Null);
+        assert_eq!(missing_target["error"]["code"], "malformed_line");
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["result"]["thread"]["title"], "#21 Fix the uploader");
+        assert!(started["result"]["branch"]
+            .as_str()
+            .unwrap()
+            .ends_with("/gitlab-issue-21"));
+        assert!(started["result"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("Work on issue #21"));
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit.iter().any(|event| event.action == "task.start"));
     }
 
     #[cfg(unix)]

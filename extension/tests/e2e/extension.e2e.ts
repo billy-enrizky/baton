@@ -104,6 +104,26 @@ exit 1
 );
 chmodSync(join(fakeBin, "gh"), 0o755);
 
+writeFileSync(
+  join(fakeBin, "glab"),
+  `#!/bin/sh
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\\n' '{"path_with_namespace":"billy-enrizky/baton-task-fixture"}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '[{"iid":21,"title":"GitLab fixture issue","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/issues/21","description":"The GitLab uploader drops bytes.","state":"opened","labels":["backend"]}]'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  printf '%s\\n' '{"iid":21,"title":"GitLab fixture issue","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/issues/21","description":"The GitLab uploader drops bytes.","state":"opened","labels":["backend"]}'
+  exit 0
+fi
+exit 1
+`,
+);
+chmodSync(join(fakeBin, "glab"), 0o755);
+
 const unpack = process.platform === "win32"
   ? Bun.spawnSync(["tar", "-xf", archive, "-C", unpacked])
   : Bun.spawnSync(["unzip", "-q", archive, "-d", unpacked]);
@@ -4194,6 +4214,57 @@ try {
   if (!issueWorktrees.includes("issue-12")) {
     throw new Error(`task worktree missing: ${issueWorktrees.join(", ")}`);
   }
+  // GitLab: a GitLab origin swaps the provider and starts a GitLab issue.
+  await workspace.locator('[data-rail="tasks"]').click();
+  await workspace.locator("[data-tasks]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-task-issue="12"]').waitFor({ timeout: 30000 });
+  Bun.spawnSync(
+    [
+      "git",
+      "remote",
+      "set-url",
+      "origin",
+      "https://gitlab.com/billy-enrizky/baton-task-fixture.git",
+    ],
+    { cwd: projectDir },
+  );
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace.locator('[data-task-gitlab="21"]').waitFor({ timeout: 30000 });
+  const gitlabSummary = await workspace
+    .locator("[data-tasks-summary]")
+    .evaluate((element) => ({
+      repo: element.getAttribute("data-repo"),
+      github: element.getAttribute("data-github-count"),
+      gitlab: element.getAttribute("data-gitlab-count"),
+    }));
+  if (
+    gitlabSummary.repo !== "billy-enrizky/baton-task-fixture" ||
+    gitlabSummary.github !== "0" ||
+    gitlabSummary.gitlab !== "1"
+  ) {
+    throw new Error(`unexpected gitlab task summary: ${JSON.stringify(gitlabSummary)}`);
+  }
+  await workspace.locator('[data-tasks-error="github"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-task-gitlab="21"] [data-action="start-task"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector("h1")?.textContent?.includes("GitLab fixture issue"),
+    undefined,
+    { timeout: 30000 },
+  );
+  const gitlabPrompt = await workspace.locator('textarea[name="prompt"]').inputValue();
+  if (!gitlabPrompt.includes("Work on issue #21: GitLab fixture issue")) {
+    throw new Error(`gitlab task prompt was not prefilled: ${gitlabPrompt}`);
+  }
+  Bun.spawnSync(
+    [
+      "git",
+      "remote",
+      "set-url",
+      "origin",
+      "https://github.com/billy-enrizky/baton-task-fixture.git",
+    ],
+    { cwd: projectDir },
+  );
 
   const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
   const ptyActions = db

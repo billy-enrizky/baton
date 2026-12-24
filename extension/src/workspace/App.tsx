@@ -38,6 +38,7 @@ import {
   ColumnsIcon,
   CubeIcon,
   DownloadIcon,
+  ExclamationTriangleIcon,
   ExternalLinkIcon,
   FileIcon,
   GearIcon,
@@ -606,6 +607,7 @@ export function App() {
       ]
     : RIGHT_TABS;
   const cursor = useRef(0);
+  const interactionSignature = useRef("");
   const harnessSelections = useRef<Record<string, HarnessSelection>>({});
   const harnessLoad = useRef(0);
   const draining = useRef(false);
@@ -700,6 +702,8 @@ export function App() {
     const entryProject =
       projectSettings[entry.cwd]?.name?.trim() || workspaceName(entry.cwd);
     const isPinned = pinnedThreads.includes(entry.id);
+    const pendingApprovals = entry.pending_approvals ?? 0;
+    const pendingQuestions = entry.pending_questions ?? 0;
     return (
       <li
         key={entry.id}
@@ -720,6 +724,20 @@ export function App() {
               {projectInitials(entryProject)}
             </span>
             <span className="thread-row__project">{entryProject}</span>
+            {pendingApprovals + pendingQuestions > 0 ? (
+              <span
+                className="thread-row__approval"
+                data-thread-approval
+                title={
+                  pendingApprovals > 0
+                    ? "Waiting for approval"
+                    : "Waiting for an answer"
+                }
+              >
+                <ExclamationTriangleIcon aria-hidden width={10} height={10} />
+                {pendingApprovals > 0 ? "Approval" : "Question"}
+              </span>
+            ) : null}
             {entry.running_turns > 0 ? (
               <span className="thread-row__state">
                 <span className="live-dot" aria-hidden="true" />
@@ -1705,6 +1723,11 @@ export function App() {
       ]);
       setApprovals(approvalPage.approvals);
       setQuestions(questionPage.questions);
+      const signature = `${approvalPage.approvals.length}:${questionPage.questions.length}`;
+      if (signature !== interactionSignature.current) {
+        interactionSignature.current = signature;
+        void refreshThreads();
+      }
       const background = await workspaceInBackground(chrome.tabs, chrome.windows);
       if (notificationsEnabled) {
         notifyNewInteractions(

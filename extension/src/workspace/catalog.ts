@@ -76,6 +76,8 @@ export type ThreadSummary = {
   running_turns: number;
   archived: boolean;
   updated_at?: string;
+  pending_approvals?: number;
+  pending_questions?: number;
 };
 
 export type Message = {

@@ -15,6 +15,7 @@ type WorkspaceSection =
   | "activity"
   | "changes"
   | "files"
+  | "skills"
   | "usage"
   | "settings"
   | "openbrowser"
@@ -30,6 +31,7 @@ import {
   ChevronRightIcon,
   CodeIcon,
   ColumnsIcon,
+  CubeIcon,
   ExternalLinkIcon,
   FileIcon,
   GearIcon,
@@ -46,6 +48,13 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
+import {
+  filterHarnessConfigs,
+  filterLocalSkills,
+  filterMcpServers,
+  localStateCounts,
+  mcpAdoptionSource,
+} from "./skills";
 import {
   request,
   type Approval,
@@ -462,6 +471,8 @@ export function App() {
   } | null>(null);
   const [sessionsGranted, setSessionsGranted] = useState(false);
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
+  const [localImportBusy, setLocalImportBusy] = useState(false);
+  const [skillsQuery, setSkillsQuery] = useState("");
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
@@ -553,6 +564,16 @@ export function App() {
               "configured harnesses",
             )
     : "";
+  const localCounts = localStateCounts(localImport);
+  const visibleSkills = filterLocalSkills(localImport?.skills ?? [], skillsQuery);
+  const visibleMcpServers = filterMcpServers(
+    localImport?.mcp_servers ?? [],
+    skillsQuery,
+  );
+  const visibleHarnessConfigs = filterHarnessConfigs(
+    localImport?.settings ?? [],
+    skillsQuery,
+  );
   const visibleThreads = statusThreads.filter((entry) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
@@ -986,6 +1007,36 @@ export function App() {
       setThreadsError(String(caught));
     } finally {
       setThreadsLoaded(true);
+    }
+  }
+
+  async function refreshLocalImport() {
+    if (localImportBusy) return null;
+    setLocalImportBusy(true);
+    setError(null);
+    try {
+      const report = await request<LocalImportReport>("local-import", {
+        cwd: thread?.cwd || cwd || undefined,
+      });
+      setLocalImport((current) => {
+        if (!current) return report;
+        const threads = new Map(current.threads.map((entry) => [entry.id, entry]));
+        for (const entry of report.threads) threads.set(entry.id, entry);
+        return {
+          ...report,
+          sessions_found: current.sessions_found + report.sessions_found,
+          sessions_imported: current.sessions_imported + report.sessions_imported,
+          sessions_failed: [...current.sessions_failed, ...report.sessions_failed],
+          threads: Array.from(threads.values()).slice(0, 200),
+        };
+      });
+      await refreshThreads();
+      return report;
+    } catch (caught) {
+      setError(String(caught));
+      return null;
+    } finally {
+      setLocalImportBusy(false);
     }
   }
 
@@ -2445,6 +2496,10 @@ export function App() {
         event.preventDefault();
         revealWorkspace("usage", "usage-heading");
       }
+      if (event.altKey && event.code === "KeyI") {
+        event.preventDefault();
+        revealWorkspace("skills", "skills-mcp-heading");
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -2481,6 +2536,11 @@ export function App() {
       id: "usage",
       label: "/usage",
       action: () => revealWorkspace("usage", "usage-heading"),
+    },
+    {
+      id: "skills",
+      label: "/skills",
+      action: () => revealWorkspace("skills", "skills-mcp-heading"),
     },
     {
       id: "settings",
@@ -2606,6 +2666,11 @@ export function App() {
       id: "open-settings",
       label: "Open settings",
       action: () => revealWorkspace("settings", "settings-heading"),
+    },
+    {
+      id: "open-skills",
+      label: "Open Skills and MCP",
+      action: () => revealWorkspace("skills", "skills-mcp-heading"),
     },
     {
       id: "switch-account",
@@ -3170,6 +3235,17 @@ export function App() {
           >
             <FileIcon aria-hidden width={16} height={16} />
             <span className="rail-label">Files</span>
+          </button>
+          <button
+            type="button"
+            data-rail="skills"
+            aria-current={workspaceSection === "skills" ? "page" : undefined}
+            aria-label="Skills and MCP"
+            title="Skills and MCP"
+            onClick={() => revealWorkspace("skills")}
+          >
+            <CubeIcon aria-hidden width={16} height={16} />
+            <span className="rail-label">Skills and MCP</span>
           </button>
           <button
             type="button"
@@ -3943,6 +4019,256 @@ export function App() {
           ) : null}
         </div>
       ) : null}
+      {!homeView && workspaceSection === "skills" ? (
+      <section className="skills-mcp" aria-labelledby="skills-mcp-heading" data-skills-mcp>
+        <div className="section-header">
+          <h2 id="skills-mcp-heading">Skills &amp; MCP</h2>
+          <div className="section-header__actions">
+            <button
+              type="button"
+              data-action="skills-openbrowser"
+              onClick={() => revealWorkspace("openbrowser", "openbrowser-heading")}
+            >
+              OpenBrowser
+            </button>
+            <button
+              type="button"
+              data-action="refresh-skills-mcp"
+              title="Runs the same idempotent local import used at startup. New sessions and configs are discovered, and secrets never leave the host."
+              onClick={() => void refreshLocalImport()}
+              disabled={localImportBusy}
+            >
+              {localImportBusy ? "Scanning..." : "Rescan"}
+            </button>
+          </div>
+        </div>
+        <p className="workspace__detail">
+          Discovered from local Claude Code, Codex, Cursor, Grok, Antigravity,
+          OpenCode, and shared skill homes. Requesting a rescan runs the same
+          idempotent local import used at startup and never returns secret
+          values.
+        </p>
+        <div
+          className="skills-mcp__summary"
+          data-local-state-summary
+          data-skills-count={localCounts.skills}
+          data-mcp-count={localCounts.mcpServers}
+          data-configured-harnesses={localCounts.configuredHarnesses}
+          data-diagnostics-count={localCounts.diagnostics}
+        >
+          <div><strong>{localCounts.skills}</strong><span>Skills</span></div>
+          <div><strong>{localCounts.mcpServers}</strong><span>MCP servers</span></div>
+          <div><strong>{localCounts.adopted}</strong><span>Adopted</span></div>
+          <div><strong>{localCounts.configuredHarnesses}/{localCounts.harnesses}</strong><span>Harness configs</span></div>
+          <div><strong>{localCounts.diagnostics}</strong><span>File issues</span></div>
+        </div>
+        <label className="skills-mcp__search">
+          <MagnifyingGlassIcon aria-hidden width={15} height={15} />
+          <input
+            name="skillsQuery"
+            type="search"
+            value={skillsQuery}
+            onChange={(event) => setSkillsQuery(event.target.value)}
+            placeholder="Search skills, MCP servers, and harness configs"
+            aria-label="Search skills, MCP servers, and harness configs"
+          />
+          {skillsQuery ? (
+            <button
+              type="button"
+              data-action="clear-skills-query"
+              onClick={() => setSkillsQuery("")}
+            >
+              Clear
+            </button>
+          ) : null}
+        </label>
+        {!localImport ? (
+          <p className="skills-mcp__empty">Scanning local harness homes...</p>
+        ) : (
+          <>
+            <div className="skills-mcp__grid">
+              <section
+                className="skills-mcp__panel"
+                aria-labelledby="skills-list-heading"
+                data-skills-list
+              >
+                <div className="skills-mcp__panel-head">
+                  <h3 id="skills-list-heading">Skills</h3>
+                  <span>
+                    {visibleSkills.length === localCounts.skills
+                      ? countLabel(localCounts.skills, "skill")
+                      : `${visibleSkills.length} of ${localCounts.skills}`}
+                  </span>
+                </div>
+                {visibleSkills.length === 0 ? (
+                  <p className="skills-mcp__empty">
+                    {localCounts.skills === 0
+                      ? "No skills found. Add a SKILL.md under a harness skills directory and rescan."
+                      : "No skills match this search."}
+                  </p>
+                ) : (
+                  <ul className="skills-mcp__list">
+                    {visibleSkills.map((skill) => (
+                      <li
+                        key={`${skill.source}:${skill.path}`}
+                        data-skill-name={skill.name}
+                        data-skill-source={skill.source}
+                      >
+                        <div className="skills-mcp__item-head">
+                          <strong>{skill.name}</strong>
+                          <span className="skills-mcp__pill">{skill.source}</span>
+                        </div>
+                        {skill.description ? <p>{skill.description}</p> : null}
+                        <code title={skill.path}>{skill.path}</code>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+              <section
+                className="skills-mcp__panel"
+                aria-labelledby="mcp-list-heading"
+                data-mcp-list
+              >
+                <div className="skills-mcp__panel-head">
+                  <h3 id="mcp-list-heading">MCP servers</h3>
+                  <span>
+                    {visibleMcpServers.length === localCounts.mcpServers
+                      ? countLabel(localCounts.mcpServers, "server")
+                      : `${visibleMcpServers.length} of ${localCounts.mcpServers}`}
+                  </span>
+                </div>
+                {localImport.mcp_error ? (
+                  <p className="workspace__error" role="alert">
+                    {localImport.mcp_error}
+                  </p>
+                ) : null}
+                {visibleMcpServers.length === 0 ? (
+                  <p className="skills-mcp__empty">
+                    {localCounts.mcpServers === 0
+                      ? "No MCP servers discovered."
+                      : "No MCP servers match this search."}
+                  </p>
+                ) : (
+                  <ul className="skills-mcp__list">
+                    {visibleMcpServers.map((name) => {
+                      const source = mcpAdoptionSource(name, localImport.mcp_adopted);
+                      return (
+                        <li key={name} data-mcp-name={name}>
+                          <div className="skills-mcp__item-head">
+                            <strong>{name}</strong>
+                            <span className="skills-mcp__pill">
+                              {source ? `Adopted from ${source}` : "Baton registry"}
+                            </span>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {localImport.mcp_skipped.length > 0 ? (
+                  <details className="skills-mcp__more" data-mcp-skipped>
+                    <summary>
+                      {countLabel(localImport.mcp_skipped.length, "skipped server")}
+                    </summary>
+                    <ul className="skills-mcp__list">
+                      {localImport.mcp_skipped.map((entry) => (
+                        <li key={entry}><span>{entry}</span></li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : null}
+              </section>
+            </div>
+            <section
+              className="skills-mcp__panel skills-mcp__panel--wide"
+              aria-labelledby="harness-configs-heading"
+              data-harness-configs
+            >
+              <div className="skills-mcp__panel-head">
+                <h3 id="harness-configs-heading">Harness config</h3>
+                <span>
+                  {localCounts.configuredHarnesses} of {localCounts.harnesses} configured
+                </span>
+              </div>
+              {visibleHarnessConfigs.length === 0 ? (
+                <p className="skills-mcp__empty">
+                  {localCounts.harnesses === 0
+                    ? "No harness settings found."
+                    : "No harness configs match this search."}
+                </p>
+              ) : (
+                <ul className="skills-mcp__config-grid">
+                  {visibleHarnessConfigs.map((settings) => {
+                    const providerName =
+                      harnesses.find((harness) => harness.id === settings.provider)?.name ??
+                      settings.provider;
+                    return (
+                      <li
+                        key={settings.provider}
+                        data-harness-config={settings.provider}
+                        data-configured={settings.configured ? "true" : "false"}
+                      >
+                        <div className="skills-mcp__item-head">
+                          <strong>{providerName}</strong>
+                          <span className="skills-mcp__pill">
+                            {settings.configured ? "Configured" : "Default"}
+                          </span>
+                        </div>
+                        <dl>
+                          <div>
+                            <dt>Model</dt>
+                            <dd>{settings.model || "Harness default"}</dd>
+                          </div>
+                          <div>
+                            <dt>Auth</dt>
+                            <dd>
+                              {settings.auth_mode || "Default"}
+                              {settings.api_key_present ? " (API key present)" : ""}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt>Permissions</dt>
+                            <dd>{settings.permission_mode || "Default"}</dd>
+                          </div>
+                        </dl>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+            {localImport.diagnostics.length > 0 ? (
+              <section
+                className="skills-mcp__panel skills-mcp__panel--wide"
+                aria-labelledby="skills-diagnostics-heading"
+                data-skills-diagnostics
+              >
+                <div className="skills-mcp__panel-head">
+                  <h3 id="skills-diagnostics-heading">File issues</h3>
+                  <span>{countLabel(localImport.diagnostics.length, "issue")}</span>
+                </div>
+                <ul className="skills-mcp__list">
+                  {localImport.diagnostics.map((diagnostic) => (
+                    <li
+                      key={`${diagnostic.source}:${diagnostic.path}:${diagnostic.error}`}
+                      data-diagnostic-source={diagnostic.source}
+                    >
+                      <div className="skills-mcp__item-head">
+                        <strong>{diagnostic.source}</strong>
+                        <span className="skills-mcp__pill">Needs attention</span>
+                      </div>
+                      <p>{diagnostic.error}</p>
+                      <code title={diagnostic.path}>{diagnostic.path}</code>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ) : null}
+          </>
+        )}
+      </section>
+      ) : null}
       {!homeView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
         <div className="section-header">
@@ -4400,6 +4726,7 @@ export function App() {
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
           <li><span>Toggle terminal</span><span className="tab-origin">Alt+T</span></li>
+          <li><span>Open Skills and MCP</span><span className="tab-origin">Alt+I</span></li>
           <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
         </ul>
       </section>

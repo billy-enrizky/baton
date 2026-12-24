@@ -2792,6 +2792,7 @@ button:active:not(:disabled) {
 
 /* Secondary sections keep a readable width. */
 .workspace-shell[data-home="false"] .workspace .settings,
+.workspace-shell[data-home="false"] .workspace .skills-mcp,
 .workspace-shell[data-home="false"] .workspace .browser-tabs,
 .workspace-shell[data-home="false"] .workspace .openbrowser,
 .workspace-shell[data-home="false"] .workspace .workspace-surfaces,
@@ -3566,5 +3567,278 @@ button:active:not(:disabled) {
 
   button:active:not(:disabled) {
     transform: none !important;
+  }
+}
+
+/* Skills and MCP discovery page. */
+.skills-mcp {
+  display: grid;
+  gap: 14px;
+}
+
+.skills-mcp__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  padding: 9px 14px;
+}
+
+.skills-mcp__summary > div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  border-right: 1px solid var(--border);
+  padding: 4px 14px;
+}
+
+.skills-mcp__summary > div:first-child {
+  padding-left: 0;
+}
+
+.skills-mcp__summary > div:last-child {
+  border-right: 0;
+}
+
+.skills-mcp__summary strong {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.skills-mcp__summary span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.skills-mcp__search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--muted);
+  padding: 0 10px;
+}
+
+.skills-mcp__search:focus-within {
+  border-color: var(--border-strong);
+}
+
+.skills-mcp__search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--canvas-text);
+  padding: 0;
+  font-size: 13px;
+  outline: none;
+}
+
+.skills-mcp__search button {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 7px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.skills-mcp__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.skills-mcp__panel {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  padding: 14px;
+}
+
+.skills-mcp__panel--wide {
+  width: 100%;
+}
+
+.skills-mcp__panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.skills-mcp__panel-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.skills-mcp__panel-head span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.skills-mcp__list {
+  display: grid;
+  gap: 0;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.skills-mcp__list > li {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+}
+
+.skills-mcp__list > li:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+
+.skills-mcp__list > li:last-child {
+  padding-bottom: 0;
+}
+
+.skills-mcp__item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.skills-mcp__item-head strong {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skills-mcp__pill {
+  flex: 0 0 auto;
+  max-width: 55%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  padding: 2px 7px;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skills-mcp__list p {
+  margin: 0;
+  color: color-mix(in srgb, var(--canvas-text) 78%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.skills-mcp__list code {
+  display: block;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skills-mcp__empty {
+  margin: 4px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.skills-mcp__more {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.skills-mcp__more summary {
+  cursor: pointer;
+}
+
+.skills-mcp__more .skills-mcp__list {
+  margin-top: 8px;
+}
+
+.skills-mcp__config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.skills-mcp__config-grid > li {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--canvas) 82%, var(--canvas-text));
+  padding: 10px;
+}
+
+.skills-mcp__config-grid dl {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+}
+
+.skills-mcp__config-grid dl > div {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+}
+
+.skills-mcp__config-grid dt {
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.skills-mcp__config-grid dd {
+  margin: 0;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--canvas-text) 84%, transparent);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 860px) {
+  .skills-mcp__grid,
+  .skills-mcp__config-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .skills-mcp__summary > div {
+    border-right: 0;
+    padding: 4px 10px 4px 0;
   }
 }

@@ -6,7 +6,7 @@
   "scripts": {
     "build": "vite build && vite build --config vite.sw.config.ts",
     "pack": "rm -f baton-extension.zip && cd dist && zip -r ../baton-extension.zip . >/dev/null && echo packed",
-    "test": "bun run build && bun test tests/manifest.test.ts tests/dist.test.ts tests/installer.test.ts tests/transcript.test.tsx tests/message-body-dom.test.tsx tests/markdown.test.ts tests/notifications.test.ts tests/table-render.test.tsx",
+    "test": "bun run build && bun test tests/manifest.test.ts tests/dist.test.ts tests/installer.test.ts tests/transcript.test.tsx tests/message-body-dom.test.tsx tests/markdown.test.ts tests/notifications.test.ts tests/table-render.test.tsx tests/skills.test.ts",
     "e2e": "bun run build && bun run pack && bun run tests/e2e/extension.e2e.ts",
     "lint": "oxlint --deny-warnings src scripts tests",
     "typecheck": "tsc --noEmit"

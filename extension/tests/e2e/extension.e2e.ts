@@ -873,6 +873,96 @@ try {
       throw new Error(`local details are missing ${expected}: ${localDetails}`);
     }
   }
+
+  // Skills and MCP page: discovered rows, search, harness config, and rescan.
+  await workspace.locator('[data-rail="skills"]').click();
+  await workspace.locator("[data-skills-mcp]").waitFor({ timeout: 15000 });
+  const stateSummary = workspace.locator("[data-local-state-summary]");
+  await stateSummary.waitFor({ timeout: 15000 });
+  const skillCount = Number(await stateSummary.getAttribute("data-skills-count"));
+  const mcpCount = Number(await stateSummary.getAttribute("data-mcp-count"));
+  const configuredCount = Number(
+    await stateSummary.getAttribute("data-configured-harnesses"),
+  );
+  if (
+    skillCount !== localImportReply.skills_found ||
+    mcpCount !== localImportReply.mcp_servers_found ||
+    configuredCount !== configuredProviders.length
+  ) {
+    throw new Error(
+      `skills summary drifted from local import: ${skillCount}/${mcpCount}/${configuredCount}`,
+    );
+  }
+  if (process.env.BATON_E2E_SKILLS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_SKILLS_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const skillsText = await workspace.locator("[data-skills-list]").textContent();
+  for (const expected of ["local-fixture", "codex-fixture", "cursor-fixture"]) {
+    if (!skillsText?.includes(expected)) {
+      throw new Error(`skills page is missing ${expected}: ${skillsText}`);
+    }
+  }
+  const mcpText = await workspace.locator("[data-mcp-list]").textContent();
+  for (const expected of ["fixture-mcp", "cursor-fixture", "opencode-fixture"]) {
+    if (!mcpText?.includes(expected)) {
+      throw new Error(`MCP page is missing ${expected}: ${mcpText}`);
+    }
+  }
+  const harnessText = (
+    await workspace.locator("[data-harness-configs]").textContent()
+  )?.toLowerCase();
+  for (const expected of ["codex", "gpt-fixture", "claude-fixture", "configured"]) {
+    if (!harnessText?.includes(expected)) {
+      throw new Error(`harness config is missing ${expected}: ${harnessText}`);
+    }
+  }
+  await workspace.locator('input[name="skillsQuery"]').fill("cursor");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll("[data-skill-name]").length === 1 &&
+      document.querySelectorAll("[data-mcp-name]").length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  const filteredSkill = await workspace
+    .locator("[data-skill-name]")
+    .getAttribute("data-skill-name");
+  const filteredMcp = await workspace
+    .locator("[data-mcp-name]")
+    .getAttribute("data-mcp-name");
+  if (filteredSkill !== "cursor-fixture" || filteredMcp !== "cursor-fixture") {
+    throw new Error(`skills search filtered wrong rows: ${filteredSkill}/${filteredMcp}`);
+  }
+  await workspace.locator('[data-action="clear-skills-query"]').click();
+  await workspace.waitForFunction(
+    (count) => document.querySelectorAll("[data-skill-name]").length === count,
+    skillCount,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="refresh-skills-mcp"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="refresh-skills-mcp"]')
+        ?.textContent?.trim() === "Rescan",
+    undefined,
+    { timeout: 30000 },
+  );
+  const rescannedSkills = Number(
+    await stateSummary.getAttribute("data-skills-count"),
+  );
+  if (rescannedSkills !== skillCount) {
+    throw new Error(`rescan changed skill count: ${rescannedSkills} != ${skillCount}`);
+  }
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.locator("[data-local-details]").waitFor({ timeout: 15000 });
+  if (!(await workspace.locator("[data-local-details]").evaluate((el) => (el as HTMLDetailsElement).open))) {
+    await workspace.locator("[data-local-details] summary").click();
+  }
   const importedCodexRow = workspace.locator("[data-local-details] li", {
     hasText: "Codex local prompt",
   });

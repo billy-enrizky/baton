@@ -66,6 +66,9 @@ pub enum AuditAction {
     ThreadArchive,
     ThreadUnarchive,
     TaskStart,
+    ReviewNoteAdd,
+    ReviewNoteDelete,
+    ReviewNoteSend,
     PtyOpen,
     PtyWrite,
     PtyClose,
@@ -136,6 +139,9 @@ impl AuditAction {
             AuditAction::ThreadArchive => "thread.archive",
             AuditAction::ThreadUnarchive => "thread.unarchive",
             AuditAction::TaskStart => "task.start",
+            AuditAction::ReviewNoteAdd => "review.note.add",
+            AuditAction::ReviewNoteDelete => "review.note.delete",
+            AuditAction::ReviewNoteSend => "review.note.send",
             AuditAction::PtyOpen => "pty.open",
             AuditAction::PtyWrite => "pty.write",
             AuditAction::PtyClose => "pty.close",
@@ -224,6 +230,9 @@ impl AuditAction {
             | AuditAction::ThreadArchive
             | AuditAction::ThreadUnarchive
             | AuditAction::TaskStart
+            | AuditAction::ReviewNoteAdd
+            | AuditAction::ReviewNoteDelete
+            | AuditAction::ReviewNoteSend
             | AuditAction::PtyOpen
             | AuditAction::PtyWrite
             | AuditAction::PtyClose

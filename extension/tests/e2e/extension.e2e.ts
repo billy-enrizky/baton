@@ -4027,6 +4027,51 @@ try {
     throw new Error("an archived thread stayed in the active filter");
   }
 
+  // Review notes: a turn diff renders as rows, a note anchors to a line, and
+  // sending it clears the notes and records the audit rows.
+  const reviewDb = new Database(join(batonHome, "baton.sqlite"));
+  const reviewDiff = [
+    "diff --git a/demo.txt b/demo.txt",
+    "--- a/demo.txt",
+    "+++ b/demo.txt",
+    "@@ -1,2 +1,2 @@",
+    " probe line 001",
+    "-probe line 002",
+    "+probe line 002 changed",
+  ].join("\n");
+  reviewDb
+    .query(
+      "insert into messages (thread_id, turn, role, provider, model, text, created_at) values (?, 1, 'diff', NULL, NULL, ?, ?)",
+    )
+    .run(archiveTarget.id, reviewDiff, new Date().toISOString());
+  reviewDb.close();
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-rail="changes"]').click();
+  await workspace.locator("[data-changes]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-changes"]').click();
+  const diffRow = workspace.locator('[data-diff-row="demo.txt:2:added"]');
+  await diffRow.waitFor({ timeout: 15000 });
+  await diffRow.locator('[data-action="diff-add-note"]').click();
+  await workspace.locator("[data-review-note-input]").fill("rename the probe line");
+  await workspace.locator('[data-action="save-review-note"]').click();
+  const reviewNote = workspace.locator("[data-review-note]").first();
+  await reviewNote.waitFor({ timeout: 15000 });
+  if (!(await reviewNote.textContent())?.includes("rename the probe line")) {
+    throw new Error(`review note did not render: ${await reviewNote.textContent()}`);
+  }
+  if (process.env.BATON_E2E_REVIEW_NOTES_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_REVIEW_NOTES_SCREENSHOT });
+  }
+  await workspace.locator('[data-action="send-review-notes"]').click();
+  await workspace.locator("[data-review-notice]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-review-note]").length === 0,
+    undefined,
+    { timeout: 15000 },
+  );
+
   // Tasks: GitHub issues through the host gh reader, Linear reported as
   // unconfigured, search, and starting a task creates a worktree thread.
   await workspace.locator('[data-rail="tasks"]').click();
@@ -4104,7 +4149,15 @@ try {
   const taskStarts = db
     .query("select action from audit_events where action = 'task.start'")
     .all() as { action: string }[];
+  const reviewAudits = db
+    .query("select action from audit_events where action like 'review.note.%'")
+    .all() as { action: string }[];
   db.close();
+  for (const action of ["review.note.add", "review.note.send"]) {
+    if (!reviewAudits.some((row) => row.action === action)) {
+      throw new Error(`missing ${action} audit row`);
+    }
+  }
   if (taskStarts.length < 1) {
     throw new Error("missing task.start audit row");
   }

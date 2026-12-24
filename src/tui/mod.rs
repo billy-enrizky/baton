@@ -47,7 +47,7 @@ pub mod viewport;
 
 mod background;
 mod capability;
-mod diff_render;
+pub(crate) mod diff_render;
 mod file_preview;
 mod image_preview;
 mod markdown;
@@ -29703,7 +29703,11 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             format!("/{} {position}/{}", search.query, search.matches.len())
         })
         .unwrap_or_default();
-    let changed = review.rows.iter().filter(|row| row.added || row.removed).count();
+    let changed = review
+        .rows
+        .iter()
+        .filter(|row| row.added || row.removed)
+        .count();
     let line_label = if changed == 1 {
         "1 changed line".to_string()
     } else {
@@ -45337,9 +45341,7 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             state.thread.provider_key
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
-        Some(
-            "enter runs it; /rewind [turn]; native rewind is Codex and OpenCode only".to_string(),
-        )
+        Some("enter runs it; /rewind [turn]; native rewind is Codex and OpenCode only".to_string())
     } else if let Some(usage) = command_usage(&state.input) {
         let available = suggestions_for(state);
         let suffix = if available.is_empty() {
@@ -45513,8 +45515,7 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
         } else {
             format!(", {effort}")
         };
-        let full =
-            format!("{provider}, {effective_model}, {billing}, mode {mode}{effort_suffix}");
+        let full = format!("{provider}, {effective_model}, {billing}, mode {mode}{effort_suffix}");
         if full.chars().count() > width.max(1) {
             // The long model word wraps onto its own row and leaves a lone
             // `provider,` row above it. Put the provider and an elided model
@@ -47666,7 +47667,7 @@ mod tests {
     use crate::types::QuestionOption;
     use ratatui::backend::TestBackend;
 
-    static EDITOR_ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_support::ENV_LOCK as EDITOR_ENV_LOCK;
 
     fn render_state(state: &TuiState, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -48896,14 +48897,7 @@ mod tests {
         });
 
         let suffixes = [
-            "",
-            "add ",
-            "merge ",
-            "review ",
-            "remove ",
-            "update ",
-            "move ",
-            "1 ",
+            "", "add ", "merge ", "review ", "remove ", "update ", "move ", "1 ",
         ];
         let mut offenders = Vec::new();
         for (command, _) in SLASH_COMMANDS {
@@ -60953,10 +60947,9 @@ mod tests {
             "the compact sessions header keeps the count and keys: {narrow}"
         );
         assert!(
-            !narrow
-                .lines()
-                .any(|line| (line.contains("Sessions") || line.contains("enter import"))
-                    && line.contains('|')),
+            !narrow.lines().any(|line| (line.contains("Sessions")
+                || line.contains("enter import"))
+                && line.contains('|')),
             "session header rows keep pipes: {narrow}"
         );
         assert!(
@@ -70361,10 +70354,7 @@ exit 1
             "{text}"
         );
         assert!(text.contains("primary: 5h window, 12% used"), "{text}");
-        assert!(
-            text.contains("secondary: 168h window, 48% used"),
-            "{text}"
-        );
+        assert!(text.contains("secondary: 168h window, 48% used"), "{text}");
         assert!(text.contains("credits: 12.50"), "{text}");
         assert!(
             text.contains("no rate-limit data from this harness"),
@@ -70854,10 +70844,7 @@ exit 1
         let text = rate_limit_lines(&state).join("\n");
         assert!(text.contains("claude: max_20x, reported"), "{text}");
         assert!(text.contains("primary: 5h window, 42% used"), "{text}");
-        assert!(
-            text.contains("secondary: 168h window, 17% used"),
-            "{text}"
-        );
+        assert!(text.contains("secondary: 168h window, 17% used"), "{text}");
     }
 
     #[test]
@@ -78932,7 +78919,10 @@ exit 1
         ));
         let picker = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(picker.contains("Credentials: codex, 1/5"), "{picker}");
-        assert!(picker.contains("↑↓ select, enter choose, esc close"), "{picker}");
+        assert!(
+            picker.contains("↑↓ select, enter choose, esc close"),
+            "{picker}"
+        );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
             Overlay::AuthValue {
@@ -94047,7 +94037,13 @@ exit 1
     #[test]
     fn a_settled_subagent_starts_a_fresh_row() {
         let mut entries = Vec::new();
-        track_subagent_started(&mut entries, Some("s1".into()), "Explore".into(), None, None);
+        track_subagent_started(
+            &mut entries,
+            Some("s1".into()),
+            "Explore".into(),
+            None,
+            None,
+        );
         track_subagent_finished(
             &mut entries,
             Some("s1".into()),

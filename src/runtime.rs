@@ -573,6 +573,11 @@ fn record_is_owned_here(record: &crate::store::TurnRow) -> bool {
 }
 
 const QUIT_DISPOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// A retry can land in the gap between the failed turn's terminal phase
+/// commit and the finishing guard's claim release. Poll briefly for that
+/// release before refusing the retry.
+const RETRY_CLAIM_WAIT_STEP: Duration = Duration::from_millis(20);
+const RETRY_CLAIM_WAIT_STEPS: usize = 25;
 
 fn phase_for_error(error: &str) -> TurnPhase {
     if error.to_ascii_lowercase().contains("interrupt") {
@@ -1658,7 +1663,16 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                         }
                     }
                 }
-                let accepted = active_threads.lock().unwrap().insert(thread_id.clone());
+                let mut accepted = active_threads.lock().unwrap().insert(thread_id.clone());
+                if !accepted && retry {
+                    for _ in 0..RETRY_CLAIM_WAIT_STEPS {
+                        tokio::time::sleep(RETRY_CLAIM_WAIT_STEP).await;
+                        if active_threads.lock().unwrap().insert(thread_id.clone()) {
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
                 if !accepted {
                     let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                         thread_id,
@@ -7135,6 +7149,85 @@ mod tests {
         assert!(started_receiver.try_recv().is_err());
         command_sender.send(EngineCommand::Quit).unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_for_the_finishing_turn_claim_to_clear() {
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "retry".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (started_sender, mut started_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapters = vec![gate_shared(ProviderId::Codex, &started_sender, &release)];
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        let submit = |retry: bool| EngineCommand::Submit {
+            display_text: None,
+            thread_id: thread.id.clone(),
+            text: "first".into(),
+            permission_mode: PermissionMode::Default,
+            skip_handoff: true,
+            expected_provider: None,
+            retry,
+            drain_queued: false,
+        };
+        command_sender.send(submit(false)).unwrap();
+        assert_eq!(next_started(&mut started_receiver).await, thread.id);
+
+        command_sender.send(submit(true)).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        release.notify_one();
+
+        assert_eq!(
+            next_started(&mut started_receiver).await,
+            thread.id,
+            "the retry is admitted once the finishing turn releases its claim"
+        );
+        release.notify_one();
+
+        let mut finished = 0usize;
+        let mut rejected = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && finished < 2 {
+            while let Ok(event) = event_receiver.try_recv() {
+                match event {
+                    EngineEvent::TurnFinished {
+                        thread_id,
+                        ok: true,
+                        ..
+                    } if thread_id == thread.id => finished += 1,
+                    EngineEvent::TurnRejected { reason, .. } => rejected.push(reason),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert_eq!(finished, 2);
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), engine).await;
     }
 
     #[tokio::test]

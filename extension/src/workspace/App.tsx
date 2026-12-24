@@ -27,6 +27,7 @@ const TerminalPane = lazy(() =>
 );
 import {
   ActivityLogIcon,
+  ArrowUpIcon,
   ChatBubbleIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -42,7 +43,6 @@ import {
   HamburgerMenuIcon,
   LayersIcon,
   MagnifyingGlassIcon,
-  PaperPlaneIcon,
   PauseIcon,
   PlayIcon,
   PlusIcon,
@@ -54,7 +54,11 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
-import { resolveComposerSelection, type ComposerCatalog } from "./composer";
+import {
+  composerSendState,
+  resolveComposerSelection,
+  type ComposerCatalog,
+} from "./composer";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
   defaultMcpSyncHarnesses,
@@ -2970,6 +2974,14 @@ export function App() {
   const slashMatches = slashQuery
     ? slashCommands.filter((command) => command.label.startsWith(slashQuery))
     : [];
+  const sendControl = composerSendState({
+    prompt,
+    sending,
+    handoffBusy,
+    handoffPending: handoff !== null,
+    turnRunning,
+    queueLength: queue.length,
+  });
 
   function focusSlashSuggestion(index: number) {
     const suggestions = Array.from(
@@ -6193,22 +6205,20 @@ export function App() {
           </div>
           <button
             type="button"
+            className="composer__send"
             data-action="send"
+            data-send-state={sendControl.state}
+            aria-label={sendControl.label}
+            title={sendControl.label}
             onClick={() => void send()}
-            disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
+            disabled={sendControl.disabled}
           >
-            <PaperPlaneIcon aria-hidden width={14} height={14} />
-            {handoffBusy
-              ? "Checking handoff..."
-              : sending
-                ? "Starting..."
-                : turnRunning
-                  ? prompt.trim()
-                    ? "Queue prompt"
-                    : "Turn running..."
-                  : queue.length > 0
-                    ? "Queue prompt"
-                    : "Send prompt"}
+            {sendControl.state === "sending" || sendControl.state === "handoff" ? (
+              <span className="composer__send-spinner" aria-hidden="true" />
+            ) : (
+              <ArrowUpIcon aria-hidden width={16} height={16} />
+            )}
+            <span className="sr-only">{sendControl.label}</span>
           </button>
         </div>
         {!homeView ? (

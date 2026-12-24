@@ -65,3 +65,37 @@ export function composerTriggerLabel(input: {
       input.effort && input.effort !== "default" ? input.effort : "",
   };
 }
+
+export type ComposerSendState = "ready" | "queue" | "running" | "handoff" | "sending";
+
+/// Resolves the primary composer action for the next click. Mirrors T3 Code's
+/// one primary control: send when idle, queue or steer while a turn runs with
+/// text, a disabled running state without text, and a busy state while the
+/// handoff check or the submit is in flight.
+export function composerSendState(input: {
+  prompt: string;
+  sending: boolean;
+  handoffBusy: boolean;
+  handoffPending: boolean;
+  turnRunning: boolean;
+  queueLength: number;
+}) {
+  const hasPrompt = input.prompt.trim().length > 0;
+  const disabled =
+    !hasPrompt || input.sending || input.handoffBusy || input.handoffPending;
+  if (input.handoffBusy) {
+    return { state: "handoff" as const, label: "Checking handoff...", disabled };
+  }
+  if (input.sending) {
+    return { state: "sending" as const, label: "Starting...", disabled };
+  }
+  if (input.turnRunning) {
+    return hasPrompt
+      ? { state: "queue" as const, label: "Queue prompt", disabled }
+      : { state: "running" as const, label: "Turn running...", disabled };
+  }
+  if (input.queueLength > 0) {
+    return { state: "queue" as const, label: "Queue prompt", disabled };
+  }
+  return { state: "ready" as const, label: "Send prompt", disabled };
+}

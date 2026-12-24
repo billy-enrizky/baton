@@ -212,16 +212,58 @@ body {
 }
 
 .composer button[data-action="send"] {
-  border-color: var(--canvas-text);
-  background: var(--canvas-text);
-  color: var(--canvas);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  align-self: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #0b1220;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%);
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+.composer button[data-action="send"]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, white);
+  transform: scale(1.06);
+}
+
+.composer button[data-action="send"]:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .composer button[data-action="send"]:disabled {
-  border-color: transparent;
   background: color-mix(in srgb, var(--canvas-text) 12%, transparent);
-  color: color-mix(in srgb, var(--canvas-text) 60%, transparent);
+  color: color-mix(in srgb, var(--canvas-text) 45%, transparent);
+  box-shadow: none;
   opacity: 1;
+}
+
+.composer__send-spinner {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, var(--canvas-text) 28%, transparent);
+  border-top-color: color-mix(in srgb, var(--canvas-text) 72%, transparent);
+  border-radius: 999px;
+  animation: baton-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer button[data-action="send"]:hover:not(:disabled),
+  .composer button[data-action="send"]:active:not(:disabled) {
+    transform: none;
+  }
+
+  .composer__send-spinner {
+    animation: none;
+  }
 }
 
 .composer {
@@ -2083,10 +2125,6 @@ textarea:focus-visible {
   white-space: nowrap;
 }
 
-.composer button[data-action="send"] {
-  justify-self: end;
-}
-
 .app-rail button[aria-current="page"] {
   background: color-mix(in srgb, var(--accent, #2dd4bf) 16%, transparent);
   color: var(--accent, #2dd4bf);
@@ -2118,12 +2156,6 @@ textarea:focus-visible {
 .workspace__toggle,
 .workspace__header button,
 .sidebar__actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.composer button[data-action="send"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3523,27 +3555,6 @@ button:active:not(:disabled) {
 
 .workspace-shell[data-home="false"][data-section="threads"] .composer-picker__trigger {
   max-width: min(360px, 60vw);
-}
-
-.workspace-shell[data-home="false"][data-section="threads"] .composer button[data-action="send"] {
-  flex: 0 0 auto;
-  border: 1px solid var(--border-strong);
-  border-radius: 999px;
-  background: var(--surface-raised);
-  color: var(--canvas-text);
-  padding: 7px 12px;
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.workspace-shell[data-home="false"][data-section="threads"] .composer button[data-action="send"]:hover:not(:disabled) {
-  background: var(--surface-hover);
-}
-
-.workspace-shell[data-home="false"][data-section="threads"] .composer button[data-action="send"]:disabled {
-  border-color: transparent;
-  background: var(--surface-raised);
-  color: var(--muted);
 }
 
 .workspace-shell[data-home="false"][data-section="threads"] .session-settings {

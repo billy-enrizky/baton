@@ -389,7 +389,7 @@ def main() -> int:
             "workers",
         )
         worker_elapsed_seen = wait_until(
-            lambda text: re.search(r"running \| \d+[sm]", text) is not None,
+            lambda text: re.search(r"running\s+\d+[sm]", text) is not None,
             args.max_dispatch_ms / 1000,
             "worker_elapsed",
         )

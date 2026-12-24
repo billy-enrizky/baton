@@ -630,6 +630,13 @@ fn reorder_bidi_spans(spans: &[Span<'static>]) -> Option<Vec<Span<'static>>> {
     Some(result)
 }
 
+fn reorder_bidi_cell(spans: Vec<Span<'static>>, bidi: bool) -> Vec<Span<'static>> {
+    if !bidi {
+        return spans;
+    }
+    reorder_bidi_spans(&spans).unwrap_or(spans)
+}
+
 fn apply_bidi_line(line: Line<'static>, indent: usize, enabled: bool) -> Line<'static> {
     if !enabled {
         return line;
@@ -1694,6 +1701,7 @@ fn table_row(
     widths: &[usize],
     aligns: &[ColumnAlign],
     style: Style,
+    bidi: bool,
 ) -> Vec<Line<'static>> {
     let wrapped = widths
         .iter()
@@ -1704,6 +1712,9 @@ fn table_row(
                 *width,
                 style,
             )
+            .into_iter()
+            .map(|spans| reorder_bidi_cell(spans, bidi))
+            .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
     let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
@@ -1729,6 +1740,7 @@ fn render_table_records(
     header: &[String],
     rows: &[Vec<String>],
     width: usize,
+    bidi: bool,
 ) -> Vec<Line<'static>> {
     if header.is_empty() {
         return Vec::new();
@@ -1759,7 +1771,11 @@ fn render_table_records(
                 Span::styled(": ", Style::default().fg(COLORS.border)),
             ];
             spans.extend(inline_spans(value, Style::default().fg(COLORS.text)));
-            fields.extend(wrap_spans_with_indent(spans, width, hanging));
+            fields.extend(
+                wrap_spans_with_indent(spans, width, hanging)
+                    .into_iter()
+                    .map(|line| apply_bidi_line(line, hanging, bidi)),
+            );
         }
         if fields.is_empty() {
             continue;
@@ -1778,6 +1794,7 @@ fn render_table(
     aligns: &[ColumnAlign],
     rows: &[Vec<String>],
     width: usize,
+    bidi: bool,
 ) -> Option<Vec<Line<'static>>> {
     let columns = header.len();
     if columns == 0 {
@@ -1809,6 +1826,7 @@ fn render_table(
         Style::default()
             .fg(COLORS.accent)
             .add_modifier(Modifier::BOLD),
+        bidi,
     );
     let mut separator = String::new();
     for (index, width) in widths.iter().enumerate() {
@@ -1826,6 +1844,7 @@ fn render_table(
             &widths,
             aligns,
             Style::default().fg(COLORS.text),
+            bidi,
         ));
     }
     Some(lines)
@@ -1906,13 +1925,13 @@ fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> 
                         rows.push(cells);
                         cursor += 1;
                     }
-                    if let Some(table) = render_table(&header, &aligns, &rows, width) {
+                    if let Some(table) = render_table(&header, &aligns, &rows, width, bidi) {
                         lines.extend(table);
                         index = cursor;
                         continue;
                     }
                     if !rows.is_empty() {
-                        lines.extend(render_table_records(&header, &rows, width));
+                        lines.extend(render_table_records(&header, &rows, width, bidi));
                         index = cursor;
                         continue;
                     }
@@ -2741,6 +2760,43 @@ mod tests {
     fn a_url_stays_one_left_to_right_literal() {
         let rendered = text(&render_with_bidi("שלום https://example.com/a", 80, true));
         assert!(rendered.contains("https://example.com/a"), "{rendered}");
+    }
+
+    #[test]
+    fn a_table_reorders_rtl_cells_without_moving_columns() {
+        let input =
+            "| Name | Value |\n| --- | --- |\n| שלום | abc |\n| `שלום` | https://example.com |";
+        let lines = render_with_bidi(input, 80, true);
+        let rendered = text(&lines);
+        let header = rendered.lines().next().expect("header");
+        assert!(
+            header.find("Name").unwrap() < header.find("Value").unwrap(),
+            "columns keep their order: {rendered}"
+        );
+        let first_row = rendered
+            .lines()
+            .find(|line| line.contains("abc"))
+            .expect("first data row");
+        assert!(first_row.contains("םולש"), "{first_row}");
+        assert!(!first_row.contains("שלום"), "{first_row}");
+        let code = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.style.bg == Some(COLORS.code_bg))
+            .expect("inline code span");
+        assert_eq!(code.content.as_ref(), "שלום");
+        assert!(rendered.contains("https://example.com"), "{rendered}");
+    }
+
+    #[test]
+    fn a_narrow_table_fallback_reorders_rtl_values() {
+        let input = "| N | V |\n| --- | --- |\n| שלום | abc |";
+        let on = text(&render_with_bidi(input, 8, true));
+        assert!(on.contains("N:"), "{on}");
+        assert!(on.contains("םולש"), "{on}");
+        assert!(!on.contains("שלום"), "{on}");
+        let off = text(&render_with_bidi(input, 8, false));
+        assert!(off.contains("שלום"), "{off}");
     }
 
     #[test]

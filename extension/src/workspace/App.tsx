@@ -7,6 +7,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
+  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 
@@ -42,6 +43,7 @@ import {
   ColumnsIcon,
   Cross2Icon,
   CubeIcon,
+  DotsHorizontalIcon,
   DownloadIcon,
   ExclamationTriangleIcon,
   ExternalLinkIcon,
@@ -69,6 +71,7 @@ import { ComposerPicker } from "./ComposerPicker";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
+import { parseRailHidden, toggleRailHidden } from "./rail";
 import { TasksPage } from "./TasksPage";
 import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
 import {
@@ -674,6 +677,10 @@ export function App() {
   const [workspaceSection, setWorkspaceSection] =
     useState<WorkspaceSection>("threads");
   const [sidebarWidth, setSidebarWidth] = useState(280);
+  const [railHidden, setRailHidden] = useState<string[]>([]);
+  const [railAutoHide, setRailAutoHide] = useState(false);
+  const [railMenuOpen, setRailMenuOpen] = useState(false);
+  const railCustomizeRef = useRef<HTMLDivElement>(null);
   const [openBrowser, setOpenBrowser] = useState<OpenBrowserStatus | null>(null);
   const [openBrowserTarget, setOpenBrowserTarget] = useState("claude");
   const [openBrowserBusy, setOpenBrowserBusy] = useState(false);
@@ -941,7 +948,15 @@ export function App() {
           "rightPanelOpen",
           "rightPanelTab",
           "rightPanelWidth",
+          "railHidden",
+          "railAutoHide",
         ]);
+        if (active) {
+          setRailHidden(parseRailHidden(stored.railHidden));
+          if (typeof stored.railAutoHide === "boolean") {
+            setRailAutoHide(stored.railAutoHide);
+          }
+        }
         if (active && Array.isArray(stored.pinnedThreads)) {
           setPinnedThreads(
             stored.pinnedThreads.filter(
@@ -2409,6 +2424,33 @@ export function App() {
     }
     revealWorkspace("settings", "settings-accounts");
   }
+
+  function toggleRailItem(id: string) {
+    setRailHidden((current) => {
+      const next = toggleRailHidden(current, id);
+      void chrome.storage.local.set({ railHidden: next });
+      return next;
+    });
+  }
+
+  function setRailAutoHidePreference(next: boolean) {
+    setRailAutoHide(next);
+    void chrome.storage.local.set({ railAutoHide: next });
+  }
+
+  useEffect(() => {
+    if (!railMenuOpen) return;
+    const onPointer = (event: globalThis.PointerEvent) => {
+      if (
+        railCustomizeRef.current &&
+        !railCustomizeRef.current.contains(event.target as Node)
+      ) {
+        setRailMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointer);
+    return () => document.removeEventListener("pointerdown", onPointer);
+  }, [railMenuOpen]);
 
   function revealWorkspace(section: WorkspaceSection, target?: string) {
     setWorkspaceOpen(true);
@@ -4141,151 +4183,189 @@ export function App() {
     </>
   );
 
+  const railDestinations: {
+    id: string;
+    label: string;
+    icon: ReactNode;
+    onClick: () => void;
+  }[] = [
+    {
+      id: "workspaces",
+      label: "Workspaces",
+      icon: <LayersIcon aria-hidden width={16} height={16} />,
+      onClick: () => {
+        openThreads();
+        toggleWorkspaceList();
+      },
+    },
+    {
+      id: "threads",
+      label: "Threads",
+      icon: <ChatBubbleIcon aria-hidden width={16} height={16} />,
+      onClick: openThreads,
+    },
+    {
+      id: "activity",
+      label: "Activity",
+      icon: <ActivityLogIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("activity"),
+    },
+    {
+      id: "changes",
+      label: "Changes",
+      icon: <CodeIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("changes"),
+    },
+    {
+      id: "files",
+      label: "Files",
+      icon: <FileIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("files"),
+    },
+    {
+      id: "skills",
+      label: "Skills and MCP",
+      icon: <CubeIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("skills"),
+    },
+    {
+      id: "automations",
+      label: "Automations",
+      icon: <ClockIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("automations"),
+    },
+    {
+      id: "tasks",
+      label: "Tasks",
+      icon: <CheckboxIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("tasks"),
+    },
+    {
+      id: "usage",
+      label: "Usage",
+      icon: <ReaderIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("usage"),
+    },
+    {
+      id: "browser",
+      label: "Browser",
+      icon: <GlobeIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("browser"),
+    },
+    {
+      id: "openbrowser",
+      label: "OpenBrowser",
+      icon: <RocketIcon aria-hidden width={16} height={16} />,
+      onClick: () => revealWorkspace("openbrowser"),
+    },
+  ];
+
   return (
     <div
       className="workspace-shell"
       data-home={homeView ? "true" : "false"}
+      data-rail-auto-hide={railAutoHide ? "true" : "false"}
       data-section={workspaceSection}
       data-panel={rightPanelOpen ? "open" : "closed"}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
       {!homeView ? (
-        <nav className="app-rail" aria-label="Workspace sections">
-          <button
-            type="button"
-            data-rail="workspaces"
-            aria-expanded={workspaceListOpen}
-            aria-label="Workspaces"
-            title="Workspaces"
-            onClick={() => {
-              openThreads();
-              toggleWorkspaceList();
-            }}
-          >
-            <LayersIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Workspaces</span>
-          </button>
-          <button
-            type="button"
-            data-rail="threads"
-            aria-current={workspaceSection === "threads" ? "page" : undefined}
-            aria-label="Threads"
-            title="Threads"
-            onClick={openThreads}
-          >
-            <ChatBubbleIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Threads</span>
-          </button>
-          <button
-            type="button"
-            data-rail="activity"
-            aria-current={workspaceSection === "activity" ? "page" : undefined}
-            aria-label="Activity"
-            title="Activity"
-            onClick={() => revealWorkspace("activity")}
-          >
-            <ActivityLogIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Activity</span>
-          </button>
-          <button
-            type="button"
-            data-rail="changes"
-            aria-current={workspaceSection === "changes" ? "page" : undefined}
-            aria-label="Changes"
-            title="Changes"
-            onClick={() => revealWorkspace("changes")}
-          >
-            <CodeIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Changes</span>
-          </button>
-          <button
-            type="button"
-            data-rail="files"
-            aria-current={workspaceSection === "files" ? "page" : undefined}
-            aria-label="Files"
-            title="Files"
-            onClick={() => revealWorkspace("files")}
-          >
-            <FileIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Files</span>
-          </button>
-          <button
-            type="button"
-            data-rail="skills"
-            aria-current={workspaceSection === "skills" ? "page" : undefined}
-            aria-label="Skills and MCP"
-            title="Skills and MCP"
-            onClick={() => revealWorkspace("skills")}
-          >
-            <CubeIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Skills and MCP</span>
-          </button>
-          <button
-            type="button"
-            data-rail="automations"
-            aria-current={workspaceSection === "automations" ? "page" : undefined}
-            aria-label="Automations"
-            title="Automations"
-            onClick={() => revealWorkspace("automations")}
-          >
-            <ClockIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Automations</span>
-          </button>
-          <button
-            type="button"
-            data-rail="tasks"
-            aria-current={workspaceSection === "tasks" ? "page" : undefined}
-            aria-label="Tasks"
-            title="Tasks"
-            onClick={() => revealWorkspace("tasks")}
-          >
-            <CheckboxIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Tasks</span>
-          </button>
-          <button
-            type="button"
-            data-rail="usage"
-            aria-current={workspaceSection === "usage" ? "page" : undefined}
-            aria-label="Usage"
-            title="Usage"
-            onClick={() => revealWorkspace("usage")}
-          >
-            <ReaderIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Usage</span>
-          </button>
-          <button
-            type="button"
-            data-rail="browser"
-            aria-current={workspaceSection === "browser" ? "page" : undefined}
-            aria-label="Browser"
-            title="Browser"
-            onClick={() => revealWorkspace("browser")}
-          >
-            <GlobeIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Browser</span>
-          </button>
-          <button
-            type="button"
-            data-rail="openbrowser"
-            aria-current={workspaceSection === "openbrowser" ? "page" : undefined}
-            aria-label="OpenBrowser"
-            title="OpenBrowser"
-            onClick={() => revealWorkspace("openbrowser")}
-          >
-            <RocketIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">OpenBrowser</span>
-          </button>
-          <button
-            type="button"
-            data-rail="settings"
-            aria-current={workspaceSection === "settings" ? "page" : undefined}
-            aria-label="Settings"
-            title="Settings"
-            onClick={() => revealWorkspace("settings")}
-          >
-            <GearIcon aria-hidden width={16} height={16} />
-            <span className="rail-label">Settings</span>
-          </button>
+        <nav
+          className="app-rail"
+          aria-label="Workspace sections"
+          data-auto-hide={railAutoHide ? "true" : "false"}
+        >
+          <div className="app-rail__inner">
+            {railDestinations.map((item) =>
+              railHidden.includes(item.id) ? null : (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-rail={item.id}
+                  aria-current={workspaceSection === item.id ? "page" : undefined}
+                  aria-expanded={item.id === "workspaces" ? workspaceListOpen : undefined}
+                  aria-label={item.label}
+                  title={item.label}
+                  onClick={item.onClick}
+                >
+                  {item.icon}
+                  <span className="rail-label">{item.label}</span>
+                </button>
+              ),
+            )}
+            <div className="app-rail__customize" ref={railCustomizeRef}>
+              <button
+                type="button"
+                data-action="rail-customize"
+                aria-haspopup="dialog"
+                aria-expanded={railMenuOpen}
+                aria-label="Customize rail"
+                title="Customize rail"
+                onClick={() => setRailMenuOpen((open) => !open)}
+              >
+                <DotsHorizontalIcon aria-hidden width={16} height={16} />
+                <span className="rail-label">Customize rail</span>
+              </button>
+              {railMenuOpen ? (
+                <div
+                  className="rail-menu"
+                  role="dialog"
+                  aria-label="Customize rail"
+                  data-rail-menu
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      setRailMenuOpen(false);
+                      requestAnimationFrame(() =>
+                        document
+                          .querySelector<HTMLButtonElement>('[data-action="rail-customize"]')
+                          ?.focus(),
+                      );
+                    }
+                  }}
+                >
+                  <p className="rail-menu__title">Show on the rail</p>
+                  <ul className="rail-menu__list">
+                    {railDestinations.map((item) => (
+                      <li key={item.id}>
+                        <label>
+                          <input
+                            type="checkbox"
+                            name="railVisible"
+                            value={item.id}
+                            checked={!railHidden.includes(item.id)}
+                            onChange={() => toggleRailItem(item.id)}
+                          />
+                          <span>{item.label}</span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="rail-menu__divider" aria-hidden="true" />
+                  <label className="rail-menu__toggle">
+                    <input
+                      type="checkbox"
+                      name="railAutoHide"
+                      checked={railAutoHide}
+                      onChange={() => setRailAutoHidePreference(!railAutoHide)}
+                    />
+                    <span>Auto-hide rail</span>
+                  </label>
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              data-rail="settings"
+              aria-current={workspaceSection === "settings" ? "page" : undefined}
+              aria-label="Settings"
+              title="Settings"
+              onClick={() => revealWorkspace("settings")}
+            >
+              <GearIcon aria-hidden width={16} height={16} />
+              <span className="rail-label">Settings</span>
+            </button>
+          </div>
         </nav>
       ) : null}
       <aside

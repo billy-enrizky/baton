@@ -53,6 +53,7 @@ import {
 } from "@radix-ui/react-icons";
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
+import { resolveComposerSelection, type ComposerCatalog } from "./composer";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
   defaultMcpSyncHarnesses,
@@ -169,6 +170,22 @@ function parseLaunchDefaults(value: unknown): LaunchDefaults {
     model: typeof record.model === "string" ? record.model : "",
     effort: typeof record.effort === "string" ? record.effort : "",
   };
+}
+
+type HarnessSelection = { model: string; effort: string };
+
+function parseHarnessSelections(value: unknown): Record<string, HarnessSelection> {
+  if (!value || typeof value !== "object") return {};
+  const parsed: Record<string, HarnessSelection> = {};
+  for (const [key, entry] of Object.entries(value).slice(0, 64)) {
+    if (!key || !entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    parsed[key] = {
+      model: typeof record.model === "string" ? record.model : "",
+      effort: typeof record.effort === "string" ? record.effort : "",
+    };
+  }
+  return parsed;
 }
 
 function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
@@ -570,6 +587,8 @@ export function App() {
     ? [...RIGHT_TABS, { id: "side" as const, label: sideThread.title || "Side chat" }]
     : RIGHT_TABS;
   const cursor = useRef(0);
+  const harnessSelections = useRef<Record<string, HarnessSelection>>({});
+  const harnessLoad = useRef(0);
   const draining = useRef(false);
   const drainGraceUntil = useRef(0);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -755,6 +774,7 @@ export function App() {
           "defaultCwd",
           "projectSettings",
           "launchDefaults",
+          "harnessSelections",
           "pinnedThreads",
           "threadStatus",
           "rightPanelOpen",
@@ -795,6 +815,8 @@ export function App() {
         if (active && stored.launchDefaults) {
           setLaunchDefaults(parseLaunchDefaults(stored.launchDefaults));
         }
+        const savedSelections = parseHarnessSelections(stored.harnessSelections);
+        harnessSelections.current = savedSelections;
         if (active && stored.rightPanelOpen === true) setRightPanelOpen(true);
         if (
           active &&
@@ -886,10 +908,18 @@ export function App() {
           .catch((caught) => {
             if (active) setError(String(caught));
           });
-        const first = catalog.harnesses[0];
-        if (first) {
-          setSelected(first.id);
-          await loadHarness(first);
+        const storedThread = stored.thread as Thread | undefined;
+        const initialHarness =
+          (storedThread?.provider
+            ? catalog.harnesses.find((entry) => entry.id === storedThread.provider)
+            : undefined) ?? catalog.harnesses[0];
+        if (initialHarness) {
+          setSelected(initialHarness.id);
+          const remembered = savedSelections[initialHarness.id];
+          await loadHarness(initialHarness, {
+            model: storedThread?.model ?? remembered?.model,
+            effort: storedThread?.effort ?? remembered?.effort,
+          });
         }
         void request<LocalImportReport>("local-import", {})
           .then(async (report) => {
@@ -1755,6 +1785,8 @@ export function App() {
         title: result.thread.title,
         cwd: result.thread.cwd,
         provider: result.thread.provider,
+        model: result.thread.model ?? null,
+        effort: result.thread.effort ?? null,
         running_turns: 0,
         archived: false,
       });
@@ -1856,17 +1888,28 @@ export function App() {
     setTurnRunning(false);
     setTurnNotice(null);
     setPolling(false);
-    if (
+    const settings = projectSettings[projectKey];
+    const harnessId =
       launchDefaults.harness &&
       harnesses.some((harness) => harness.id === launchDefaults.harness)
-    ) {
-      setSelected(launchDefaults.harness);
+        ? launchDefaults.harness
+        : selected;
+    const harness = harnesses.find((entry) => entry.id === harnessId);
+    const remembered = harnessSelections.current[harnessId];
+    const preferredModel =
+      settings?.model || launchDefaults.model || remembered?.model || "";
+    const preferredEffort =
+      settings?.effort || launchDefaults.effort || remembered?.effort || "";
+    if (harness) {
+      setSelected(harness.id);
+      void loadHarness(harness, {
+        model: preferredModel,
+        effort: preferredEffort,
+      });
+    } else {
+      if (preferredModel) setModel(preferredModel);
+      if (preferredEffort) setEffort(preferredEffort);
     }
-    if (launchDefaults.model) setModel(launchDefaults.model);
-    if (launchDefaults.effort) setEffort(launchDefaults.effort);
-    const settings = projectSettings[projectKey];
-    if (settings?.model) setModel(settings.model);
-    if (settings?.effort) setEffort(settings.effort);
     void chrome.storage.local.remove("thread");
     document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
   }
@@ -2125,8 +2168,8 @@ export function App() {
       title: summary.title,
       cwd: summary.cwd,
       provider: summary.provider,
-      model: null,
-      effort: null,
+      model: summary.model ?? null,
+      effort: summary.effort ?? null,
     };
     cursor.current = 0;
     setMessages([]);
@@ -2145,9 +2188,21 @@ export function App() {
     void refreshChanges(summary.id);
     void refreshUsage(summary.id);
     void refreshWorktrees(summary.id);
+    void applyThreadHarness(summary);
     if (recordHistory) {
       window.history.pushState({ batonThread: summary.id }, "");
     }
+  }
+
+  async function applyThreadHarness(summary: ThreadSummary) {
+    const harness = harnesses.find((entry) => entry.id === summary.provider);
+    if (!harness) return;
+    setSelected(harness.id);
+    const remembered = harnessSelections.current[harness.id];
+    await loadHarness(harness, {
+      model: summary.model ?? remembered?.model,
+      effort: summary.effort ?? remembered?.effort,
+    });
   }
 
   async function openThreadById(threadId: string, recordHistory: boolean) {
@@ -2211,27 +2266,104 @@ export function App() {
     }
   }
 
-  async function loadHarness(harness: Harness) {
+  async function loadHarness(
+    harness: Harness,
+    preferred: { model?: string | null; effort?: string | null } = {},
+  ) {
     setError(null);
-    if (harness.kind === "configured") {
-      setModels(harness.model ? [harness.model] : []);
-      setModel(harness.model ?? "");
-      setEfforts(harness.effort.values);
-      setEffort(harness.effort.values[0] ?? "default");
-      return;
-    }
+    const token = ++harnessLoad.current;
     try {
-      const [modelCatalog, effortCatalog] = await Promise.all([
-        request<ModelCatalog>("models", { provider: harness.id }),
-        request<EffortCatalog>("efforts", { provider: harness.id }),
-      ]);
-      setModels(modelCatalog.models);
-      setModel(modelCatalog.current);
-      setEfforts(effortCatalog.effort.values);
-      setEffort(effortCatalog.effort.values[0] ?? "default");
+      let catalog: ComposerCatalog;
+      if (harness.kind === "configured") {
+        catalog = {
+          models: harness.model ? [harness.model] : [],
+          current: harness.model ?? "",
+          efforts: harness.effort.values,
+        };
+      } else {
+        const [modelCatalog, effortCatalog] = await Promise.all([
+          request<ModelCatalog>("models", { provider: harness.id }),
+          request<EffortCatalog>("efforts", { provider: harness.id }),
+        ]);
+        catalog = {
+          models: modelCatalog.models,
+          current: modelCatalog.current,
+          efforts: effortCatalog.effort.values,
+        };
+      }
+      if (token !== harnessLoad.current) return null;
+      const selection = resolveComposerSelection(catalog, preferred);
+      setModels(selection.models);
+      setModel(selection.model);
+      setEfforts(selection.efforts);
+      setEffort(selection.effort);
+      return selection;
+    } catch (caught) {
+      if (token === harnessLoad.current) setError(String(caught));
+      return null;
+    }
+  }
+
+  function rememberHarnessSelection(
+    harnessId: string,
+    nextModel: string,
+    nextEffort: string,
+  ) {
+    if (!harnessId) return;
+    const next = {
+      ...harnessSelections.current,
+      [harnessId]: { model: nextModel, effort: nextEffort },
+    };
+    harnessSelections.current = next;
+    void chrome.storage.local.set({ harnessSelections: next });
+  }
+
+  async function persistThreadConfig(patch: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+  }) {
+    if (!thread) return;
+    try {
+      const result = await request<{ thread: Thread }>("thread-config", {
+        thread: thread.id,
+        ...patch,
+      });
+      setThread((current) =>
+        current && current.id === result.thread.id ? result.thread : current,
+      );
+      void chrome.storage.local.set({ thread: result.thread });
+      void refreshThreads();
     } catch (caught) {
       setError(String(caught));
     }
+  }
+
+  async function switchHarness(harness: Harness) {
+    setSelected(harness.id);
+    const remembered = harnessSelections.current[harness.id];
+    const selection = await loadHarness(harness, remembered);
+    if (!selection) return;
+    rememberHarnessSelection(harness.id, selection.model, selection.effort);
+    if (thread) {
+      await persistThreadConfig({
+        provider: harness.id,
+        model: selection.model,
+        effort: selection.effort,
+      });
+    }
+  }
+
+  function changeModel(nextModel: string) {
+    setModel(nextModel);
+    rememberHarnessSelection(selected, nextModel, effort);
+    if (thread) void persistThreadConfig({ model: nextModel });
+  }
+
+  function changeEffort(nextEffort: string) {
+    setEffort(nextEffort);
+    rememberHarnessSelection(selected, model, nextEffort);
+    if (thread) void persistThreadConfig({ effort: nextEffort });
   }
 
   async function refreshGrants() {
@@ -2595,11 +2727,12 @@ export function App() {
   }, [gitCwd]);
 
   useEffect(() => {
+    if (thread) return;
     const settings = projectSettings[projectKey];
     if (!settings) return;
     if (settings.model) setModel(settings.model);
     if (settings.effort) setEffort(settings.effort);
-  }, [projectKey, projectSettings]);
+  }, [projectKey, projectSettings, thread]);
 
   useEffect(() => {
     setProjectForm(
@@ -6055,8 +6188,7 @@ export function App() {
                     (entry) => entry.id === event.target.value,
                   );
                   if (!harness) return;
-                  setSelected(harness.id);
-                  void loadHarness(harness);
+                  void switchHarness(harness);
                 }}
               >
                 {harnesses.length === 0 ? <option value="">Loading...</option> : null}
@@ -6073,7 +6205,7 @@ export function App() {
                 name="model"
                 title="Model"
                 value={model}
-                onChange={(event) => setModel(event.target.value)}
+                onChange={(event) => changeModel(event.target.value)}
               >
                 {models.length === 0 ? <option value="">Loading...</option> : null}
                 {models.map((entry) => (
@@ -6089,7 +6221,7 @@ export function App() {
                 name="effort"
                 title="Effort"
                 value={effort}
-                onChange={(event) => setEffort(event.target.value)}
+                onChange={(event) => changeEffort(event.target.value)}
               >
                 {efforts.length === 0 ? <option value="">Loading...</option> : null}
                 {efforts.map((entry) => (

@@ -2016,6 +2016,7 @@ fn handle_socket_line_with_pty(
             | "session-import"
             | "trust-request"
             | "thread-create"
+            | "thread-config"
             | "pty-open"
             | "pty-write"
             | "pty-close"
@@ -3230,6 +3231,10 @@ fn handle_socket_line_with_pty(
         let grant = grant.expect("submit requires a verified grant");
         return submit_request(store, engine, &grant, id, &value);
     }
+    if command == "thread-config" {
+        let grant = grant.expect("thread-config requires a verified grant");
+        return thread_config_request(store, home, engine, &grant, id, &value);
+    }
     if command == "trust" {
         let grant = grant.expect("trust requires a verified grant");
         return trust_request(store, home, &grant, id, &value);
@@ -3626,6 +3631,212 @@ fn trust_approval_request(
         ),
         Err(error) => error_response(id, "internal", error.to_string()),
     }
+}
+
+/// Updates an existing thread's harness, model, and effort. Mirrors the TUI
+/// `/switch`, `/model`, and `/effort` rules: a configured agent cannot take
+/// over a thread that already has turns, an unset model falls back to the
+/// provider's configured default, and `default`, `off`, `none`, or null clear
+/// the effort.
+fn thread_config_request(
+    store: &BatonStore,
+    home: &Path,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match value.get("args") {
+        Some(Value::Object(args)) => args,
+        _ => return error_response(id, "malformed_line", "thread-config args must be an object"),
+    };
+    let Some(thread_id) = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .filter(|thread| !thread.is_empty())
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "thread-config args.thread must be a non-empty string",
+        );
+    };
+    let thread = match store.get_thread(thread_id) {
+        Ok(Some(thread)) => thread,
+        Ok(None) => {
+            return error_response(id, "not_found", format!("no thread matches {thread_id}"))
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    let provider_key = match args.get("provider") {
+        Some(Value::String(provider)) if !provider.is_empty() => {
+            match crate::types::ProviderKey::parse(provider) {
+                Some(key) => key,
+                None => {
+                    return error_response(
+                        id,
+                        "malformed_line",
+                        "thread-config args.provider is invalid",
+                    )
+                }
+            }
+        }
+        Some(Value::Null) | None => thread.provider_key.clone(),
+        Some(_) => {
+            return error_response(
+                id,
+                "malformed_line",
+                "thread-config args.provider is invalid",
+            )
+        }
+    };
+    let provider_changed = provider_key != thread.provider_key;
+    if provider_key.builtin().is_none() {
+        let configured = crate::config::configured_agents(home)
+            .map(|agents| agents.contains_key(&provider_key))
+            .unwrap_or(false);
+        if !configured {
+            return error_response(
+                id,
+                "not_found",
+                format!("no configured agent named {provider_key}"),
+            );
+        }
+        if provider_changed {
+            let turns = store
+                .list_turn_records(thread_id)
+                .map(|rows| rows.len())
+                .unwrap_or(0);
+            if turns > 0 {
+                return error_response(
+                    id,
+                    "conflict",
+                    format!(
+                        "{provider_key} can start a new thread; this thread already ran on {}",
+                        thread.provider_key
+                    ),
+                );
+            }
+        }
+    }
+    let default_model = || -> Option<String> {
+        match provider_key.builtin() {
+            Some(provider) => Some(
+                crate::config::resolve_config(home, &cwd)
+                    .for_provider(provider)
+                    .model
+                    .clone(),
+            ),
+            None => crate::config::configured_agents(home)
+                .ok()
+                .and_then(|agents| {
+                    agents
+                        .get(&provider_key)
+                        .and_then(|agent| agent.model.clone())
+                }),
+        }
+    };
+    let model = match args.get("model") {
+        Some(Value::String(model)) => {
+            let model = model.trim();
+            if model.is_empty() || model.chars().count() > 256 {
+                return error_response(id, "malformed_line", "thread-config args.model is invalid");
+            }
+            Some(model.to_string())
+        }
+        Some(Value::Null) => default_model(),
+        None => {
+            if provider_changed {
+                default_model()
+            } else {
+                thread.current_model.clone()
+            }
+        }
+        Some(_) => {
+            return error_response(id, "malformed_line", "thread-config args.model is invalid")
+        }
+    };
+    let effort = match args.get("effort") {
+        Some(Value::String(effort)) => {
+            let effort = effort.trim().to_ascii_lowercase();
+            if effort.is_empty() || crate::types::is_effort_clear(&effort) {
+                None
+            } else if !crate::types::effort_values(&provider_key).contains(&effort.as_str()) {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "thread-config args.effort is not offered by this harness",
+                );
+            } else if !provider_key.supports_effort() {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "this harness has no reasoning effort setting",
+                );
+            } else {
+                Some(effort)
+            }
+        }
+        Some(Value::Null) => None,
+        None => {
+            if provider_changed {
+                None
+            } else {
+                thread.reasoning_effort.clone()
+            }
+        }
+        Some(_) => {
+            return error_response(id, "malformed_line", "thread-config args.effort is invalid")
+        }
+    };
+    if let Err(error) = store.set_thread_provider(&thread.id, &provider_key, model.clone()) {
+        return error_response(id, "internal", error.to_string());
+    }
+    if let Err(error) = store.set_thread_effort(&thread.id, effort.as_deref()) {
+        return error_response(id, "internal", error.to_string());
+    }
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let payload = json!({
+        "provider": provider_key.as_str(),
+        "model": model,
+        "effort": effort,
+        "previous_provider": thread.provider_key.as_str(),
+        "previous_model": thread.current_model,
+        "previous_effort": thread.reasoning_effort,
+    });
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::ThreadConfig,
+        &payload,
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(
+        id,
+        json!({
+            "thread": {
+                "id": thread.id,
+                "title": thread.title,
+                "cwd": thread.cwd,
+                "provider": provider_key.as_str(),
+                "model": model,
+                "effort": effort,
+            }
+        }),
+    )
 }
 
 fn submit_request(
@@ -6250,7 +6461,9 @@ fn threads(
             "id": row.id,
             "title": row.title,
             "cwd": row.cwd,
-            "provider": row.current_provider.to_string(),
+            "provider": row.provider_key.as_str(),
+            "model": row.current_model,
+            "effort": row.reasoning_effort,
             "running_turns": store.count_open_turns(Some(&row.id))?,
             "archived": row.archived_at.is_some(),
         }));
@@ -7994,6 +8207,129 @@ mod tests {
         assert_eq!(unknown_target["error"]["code"], "malformed_line");
         let audit = store.list_audit_events(20).unwrap();
         assert!(!audit.iter().any(|event| event.action == "skill.publish"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_config_updates_harness_model_and_effort() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(
+            &read,
+            1,
+            "thread-config",
+            json!({"thread": &thread.id, "provider": "claude", "model": "claude-opus-5-5"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, "thread-config", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let unknown = request(
+            &operate,
+            3,
+            "thread-config",
+            json!({"thread": "missing-thread", "model": "x"}),
+        );
+        assert_eq!(unknown["error"]["code"], "not_found");
+        let bad_provider = request(
+            &operate,
+            4,
+            "thread-config",
+            json!({"thread": &thread.id, "provider": "not a provider"}),
+        );
+        assert_eq!(bad_provider["error"]["code"], "malformed_line");
+        let bad_effort = request(
+            &operate,
+            5,
+            "thread-config",
+            json!({"thread": &thread.id, "effort": "ultra"}),
+        );
+        assert_eq!(bad_effort["error"]["code"], "malformed_line");
+
+        let switched = request(
+            &operate,
+            6,
+            "thread-config",
+            json!({
+                "thread": &thread.id,
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "effort": "high",
+            }),
+        );
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert_eq!(switched["result"]["thread"]["provider"], "claude");
+        assert_eq!(switched["result"]["thread"]["model"], "claude-opus-5-5");
+        assert_eq!(switched["result"]["thread"]["effort"], "high");
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.provider_key.as_str(), "claude");
+        assert_eq!(stored.current_model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(stored.reasoning_effort.as_deref(), Some("high"));
+
+        let listed = request(&read, 7, "threads", json!({"include_archived": true}));
+        let row = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"].as_str() == Some(thread.id.as_str()))
+            .unwrap();
+        assert_eq!(row["provider"], "claude");
+        assert_eq!(row["model"], "claude-opus-5-5");
+        assert_eq!(row["effort"], "high");
+
+        let model_only = request(
+            &operate,
+            8,
+            "thread-config",
+            json!({"thread": &thread.id, "model": "claude-sonnet-5-5"}),
+        );
+        assert_eq!(model_only["result"]["thread"]["provider"], "claude");
+        assert_eq!(model_only["result"]["thread"]["model"], "claude-sonnet-5-5");
+        assert_eq!(model_only["result"]["thread"]["effort"], "high");
+        let cleared = request(
+            &operate,
+            9,
+            "thread-config",
+            json!({"thread": &thread.id, "effort": "default"}),
+        );
+        assert!(cleared["result"]["thread"]["effort"].is_null(), "{cleared}");
+
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit.iter().any(|event| {
+            event.action == "thread.config"
+                && event.actor == operate.summary.grant_id
+                && event.thread_id.as_deref() == Some(&thread.id)
+        }));
     }
 
     #[cfg(unix)]

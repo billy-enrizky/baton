@@ -30,6 +30,7 @@ import {
   ActivityLogIcon,
   ArchiveIcon,
   ArrowUpIcon,
+  BarChartIcon,
   ChatBubbleIcon,
   CheckIcon,
   CheckboxIcon,
@@ -4277,6 +4278,7 @@ export function App() {
         hidden={!sidebarOpen}
         style={{ width: sidebarWidth }}
       >
+        <div className="sidebar__scroll">
         <div className="sidebar__header">
           <button
             type="button"
@@ -4660,6 +4662,7 @@ export function App() {
             </ul>
           </section>
         ) : null}
+        </div>
         <button
           type="button"
           className="sidebar__settled-toggle"
@@ -4693,33 +4696,58 @@ export function App() {
         <div className="sidebar__footer">
           <button
             type="button"
-            data-action="footer-activity"
-            aria-label="Activity"
-            title="Activity"
-            onClick={() => revealWorkspace("activity", "activity-heading")}
-          >
-            <ActivityLogIcon aria-hidden width={15} height={15} />
-            <span className="sr-only">Activity</span>
-          </button>
-          <button
-            type="button"
-            data-action="footer-usage"
-            aria-label="Usage"
-            title="Usage"
-            onClick={() => revealWorkspace("usage", "usage-heading")}
-          >
-            <ReaderIcon aria-hidden width={15} height={15} />
-            <span className="sr-only">Usage</span>
-          </button>
-          <button
-            type="button"
             data-action="footer-settings"
+            aria-current={workspaceSection === "settings" ? "page" : undefined}
             aria-label="Settings"
             title="Settings"
             onClick={() => revealWorkspace("settings", "settings-heading")}
           >
             <GearIcon aria-hidden width={15} height={15} />
             <span className="sr-only">Settings</span>
+          </button>
+          <button
+            type="button"
+            data-action="footer-tasks"
+            aria-current={workspaceSection === "tasks" ? "page" : undefined}
+            aria-label="Tasks"
+            title="Tasks (Alt+K)"
+            onClick={() => revealWorkspace("tasks", "tasks-heading")}
+          >
+            <CheckboxIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Tasks</span>
+          </button>
+          <button
+            type="button"
+            data-action="footer-changes"
+            aria-current={workspaceSection === "changes" ? "page" : undefined}
+            aria-label="Changes"
+            title="Changes (Alt+C)"
+            onClick={() => revealWorkspace("changes", "changes-heading")}
+          >
+            <CodeIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Changes</span>
+          </button>
+          <button
+            type="button"
+            data-action="footer-usage"
+            aria-current={workspaceSection === "usage" ? "page" : undefined}
+            aria-label="Usage"
+            title="Usage (Alt+U)"
+            onClick={() => revealWorkspace("usage", "usage-heading")}
+          >
+            <BarChartIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Usage</span>
+          </button>
+          <button
+            type="button"
+            data-action="footer-activity"
+            aria-current={workspaceSection === "activity" ? "page" : undefined}
+            aria-label="Activity"
+            title="Activity (Alt+A)"
+            onClick={() => revealWorkspace("activity", "activity-heading")}
+          >
+            <ActivityLogIcon aria-hidden width={15} height={15} />
+            <span className="sr-only">Activity</span>
           </button>
         </div>
       </aside>

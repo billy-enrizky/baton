@@ -1,4 +1,4 @@
-import type { LocalImportReport } from "./catalog";
+import type { LocalImportReport, McpSyncResult } from "./catalog";
 
 export function filterLocalSkills(
   skills: LocalImportReport["skills"],
@@ -54,4 +54,54 @@ export function mcpAdoptionSource(name: string, adopted: string[]) {
   const match = adopted.find((entry) => entry.startsWith(prefix));
   if (!match) return null;
   return match.slice(prefix.length, -1);
+}
+
+export const mcpSyncHarnessChoices = [
+  { id: "claude", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "opencode", label: "OpenCode" },
+] as const;
+
+export type McpSyncHarnessId = (typeof mcpSyncHarnessChoices)[number]["id"];
+
+export function defaultMcpSyncHarnesses(): McpSyncHarnessId[] {
+  return mcpSyncHarnessChoices.map((choice) => choice.id);
+}
+
+export function mcpSyncHarnessLabel(id: string) {
+  return mcpSyncHarnessChoices.find((choice) => choice.id === id)?.label ?? id;
+}
+
+export function mcpSyncSummary(result: McpSyncResult): {
+  tone: "ok" | "error";
+  message: string;
+} {
+  const changed = result.harnesses
+    .filter((entry) => entry.changed)
+    .map((entry) => mcpSyncHarnessLabel(entry.harness));
+  const unchanged = result.harnesses
+    .filter((entry) => !entry.changed && !entry.error)
+    .map((entry) => mcpSyncHarnessLabel(entry.harness));
+  const failed = result.harnesses.filter((entry) => entry.error);
+  const backups = result.harnesses.filter((entry) => entry.backup).length;
+  const serverCount = result.servers.length;
+  const base = `Synced ${serverCount} ${serverCount === 1 ? "server" : "servers"}`;
+  const details: string[] = [];
+  if (changed.length > 0) details.push(`updated ${changed.join(", ")}`);
+  if (unchanged.length > 0) details.push(`already in sync: ${unchanged.join(", ")}`);
+  if (failed.length > 0) {
+    details.push(
+      `failed: ${failed
+        .map((entry) => `${mcpSyncHarnessLabel(entry.harness)} (${entry.error})`)
+        .join(", ")}`,
+    );
+  }
+  let message = details.length > 0 ? `${base} (${details.join("; ")})` : base;
+  if (backups > 0) {
+    message += `. ${backups} ${backups === 1 ? "backup" : "backups"} kept beside changed configs.`;
+  }
+  if (result.skipped.length > 0) {
+    message += ` ${result.skipped.length} ${result.skipped.length === 1 ? "server" : "servers"} skipped.`;
+  }
+  return { tone: failed.length > 0 ? "error" : "ok", message };
 }

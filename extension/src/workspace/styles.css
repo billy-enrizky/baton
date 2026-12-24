@@ -3832,6 +3832,110 @@ button:active:not(:disabled) {
   white-space: nowrap;
 }
 
+.skills-mcp__sync {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.skills-mcp__sync > button,
+.skills-mcp__sync-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  justify-self: start;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 6px 9px;
+  font-size: 11px;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    transform 120ms ease;
+}
+
+.skills-mcp__sync > button:hover:not(:disabled),
+.skills-mcp__sync-actions button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.skills-mcp__sync > button:active:not(:disabled),
+.skills-mcp__sync-actions button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.skills-mcp__sync > button:focus-visible,
+.skills-mcp__sync-actions button:focus-visible,
+.skills-mcp__sync-targets input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.skills-mcp__sync > button:disabled,
+.skills-mcp__sync-actions button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.skills-mcp__sync-confirm {
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--canvas) 82%, var(--canvas-text));
+  padding: 10px;
+}
+
+.skills-mcp__sync-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.skills-mcp__sync-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.skills-mcp__sync-targets label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: color-mix(in srgb, var(--canvas-text) 84%, transparent);
+  font-size: 11px;
+}
+
+.skills-mcp__sync-targets input {
+  accent-color: var(--accent);
+}
+
+.skills-mcp__sync-detail {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.skills-mcp__sync-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.skills-mcp__sync-result {
+  margin: 0;
+  color: color-mix(in srgb, var(--canvas-text) 84%, transparent);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 860px) {
   .skills-mcp__grid,
   .skills-mcp__config-grid {

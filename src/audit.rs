@@ -88,6 +88,7 @@ pub enum AuditAction {
     ProjectTeardown,
     SkillToggle,
     LocalImport,
+    McpSync,
     OpenBrowserInstall,
 }
 
@@ -150,6 +151,7 @@ impl AuditAction {
             AuditAction::ProjectTeardown => "project.teardown",
             AuditAction::SkillToggle => "skill.toggle",
             AuditAction::LocalImport => "local.import",
+            AuditAction::McpSync => "mcp.sync",
             AuditAction::OpenBrowserInstall => "openbrowser.install",
         }
     }
@@ -213,6 +215,7 @@ impl AuditAction {
             | AuditAction::TabActionUndo
             | AuditAction::TabActionUndoComplete
             | AuditAction::LocalImport
+            | AuditAction::McpSync
             | AuditAction::OpenBrowserInstall => OPERATE_SCOPE,
         }
     }

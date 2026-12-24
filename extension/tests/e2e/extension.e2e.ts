@@ -959,6 +959,118 @@ try {
     throw new Error(`rescan changed skill count: ${rescannedSkills} != ${skillCount}`);
   }
 
+  // MCP sync: explicit confirmation writes the registry into the selected
+  // harness configs, keeps one backup beside each changed config, audits the
+  // sync, and a repeat pass is a no-op.
+  await workspace.locator('[data-action="open-mcp-sync"]').click();
+  const syncConfirm = workspace.locator(".skills-mcp__sync-confirm");
+  await syncConfirm.waitFor({ timeout: 15000 });
+  const syncBoxes = workspace.locator('input[name="mcpSyncHarness"]');
+  if ((await syncBoxes.count()) !== 3) {
+    throw new Error("MCP sync did not offer three harness targets");
+  }
+  for (const value of ["claude", "codex", "opencode"]) {
+    if (
+      !(await workspace
+        .locator(`input[name="mcpSyncHarness"][value="${value}"]`)
+        .isChecked())
+    ) {
+      throw new Error(`MCP sync target ${value} is not selected by default`);
+    }
+  }
+  const claudeBefore = readFileSync(join(claudeConfigDir, ".claude.json"));
+  const codexBefore = readFileSync(join(codexHome, "config.toml"));
+  if (process.env.BATON_E2E_MCP_SYNC_CONFIRM_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_MCP_SYNC_CONFIRM_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-action="confirm-mcp-sync"]').click();
+  const syncResult = workspace.locator("[data-mcp-sync-result]");
+  await syncResult.waitFor({ timeout: 30000 });
+  const syncText = (await syncResult.textContent()) ?? "";
+  for (const expected of [
+    "Synced 6 servers",
+    "updated Claude Code, Codex, OpenCode",
+    "3 backups kept beside changed configs",
+  ]) {
+    if (!syncText.includes(expected)) {
+      throw new Error(`MCP sync result is missing ${expected}: ${syncText}`);
+    }
+  }
+  if (syncText.includes("fixture-secret")) {
+    throw new Error("MCP sync result exposed a secret value");
+  }
+  const claudeAfter = readFileSync(join(claudeConfigDir, ".claude.json"), "utf8");
+  if (
+    !claudeAfter.includes('"antigravity-fixture"') ||
+    !claudeAfter.includes('"grok-fixture"')
+  ) {
+    throw new Error("MCP sync did not write the Claude config");
+  }
+  const codexAfter = readFileSync(join(codexHome, "config.toml"), "utf8");
+  if (
+    !codexAfter.includes("[mcp_servers.antigravity-fixture]") ||
+    !codexAfter.includes('model = "gpt-fixture"')
+  ) {
+    throw new Error("MCP sync did not write the Codex config");
+  }
+  const opencodeAfter = readFileSync(join(opencodeConfigDir, "opencode.json"), "utf8");
+  if (
+    !opencodeAfter.includes('"antigravity-fixture"') ||
+    !opencodeAfter.includes('"oc-fixture"')
+  ) {
+    throw new Error("MCP sync did not write the OpenCode config");
+  }
+  for (const backup of [
+    join(claudeConfigDir, ".claude.json.bak"),
+    join(codexHome, "config.toml.bak"),
+    join(opencodeConfigDir, "opencode.json.bak"),
+  ]) {
+    if (!existsSync(backup)) throw new Error(`MCP sync left no backup at ${backup}`);
+  }
+  if (!readFileSync(join(claudeConfigDir, ".claude.json.bak")).equals(claudeBefore)) {
+    throw new Error("MCP sync backup does not hold the previous Claude config");
+  }
+  if (!readFileSync(join(codexHome, "config.toml.bak")).equals(codexBefore)) {
+    throw new Error("MCP sync backup does not hold the previous Codex config");
+  }
+  if (process.env.BATON_E2E_MCP_SYNC_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_MCP_SYNC_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const codexBackupBefore = readFileSync(join(codexHome, "config.toml.bak"));
+  await workspace.locator('[data-action="open-mcp-sync"]').click();
+  await syncConfirm.waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="confirm-mcp-sync"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector("[data-mcp-sync-result]")?.textContent ?? "").includes(
+        "already in sync",
+      ),
+    undefined,
+    { timeout: 30000 },
+  );
+  const secondSyncText = (await syncResult.textContent()) ?? "";
+  for (const expected of [
+    "Synced 6 servers",
+    "already in sync: Claude Code, Codex, OpenCode",
+  ]) {
+    if (!secondSyncText.includes(expected)) {
+      throw new Error(`second MCP sync was not a no-op: ${secondSyncText}`);
+    }
+  }
+  if (!readFileSync(join(codexHome, "config.toml.bak")).equals(codexBackupBefore)) {
+    throw new Error("a no-op MCP sync rewrote the backup");
+  }
+
   // Automations page: create, list, search, pause, resume, remove, and audit.
   await workspace.locator('[data-rail="automations"]').click();
   await workspace.locator("[data-automations]").waitFor({ timeout: 15000 });
@@ -3297,9 +3409,15 @@ try {
   const openBrowserInstalls = db
     .query("select action from audit_events where action = 'openbrowser.install'")
     .all() as { action: string }[];
+  const mcpSyncs = db
+    .query("select action from audit_events where action = 'mcp.sync'")
+    .all() as { action: string }[];
   db.close();
   if (localImports.length === 0) {
     throw new Error("missing local.import audit row");
+  }
+  if (mcpSyncs.length < 2) {
+    throw new Error(`missing mcp.sync audit rows: ${mcpSyncs.length}`);
   }
   if (openBrowserInstalls.length < 3) {
     throw new Error("missing openbrowser.install audit rows");

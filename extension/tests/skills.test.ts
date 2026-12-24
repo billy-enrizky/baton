@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import type { LocalImportReport } from "../src/workspace/catalog";
+import type { LocalImportReport, McpSyncResult } from "../src/workspace/catalog";
 import {
+  defaultMcpSyncHarnesses,
   filterHarnessConfigs,
   filterLocalSkills,
   filterMcpServers,
   localStateCounts,
   mcpAdoptionSource,
+  mcpSyncHarnessLabel,
+  mcpSyncSummary,
 } from "../src/workspace/skills";
 
 const report: LocalImportReport = {
@@ -86,5 +89,68 @@ describe("skills and MCP surface", () => {
     });
     expect(mcpAdoptionSource("fixture-mcp", report.mcp_adopted)).toBe("Codex");
     expect(mcpAdoptionSource("missing", report.mcp_adopted)).toBeNull();
+  });
+
+  test("defaults MCP sync to every writable harness", () => {
+    expect(defaultMcpSyncHarnesses()).toEqual(["claude", "codex", "opencode"]);
+    expect(mcpSyncHarnessLabel("opencode")).toBe("OpenCode");
+    expect(mcpSyncHarnessLabel("custom")).toBe("custom");
+  });
+
+  test("summarizes MCP sync changes, no-ops, backups, skips, and errors", () => {
+    const changed: McpSyncResult = {
+      servers: ["fixture-mcp", "cursor-fixture"],
+      harnesses: [
+        {
+          harness: "claude",
+          path: "/tmp/.claude.json",
+          servers: ["fixture-mcp", "cursor-fixture"],
+          changed: true,
+          backup: "/tmp/.claude.json.bak",
+          error: null,
+        },
+        {
+          harness: "codex",
+          path: "/tmp/config.toml",
+          servers: ["fixture-mcp", "cursor-fixture"],
+          changed: true,
+          backup: "/tmp/config.toml.bak",
+          error: null,
+        },
+        {
+          harness: "opencode",
+          path: "/tmp/opencode.json",
+          servers: ["fixture-mcp", "cursor-fixture"],
+          changed: false,
+          backup: null,
+          error: null,
+        },
+      ],
+      skipped: [{ name: "skipped", reason: "missing env", keep_existing: true }],
+    };
+    expect(mcpSyncSummary(changed)).toEqual({
+      tone: "ok",
+      message:
+        "Synced 2 servers (updated Claude Code, Codex; already in sync: OpenCode). 2 backups kept beside changed configs. 1 server skipped.",
+    });
+
+    const failed: McpSyncResult = {
+      servers: ["fixture-mcp"],
+      harnesses: [
+        {
+          harness: "codex",
+          path: "/tmp/config.toml",
+          servers: [],
+          changed: false,
+          backup: null,
+          error: "refusing to edit symlink",
+        },
+      ],
+      skipped: [],
+    };
+    expect(mcpSyncSummary(failed)).toEqual({
+      tone: "error",
+      message: "Synced 1 server (failed: Codex (refusing to edit symlink))",
+    });
   });
 });

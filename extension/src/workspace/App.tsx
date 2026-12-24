@@ -2890,6 +2890,7 @@ export function App() {
     <div
       className="workspace-shell"
       data-home={homeView ? "true" : "false"}
+      data-section={workspaceSection}
       data-panel={rightPanelOpen ? "open" : "closed"}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
@@ -3533,322 +3534,6 @@ export function App() {
             </article>
           ))}
         </section>
-      ) : null}
-      {!homeView && workspaceSection !== "threads" ? null : (
-      <section
-        className={homeView ? "composer composer--home" : "composer"}
-        aria-labelledby="composer-heading"
-      >
-        <h2 id="composer-heading">New turn</h2>
-        <label>
-          Prompt
-          <div
-            className="composer__field"
-            data-composer-input
-            data-expanded={composerExpanded ? "true" : "false"}
-          >
-            <textarea
-              name="prompt"
-              rows={composerExpanded ? 8 : 1}
-              value={prompt}
-              placeholder="Ask anything..."
-              onFocus={() => setComposerExpanded(true)}
-              onBlur={() => {
-                if (!prompt.trim()) setComposerExpanded(false);
-              }}
-              onChange={(event) => {
-                const text = event.target.value;
-                setPrompt(text);
-                saveDraft(thread?.id ?? "new", text);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "ArrowDown" && slashMatches.length > 0) {
-                  event.preventDefault();
-                  focusSlashSuggestion(0);
-                } else if (event.key === "Escape" && slashMatches.length > 0) {
-                  event.preventDefault();
-                  setPrompt("");
-                  clearDraft(thread?.id ?? "new");
-                }
-              }}
-              aria-expanded={slashMatches.length > 0}
-              aria-controls={slashMatches.length > 0 ? "slash-suggestions" : undefined}
-            />
-          </div>
-        </label>
-        {slashMatches.length > 0 ? (
-          <ul
-            id="slash-suggestions"
-            className="suggestions"
-            aria-label="Slash commands"
-            data-suggestions
-          >
-            {slashMatches.map((command) => (
-              <li key={command.id}>
-                <button
-                  type="button"
-                  data-action="slash-command"
-                  data-slash-command
-                  data-command={command.id}
-                  onKeyDown={slashSuggestionKey}
-                  onClick={() => {
-                    command.action();
-                    setPrompt("");
-                    clearDraft(thread?.id ?? "new");
-                  }}
-                >
-                  {command.label}
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <div className="composer__controls">
-          <label>
-            Harness
-            <select
-              name="harness"
-              value={selected}
-              onChange={(event) => {
-                const harness = harnesses.find(
-                  (entry) => entry.id === event.target.value,
-                );
-                if (!harness) return;
-                setSelected(harness.id);
-                void loadHarness(harness);
-              }}
-            >
-              {harnesses.length === 0 ? <option value="">Loading...</option> : null}
-              {harnesses.map((harness) => (
-                <option key={harness.id} value={harness.id}>
-                  {harness.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Model
-            <select
-              name="model"
-              value={model}
-              onChange={(event) => setModel(event.target.value)}
-            >
-              {models.length === 0 ? <option value="">Loading...</option> : null}
-              {models.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Effort
-            <select
-              name="effort"
-              value={effort}
-              onChange={(event) => setEffort(event.target.value)}
-            >
-              {efforts.length === 0 ? <option value="">Loading...</option> : null}
-              {efforts.map((entry) => (
-                <option key={entry} value={entry}>
-                  {entry}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {!homeView ? (
-          <details
-            className="session-settings"
-            data-session-settings
-            open={sessionSettingsOpen}
-          >
-            <summary
-              onClick={(event) => {
-                event.preventDefault();
-                toggleSessionSettings();
-              }}
-            >
-              <span className="session-settings__summary-row">
-                <span>Session settings</span>
-                <span
-                  className="session-settings__summary"
-                  title={cwd || "Host current directory"}
-                >
-                  {cwd || "Host current directory"}
-                </span>
-              </span>
-            </summary>
-            <div className="session-settings__body">
-              <p className="session-settings__auth" data-harness-auth>
-                {selectedHarness?.auth.description ?? "Harness details unavailable."}
-              </p>
-              <div className="session-settings__fields">
-                <label>
-                  Working directory
-                  <input
-                    name="cwd"
-                    type="text"
-                    value={cwd}
-                    onChange={(event) => setCwd(event.target.value)}
-                    placeholder="Host current directory"
-                  />
-                </label>
-                <label>
-                  API key
-                  <input
-                    name="apiKey"
-                    type="password"
-                    value={apiKey}
-                    onChange={(event) => setApiKey(event.target.value)}
-                    autoComplete="off"
-                  />
-                </label>
-                <button
-                  type="button"
-                  data-action="save-api-key"
-                  onClick={() => void saveApiKey()}
-                  disabled={!apiKey}
-                >
-                  Save key
-                </button>
-              </div>
-            </div>
-          </details>
-        ) : null}
-        <button
-          type="button"
-          data-action="send"
-          onClick={() => void send()}
-          disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
-        >
-          <PaperPlaneIcon aria-hidden width={14} height={14} />
-          {handoffBusy
-            ? "Checking handoff..."
-            : sending
-              ? "Starting..."
-              : turnRunning
-              ? prompt.trim()
-                ? "Queue prompt"
-                : "Turn running..."
-              : queue.length > 0
-                ? "Queue prompt"
-                : "Send prompt"}
-        </button>
-        {retryFirst && !turnRunning ? (
-          <div className="composer__retry">
-            <button
-              type="button"
-              data-action="retry-turn"
-              onClick={() => void retryTurn(retryFirst.turn)}
-            >
-              Retry turn {retryFirst.turn}
-            </button>
-            <span className="workspace__detail">
-              {retryFirst.error_preview ?? retryFirst.phase}
-            </span>
-          </div>
-        ) : null}
-        {turnRunning ? (
-          <div className="composer__turn-actions">
-            <button
-              type="button"
-              data-action="steer"
-              onClick={() => void steerRunning()}
-              disabled={!prompt.trim() || steerBusy}
-            >
-              Steer running turn
-            </button>
-            <button
-              type="button"
-              data-action="interrupt"
-              onClick={() => void interruptRunning()}
-              disabled={steerBusy}
-            >
-              Interrupt
-            </button>
-          </div>
-        ) : null}
-        {turnNotice ? (
-          <p className="workspace__detail" role="status" data-turn-notice>
-            {turnNotice}
-          </p>
-        ) : null}
-      </section>
-      )}
-      {!homeView && workspaceSection === "threads" ? (
-        <>
-      {handoff ? (
-        <section className="handoff" aria-label="Handoff preview" data-handoff>
-          <div className="section-header">
-            <h2>Handoff preview</h2>
-          </div>
-          <p className="workspace__detail">
-            {handoff.unseen} unseen turn(s) will be sent to {thread?.provider ?? "the harness"}.
-          </p>
-          <pre>{handoff.payload}</pre>
-          <div className="section-header__actions">
-            <button
-              type="button"
-              data-action="handoff-send"
-              onClick={() => void deliverHandoff(false)}
-            >
-              Send with handoff
-            </button>
-            <button
-              type="button"
-              data-action="handoff-skip"
-              onClick={() => void deliverHandoff(true)}
-            >
-              Send without handoff
-            </button>
-            <button
-              type="button"
-              data-action="handoff-cancel"
-              onClick={() => setHandoff(null)}
-            >
-              Cancel
-            </button>
-          </div>
-        </section>
-      ) : null}
-      {thread ? (
-        <section className="queue" aria-labelledby="queue-heading" data-queue>
-          <div className="section-header">
-            <h2 id="queue-heading">
-              Queue{queue.length > 0 ? ` (${queue.length})` : ""}
-            </h2>
-            {queue.length > 0 ? (
-              <button
-                type="button"
-                data-action="clear-queue"
-                onClick={() => void clearQueue()}
-              >
-                Clear queue
-              </button>
-            ) : null}
-          </div>
-          {queue.length === 0 ? (
-            <p className="workspace__detail">No queued follow-ups.</p>
-          ) : (
-            <ul className="grant-list queue-list">
-              {queue.map((entry) => (
-                <li key={entry.id} data-queue-id={entry.id}>
-                  <span className="queue-text">{entry.text}</span>
-                  <button
-                    type="button"
-                    data-action="delete-queued"
-                    onClick={() => void deleteQueued(entry.id)}
-                  >
-                    Remove
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      ) : null}
-        </>
       ) : null}
       {!homeView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
@@ -4677,6 +4362,80 @@ export function App() {
       </section>
       ) : null}
       {!homeView && workspaceSection === "threads" ? (
+        <>
+      {handoff ? (
+        <section className="handoff" aria-label="Handoff preview" data-handoff>
+          <div className="section-header">
+            <h2>Handoff preview</h2>
+          </div>
+          <p className="workspace__detail">
+            {handoff.unseen} unseen turn(s) will be sent to {thread?.provider ?? "the harness"}.
+          </p>
+          <pre>{handoff.payload}</pre>
+          <div className="section-header__actions">
+            <button
+              type="button"
+              data-action="handoff-send"
+              onClick={() => void deliverHandoff(false)}
+            >
+              Send with handoff
+            </button>
+            <button
+              type="button"
+              data-action="handoff-skip"
+              onClick={() => void deliverHandoff(true)}
+            >
+              Send without handoff
+            </button>
+            <button
+              type="button"
+              data-action="handoff-cancel"
+              onClick={() => setHandoff(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        </section>
+      ) : null}
+      {thread ? (
+        <section className="queue" aria-labelledby="queue-heading" data-queue>
+          <div className="section-header">
+            <h2 id="queue-heading">
+              Queue{queue.length > 0 ? ` (${queue.length})` : ""}
+            </h2>
+            {queue.length > 0 ? (
+              <button
+                type="button"
+                data-action="clear-queue"
+                onClick={() => void clearQueue()}
+              >
+                Clear queue
+              </button>
+            ) : null}
+          </div>
+          {queue.length === 0 ? (
+            <p className="workspace__detail">No queued follow-ups.</p>
+          ) : (
+            <ul className="grant-list queue-list">
+              {queue.map((entry) => (
+                <li key={entry.id} data-queue-id={entry.id}>
+                  <span className="queue-text">{entry.text}</span>
+                  <button
+                    type="button"
+                    data-action="delete-queued"
+                    onClick={() => void deleteQueued(entry.id)}
+                  >
+                    Remove
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      ) : null}
+        </>
+      ) : null}
+      {!homeView && workspaceSection === "threads" ? (
         <details className="quick-commands" data-quick-commands>
           <summary>
             <span className="quick-commands__summary-row">
@@ -4746,6 +4505,248 @@ export function App() {
           </div>
         </details>
       ) : null}
+      {!homeView && workspaceSection !== "threads" ? null : (
+      <section
+        className={homeView ? "composer composer--home" : "composer"}
+        aria-labelledby="composer-heading"
+      >
+        <h2 id="composer-heading">New turn</h2>
+        <label>
+          Prompt
+          <div
+            className="composer__field"
+            data-composer-input
+            data-expanded={composerExpanded ? "true" : "false"}
+          >
+            <textarea
+              name="prompt"
+              rows={composerExpanded ? 8 : 1}
+              value={prompt}
+              placeholder="Ask anything..."
+              onFocus={() => setComposerExpanded(true)}
+              onBlur={() => {
+                if (!prompt.trim()) setComposerExpanded(false);
+              }}
+              onChange={(event) => {
+                const text = event.target.value;
+                setPrompt(text);
+                saveDraft(thread?.id ?? "new", text);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowDown" && slashMatches.length > 0) {
+                  event.preventDefault();
+                  focusSlashSuggestion(0);
+                } else if (event.key === "Escape" && slashMatches.length > 0) {
+                  event.preventDefault();
+                  setPrompt("");
+                  clearDraft(thread?.id ?? "new");
+                }
+              }}
+              aria-expanded={slashMatches.length > 0}
+              aria-controls={slashMatches.length > 0 ? "slash-suggestions" : undefined}
+            />
+          </div>
+        </label>
+        {slashMatches.length > 0 ? (
+          <ul
+            id="slash-suggestions"
+            className="suggestions"
+            aria-label="Slash commands"
+            data-suggestions
+          >
+            {slashMatches.map((command) => (
+              <li key={command.id}>
+                <button
+                  type="button"
+                  data-action="slash-command"
+                  data-slash-command
+                  data-command={command.id}
+                  onKeyDown={slashSuggestionKey}
+                  onClick={() => {
+                    command.action();
+                    setPrompt("");
+                    clearDraft(thread?.id ?? "new");
+                  }}
+                >
+                  {command.label}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <div className="composer__controls">
+          <label>
+            Harness
+            <select
+              name="harness"
+              value={selected}
+              onChange={(event) => {
+                const harness = harnesses.find(
+                  (entry) => entry.id === event.target.value,
+                );
+                if (!harness) return;
+                setSelected(harness.id);
+                void loadHarness(harness);
+              }}
+            >
+              {harnesses.length === 0 ? <option value="">Loading...</option> : null}
+              {harnesses.map((harness) => (
+                <option key={harness.id} value={harness.id}>
+                  {harness.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Model
+            <select
+              name="model"
+              value={model}
+              onChange={(event) => setModel(event.target.value)}
+            >
+              {models.length === 0 ? <option value="">Loading...</option> : null}
+              {models.map((entry) => (
+                <option key={entry} value={entry}>
+                  {entry}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Effort
+            <select
+              name="effort"
+              value={effort}
+              onChange={(event) => setEffort(event.target.value)}
+            >
+              {efforts.length === 0 ? <option value="">Loading...</option> : null}
+              {efforts.map((entry) => (
+                <option key={entry} value={entry}>
+                  {entry}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {!homeView ? (
+          <details
+            className="session-settings"
+            data-session-settings
+            open={sessionSettingsOpen}
+          >
+            <summary
+              onClick={(event) => {
+                event.preventDefault();
+                toggleSessionSettings();
+              }}
+            >
+              <span className="session-settings__summary-row">
+                <span>Session settings</span>
+                <span
+                  className="session-settings__summary"
+                  title={cwd || "Host current directory"}
+                >
+                  {cwd || "Host current directory"}
+                </span>
+              </span>
+            </summary>
+            <div className="session-settings__body">
+              <p className="session-settings__auth" data-harness-auth>
+                {selectedHarness?.auth.description ?? "Harness details unavailable."}
+              </p>
+              <div className="session-settings__fields">
+                <label>
+                  Working directory
+                  <input
+                    name="cwd"
+                    type="text"
+                    value={cwd}
+                    onChange={(event) => setCwd(event.target.value)}
+                    placeholder="Host current directory"
+                  />
+                </label>
+                <label>
+                  API key
+                  <input
+                    name="apiKey"
+                    type="password"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)}
+                    autoComplete="off"
+                  />
+                </label>
+                <button
+                  type="button"
+                  data-action="save-api-key"
+                  onClick={() => void saveApiKey()}
+                  disabled={!apiKey}
+                >
+                  Save key
+                </button>
+              </div>
+            </div>
+          </details>
+        ) : null}
+        <button
+          type="button"
+          data-action="send"
+          onClick={() => void send()}
+          disabled={!prompt.trim() || sending || handoffBusy || handoff !== null}
+        >
+          <PaperPlaneIcon aria-hidden width={14} height={14} />
+          {handoffBusy
+            ? "Checking handoff..."
+            : sending
+              ? "Starting..."
+              : turnRunning
+              ? prompt.trim()
+                ? "Queue prompt"
+                : "Turn running..."
+              : queue.length > 0
+                ? "Queue prompt"
+                : "Send prompt"}
+        </button>
+        {retryFirst && !turnRunning ? (
+          <div className="composer__retry">
+            <button
+              type="button"
+              data-action="retry-turn"
+              onClick={() => void retryTurn(retryFirst.turn)}
+            >
+              Retry turn {retryFirst.turn}
+            </button>
+            <span className="workspace__detail">
+              {retryFirst.error_preview ?? retryFirst.phase}
+            </span>
+          </div>
+        ) : null}
+        {turnRunning ? (
+          <div className="composer__turn-actions">
+            <button
+              type="button"
+              data-action="steer"
+              onClick={() => void steerRunning()}
+              disabled={!prompt.trim() || steerBusy}
+            >
+              Steer running turn
+            </button>
+            <button
+              type="button"
+              data-action="interrupt"
+              onClick={() => void interruptRunning()}
+              disabled={steerBusy}
+            >
+              Interrupt
+            </button>
+          </div>
+        ) : null}
+        {turnNotice ? (
+          <p className="workspace__detail" role="status" data-turn-notice>
+            {turnNotice}
+          </p>
+        ) : null}
+      </section>
+      )}
       {!homeView &&
       !rightPanelOpen &&
       (workspaceSection === "activity" ||

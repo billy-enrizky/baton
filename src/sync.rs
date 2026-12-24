@@ -2000,6 +2000,18 @@ pub fn global_skill_root(harness: &str) -> Result<PathBuf> {
     }
 }
 
+/// Every global skill root Baton can publish into, Claude and Codex first,
+/// then the catalogued roots in scan order.
+pub fn global_skill_targets() -> Vec<(String, PathBuf)> {
+    global_skill_sources()
+        .filter_map(|source| {
+            global_skill_root(source)
+                .ok()
+                .map(|root| (source.to_string(), root))
+        })
+        .collect()
+}
+
 /// Global roots for harnesses whose skills Baton catalogs but does not install
 /// into. OpenCode and Muse follow XDG config; the rest use the harness home.
 pub fn read_only_skill_root(source: &str) -> Option<PathBuf> {

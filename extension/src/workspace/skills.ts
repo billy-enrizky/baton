@@ -1,4 +1,9 @@
-import type { LocalImportReport, McpSyncResult } from "./catalog";
+import type {
+  LocalImportReport,
+  McpSyncResult,
+  SkillPublishResult,
+  SkillTarget,
+} from "./catalog";
 
 export function filterLocalSkills(
   skills: LocalImportReport["skills"],
@@ -104,4 +109,22 @@ export function mcpSyncSummary(result: McpSyncResult): {
     message += ` ${result.skipped.length} ${result.skipped.length === 1 ? "server" : "servers"} skipped.`;
   }
   return { tone: failed.length > 0 ? "error" : "ok", message };
+}
+
+export function defaultSkillPublishTarget(source: string, targets: SkillTarget[]) {
+  if (targets.length === 0) return "";
+  const preferred = source === "claude" ? "codex" : "claude";
+  if (targets.some((target) => target.id === preferred)) return preferred;
+  return targets.find((target) => target.id !== source)?.id ?? targets[0]!.id;
+}
+
+export function skillPublishSummary(
+  result: SkillPublishResult,
+  targetLabel: (id: string) => string,
+) {
+  const label = targetLabel(result.to);
+  if (result.published) {
+    return `Published ${result.skill} to ${label}: ${result.destination}`;
+  }
+  return `${result.skill} is already published in ${label}; existing copy left untouched (${result.destination})`;
 }

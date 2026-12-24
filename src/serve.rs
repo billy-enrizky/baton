@@ -1924,6 +1924,42 @@ fn handle_socket_line(
     )
 }
 
+fn schedule_socket_json(store: &BatonStore, row: &crate::store::ScheduleRow) -> Value {
+    let thread_title = store
+        .get_thread(&row.thread_id)
+        .ok()
+        .flatten()
+        .map(|thread| thread.title);
+    json!({
+        "id": row.id,
+        "thread_id": row.thread_id,
+        "thread_title": thread_title,
+        "prompt": row.prompt,
+        "expression": row.expression,
+        "next_run_at": row.next_run_at,
+        "last_run_at": row.last_run_at,
+        "created_at": row.created_at,
+        "enabled": row.enabled,
+        "claimed_at": row.claimed_at,
+    })
+}
+
+fn find_socket_schedule(store: &BatonStore, id: &str) -> Result<crate::store::ScheduleRow, String> {
+    store
+        .list_schedules()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| "schedule was not found".to_string())
+}
+
+fn next_socket_schedule_run(expression: &str) -> Result<String, String> {
+    let parsed = crate::schedule::parse(expression).map_err(|error| error.to_string())?;
+    let next = crate::schedule::next_after_in(&parsed, chrono::Local::now())
+        .map_err(|error| error.to_string())?;
+    Ok(next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
 fn handle_socket_line_with_pty(
     store: &BatonStore,
     home: &std::path::Path,
@@ -1985,7 +2021,11 @@ fn handle_socket_line_with_pty(
             | "pty-close"
             | "pty-resize"
             | "local-import"
-            | "openbrowser-install" => "operate",
+            | "openbrowser-install"
+            | "schedule-add"
+            | "schedule-pause"
+            | "schedule-resume"
+            | "schedule-remove" => "operate",
             "respond" | "answer" => "approve",
             "trust" => "trust",
             "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set"
@@ -2153,6 +2193,223 @@ fn handle_socket_line_with_pty(
                 }
                 response(id, json!(report))
             }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "schedule-list" {
+        return match store.list_schedules() {
+            Ok(rows) => response(
+                id,
+                json!({
+                    "schedules": rows
+                        .iter()
+                        .map(|row| schedule_socket_json(store, row))
+                        .collect::<Vec<_>>()
+                }),
+            ),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "schedule-add" {
+        let grant = grant.expect("schedule-add requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(thread_id) = args
+            .and_then(|args| args.get("thread"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-add args.thread is required");
+        };
+        let Some(cron) = args
+            .and_then(|args| args.get("cron"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-add args.cron is required");
+        };
+        let Some(prompt) = args
+            .and_then(|args| args.get("prompt"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-add args.prompt is required");
+        };
+        let thread = match store.get_thread(thread_id) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => return error_response(id, "not_found", "thread was not found"),
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let next = match next_socket_schedule_run(cron) {
+            Ok(next) => next,
+            Err(error) => return error_response(id, "invalid_schedule", error),
+        };
+        let row = match store.add_schedule(&thread.id, prompt, cron, &next) {
+            Ok(row) => row,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&row.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::ScheduleAdd,
+            &json!({
+                "thread_id": &thread.id,
+                "expression": &row.expression,
+                "next_run_at": &row.next_run_at,
+            }),
+        ) {
+            Ok(event) => event,
+            Err(error) => {
+                let _ = store.remove_schedule(&row.id);
+                return error_response(id, "internal", format!("cannot audit schedule: {error}"));
+            }
+        };
+        if let Err(error) = store.append_audit_event(&event) {
+            let _ = store.remove_schedule(&row.id);
+            return error_response(id, "internal", format!("cannot audit schedule: {error}"));
+        }
+        return response(id, json!({"schedule": schedule_socket_json(store, &row)}));
+    }
+    if command == "schedule-pause" {
+        let grant = grant.expect("schedule-pause requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(schedule_id) = args
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-pause args.id is required");
+        };
+        let row = match find_socket_schedule(store, schedule_id) {
+            Ok(row) => row,
+            Err(error) => return error_response(id, "not_found", error),
+        };
+        if !row.enabled {
+            return error_response(id, "conflict", "schedule is already paused");
+        }
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&row.id),
+            Some(&row.thread_id),
+            crate::audit::AuditAction::SchedulePause,
+            &json!({
+                "thread_id": &row.thread_id,
+                "expression": &row.expression,
+            }),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        match store.pause_schedule_with_audit(&row.id, &event) {
+            Ok(true) => {}
+            Ok(false) => return error_response(id, "conflict", "schedule is already paused"),
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        }
+        return match find_socket_schedule(store, &row.id) {
+            Ok(updated) => response(
+                id,
+                json!({"schedule": schedule_socket_json(store, &updated)}),
+            ),
+            Err(error) => error_response(id, "internal", error),
+        };
+    }
+    if command == "schedule-resume" {
+        let grant = grant.expect("schedule-resume requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(schedule_id) = args
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-resume args.id is required");
+        };
+        let row = match find_socket_schedule(store, schedule_id) {
+            Ok(row) => row,
+            Err(error) => return error_response(id, "not_found", error),
+        };
+        if row.enabled {
+            return error_response(id, "conflict", "schedule is already running");
+        }
+        let next = match next_socket_schedule_run(&row.expression) {
+            Ok(next) => next,
+            Err(error) => return error_response(id, "invalid_schedule", error),
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&row.id),
+            Some(&row.thread_id),
+            crate::audit::AuditAction::ScheduleResume,
+            &json!({
+                "thread_id": &row.thread_id,
+                "expression": &row.expression,
+                "next_run_at": &next,
+            }),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        match store.resume_schedule_with_audit(&row.id, &next, &event) {
+            Ok(true) => {}
+            Ok(false) => return error_response(id, "conflict", "schedule is already running"),
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        }
+        return match find_socket_schedule(store, &row.id) {
+            Ok(updated) => response(
+                id,
+                json!({"schedule": schedule_socket_json(store, &updated)}),
+            ),
+            Err(error) => error_response(id, "internal", error),
+        };
+    }
+    if command == "schedule-remove" {
+        let grant = grant.expect("schedule-remove requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(schedule_id) = args
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-remove args.id is required");
+        };
+        let row = match find_socket_schedule(store, schedule_id) {
+            Ok(row) => row,
+            Err(error) => return error_response(id, "not_found", error),
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&row.id),
+            Some(&row.thread_id),
+            crate::audit::AuditAction::ScheduleRemove,
+            &json!({"thread_id": row.thread_id}),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.remove_schedule_with_audit(&row.id, &event) {
+            Ok(true) => response(id, json!({"removed": true, "id": row.id})),
+            Ok(false) => error_response(id, "not_found", "schedule was not found"),
             Err(error) => error_response(id, "internal", error.to_string()),
         };
     }
@@ -7453,6 +7710,118 @@ mod tests {
         .to_string();
         let denied = handle_socket_line_with_pty(&store, home.path(), &request, None, &pty);
         assert_eq!(denied["error"]["code"], "not_permitted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_schedule_lifecycle_requires_operate_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let listed = request(&read, 1, "schedule-list", json!({}));
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["result"]["schedules"].as_array().unwrap().len(), 0);
+
+        let denied = request(
+            &read,
+            2,
+            "schedule-add",
+            json!({"thread": &thread.id, "cron": "*/15 * * * *", "prompt": "check the tests"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+
+        let invalid = request(
+            &operate,
+            3,
+            "schedule-add",
+            json!({"thread": &thread.id, "cron": "not a cron", "prompt": "check the tests"}),
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_schedule");
+        let missing = request(
+            &operate,
+            4,
+            "schedule-add",
+            json!({"thread": "missing-thread", "cron": "*/15 * * * *", "prompt": "x"}),
+        );
+        assert_eq!(missing["error"]["code"], "not_found");
+
+        let added = request(
+            &operate,
+            5,
+            "schedule-add",
+            json!({"thread": &thread.id, "cron": "*/15 * * * *", "prompt": "check the tests"}),
+        );
+        assert_eq!(added["ok"], true, "{added}");
+        let schedule_id = added["result"]["schedule"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(added["result"]["schedule"]["thread_title"], "scheduled");
+        assert_eq!(added["result"]["schedule"]["enabled"], true);
+
+        let listed = request(&operate, 6, "schedule-list", json!({}));
+        assert_eq!(
+            listed["result"]["schedules"][0]["prompt"],
+            "check the tests"
+        );
+
+        let paused = request(&operate, 7, "schedule-pause", json!({"id": &schedule_id}));
+        assert_eq!(paused["ok"], true, "{paused}");
+        assert_eq!(paused["result"]["schedule"]["enabled"], false);
+        let resumed = request(&operate, 8, "schedule-resume", json!({"id": &schedule_id}));
+        assert_eq!(resumed["ok"], true, "{resumed}");
+        assert_eq!(resumed["result"]["schedule"]["enabled"], true);
+        let removed = request(&operate, 9, "schedule-remove", json!({"id": &schedule_id}));
+        assert_eq!(removed["ok"], true, "{removed}");
+        assert_eq!(removed["result"]["removed"], true);
+
+        let audit = store.list_audit_events(20).unwrap();
+        for action in [
+            "schedule.add",
+            "schedule.pause",
+            "schedule.resume",
+            "schedule.remove",
+        ] {
+            assert!(
+                audit.iter().any(|event| {
+                    event.action == action
+                        && event.actor == operate.summary.grant_id
+                        && event.target.as_deref() == Some(&schedule_id)
+                        && event.thread_id.as_deref() == Some(&thread.id)
+                }),
+                "missing {action} audit row: {audit:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::audit::{self, AuditAction};
 use crate::config::{self, AuthMode};
 use crate::serve::EnginePool;
-use crate::store::{BatonStore, NewThread, ThreadRow};
+use crate::store::{BatonStore, GrantSummary, NewThread, ThreadRow};
 use crate::types::{ProviderId, ProviderKey};
 
 fn args(value: &Value) -> Result<&serde_json::Map<String, Value>, Value> {
@@ -24,6 +24,7 @@ pub fn thread_json(thread: &ThreadRow) -> Value {
         "provider": thread.provider_key.as_str(),
         "model": thread.current_model,
         "effort": thread.reasoning_effort,
+        "permission_mode": thread.permission_mode.as_str(),
         "running_turns": 0,
     })
 }
@@ -364,7 +365,7 @@ pub fn create_thread(
     home: &Path,
     store: &BatonStore,
     engine: Option<&EnginePool>,
-    grant_id: &str,
+    grant: &GrantSummary,
     id: Value,
     value: &Value,
 ) -> Value {
@@ -440,6 +441,37 @@ pub fn create_thread(
         }
         None => None,
     };
+    let permission_mode = match args.get("permission_mode") {
+        Some(Value::String(mode)) => match crate::types::PermissionMode::parse(mode) {
+            Some(parsed) => {
+                let ceiling = crate::types::PermissionMode::parse(&grant.permission_ceiling)
+                    .unwrap_or(crate::types::PermissionMode::Default);
+                if !parsed.within_ceiling(ceiling) {
+                    return crate::serve::error_response(
+                        id,
+                        "ceiling",
+                        format!("{parsed} is above the grant ceiling {ceiling}"),
+                    );
+                }
+                Some(parsed)
+            }
+            None => {
+                return crate::serve::error_response(
+                    id,
+                    "malformed_line",
+                    "thread-create args.permission_mode is invalid",
+                )
+            }
+        },
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "thread-create args.permission_mode is invalid",
+            )
+        }
+    };
     let title = match args.get("title").and_then(Value::as_str) {
         Some(title) if !title.trim().is_empty() && title.chars().count() <= 200 => {
             title.trim().to_string()
@@ -468,11 +500,16 @@ pub fn create_thread(
             return crate::serve::error_response(id, "internal", error.to_string());
         }
     }
+    if let Some(mode) = permission_mode {
+        if let Err(error) = store.set_thread_permission_mode(&thread.id, mode) {
+            return crate::serve::error_response(id, "internal", error.to_string());
+        }
+    }
     let environment = engine
         .map(EnginePool::environment)
         .unwrap_or_else(|| "unclaimed".into());
     if let Ok(event) = audit::grant_event(
-        grant_id,
+        &grant.grant_id,
         &environment,
         Some(&thread.id),
         Some(&thread.id),
@@ -481,6 +518,7 @@ pub fn create_thread(
             "provider": provider_key.as_str(),
             "model": thread.current_model,
             "effort": effort,
+            "permission_mode": permission_mode.map(|mode| mode.as_str()).unwrap_or("default"),
             "cwd": thread.cwd,
         }),
     ) {
@@ -490,6 +528,9 @@ pub fn create_thread(
     }
     let mut thread = thread;
     thread.reasoning_effort = effort;
+    if let Some(mode) = permission_mode {
+        thread.permission_mode = mode;
+    }
     crate::serve::response(id, json!({ "thread": thread_json(&thread) }))
 }
 

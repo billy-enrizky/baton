@@ -366,6 +366,30 @@ export function App() {
   const projects = Array.from(new Set(statusThreads.map((entry) => entry.cwd))).sort();
   const homeView = !workspaceOpen && !thread && messages.length === 0;
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
+  const configuredHarnessCount = localImport
+    ? localImport.settings.filter((settings) => settings.configured).length
+    : 0;
+  const hasLocalImport = Boolean(
+    localImport &&
+      (localImport.sessions_found > 0 ||
+        localImport.mcp_servers_found > 0 ||
+        localImport.skills_found > 0 ||
+        localImport.diagnostics.length > 0 ||
+        configuredHarnessCount > 0),
+  );
+  const localImportSummary = localImport
+    ? localImport.sessions_found > 0
+      ? countLabel(localImport.sessions_found, "session")
+      : localImport.skills_found > 0
+        ? countLabel(localImport.skills_found, "skill")
+        : localImport.mcp_servers_found > 0
+          ? countLabel(localImport.mcp_servers_found, "MCP server")
+          : countLabel(
+              configuredHarnessCount,
+              "configured harness",
+              "configured harnesses",
+            )
+    : "";
   const visibleThreads = statusThreads.filter((entry) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
@@ -3332,34 +3356,25 @@ export function App() {
         {bridge.kind === "unavailable" ? (
           <p className="workspace__detail">{bridge.detail}</p>
         ) : null}
-        {!homeView &&
-        localImport &&
-        (localImport.sessions_found > 0 ||
-          localImport.mcp_servers_found > 0 ||
-          localImport.skills_found > 0 ||
-          localImport.diagnostics.length > 0 ||
-          localImport.settings.some((settings) => settings.configured)) ? (
-          <p className="workspace__detail" data-local-import>
-            Local import: {countLabel(localImport.sessions_imported, "session")},
-            {" "} {countLabel(localImport.skills_found, "skill")},
-            {" "} {countLabel(
-              localImport.settings.filter((settings) => settings.configured).length,
-              "configured harness",
-              "configured harnesses",
-            )},
-            {" "} {countLabel(localImport.mcp_servers_found, "MCP server")}
-            {localImport.diagnostics.length > 0
-              ? `, ${countLabel(localImport.diagnostics.length, "local file issue")}`
-              : ""}
-          </p>
-        ) : null}
       </section>
-      {!homeView && workspaceSection === "threads" && localImport ? (
+      {!homeView && workspaceSection === "threads" && localImport && hasLocalImport ? (
         <details className="local-import" data-local-details>
-          <summary>Local details</summary>
+          <summary>
+            <span className="local-import__summary-row">
+              <span>Local import</span>
+              <span className="local-import__summary" data-local-import>
+                {localImportSummary}
+                {localImport.diagnostics.length > 0
+                  ? `, ${countLabel(localImport.diagnostics.length, "file issue")}`
+                  : ""}
+              </span>
+            </span>
+          </summary>
           {localImport.threads.length > 0 ? (
             <section aria-labelledby="local-sessions-heading">
-              <h3 id="local-sessions-heading">Imported sessions</h3>
+              <h3 id="local-sessions-heading">
+                Imported sessions ({localImport.threads.length})
+              </h3>
               <ul className="grant-list">
                 {localImport.threads.map((imported) => (
                   <li key={imported.id}>
@@ -3379,7 +3394,9 @@ export function App() {
           ) : null}
           {localImport.skills.length > 0 ? (
             <section aria-labelledby="local-skills-heading">
-              <h3 id="local-skills-heading">Skills</h3>
+              <h3 id="local-skills-heading">
+                Skills ({localImport.skills.length})
+              </h3>
               <ul className="grant-list">
                 {localImport.skills.map((skill) => (
                   <li key={`${skill.source}:${skill.path}`}>
@@ -3390,9 +3407,11 @@ export function App() {
               </ul>
             </section>
           ) : null}
-          {localImport.settings.some((settings) => settings.configured) ? (
+          {configuredHarnessCount > 0 ? (
             <section aria-labelledby="local-settings-heading">
-              <h3 id="local-settings-heading">Harness settings</h3>
+              <h3 id="local-settings-heading">
+                Harness settings ({configuredHarnessCount})
+              </h3>
               <ul className="grant-list">
                 {localImport.settings
                   .filter((settings) => settings.configured)
@@ -3411,7 +3430,9 @@ export function App() {
           ) : null}
           {localImport.mcp_servers.length > 0 ? (
             <section aria-labelledby="local-mcp-heading">
-              <h3 id="local-mcp-heading">MCP servers</h3>
+              <h3 id="local-mcp-heading">
+                MCP servers ({localImport.mcp_servers.length})
+              </h3>
               <ul className="grant-list">
                 {localImport.mcp_servers.map((name) => (
                   <li key={name}>
@@ -3423,7 +3444,9 @@ export function App() {
           ) : null}
           {localImport.diagnostics.length > 0 ? (
             <section aria-labelledby="local-diagnostics-heading" data-local-diagnostics>
-              <h3 id="local-diagnostics-heading">File issues</h3>
+              <h3 id="local-diagnostics-heading">
+                File issues ({localImport.diagnostics.length})
+              </h3>
               <ul className="grant-list">
                 {localImport.diagnostics.map((diagnostic) => (
                   <li

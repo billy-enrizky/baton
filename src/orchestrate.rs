@@ -1249,29 +1249,286 @@ For a reply-only answer: {"reply":"short answer to the user"}"#;
 }
 
 /// The model a role should run on. A role the user configured keeps its own
-/// model. Otherwise a model the user pinned for the role's provider wins, so a
-/// harness pointed at a gateway that serves its own list never receives a
-/// shipped role model it cannot serve. With neither, the shipped role model
+/// model. Otherwise the resolved profile's default wins: a profile-scoped
+/// `defaultModels["<provider>/<profile>"]` entry for any provider, then the
+/// bound native Codex profile model, so a harness pointed at a gateway that
+/// serves its own list never receives a shipped role model it cannot serve.
+/// Then a model the user pinned for the role's provider
+/// (`defaultModels[provider]`) wins, and with none the shipped role model
 /// applies.
 #[doc(hidden)]
-pub fn role_model(role: &RoleSpec, home: &Path) -> String {
-    if role.config_source == crate::roles::RoleSource::User {
-        return role.model.clone();
-    }
-    if let Some(model) = crate::config::user_default_model(home, role.provider) {
-        return model;
-    }
-    role.model.clone()
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleModelChoice {
+    pub model: String,
+    /// The model came from the resolved profile binding (a profile-scoped
+    /// `defaultModels` entry or, for Codex, the native profile model), so a
+    /// plan leaves the task model unset and the child resolves it from the
+    /// same profile instead of a stale `-m`.
+    pub derived_from_profile: bool,
+    /// The active Codex profile digest from the same config read as `model`,
+    /// so a child launch guard cannot be captured from a later file version.
+    pub codex_profile_digest: Option<String>,
 }
 
-fn normalize_plan_for_role(plan: &mut Plan, role: &RoleSpec, home: &Path) {
-    let model = role_model(role, home);
+/// The source thread's per-provider profile pins, resolved once when an
+/// orchestration launches. A provider with no entry follows the global active
+/// profile, matching the source thread; an empty pin names the provider entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceProfiles {
+    pins: BTreeMap<ProviderId, String>,
+}
+
+impl SourceProfiles {
+    /// Reads every built-in provider's effective profile for the source thread
+    /// (its explicit pin, then the session profile, then no pin for the global
+    /// active choice).
+    pub fn from_store(store: &BatonStore, thread_id: &str) -> Self {
+        let mut pins = BTreeMap::new();
+        for provider in ProviderId::all() {
+            if let Ok(Some(profile)) = store.thread_effective_profile(thread_id, *provider) {
+                pins.insert(*provider, profile);
+            }
+        }
+        Self { pins }
+    }
+
+    /// Captures the profile every built-in provider resolves for the source
+    /// thread right now: its pin or native session profile when it has one,
+    /// otherwise the global active profile (an empty pin names the provider
+    /// entry). A run keeps this snapshot, so a global profile switch after
+    /// launch cannot move its coordinator, workers, or reviewer.
+    pub fn from_store_and_home(store: &BatonStore, thread_id: &str, home: &Path) -> Self {
+        let file = crate::config::load_config_file(home).unwrap_or_default();
+        let mut pins = BTreeMap::new();
+        for provider in ProviderId::all() {
+            let profile = store
+                .thread_effective_profile(thread_id, *provider)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    crate::config::active_profile_name(&file, *provider).unwrap_or_default()
+                });
+            pins.insert(*provider, profile);
+        }
+        Self { pins }
+    }
+
+    pub fn pin(&self, provider: ProviderId) -> Option<&str> {
+        self.pins.get(&provider).map(String::as_str)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    fn store_on_thread(&self, store: &BatonStore, thread_id: &str) -> anyhow::Result<()> {
+        for provider in ProviderId::all() {
+            if let Some(profile) = self.pin(*provider) {
+                store.set_thread_profile(thread_id, *provider, profile)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub fn role_model(role: &RoleSpec, home: &Path) -> String {
+    role_model_choice(role, home).model
+}
+
+/// The role model resolved under the source thread's pins, for previews and
+/// the planner view that must show what the run will actually launch.
+#[doc(hidden)]
+pub fn role_model_with_profiles(role: &RoleSpec, home: &Path, profiles: &SourceProfiles) -> String {
+    role_model_choice_with_profiles(role, home, profiles).model
+}
+
+#[doc(hidden)]
+pub fn role_model_choice_with_profiles(
+    role: &RoleSpec,
+    home: &Path,
+    profiles: &SourceProfiles,
+) -> RoleModelChoice {
+    role_model_choice_for_profiles(role, home, profiles)
+}
+
+#[doc(hidden)]
+pub fn role_model_choice(role: &RoleSpec, home: &Path) -> RoleModelChoice {
+    role_model_choice_with_codex_home(role, home, &crate::paths::codex_global_home())
+}
+
+fn role_model_choice_for_profiles(
+    role: &RoleSpec,
+    home: &Path,
+    profiles: &SourceProfiles,
+) -> RoleModelChoice {
+    role_model_choice_with_codex_home_and_profile(
+        role,
+        home,
+        &crate::paths::codex_global_home(),
+        profiles.pin(role.provider),
+    )
+}
+
+fn role_model_choice_with_codex_home(
+    role: &RoleSpec,
+    home: &Path,
+    codex_home: &Path,
+) -> RoleModelChoice {
+    role_model_choice_with_codex_home_and_profile(role, home, codex_home, None)
+}
+
+fn role_model_choice_with_codex_home_and_profile(
+    role: &RoleSpec,
+    home: &Path,
+    codex_home: &Path,
+    baton_profile: Option<&str>,
+) -> RoleModelChoice {
+    let file = crate::config::load_config_file(home);
+    let codex_entry = if role.provider == ProviderId::Codex {
+        file.as_ref().and_then(|file| {
+            let provider_entry = || {
+                file.providers
+                    .get(ProviderId::Codex.as_str())
+                    .map(|auth| (None, auth))
+            };
+            match baton_profile {
+                // An empty pin names the provider entry; a named pin forces
+                // that profile and falls back to the entry when it is gone,
+                // matching `resolve_provider_config_pinned`.
+                Some("") => provider_entry(),
+                Some(name) => crate::config::profile_entry(file, ProviderId::Codex, name)
+                    .map(|(name, auth)| (Some(name), auth))
+                    .or_else(provider_entry),
+                None => crate::config::active_profile_entry(file, ProviderId::Codex)
+                    .map(|(name, auth)| (Some(name), auth))
+                    .or_else(provider_entry),
+            }
+        })
+    } else {
+        None
+    };
+    // One native profile snapshot per call: the model and digest must come
+    // from the same file version, not two sequential reads.
+    let codex_profile_snapshot = codex_entry.and_then(|(_, auth)| {
+        auth.codex_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| crate::config::codex_profile_values(codex_home, name))
+    });
+    let codex_profile_digest = codex_profile_snapshot
+        .as_ref()
+        .map(|snapshot| match snapshot {
+            Ok(values) => crate::config::codex_profile_digest(&values.args),
+            Err(_) => "invalid".to_string(),
+        });
+    if role.config_source == crate::roles::RoleSource::User {
+        return RoleModelChoice {
+            model: role.model.clone(),
+            derived_from_profile: false,
+            codex_profile_digest,
+        };
+    }
+    // The named Baton profile this provider resolves under the pin: the Codex
+    // entry when one is bound, the pinned profile for any other provider (an
+    // empty pin, a missing profile, or no pin with no active choice is the
+    // provider entry), and the global active profile when there is no pin.
+    let effective_profile: Option<String> = if role.provider == ProviderId::Codex {
+        codex_entry.and_then(|(name, _)| name.map(str::to_string))
+    } else {
+        match baton_profile {
+            Some("") => None,
+            Some(name) => file.as_ref().and_then(|file| {
+                crate::config::profile_entry(file, role.provider, name)
+                    .map(|(name, _)| name.to_string())
+            }),
+            None => file
+                .as_ref()
+                .and_then(|file| crate::config::active_profile_name(file, role.provider)),
+        }
+    };
+    let profile_default = effective_profile.as_deref().and_then(|name| {
+        let models = file.as_ref()?.default_models.as_ref()?;
+        let model = models.get(&format!("{}/{}", role.provider.as_str(), name))?;
+        let model = model.trim();
+        (!model.is_empty()).then(|| model.to_string())
+    });
+    if let Some(model) = profile_default {
+        return RoleModelChoice {
+            model,
+            derived_from_profile: true,
+            codex_profile_digest,
+        };
+    }
+    if role.provider == ProviderId::Codex {
+        if let Some(Ok(values)) = &codex_profile_snapshot {
+            if let Some(model) = values.model.clone() {
+                return RoleModelChoice {
+                    model,
+                    derived_from_profile: true,
+                    codex_profile_digest,
+                };
+            }
+        }
+    }
+    let provider_default = file
+        .as_ref()
+        .and_then(|file| file.default_models.as_ref())
+        .and_then(|models| models.get(role.provider.as_str()))
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty());
+    if let Some(model) = provider_default {
+        return RoleModelChoice {
+            model,
+            derived_from_profile: false,
+            codex_profile_digest,
+        };
+    }
+    RoleModelChoice {
+        model: role.model.clone(),
+        derived_from_profile: false,
+        codex_profile_digest,
+    }
+}
+
+#[cfg(test)]
+fn role_model_with_codex_home(role: &RoleSpec, home: &Path, codex_home: &Path) -> String {
+    role_model_choice_with_codex_home(role, home, codex_home).model
+}
+
+fn normalize_plan_for_role(
+    plan: &mut Plan,
+    role: &RoleSpec,
+    home: &Path,
+    profiles: &SourceProfiles,
+) {
+    normalize_plan_for_role_with_codex_home(
+        plan,
+        role,
+        home,
+        &crate::paths::codex_global_home(),
+        profiles.pin(role.provider),
+    );
+}
+
+fn normalize_plan_for_role_with_codex_home(
+    plan: &mut Plan,
+    role: &RoleSpec,
+    home: &Path,
+    codex_home: &Path,
+    baton_profile: Option<&str>,
+) {
+    let choice =
+        role_model_choice_with_codex_home_and_profile(role, home, codex_home, baton_profile);
     for task in &mut plan.tasks {
         if task.provider.trim() != role.provider.as_str() {
             continue;
         }
-        if task.model.is_none() {
-            task.model = Some(model.clone());
+        // A profile-derived model stays unset so the worker resolves it with
+        // the profile flags from one config snapshot.
+        if task.model.is_none() && !choice.derived_from_profile {
+            task.model = Some(choice.model.clone());
         }
         if task.effort.is_none() {
             task.effort = role.effort.clone();
@@ -1279,14 +1536,15 @@ fn normalize_plan_for_role(plan: &mut Plan, role: &RoleSpec, home: &Path) {
     }
 }
 
-fn fallback_plan_from_role(goal: &str, role: &RoleSpec, home: &Path) -> Plan {
-    let model = role_model(role, home);
-    fallback_plan_with_values(
-        goal,
-        role.provider,
-        Some(model.as_str()),
-        role.effort.as_deref(),
-    )
+fn fallback_plan_from_role(
+    goal: &str,
+    role: &RoleSpec,
+    home: &Path,
+    profiles: &SourceProfiles,
+) -> Plan {
+    let choice = role_model_choice_for_profiles(role, home, profiles);
+    let model = (!choice.derived_from_profile).then_some(choice.model.as_str());
+    fallback_plan_with_values(goal, role.provider, model, role.effort.as_deref())
 }
 
 fn fallback_plan_with_values(
@@ -1309,12 +1567,13 @@ fn planner_failure_plan(
     available: &[ProviderId],
     roles: &RoleRegistry,
     home: &Path,
+    profiles: &SourceProfiles,
 ) -> Plan {
     let implementor = roles.get(RoleId::Implementor);
     if available.contains(&implementor.provider) {
-        fallback_plan_from_role(goal, implementor, home)
+        fallback_plan_from_role(goal, implementor, home, profiles)
     } else {
-        fallback_plan_from_role(goal, roles.get(RoleId::Planner), home)
+        fallback_plan_from_role(goal, roles.get(RoleId::Planner), home, profiles)
     }
 }
 
@@ -1759,7 +2018,7 @@ fn coordinator_command(
     binary: &Path,
     cwd: &Path,
     provider: ProviderId,
-    model: &str,
+    model: Option<&str>,
     effort: Option<&str>,
     permission_mode: PermissionMode,
 ) -> Command {
@@ -1769,10 +2028,11 @@ fn coordinator_command(
         .arg(cwd)
         .arg("exec")
         .arg("-p")
-        .arg(provider.as_str())
-        .arg("-m")
-        .arg(model)
-        .arg("--stream-json");
+        .arg(provider.as_str());
+    if let Some(model) = model {
+        command.arg("-m").arg(model);
+    }
+    command.arg("--stream-json");
     if let Some(effort) = effort {
         command.arg("--effort").arg(effort);
     }
@@ -1857,8 +2117,261 @@ fn is_executable_file(path: &Path) -> bool {
 struct CoordinatorLaunch<'a> {
     provider: ProviderId,
     model: &'a str,
+    model_derived: bool,
+    codex_profile_digest: Option<&'a str>,
+    /// The source thread's pin for the coordinator provider: `Some("")` names
+    /// the provider entry, `Some(name)` forces that profile, and `None`
+    /// follows the global active choice.
+    baton_profile: Option<&'a str>,
     effort: Option<&'a str>,
     permission_mode: PermissionMode,
+    home: &'a Path,
+}
+
+struct CoordinatorSnapshot {
+    resolved: crate::config::EffectiveProviderConfig,
+    launch_model: String,
+}
+
+/// Resolves the coordinator launch model, native profile, digest, and auth
+/// snapshot from one config read so a profile edit cannot pair an old model
+/// with new flags.
+#[cfg(test)]
+fn coordinator_snapshot_with_codex_home(
+    home: &Path,
+    cwd: &Path,
+    provider: ProviderId,
+    launch_model: &str,
+    model_derived: bool,
+    codex_home: &Path,
+) -> CoordinatorSnapshot {
+    coordinator_snapshot_for_profile(
+        home,
+        cwd,
+        provider,
+        launch_model,
+        model_derived,
+        codex_home,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coordinator_snapshot_for_profile(
+    home: &Path,
+    cwd: &Path,
+    provider: ProviderId,
+    launch_model: &str,
+    model_derived: bool,
+    codex_home: &Path,
+    baton_profile: Option<&str>,
+) -> CoordinatorSnapshot {
+    let resolved = crate::config::resolve_provider_config_pinned(
+        provider,
+        home,
+        cwd,
+        None,
+        Some(codex_home),
+        None,
+        baton_profile,
+    );
+    let launch_model = if provider == ProviderId::Codex && model_derived {
+        resolved.model.clone()
+    } else {
+        launch_model.to_string()
+    };
+    CoordinatorSnapshot {
+        resolved,
+        launch_model,
+    }
+}
+
+#[cfg(test)]
+fn coordinator_codex_snapshot_with_codex_home(
+    home: &Path,
+    cwd: &Path,
+    provider: ProviderId,
+    launch_model: &str,
+    model_derived: bool,
+    codex_home: &Path,
+) -> (String, Option<String>, Option<String>) {
+    let snapshot = coordinator_snapshot_with_codex_home(
+        home,
+        cwd,
+        provider,
+        launch_model,
+        model_derived,
+        codex_home,
+    );
+    (
+        snapshot.launch_model,
+        snapshot.resolved.codex_profile.clone(),
+        snapshot.resolved.model_cache_tag().map(str::to_string),
+    )
+}
+
+struct CoordinatorConfigSpec<'a> {
+    provider: ProviderId,
+    mode: crate::types::AuthMode,
+    api_key_env: Option<&'a str>,
+    api_base_url: Option<&'a str>,
+    api_source: Option<&'a str>,
+    codex_profile: Option<&'a str>,
+    baton_profile: Option<&'a str>,
+    derived_model: Option<&'a str>,
+}
+
+/// The temporary home mirrors the coordinator's non-secret auth shape so the
+/// child resolves the same mode, key variable, base URL, profile, and derived
+/// model. Credential values stay in the process environment, never this file.
+fn coordinator_config_value(spec: &CoordinatorConfigSpec<'_>) -> serde_json::Value {
+    let mut entry = serde_json::Map::new();
+    entry.insert("mode".to_string(), serde_json::json!(spec.mode.as_str()));
+    if let Some(env) = spec.api_key_env.map(str::trim).filter(|v| !v.is_empty()) {
+        entry.insert("apiKeyEnv".to_string(), serde_json::json!(env));
+    }
+    if let Some(url) = spec
+        .api_base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        entry.insert("apiBaseUrl".to_string(), serde_json::json!(url));
+    }
+    if let Some(source) = spec
+        .api_source
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        entry.insert("apiSource".to_string(), serde_json::json!(source));
+    }
+    if spec.provider == ProviderId::Codex {
+        if let Some(profile) = spec
+            .codex_profile
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            entry.insert("codexProfile".to_string(), serde_json::json!(profile));
+        }
+    }
+    let entry = serde_json::Value::Object(entry);
+    let mut root = serde_json::Map::new();
+    let baton_profile = spec
+        .baton_profile
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match baton_profile {
+        Some(name) => {
+            root.insert(
+                "activeProfiles".to_string(),
+                serde_json::json!({ spec.provider.as_str(): name }),
+            );
+            root.insert(
+                "profiles".to_string(),
+                serde_json::json!({ spec.provider.as_str(): { name: entry } }),
+            );
+        }
+        None => {
+            root.insert(spec.provider.as_str().to_string(), entry);
+        }
+    }
+    if let Some(model) = spec
+        .derived_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        let key = match baton_profile {
+            Some(name) => format!("{}/{}", spec.provider.as_str(), name),
+            None => spec.provider.as_str().to_string(),
+        };
+        root.insert(
+            "defaultModels".to_string(),
+            serde_json::json!({ key: model }),
+        );
+    }
+    serde_json::Value::Object(root)
+}
+
+fn write_coordinator_config(temp_home: &Path, spec: &CoordinatorConfigSpec<'_>) -> Result<()> {
+    let value = coordinator_config_value(spec);
+    std::fs::write(
+        temp_home.join("config.json"),
+        format!("{}\n", serde_json::to_string(&value)?),
+    )?;
+    Ok(())
+}
+
+/// The credential values the parent resolved (inline key, keychain, key
+/// command, env file, ambient key, base URL, recipe `apiEnv`) reach the child
+/// through its environment. Internal profile markers are recomputed by the
+/// child, so they are removed here. The temporary config omits recipe `apiEnv`,
+/// so when `apiKeyEnv` names a different variable, align that variable to the
+/// final native credential the parent emitted instead of letting the child
+/// re-resolve the pre-recipe key.
+fn coordinator_bridge_env(auth: &crate::config::EffectiveProviderConfig) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = crate::config::provider_auth_env(auth)
+        .into_iter()
+        .filter(|(name, value)| {
+            let name = name.trim();
+            !name.is_empty()
+                && !value.trim().is_empty()
+                && name != crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV
+                && name != crate::config::BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV
+        })
+        .collect();
+    if auth.mode == crate::types::AuthMode::Api {
+        let native = crate::models::native_api_key_env(auth.provider);
+        let effective_native = env
+            .iter()
+            .find(|(name, _)| name == native)
+            .map(|(_, value)| value.clone());
+        let env_name = auth.api_key_env_name.trim();
+        if let Some(value) = effective_native.filter(|_| !env_name.is_empty() && env_name != native)
+        {
+            match env.iter_mut().find(|(name, _)| name == env_name) {
+                Some(existing) => existing.1 = value,
+                None => env.push((env_name.to_string(), value)),
+            }
+        }
+    }
+    env
+}
+
+/// The entry base URL to mirror into the coordinator's temporary config. When
+/// the recipe (`apiEnv`) sets one of the provider's base URL environment
+/// variables, the parent's `provider_auth_env` lets the recipe win; mirroring
+/// `apiBaseUrl` too would let the child re-emit the entry value and override
+/// the bridged recipe value, reversing that precedence.
+fn coordinator_mirrored_api_base_url(
+    auth: &crate::config::EffectiveProviderConfig,
+) -> Option<&str> {
+    let url = auth.api_base_url.as_deref()?;
+    let overridden = crate::models::base_url_envs(auth.provider)
+        .iter()
+        .any(|name| auth.api_env.keys().any(|key| key.trim() == *name));
+    (!overridden).then_some(url)
+}
+
+/// Whether the fresh launch snapshot still matches the digest captured with
+/// the coordinator model. A base snapshot compares equal to `None`; a profile
+/// snapshot compares equal to its digest, so adding, removing, or rewriting a
+/// profile after the model was chosen fails the launch.
+fn coordinator_launch_digest_matches(
+    resolved: &crate::config::EffectiveProviderConfig,
+    launch_digest: Option<&str>,
+) -> bool {
+    resolved.model_cache_tag() == launch_digest
+}
+
+/// The `-m` argument for a coordinator launch. A profile-derived Codex model is
+/// resolved by the child from the mirrored config and profile flags, so no
+/// model is passed on argv.
+fn coordinator_launch_model_arg(
+    snapshot: &CoordinatorSnapshot,
+    provider: ProviderId,
+    model_derived: bool,
+) -> Option<&str> {
+    let derived = model_derived && provider == ProviderId::Codex;
+    (!derived).then_some(snapshot.launch_model.as_str())
 }
 
 fn run_coordinator(
@@ -1872,19 +2385,64 @@ fn run_coordinator(
     if let Some(runner) = planner_override() {
         return runner(prompt);
     }
+    let codex_home = crate::paths::codex_global_home();
+    let snapshot = coordinator_snapshot_for_profile(
+        launch.home,
+        cwd,
+        launch.provider,
+        launch.model,
+        launch.model_derived,
+        &codex_home,
+        launch.baton_profile,
+    );
+    if !coordinator_launch_digest_matches(&snapshot.resolved, launch.codex_profile_digest) {
+        anyhow::bail!(PROFILE_CHANGED_WHILE_PLANNING);
+    }
     let temp_home = std::env::temp_dir().join(format!("baton-planner-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_home)?;
+    let derived_model = (launch.model_derived && launch.provider == ProviderId::Codex)
+        .then_some(snapshot.launch_model.as_str());
+    write_coordinator_config(
+        &temp_home,
+        &CoordinatorConfigSpec {
+            provider: launch.provider,
+            mode: snapshot.resolved.mode,
+            api_key_env: Some(snapshot.resolved.api_key_env_name.as_str()),
+            api_base_url: coordinator_mirrored_api_base_url(&snapshot.resolved),
+            api_source: snapshot.resolved.api_source.map(|source| source.as_str()),
+            codex_profile: snapshot.resolved.codex_profile.as_deref(),
+            baton_profile: snapshot.resolved.profile.as_deref(),
+            derived_model,
+        },
+    )?;
     let binary = baton_binary();
+    // A profile-derived model is resolved by the child from the mirrored
+    // temporary config (defaultModels for a named profile, native model for a
+    // provider entry), so no `-m` can go stale against the profile flags.
+    let launch_model_arg =
+        coordinator_launch_model_arg(&snapshot, launch.provider, launch.model_derived);
     let mut command = coordinator_command(
         &binary,
         cwd,
         launch.provider,
-        launch.model,
+        launch_model_arg,
         launch.effort,
         launch.permission_mode,
     );
+    for (name, value) in coordinator_bridge_env(&snapshot.resolved) {
+        command.env(name, value);
+    }
     append_prompt(&mut command, prompt);
     command.env("BATON_HOME", &temp_home);
+    if launch.provider == ProviderId::Codex {
+        // The child re-reads the profile for its flags; the parent's digest
+        // (or the base sentinel) makes a mid-flight edit fail instead of
+        // mixing model and provider.
+        command.env(
+            crate::config::BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV,
+            crate::config::codex_profile_digest_guard_value(snapshot.resolved.model_cache_tag()),
+        );
+    }
     let relay = |line: &str| {
         if let Some(thread_id) = worker_thread_row(line) {
             emit(progress, OrchestrationProgress::PlannerThread { thread_id });
@@ -1933,6 +2491,18 @@ fn coordinator_output_text(
         anyhow::bail!("coordinator failed: {detail}");
     }
     text.ok_or_else(|| anyhow::anyhow!("coordinator returned no text"))
+}
+
+/// A profile-snapshot mismatch is not a planner failure: retrying or falling
+/// back would launch a worker under a binding the user did not approve.
+const PROFILE_CHANGED_WHILE_PLANNING: &str =
+    "the Codex profile changed while planning; rerun the command";
+const PROFILE_CHANGED_BEFORE_START: &str =
+    "the Codex profile changed before the coordinator started; rerun the command";
+
+fn is_profile_snapshot_error(error: &anyhow::Error) -> bool {
+    let text = error.to_string();
+    text.contains(PROFILE_CHANGED_WHILE_PLANNING) || text.contains(PROFILE_CHANGED_BEFORE_START)
 }
 
 const MAX_ORCHESTRATOR_ANSWER_BYTES: usize = 4_000;
@@ -2103,6 +2673,8 @@ fn run_planner(
     home: &Path,
     provider: ProviderId,
     model: &str,
+    model_derived: bool,
+    codex_profile_digest: Option<&str>,
     max_tasks: usize,
     permission_mode: PermissionMode,
     cancel: Option<&OrchestrationCancel>,
@@ -2111,6 +2683,7 @@ fn run_planner(
     effort: Option<&str>,
     default_worker: ProviderId,
     conversation_context: Option<&str>,
+    profiles: &SourceProfiles,
     progress: Option<&ProgressFn<'_>>,
 ) -> Result<Plan> {
     emit(
@@ -2131,7 +2704,7 @@ fn run_planner(
         conversation_context,
     );
     let base_prompt = crate::memory::expand_memories(&planner_memories(home, cwd), &base_prompt);
-    let fallback = planner_failure_plan(goal, available, roles, home);
+    let fallback = planner_failure_plan(goal, available, roles, home, profiles);
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..2 {
         emit(
@@ -2157,14 +2730,22 @@ fn run_planner(
             CoordinatorLaunch {
                 provider,
                 model,
+                model_derived,
+                codex_profile_digest,
+                baton_profile: profiles.pin(provider),
                 effort,
                 permission_mode,
+                home,
             },
             cancel,
             progress,
         ) {
             Ok(text) => text,
-            Err(error) if error.to_string() == CANCELLED_ERROR => return Err(error),
+            Err(error)
+                if error.to_string() == CANCELLED_ERROR || is_profile_snapshot_error(&error) =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 last_error = Some(error);
                 continue;
@@ -2247,7 +2828,7 @@ fn fallback_plan(goal: &str, provider: ProviderId) -> Plan {
 pub fn single_task_plan(
     prompt: &str,
     provider: ProviderId,
-    model: String,
+    model: Option<String>,
     effort: Option<String>,
 ) -> Plan {
     Plan {
@@ -2258,7 +2839,7 @@ pub fn single_task_plan(
             id: None,
             title: crate::handoff::derive_title(prompt),
             provider: provider.as_str().to_string(),
-            model: Some(model),
+            model,
             effort,
             prompt: prompt.to_string(),
             depends_on: Vec::new(),
@@ -2271,6 +2852,9 @@ pub fn single_task_plan(
 fn plan_after_planner_failure(fallback: &Plan, error: &anyhow::Error) -> Result<Plan> {
     if error.to_string() == CANCELLED_ERROR {
         anyhow::bail!(CANCELLED_ERROR);
+    }
+    if is_profile_snapshot_error(error) {
+        anyhow::bail!("{error}");
     }
     Ok(fallback.clone())
 }
@@ -2511,6 +3095,7 @@ struct WorkerRun<'a> {
     worker_setup: Option<&'a WorkerSetup>,
     setup_audits: &'a Mutex<Vec<SetupAuditRecord>>,
     quiet_after: Option<Duration>,
+    profiles: &'a SourceProfiles,
 }
 
 fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
@@ -2532,6 +3117,7 @@ fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
         worker_setup,
         setup_audits,
         quiet_after,
+        profiles,
     } = run;
     let (index, result) = run_worker_inner(
         task,
@@ -2551,6 +3137,7 @@ fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
         worker_setup,
         setup_audits,
         quiet_after,
+        profiles,
     );
     emit(
         progress,
@@ -2565,20 +3152,54 @@ fn run_worker(run: WorkerRun<'_>) -> (usize, WorkerResult) {
     (index, result)
 }
 
+fn explicit_worker_model(task: &PlanTask) -> Option<String> {
+    task.model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+}
+
 fn worker_model(
     task: &PlanTask,
     home: &Path,
     cwd: &Path,
     provider: &crate::types::ProviderKey,
+    profiles: &SourceProfiles,
+) -> String {
+    let snapshot = provider.builtin().map(|builtin| {
+        crate::config::resolve_provider_config_pinned(
+            builtin,
+            home,
+            cwd,
+            None,
+            None,
+            None,
+            profiles.pin(builtin),
+        )
+    });
+    worker_model_with_snapshot(task, home, cwd, provider, snapshot.as_ref())
+}
+
+fn worker_model_with_snapshot(
+    task: &PlanTask,
+    home: &Path,
+    cwd: &Path,
+    provider: &crate::types::ProviderKey,
+    snapshot: Option<&crate::config::EffectiveProviderConfig>,
 ) -> String {
     if let Some(model) = task.model.clone().filter(|model| !model.trim().is_empty()) {
         return model;
     }
     match provider.builtin() {
-        Some(builtin) => resolve_config(home, cwd)
-            .for_provider(builtin)
-            .model
-            .clone(),
+        Some(builtin) => snapshot
+            .map(|config| config.model.clone())
+            .unwrap_or_else(|| {
+                resolve_config(home, cwd)
+                    .for_provider(builtin)
+                    .model
+                    .clone()
+            }),
         None => crate::config::configured_agents(home)
             .ok()
             .and_then(|agents| agents.get(provider).and_then(|agent| agent.model.clone()))
@@ -2588,14 +3209,16 @@ fn worker_model(
 
 /// Reserves a thread for a worker before the child process starts, so a deep
 /// dive can open the harness as soon as the worker row is visible.
+#[allow(clippy::too_many_arguments)]
 fn precreate_worker_thread(
     home: &Path,
     host_id: Option<&str>,
     task: &PlanTask,
     provider: &crate::types::ProviderKey,
-    model: &str,
+    model: Option<&str>,
     goal: &str,
     worker_cwd: &Path,
+    profiles: &SourceProfiles,
 ) -> Option<String> {
     let path = home.join("baton.sqlite");
     if !path.exists() {
@@ -2614,14 +3237,61 @@ fn precreate_worker_thread(
                 cwd: worker_cwd.to_string_lossy().to_string(),
                 provider_key: Some(provider.clone()),
                 current_provider: provider.builtin().unwrap_or(ProviderId::Codex),
-                current_model: (!model.is_empty()).then(|| model.to_string()),
+                current_model: model.filter(|model| !model.is_empty()).map(str::to_string),
             },
             thread_id.clone(),
         )
         .ok()?;
+    // Copy the complete source snapshot onto the worker so `exec -t` and a
+    // later re-review resolve every provider from the same launch pins, not
+    // the global profile or this worker's own provider pin.
+    let _ = profiles.store_on_thread(&store, &thread_id);
     // A worker belongs to the run's goal. Persisting it means the worker tab,
     // a follow-up, and `exec -t` all carry the same goal as the dispatcher.
     let _ = store.set_thread_goal(&thread_id, Some(goal), false);
+    Some(thread_id)
+}
+
+/// Reserves a reviewer thread pinned to the complete source profile snapshot
+/// so the reviewer child resolves the same profile the parent captured.
+/// Returns None when no pin applies or the store is absent, matching the
+/// worker path.
+#[allow(clippy::too_many_arguments)]
+fn precreate_reviewer_thread(
+    home: &Path,
+    host_id: Option<&str>,
+    task: &WorkerResult,
+    reviewer: &RoleSpec,
+    profiles: &SourceProfiles,
+    reviewer_model: &RoleModelChoice,
+    cwd: &Path,
+) -> Option<String> {
+    let path = home.join("baton.sqlite");
+    if !path.exists() {
+        return None;
+    }
+    let store = match host_id {
+        Some(host_id) => BatonStore::open_hosted(&path, host_id),
+        None => BatonStore::open(&path),
+    }
+    .ok()?;
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    let model = (!reviewer_model.derived_from_profile).then(|| reviewer_model.model.clone());
+    store
+        .create_thread_with_id(
+            crate::store::NewThread {
+                title: format!("review {}", task.title),
+                cwd: cwd.to_string_lossy().to_string(),
+                provider_key: Some(reviewer.provider.into()),
+                current_provider: reviewer.provider,
+                current_model: model,
+            },
+            thread_id.clone(),
+        )
+        .ok()?;
+    if profiles.store_on_thread(&store, &thread_id).is_err() {
+        return None;
+    }
     Some(thread_id)
 }
 
@@ -2644,6 +3314,7 @@ fn run_worker_inner(
     worker_setup: Option<&WorkerSetup>,
     setup_audits: &Mutex<Vec<SetupAuditRecord>>,
     quiet_after: Option<Duration>,
+    profiles: &SourceProfiles,
 ) -> (usize, WorkerResult) {
     let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let Some(provider) = crate::types::ProviderKey::parse(task.provider.trim()) else {
@@ -2707,7 +3378,28 @@ fn run_worker_inner(
             },
         );
     }
-    let model = worker_model(task, home, cwd, &provider);
+    // One snapshot per worker for its built-in provider, resolved under the
+    // source profile pin so the model, profile, and credentials all come from
+    // the same config read.
+    let provider_snapshot = provider.builtin().map(|builtin| {
+        crate::config::resolve_provider_config_pinned(
+            builtin,
+            home,
+            cwd,
+            None,
+            None,
+            None,
+            profiles.pin(builtin),
+        )
+    });
+    let explicit_model = explicit_worker_model(task);
+    let model = worker_model_with_snapshot(task, home, cwd, &provider, provider_snapshot.as_ref());
+    // A Codex profile-derived model stays unset so the child resolves it with
+    // the profile flags from one snapshot; other providers keep the resolved
+    // model on argv as before.
+    let pass_model = explicit_model.clone().or_else(|| {
+        (provider.builtin() != Some(ProviderId::Codex) && !model.is_empty()).then(|| model.clone())
+    });
     if is_cancelled(cancel) {
         return (
             index,
@@ -2962,8 +3654,16 @@ fn run_worker_inner(
     // after a failure to start the harness. Configured agents use the same
     // precreated thread; `exec -t` accepts an agent when the thread is already
     // pinned to that agent.
-    let precreated_thread_id =
-        precreate_worker_thread(home, host_id, task, &provider, &model, goal, &worker_cwd);
+    let precreated_thread_id = precreate_worker_thread(
+        home,
+        host_id,
+        task,
+        &provider,
+        pass_model.as_deref(),
+        goal,
+        &worker_cwd,
+        profiles,
+    );
     if let Some(thread_id) = precreated_thread_id.as_deref() {
         emit(
             progress,
@@ -2974,6 +3674,12 @@ fn run_worker_inner(
             },
         );
     }
+    let codex_guard = (provider.builtin() == Some(ProviderId::Codex))
+        .then_some(provider_snapshot.as_ref())
+        .flatten()
+        .map(|config| {
+            crate::config::codex_profile_digest_guard_value(config.model_cache_tag()).to_string()
+        });
     let build_worker_command = |prompt: &str, thread_id: Option<&str>| {
         let mut command = Command::new(&binary);
         apply_host_identity(&mut command, host_id);
@@ -2982,8 +3688,8 @@ fn run_worker_inner(
             command.arg("-t").arg(thread_id);
         }
         command.arg("-p").arg(provider.as_str());
-        if !model.is_empty() {
-            command.arg("-m").arg(&model);
+        if let Some(model_arg) = pass_model.as_deref() {
+            command.arg("-m").arg(model_arg);
         }
         command.arg("--stream-json");
         if let Some(effort) = effort.as_deref() {
@@ -3000,6 +3706,12 @@ fn run_worker_inner(
         command
             .env("BATON_HOME", home)
             .env("BATON_SKILL_DISPATCH_FROM", dispatch_from.to_string());
+        if let Some(digest) = codex_guard.as_deref() {
+            command.env(
+                crate::config::BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV,
+                digest,
+            );
+        }
         command
     };
     // A worker turn is the longest silent stretch in the TUI. Relaying its own
@@ -3405,6 +4117,57 @@ fn reviewer_prompt(
     )
 }
 
+/// The reviewer `baton exec` command for one task.
+#[allow(clippy::too_many_arguments)]
+fn reviewer_command(
+    binary: &Path,
+    cwd: &Path,
+    host_id: Option<&str>,
+    reviewer: &RoleSpec,
+    reviewer_model: &RoleModelChoice,
+    prompt: &str,
+    permission_mode: PermissionMode,
+    home: &Path,
+    thread_id: Option<&str>,
+) -> Command {
+    let mut command = Command::new(binary);
+    apply_host_identity(&mut command, host_id);
+    command.arg("-C").arg(cwd).arg("exec");
+    // A pinned reviewer thread carries the source profile pin; `exec -t`
+    // resolves the same profile, model, and digest the parent snapshot
+    // captured instead of the global active profile.
+    if let Some(thread_id) = thread_id {
+        command.arg("-t").arg(thread_id);
+    }
+    command.arg("-p").arg(reviewer.provider.as_str());
+    // A Codex profile-derived model stays unset: the child resolves it with
+    // the profile flags from its own config snapshot. Every other provider
+    // passes the pinned model on argv, so a missing precreated thread cannot
+    // fall back to the global active profile's default.
+    if !(reviewer_model.derived_from_profile && reviewer.provider == ProviderId::Codex) {
+        command.arg("-m").arg(&reviewer_model.model);
+    }
+    command.arg("--json");
+    if let Some(effort) = reviewer.effort.as_deref() {
+        command.arg("--effort").arg(effort);
+    }
+    apply_permission_args(&mut command, permission_mode);
+    append_prompt(&mut command, prompt);
+    command
+        .env("BATON_HOME", home)
+        .env("BATON_DISABLE_SKILL_DISPATCH", "1")
+        .env("BATON_ROLE", "reviewer");
+    if reviewer.provider == ProviderId::Codex {
+        command.env(
+            crate::config::BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV,
+            crate::config::codex_profile_digest_guard_value(
+                reviewer_model.codex_profile_digest.as_deref(),
+            ),
+        );
+    }
+    command
+}
+
 /// One reviewer turn over a completed worker's commit. The reviewer runs in the
 /// worker worktree with a role marker, so a harness or fixture can tell the two
 /// turns apart.
@@ -3418,6 +4181,7 @@ fn review_task(
     host_id: Option<&str>,
     permission_mode: PermissionMode,
     cancel: Option<&OrchestrationCancel>,
+    profiles: &SourceProfiles,
 ) -> ReviewOutcome {
     let Some(commit) = task.commit.as_deref() else {
         return ReviewOutcome {
@@ -3452,30 +4216,29 @@ fn review_task(
             };
         }
     };
-    let reviewer_model = role_model(reviewer, home);
-    let mut command = Command::new(binary);
-    apply_host_identity(&mut command, host_id);
-    command
-        .arg("-C")
-        .arg(&cwd)
-        .arg("exec")
-        .arg("-p")
-        .arg(reviewer.provider.as_str())
-        .arg("-m")
-        .arg(&reviewer_model)
-        .arg("--json");
-    if let Some(effort) = reviewer.effort.as_deref() {
-        command.arg("--effort").arg(effort);
-    }
-    apply_permission_args(&mut command, permission_mode);
-    append_prompt(
-        &mut command,
+    let reviewer_model = role_model_choice_for_profiles(reviewer, home, profiles);
+    let reviewer_thread = profiles.pin(reviewer.provider).and_then(|_| {
+        precreate_reviewer_thread(
+            home,
+            host_id,
+            task,
+            reviewer,
+            profiles,
+            &reviewer_model,
+            &cwd,
+        )
+    });
+    let command = reviewer_command(
+        binary,
+        &cwd,
+        host_id,
+        reviewer,
+        &reviewer_model,
         &reviewer_prompt(reviewer, task, &diff, base.as_deref()),
+        permission_mode,
+        home,
+        reviewer_thread.as_deref(),
     );
-    command
-        .env("BATON_HOME", home)
-        .env("BATON_DISABLE_SKILL_DISPATCH", "1")
-        .env("BATON_ROLE", "reviewer");
     let outcome = match run_command_cancellable(command, cancel) {
         Ok(result) => {
             let parsed = parse_exec_output(&result.stdout, &result.stderr);
@@ -3584,6 +4347,14 @@ fn review_run_with_bin(
     }
     let binary = binary.map(Path::to_path_buf).unwrap_or_else(baton_binary);
     let host_id = store.host_id();
+    // A re-review has no source thread in hand; every precreated worker thread
+    // carries the complete source snapshot from the original launch.
+    let profiles = report
+        .tasks
+        .iter()
+        .find_map(|task| task.thread_id.as_deref())
+        .map(|thread_id| SourceProfiles::from_store_and_home(store, thread_id, home))
+        .unwrap_or_default();
     let mut reviewed = 0usize;
     for (offset, task) in report.tasks.iter().enumerate() {
         let index = offset + 1;
@@ -3602,6 +4373,7 @@ fn review_run_with_bin(
             host_id,
             permission_mode,
             None,
+            &profiles,
         );
         let reviewed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         store.set_orchestration_task_review(
@@ -4493,7 +5265,6 @@ pub fn plan(
     cwd: &Path,
     home: &Path,
     coordinator_provider: ProviderId,
-    coordinator_model: &str,
     max_tasks: usize,
     plan_path: Option<&Path>,
     permission_mode: PermissionMode,
@@ -4504,7 +5275,6 @@ pub fn plan(
         cwd,
         home,
         coordinator_provider,
-        coordinator_model,
         max_tasks,
         plan_path,
         permission_mode,
@@ -4519,25 +5289,53 @@ pub fn plan_with_context(
     cwd: &Path,
     home: &Path,
     coordinator_provider: ProviderId,
-    coordinator_model: &str,
     max_tasks: usize,
     plan_path: Option<&Path>,
     permission_mode: PermissionMode,
     cancel: Option<&OrchestrationCancel>,
     conversation_context: Option<&str>,
 ) -> Result<Plan> {
-    plan_with_progress(
+    plan_with_context_profiles(
         goal,
         cwd,
         home,
         coordinator_provider,
-        coordinator_model,
+        max_tasks,
+        plan_path,
+        permission_mode,
+        cancel,
+        conversation_context,
+        &SourceProfiles::default(),
+    )
+}
+
+/// Plans under the source thread's profile pins, for a TUI orchestration
+/// launched from a thread that pins at least one provider.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_context_profiles(
+    goal: &str,
+    cwd: &Path,
+    home: &Path,
+    coordinator_provider: ProviderId,
+    max_tasks: usize,
+    plan_path: Option<&Path>,
+    permission_mode: PermissionMode,
+    cancel: Option<&OrchestrationCancel>,
+    conversation_context: Option<&str>,
+    profiles: &SourceProfiles,
+) -> Result<Plan> {
+    plan_with_progress_profiles(
+        goal,
+        cwd,
+        home,
+        coordinator_provider,
         max_tasks,
         plan_path,
         permission_mode,
         cancel,
         conversation_context,
         None,
+        profiles,
     )
 }
 
@@ -4547,13 +5345,41 @@ pub fn plan_with_progress(
     cwd: &Path,
     home: &Path,
     coordinator_provider: ProviderId,
-    coordinator_model: &str,
     max_tasks: usize,
     plan_path: Option<&Path>,
     permission_mode: PermissionMode,
     cancel: Option<&OrchestrationCancel>,
     conversation_context: Option<&str>,
     progress: Option<&ProgressFn<'_>>,
+) -> Result<Plan> {
+    plan_with_progress_profiles(
+        goal,
+        cwd,
+        home,
+        coordinator_provider,
+        max_tasks,
+        plan_path,
+        permission_mode,
+        cancel,
+        conversation_context,
+        progress,
+        &SourceProfiles::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_with_progress_profiles(
+    goal: &str,
+    cwd: &Path,
+    home: &Path,
+    coordinator_provider: ProviderId,
+    max_tasks: usize,
+    plan_path: Option<&Path>,
+    permission_mode: PermissionMode,
+    cancel: Option<&OrchestrationCancel>,
+    conversation_context: Option<&str>,
+    progress: Option<&ProgressFn<'_>>,
+    profiles: &SourceProfiles,
 ) -> Result<Plan> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
@@ -4571,6 +5397,12 @@ pub fn plan_with_progress(
     let orchestrator = registry.get(RoleId::Orchestrator);
     let planner = registry.get(RoleId::Planner);
     let implementor = registry.get(RoleId::Implementor);
+    let coordinator_choice = role_model_choice_for_profiles(
+        registry.get(coordinator_role_for(goal, plan_path)),
+        home,
+        profiles,
+    );
+    let coordinator_model_derived = coordinator_choice.derived_from_profile;
     let policy = crate::policy::load()?;
     if let Some(reason) = policy
         .as_ref()
@@ -4601,13 +5433,15 @@ pub fn plan_with_progress(
             crate::roles::run_hooks_from(&registry, "before_plan", cwd)?;
             load_plan(path, max_tasks)?
         }
-        None if greeting => fallback_plan_from_role(goal, orchestrator, home),
+        None if greeting => fallback_plan_from_role(goal, orchestrator, home, profiles),
         None => run_planner(
             goal,
             cwd,
             home,
             coordinator_provider,
-            coordinator_model,
+            &coordinator_choice.model,
+            coordinator_model_derived,
+            coordinator_choice.codex_profile_digest.as_deref(),
             max_tasks,
             permission_mode,
             cancel,
@@ -4616,6 +5450,7 @@ pub fn plan_with_progress(
             planner.effort.as_deref(),
             default_worker,
             conversation_context,
+            profiles,
             progress,
         )?,
     };
@@ -4626,7 +5461,7 @@ pub fn plan_with_progress(
     }
     if !plan.role_defaults_applied {
         if !greeting {
-            normalize_plan_for_role(&mut plan, normalization_role, home);
+            normalize_plan_for_role(&mut plan, normalization_role, home, profiles);
         }
         plan.role_defaults_applied = true;
     }
@@ -4731,6 +5566,44 @@ pub fn run_with_progress_and_context(
     conversation_context: Option<&str>,
     run_id: Option<&str>,
 ) -> Result<RunReport> {
+    run_with_progress_and_context_profiles(
+        goal,
+        cwd,
+        home,
+        coordinator_provider,
+        coordinator_model,
+        max_tasks,
+        plan_path,
+        store,
+        permission_mode,
+        progress,
+        cancel,
+        conversation_context,
+        run_id,
+        &SourceProfiles::default(),
+    )
+}
+
+/// Runs under the source thread's profile pins: the coordinator, every worker
+/// thread, and the reviewer all resolve the same profile the source thread
+/// does.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_progress_and_context_profiles(
+    goal: &str,
+    cwd: &Path,
+    home: &Path,
+    coordinator_provider: ProviderId,
+    coordinator_model: &str,
+    max_tasks: usize,
+    plan_path: Option<&Path>,
+    store: &BatonStore,
+    permission_mode: PermissionMode,
+    progress: Option<&ProgressFn<'_>>,
+    cancel: Option<&OrchestrationCancel>,
+    conversation_context: Option<&str>,
+    run_id: Option<&str>,
+    profiles: &SourceProfiles,
+) -> Result<RunReport> {
     run_with_worker_bin_and_progress(
         goal,
         cwd,
@@ -4746,6 +5619,7 @@ pub fn run_with_progress_and_context(
         permission_mode,
         conversation_context,
         run_id,
+        profiles,
     )
 }
 
@@ -4778,6 +5652,7 @@ fn run_with_worker_bin(
         permission_mode,
         None,
         None,
+        &SourceProfiles::default(),
     )
 }
 
@@ -4797,6 +5672,7 @@ fn run_with_worker_bin_and_progress(
     permission_mode: PermissionMode,
     conversation_context: Option<&str>,
     run_id: Option<&str>,
+    profiles: &SourceProfiles,
 ) -> Result<RunReport> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
@@ -4812,18 +5688,18 @@ fn run_with_worker_bin_and_progress(
     let implementor = registry.get(RoleId::Implementor);
     let implementor_prompt = implementor.prompt.clone();
     let repo_root = worktree::repo_root(cwd).context("orchestrate requires a git repository")?;
-    let plan = plan_with_progress(
+    let plan = plan_with_progress_profiles(
         goal,
         cwd,
         home,
         coordinator_provider,
-        coordinator_model,
         max_tasks,
         plan_path,
         permission_mode,
         cancel,
         conversation_context,
         progress,
+        profiles,
     )?;
     let run_id = run_id
         .map(str::to_string)
@@ -4970,7 +5846,7 @@ fn run_with_worker_bin_and_progress(
                     index,
                     title: task.title.clone(),
                     provider: fallback_provider.clone(),
-                    model: worker_model(task, home, cwd, &fallback_provider),
+                    model: worker_model(task, home, cwd, &fallback_provider, profiles),
                     effort: task.effort.clone(),
                     prompt: task.prompt.clone(),
                 };
@@ -5013,6 +5889,7 @@ fn run_with_worker_bin_and_progress(
                             worker_setup,
                             setup_audits,
                             quiet_after: worker_quiet_after(),
+                            profiles,
                         });
                         gate.settle(index, result.1.status == "completed");
                         result
@@ -5170,6 +6047,7 @@ fn run_with_worker_bin_and_progress(
                     host_id.as_deref(),
                     permission_mode,
                     cancel,
+                    profiles,
                 )
             } else {
                 ReviewOutcome {
@@ -5227,7 +6105,7 @@ fn run_with_worker_bin_and_progress(
     let mut summary = summary;
     if should_answer_run(plan_path, cancelled, verdict) {
         let orchestrator = registry.get(RoleId::Orchestrator);
-        let orchestrator_model = role_model(orchestrator, home);
+        let orchestrator_model = role_model_choice_for_profiles(orchestrator, home, profiles);
         if let Some(answer) = apply_orchestrator_answer(
             store,
             &run_id,
@@ -5249,9 +6127,13 @@ fn run_with_worker_bin_and_progress(
                     cwd,
                     CoordinatorLaunch {
                         provider: orchestrator.provider,
-                        model: &orchestrator_model,
+                        model: &orchestrator_model.model,
+                        model_derived: orchestrator_model.derived_from_profile,
+                        codex_profile_digest: orchestrator_model.codex_profile_digest.as_deref(),
+                        baton_profile: profiles.pin(orchestrator.provider),
                         effort: orchestrator.effort.as_deref(),
                         permission_mode: PermissionMode::Plan,
+                        home,
                     },
                     cancel,
                     progress,
@@ -5699,6 +6581,22 @@ pub fn task_rows(store: &BatonStore, run_id: &str) -> Result<Vec<OrchestrationTa
 
 #[cfg(test)]
 mod tests {
+    fn coordinator_spec<'a>(
+        snapshot: &'a CoordinatorSnapshot,
+        derived_model: Option<&'a str>,
+    ) -> CoordinatorConfigSpec<'a> {
+        CoordinatorConfigSpec {
+            provider: snapshot.resolved.provider,
+            mode: snapshot.resolved.mode,
+            api_key_env: Some(snapshot.resolved.api_key_env_name.as_str()),
+            api_base_url: coordinator_mirrored_api_base_url(&snapshot.resolved),
+            api_source: snapshot.resolved.api_source.map(|source| source.as_str()),
+            codex_profile: snapshot.resolved.codex_profile.as_deref(),
+            baton_profile: snapshot.resolved.profile.as_deref(),
+            derived_model,
+        }
+    }
+
     use super::*;
     use crate::store::{BatonStore, NewOrchestrationTask};
 
@@ -6191,6 +7089,7 @@ printf worker > worker.txt"#,
             Some(&setup),
             &audits,
             None,
+            &SourceProfiles::default(),
         );
         assert!(watcher.join().unwrap(), "the setup command never started");
         assert_eq!(result.status, "cancelled");
@@ -6226,6 +7125,8 @@ printf worker > worker.txt"#,
             home.path(),
             ProviderId::Codex,
             "model",
+            false,
+            None,
             4,
             PermissionMode::Default,
             None,
@@ -6234,6 +7135,7 @@ printf worker > worker.txt"#,
             None,
             ProviderId::Codex,
             None,
+            &SourceProfiles::default(),
             None,
         )
         .unwrap_err();
@@ -6291,7 +7193,6 @@ printf worker > worker.txt"#,
             cwd.path(),
             home.path(),
             ProviderId::Codex,
-            "model",
             4,
             Some(&plan_path),
             PermissionMode::Default,
@@ -6326,7 +7227,6 @@ printf worker > worker.txt"#,
             cwd.path(),
             home.path(),
             ProviderId::Codex,
-            "model",
             4,
             Some(&plan_path),
             PermissionMode::Default,
@@ -6445,6 +7345,7 @@ printf worker > worker.txt"#,
             None,
             &Mutex::new(Vec::new()),
             None,
+            &SourceProfiles::default(),
         );
         assert_eq!(result.status, "failed");
         let error = result.error.unwrap_or_default();
@@ -6505,6 +7406,7 @@ esac"#,
             None,
             &Mutex::new(Vec::new()),
             Some(Duration::from_secs(3)),
+            &SourceProfiles::default(),
         );
         assert_eq!(result.status, "completed", "{:?}", result.error);
         assert_eq!(result.text.as_deref(), Some("FOLLOW_UP_OK"));
@@ -6539,6 +7441,7 @@ esac"#,
             None,
             &Mutex::new(Vec::new()),
             Some(Duration::from_secs(1)),
+            &SourceProfiles::default(),
         );
         assert_eq!(result.status, "failed");
         let error = result.error.unwrap_or_default();
@@ -6571,6 +7474,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             None,
             &Mutex::new(Vec::new()),
             None,
+            &SourceProfiles::default(),
         );
         assert_eq!(result.status, "needs_input", "{:?}", result.error);
         let commit = result.commit.expect("a commit with the hook output");
@@ -6611,6 +7515,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             None,
             &Mutex::new(Vec::new()),
             None,
+            &SourceProfiles::default(),
         );
         assert_eq!(result.status, "completed", "{:?}", result.error);
         let commit = result.commit.expect("a commit with the hook output");
@@ -6673,9 +7578,10 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             None,
             &task,
             &ProviderId::Claude.into(),
-            "claude-test",
+            Some("claude-test"),
             "ship the fix",
             &worktree,
+            &SourceProfiles::default(),
         )
         .is_none());
         drop(BatonStore::open(&home.path().join("baton.sqlite")).unwrap());
@@ -6684,9 +7590,10 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             None,
             &task,
             &ProviderId::Claude.into(),
-            "claude-test",
+            Some("claude-test"),
             "ship the fix",
             &worktree,
+            &SourceProfiles::default(),
         )
         .expect("worker thread");
         let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
@@ -6701,6 +7608,694 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(thread.current_model.as_deref(), Some("claude-test"));
         assert_eq!(thread.goal.as_deref(), Some("ship the fix"));
         assert!(!thread.goal_paused);
+    }
+
+    #[test]
+    fn precreate_worker_thread_pins_the_source_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = home.path().join("worker");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"global"},"profiles":{"codex":{"global":{},"work":{}},"claude":{"personal":{}}}}"#,
+        )
+        .unwrap();
+        let task = PlanTask {
+            title: "claude worker".to_string(),
+            provider: "claude".to_string(),
+            model: None,
+            effort: None,
+            prompt: "do the work".to_string(),
+            id: None,
+            depends_on: Vec::new(),
+        };
+        drop(BatonStore::open(&home.path().join("baton.sqlite")).unwrap());
+        let source = SourceProfiles {
+            pins: BTreeMap::from([
+                (ProviderId::Codex, "work".to_string()),
+                (ProviderId::Claude, "personal".to_string()),
+                (ProviderId::Grok, String::new()),
+            ]),
+        };
+        let pinned = precreate_worker_thread(
+            home.path(),
+            None,
+            &task,
+            &ProviderId::Claude.into(),
+            None,
+            "ship the fix",
+            &worktree,
+            &source,
+        )
+        .expect("pinned worker thread");
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        assert_eq!(
+            store
+                .get_thread_profile(&pinned, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            store
+                .get_thread_profile(&pinned, ProviderId::Claude)
+                .unwrap()
+                .as_deref(),
+            Some("personal")
+        );
+        assert_eq!(
+            store
+                .get_thread_profile(&pinned, ProviderId::Grok)
+                .unwrap()
+                .as_deref(),
+            Some(""),
+            "an explicit provider-entry pin stays empty instead of following the global profile"
+        );
+        // Re-review reads the first worker thread's pins. With the complete
+        // snapshot persisted, a codex pin survives on a Claude worker even
+        // while the global codex profile is something else.
+        let recovered = SourceProfiles::from_store_and_home(&store, &pinned, home.path());
+        assert_eq!(recovered.pin(ProviderId::Codex), Some("work"));
+        assert_eq!(recovered.pin(ProviderId::Claude), Some("personal"));
+        assert_eq!(recovered.pin(ProviderId::Grok), Some(""));
+
+        // No source pin leaves the worker following the global choice.
+        let unpinned = precreate_worker_thread(
+            home.path(),
+            None,
+            &task,
+            &ProviderId::Claude.into(),
+            None,
+            "ship the fix",
+            &worktree,
+            &SourceProfiles::default(),
+        )
+        .expect("unpinned worker thread");
+        assert_eq!(
+            store
+                .get_thread_profile(&unpinned, ProviderId::Codex)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn source_profiles_come_from_the_source_thread_pin() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "source".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let profiles = SourceProfiles::from_store(&store, &thread.id);
+        assert_eq!(profiles.pin(ProviderId::Codex), Some("work"));
+        assert_eq!(profiles.pin(ProviderId::Claude), None);
+        assert!(!profiles.is_empty());
+        assert!(SourceProfiles::from_store(&store, "ghost-thread").is_empty());
+
+        // An explicit provider-entry pin stays an empty pin, not "follow the
+        // global choice".
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "")
+            .unwrap();
+        let profiles = SourceProfiles::from_store(&store, &thread.id);
+        assert_eq!(profiles.pin(ProviderId::Codex), Some(""));
+
+        // A launch snapshot fills every unpinned provider from the global
+        // active profile (or the provider entry when none is active), so a
+        // switch after launch cannot move the run.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"personal":{}}}}"#,
+        )
+        .unwrap();
+        let unpinned = store
+            .create_thread(crate::store::NewThread {
+                title: "unpinned".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let captured = SourceProfiles::from_store_and_home(&store, &unpinned.id, home.path());
+        assert_eq!(captured.pin(ProviderId::Codex), Some("personal"));
+        assert_eq!(
+            captured.pin(ProviderId::Claude),
+            Some(""),
+            "a provider with no active profile pins the provider entry"
+        );
+        assert_eq!(
+            SourceProfiles::from_store_and_home(&store, &thread.id, home.path())
+                .pin(ProviderId::Codex),
+            Some(""),
+            "an explicit provider-entry pin beats the global active profile"
+        );
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        assert_eq!(
+            SourceProfiles::from_store_and_home(&store, &thread.id, home.path())
+                .pin(ProviderId::Codex),
+            Some("work"),
+            "an explicit named pin beats the global active profile"
+        );
+    }
+
+    #[test]
+    fn a_non_codex_pinned_profile_scopes_the_role_and_worker_model() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"claude":"personal"},"defaultModels":{"claude/work":"claude-work-model","claude/personal":"claude-personal-model","claude":"claude-default"},"profiles":{"claude":{"work":{},"personal":{}}}}"#,
+        )
+        .unwrap();
+        let registry = crate::roles::load(home.path()).unwrap();
+        let planner = registry.get(RoleId::Planner);
+        assert_eq!(planner.provider, ProviderId::Claude);
+
+        let pinned = SourceProfiles {
+            pins: BTreeMap::from([(ProviderId::Claude, "work".to_string())]),
+        };
+        let choice = role_model_choice_for_profiles(planner, home.path(), &pinned);
+        assert_eq!(choice.model, "claude-work-model");
+        assert!(choice.derived_from_profile);
+
+        // An explicit provider-entry pin ignores the active named profile.
+        let entry = role_model_choice_with_codex_home_and_profile(
+            planner,
+            home.path(),
+            codex_home.path(),
+            Some(""),
+        );
+        assert_eq!(entry.model, "claude-default");
+        assert!(!entry.derived_from_profile);
+
+        // With no pin the role follows the global active profile, matching
+        // `resolve_provider_config_pinned`.
+        let active = role_model_choice_with_codex_home_and_profile(
+            planner,
+            home.path(),
+            codex_home.path(),
+            None,
+        );
+        assert_eq!(active.model, "claude-personal-model");
+        assert!(active.derived_from_profile);
+
+        // A pin to a deleted profile falls back to the provider entry.
+        let missing = role_model_choice_with_codex_home_and_profile(
+            planner,
+            home.path(),
+            codex_home.path(),
+            Some("ghost"),
+        );
+        assert_eq!(missing.model, "claude-default");
+        assert!(!missing.derived_from_profile);
+
+        // The worker model comes from the pinned snapshot, not the global
+        // active profile.
+        let task = PlanTask {
+            id: None,
+            title: "claude task".into(),
+            provider: "claude".into(),
+            model: None,
+            effort: None,
+            prompt: "do it".into(),
+            depends_on: Vec::new(),
+        };
+        assert_eq!(
+            worker_model(
+                &task,
+                home.path(),
+                home.path(),
+                &ProviderId::Claude.into(),
+                &pinned
+            ),
+            "claude-work-model"
+        );
+        assert_eq!(
+            worker_model(
+                &task,
+                home.path(),
+                home.path(),
+                &ProviderId::Claude.into(),
+                &SourceProfiles::default()
+            ),
+            "claude-personal-model",
+            "with no pin the worker follows the global active profile"
+        );
+    }
+
+    #[test]
+    fn source_profiles_pin_the_role_model_and_coordinator_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("work.config.toml"),
+            "model = \"work-model\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.path().join("personal.config.toml"),
+            "model = \"personal-model\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"work":{"codexProfile":"work"},"personal":{"codexProfile":"personal"}}}}"#,
+        )
+        .unwrap();
+        let registry = crate::roles::load(home.path()).unwrap();
+        let implementor = registry.get(RoleId::Implementor);
+        let profiles = SourceProfiles {
+            pins: BTreeMap::from([(ProviderId::Codex, "work".to_string())]),
+        };
+        // A profile-scoped default model follows the pin through the public
+        // helper (the test seam supplies the temp Codex home for native files).
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"defaultModels":{"codex/work":"work-default","codex/personal":"personal-default"},"profiles":{"codex":{"work":{},"personal":{}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_profiles(implementor, home.path(), &profiles),
+            "work-default"
+        );
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"work":{"codexProfile":"work"},"personal":{"codexProfile":"personal"}}}}"#,
+        )
+        .unwrap();
+        let choice = role_model_choice_with_codex_home_and_profile(
+            implementor,
+            home.path(),
+            codex_home.path(),
+            profiles.pin(ProviderId::Codex),
+        );
+        assert_eq!(choice.model, "work-model");
+        assert!(choice.derived_from_profile);
+        assert_eq!(
+            choice.codex_profile_digest.as_deref(),
+            Some(crate::config::codex_profile_digest(
+                &crate::config::codex_profile_args(codex_home.path(), "work").unwrap()
+            ))
+            .as_deref()
+        );
+
+        let snapshot = coordinator_snapshot_for_profile(
+            home.path(),
+            home.path(),
+            ProviderId::Codex,
+            "ignored",
+            true,
+            codex_home.path(),
+            profiles.pin(ProviderId::Codex),
+        );
+        assert_eq!(snapshot.resolved.profile.as_deref(), Some("work"));
+        assert_eq!(snapshot.resolved.model, "work-model");
+        assert_eq!(snapshot.resolved.codex_profile.as_deref(), Some("work"));
+        assert_eq!(snapshot.launch_model, "work-model");
+
+        // The provider-entry pin ignores an active named profile.
+        let entry = coordinator_snapshot_for_profile(
+            home.path(),
+            home.path(),
+            ProviderId::Codex,
+            "launch-model",
+            false,
+            codex_home.path(),
+            Some(""),
+        );
+        assert_eq!(entry.resolved.profile, None);
+        assert_eq!(entry.resolved.codex_profile, None);
+
+        // A pin to a deleted profile resolves the provider entry, not a ghost.
+        let missing = coordinator_snapshot_for_profile(
+            home.path(),
+            home.path(),
+            ProviderId::Codex,
+            "launch-model",
+            false,
+            codex_home.path(),
+            Some("ghost"),
+        );
+        assert_eq!(missing.resolved.profile, None);
+
+        // No pin follows the global active profile.
+        let active = coordinator_snapshot_for_profile(
+            home.path(),
+            home.path(),
+            ProviderId::Codex,
+            "ignored",
+            true,
+            codex_home.path(),
+            None,
+        );
+        assert_eq!(active.resolved.profile.as_deref(), Some("personal"));
+        assert_eq!(active.launch_model, "personal-model");
+    }
+
+    #[test]
+    fn a_profile_snapshot_mismatch_aborts_the_planner_without_a_fallback() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_planner_override();
+            }
+        }
+        let _clear = ClearOnDrop;
+        for message in [
+            PROFILE_CHANGED_WHILE_PLANNING,
+            "coordinator failed: the Codex profile changed before the coordinator started; rerun the command",
+        ] {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = calls.clone();
+            let message = message.to_string();
+            set_planner_override(std::sync::Arc::new(move |_prompt: &str| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(anyhow::anyhow!("{message}"))
+            }));
+            let home = tempfile::tempdir().unwrap();
+            let error = plan_with_context(
+                "fix it",
+                Path::new("/repo"),
+                home.path(),
+                ProviderId::Codex,
+                4,
+                None,
+                PermissionMode::Default,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("the Codex profile changed"),
+                "{error}"
+            );
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "a profile mismatch must not be retried or replaced with a fallback plan"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_pinned_run_pins_its_worker_and_reviewer_threads() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"work":{},"personal":{}}},"defaultModels":{"codex/work":"work-model","codex/personal":"personal-model"}}"#,
+        )
+        .unwrap();
+        let store_path = home.path().join("baton.sqlite");
+        drop(BatonStore::open(&store_path).unwrap());
+        let source_thread = {
+            let store = BatonStore::open(&store_path).unwrap();
+            let thread = store
+                .create_thread(crate::store::NewThread {
+                    title: "source".to_string(),
+                    cwd: repo.path().to_string_lossy().to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            store
+                .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+                .unwrap();
+            thread
+        };
+        let profiles =
+            SourceProfiles::from_store(&BatonStore::open(&store_path).unwrap(), &source_thread.id);
+        assert_eq!(profiles.pin(ProviderId::Codex), Some("work"));
+        let plan_path = home.path().join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"summary":"one worker","tasks":[{"title":"first task","provider":"codex","prompt":"do the work"}]}"#,
+        )
+        .unwrap();
+        let worker_json = serde_json::json!({
+            "schema_version": 1,
+            "thread_id": "worker-thread",
+            "ok": true,
+            "phase": "completed",
+            "error": null,
+            "text": "worker done",
+        });
+        let review_json = serde_json::json!({
+            "schema_version": 1,
+            "thread_id": "review-thread",
+            "ok": true,
+            "phase": "completed",
+            "error": null,
+            "text": "APPROVE",
+        });
+        let script = format!(
+            "#!/bin/sh\nset -eu\ncd \"$2\" || exit 1\nif [ \"${{BATON_ROLE:-}}\" = reviewer ]; then\n  printf '%s\\n' \"$@\" > \"{home}/reviewer-args.txt\"\n  printf '%s\\n' '{review_json}'\nelse\n  printf '%s\\n' \"$@\" > \"{home}/worker-args.txt\"\n  printf 'work\\n' > worker.txt\n  printf '%s\\n' '{worker_json}'\nfi\n",
+            home = home.path().display()
+        );
+        let worker = home.path().join("review-harness");
+        std::fs::write(&worker, script).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = BatonStore::open(&store_path).unwrap();
+        let report = run_with_worker_bin_and_progress(
+            "pinned run",
+            repo.path(),
+            home.path(),
+            ProviderId::Codex,
+            "ignored",
+            4,
+            Some(&plan_path),
+            &store,
+            Some(&worker),
+            None,
+            None,
+            PermissionMode::Default,
+            None,
+            None,
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(report.status, "completed", "{:?}", report.tasks);
+        assert_eq!(
+            report.tasks[0].review_status.as_deref(),
+            Some(REVIEW_APPROVE)
+        );
+
+        let reopened = BatonStore::open(&store_path).unwrap();
+        let worker_thread = report.tasks[0].thread_id.clone().expect("worker thread");
+        assert_eq!(
+            reopened
+                .get_thread_profile(&worker_thread, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the worker thread carries the source profile pin"
+        );
+        let reviewer_args = std::fs::read_to_string(home.path().join("reviewer-args.txt")).unwrap();
+        let lines: Vec<&str> = reviewer_args.lines().collect();
+        assert!(
+            !lines.contains(&"-m"),
+            "the pinned profile derives the reviewer model: {reviewer_args}"
+        );
+        let reviewer_thread = lines
+            .iter()
+            .position(|line| *line == "-t")
+            .and_then(|index| lines.get(index + 1))
+            .copied()
+            .expect("the reviewer launches on a pinned thread");
+        assert_eq!(
+            reopened
+                .get_thread_profile(reviewer_thread, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the reviewer thread carries the source profile pin"
+        );
+        let worker_args = std::fs::read_to_string(home.path().join("worker-args.txt")).unwrap();
+        let wlines: Vec<&str> = worker_args.lines().collect();
+        assert!(
+            wlines
+                .windows(2)
+                .any(|pair| pair[0] == "-t" && pair[1] == worker_thread),
+            "the worker launches on its pinned thread: {worker_args}"
+        );
+        assert!(
+            !wlines.contains(&"-m"),
+            "the pinned profile derives the worker model: {worker_args}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_pinned_run_resolves_a_non_codex_worker_model_from_the_pin() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"claude":"personal"},"defaultModels":{"claude/work":"claude-work-model","claude/personal":"claude-personal-model"},"profiles":{"claude":{"work":{},"personal":{}}}}"#,
+        )
+        .unwrap();
+        let store_path = home.path().join("baton.sqlite");
+        drop(BatonStore::open(&store_path).unwrap());
+        let source_thread = {
+            let store = BatonStore::open(&store_path).unwrap();
+            let thread = store
+                .create_thread(crate::store::NewThread {
+                    title: "source".to_string(),
+                    cwd: repo.path().to_string_lossy().to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Claude,
+                    current_model: None,
+                })
+                .unwrap();
+            store
+                .set_thread_profile(&thread.id, ProviderId::Claude, "work")
+                .unwrap();
+            thread
+        };
+        let profiles =
+            SourceProfiles::from_store(&BatonStore::open(&store_path).unwrap(), &source_thread.id);
+        assert_eq!(profiles.pin(ProviderId::Claude), Some("work"));
+        let plan_path = home.path().join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"summary":"one worker","tasks":[{"title":"first task","provider":"claude","prompt":"do the work"}]}"#,
+        )
+        .unwrap();
+        let worker_json = serde_json::json!({
+            "schema_version": 1,
+            "thread_id": "worker-thread",
+            "ok": true,
+            "phase": "completed",
+            "error": null,
+            "text": "worker done",
+        });
+        let review_json = serde_json::json!({
+            "schema_version": 1,
+            "thread_id": "review-thread",
+            "ok": true,
+            "phase": "completed",
+            "error": null,
+            "text": "APPROVE",
+        });
+        let script = format!(
+            "#!/bin/sh\nset -eu\ncd \"$2\" || exit 1\nif [ \"${{BATON_ROLE:-}}\" = reviewer ]; then\n  printf '%s\\n' \"$@\" > \"{home}/reviewer-args.txt\"\n  printf '%s\\n' '{review_json}'\nelse\n  printf '%s\\n' \"$@\" > \"{home}/worker-args.txt\"\n  printf 'work\\n' > worker.txt\n  printf '%s\\n' '{worker_json}'\nfi\n",
+            home = home.path().display()
+        );
+        let worker = home.path().join("review-harness");
+        std::fs::write(&worker, script).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = BatonStore::open(&store_path).unwrap();
+        // The coordinator is Claude so the plan validates without an installed
+        // Codex binary on this machine.
+        let report = run_with_worker_bin_and_progress(
+            "pinned claude run",
+            repo.path(),
+            home.path(),
+            ProviderId::Claude,
+            "ignored",
+            4,
+            Some(&plan_path),
+            &store,
+            Some(&worker),
+            None,
+            None,
+            PermissionMode::Default,
+            None,
+            None,
+            &profiles,
+        )
+        .unwrap();
+        assert_eq!(report.status, "completed", "{:?}", report.tasks);
+        assert_eq!(report.tasks[0].provider, ProviderId::Claude.into());
+        assert_eq!(
+            report.tasks[0].model, "claude-work-model",
+            "the worker model comes from the pinned profile, not the active one"
+        );
+        assert_eq!(
+            report.tasks[0].review_status.as_deref(),
+            Some(REVIEW_APPROVE)
+        );
+
+        let reopened = BatonStore::open(&store_path).unwrap();
+        let worker_thread = report.tasks[0].thread_id.clone().expect("worker thread");
+        assert_eq!(
+            reopened
+                .get_thread_profile(&worker_thread, ProviderId::Claude)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the worker thread carries the source profile pin"
+        );
+        let worker_args = std::fs::read_to_string(home.path().join("worker-args.txt")).unwrap();
+        let wlines: Vec<&str> = worker_args.lines().collect();
+        assert!(
+            wlines
+                .windows(2)
+                .any(|pair| pair[0] == "-m" && pair[1] == "claude-work-model"),
+            "the worker launches with the pinned profile model: {worker_args}"
+        );
+        assert!(
+            wlines
+                .windows(2)
+                .any(|pair| pair[0] == "-t" && pair[1] == worker_thread),
+            "the worker launches on its pinned thread: {worker_args}"
+        );
     }
 
     #[test]
@@ -6984,7 +8579,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         let plan = single_task_plan(
             "fix the login test",
             ProviderId::OpenCode,
-            "provider/model".into(),
+            Some("provider/model".into()),
             Some("high".into()),
         );
         assert_eq!(plan.summary.as_deref(), Some("single subagent"));
@@ -6994,6 +8589,13 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(plan.tasks[0].effort.as_deref(), Some("high"));
         assert_eq!(plan.tasks[0].prompt, "fix the login test");
         assert!(plan.role_defaults_applied);
+
+        let inherited =
+            single_task_plan("inherit the profile model", ProviderId::Codex, None, None);
+        assert_eq!(
+            inherited.tasks[0].model, None,
+            "baton spawn without --model leaves the task model to the worker's profile snapshot"
+        );
     }
 
     #[test]
@@ -7005,11 +8607,688 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
     }
 
     #[test]
+    fn role_model_prefers_the_named_profile_default_then_the_codex_profile_model() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let registry = crate::roles::load(home.path()).unwrap();
+        let implementor = registry.get(RoleId::Implementor);
+        assert_eq!(implementor.provider, ProviderId::Codex);
+        assert_eq!(
+            role_model_with_codex_home(implementor, home.path(), codex_home.path()),
+            implementor.model,
+            "an empty home falls back to the shipped role model"
+        );
+
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model = \"native-model\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"codexProfile":"litellm-ergo"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_codex_home(implementor, home.path(), codex_home.path()),
+            "native-model"
+        );
+        let choice = role_model_choice_with_codex_home(implementor, home.path(), codex_home.path());
+        let args = crate::config::codex_profile_args(codex_home.path(), "litellm-ergo").unwrap();
+        let digest = crate::config::codex_profile_digest(&args);
+        assert_eq!(
+            choice.codex_profile_digest.as_deref(),
+            Some(digest.as_str())
+        );
+
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex":"baton-default","codex/work":"profile-default"},"profiles":{"codex":{"work":{"codexProfile":"litellm-ergo"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_codex_home(implementor, home.path(), codex_home.path()),
+            "profile-default",
+            "the named profile's defaultModels key wins over the native profile model"
+        );
+
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex":"baton-default"},"profiles":{"codex":{"work":{"codexProfile":"missing"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_codex_home(implementor, home.path(), codex_home.path()),
+            "baton-default",
+            "a missing native profile falls back to defaultModels[codex]"
+        );
+
+        // A provider-entry codexProfile has no profile key of its own.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"codex":"baton-default"},"codex":{"codexProfile":"litellm-ergo"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_codex_home(implementor, home.path(), codex_home.path()),
+            "native-model"
+        );
+
+        // A user-configured role keeps its own model.
+        let mut user_role = implementor.clone();
+        user_role.config_source = crate::roles::RoleSource::User;
+        user_role.model = "configured-role-model".to_string();
+        assert_eq!(
+            role_model_with_codex_home(&user_role, home.path(), codex_home.path()),
+            "configured-role-model"
+        );
+
+        // Non-Codex providers keep the old provider-default order.
+        let planner = registry.get(RoleId::Planner);
+        assert_eq!(planner.provider, ProviderId::Claude);
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"claude":"claude-custom"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_codex_home(planner, home.path(), codex_home.path()),
+            "claude-custom"
+        );
+    }
+
+    #[test]
+    fn coordinator_config_mirrors_the_codex_profile_and_child_resolves_flags() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model_provider = \"litellm\"\nmodel = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"codexProfile":"litellm-ergo"}}}}"#,
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "stale-model",
+            true,
+            codex_home.path(),
+        );
+        assert_eq!(
+            snapshot.launch_model, "gpt-6.4",
+            "the profile-derived model is re-read"
+        );
+        assert_eq!(
+            snapshot.resolved.codex_profile.as_deref(),
+            Some("litellm-ergo")
+        );
+        assert!(snapshot.resolved.model_cache_tag().is_some());
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(
+            temp_home.path(),
+            &coordinator_spec(&snapshot, Some(snapshot.launch_model.as_str())),
+        )
+        .unwrap();
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(temp_home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["activeProfiles"]["codex"], "work");
+        assert_eq!(
+            written["profiles"]["codex"]["work"]["codexProfile"],
+            "litellm-ergo"
+        );
+        assert_eq!(written["defaultModels"]["codex/work"], "gpt-6.4");
+
+        // The child's resolver reads the same temporary config and the same
+        // inherited codex home, so it produces the profile's flags.
+        let child = crate::config::resolve_provider_config(
+            ProviderId::Codex,
+            temp_home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(child.profile.as_deref(), Some("work"));
+        assert_eq!(child.codex_profile.as_deref(), Some("litellm-ergo"));
+        assert_eq!(child.model, "gpt-6.4");
+        let flags = crate::config::codex_profile_spawn_flags(codex_home.path(), &child).unwrap();
+        assert_eq!(
+            flags,
+            vec![
+                "-c",
+                "model=\"gpt-6.4\"",
+                "-c",
+                "model_provider=\"litellm\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn coordinator_config_bridges_api_mode_credentials_without_the_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model_provider = \"litellm\"\nmodel = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        let env_name = format!("BATON_TEST_COORDINATOR_API_KEY_{}", std::process::id());
+        std::env::set_var(&env_name, "coordinator-secret-value");
+        std::fs::write(
+            home.path().join("config.json"),
+            format!(
+                r#"{{"activeProfiles":{{"codex":"work"}},"profiles":{{"codex":{{"work":{{"mode":"api","apiKeyEnv":"{env_name}","apiEnv":{{"OPENAI_BASE_URL":"https://gateway.test/v1"}},"codexProfile":"litellm-ergo"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "stale-model",
+            true,
+            codex_home.path(),
+        );
+        assert_eq!(snapshot.resolved.mode, crate::types::AuthMode::Api);
+        let bridge = coordinator_bridge_env(&snapshot.resolved);
+        assert!(
+            bridge.contains(&(
+                "OPENAI_API_KEY".to_string(),
+                "coordinator-secret-value".to_string()
+            )),
+            "{bridge:?}"
+        );
+        assert!(
+            bridge.contains(&(env_name.clone(), "coordinator-secret-value".to_string())),
+            "{bridge:?}"
+        );
+        assert!(
+            bridge.iter().any(
+                |(name, value)| name == "OPENAI_BASE_URL" && value == "https://gateway.test/v1"
+            ),
+            "{bridge:?}"
+        );
+        assert!(!bridge
+            .iter()
+            .any(|(name, _)| name == crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV));
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(
+            temp_home.path(),
+            &coordinator_spec(&snapshot, Some(snapshot.launch_model.as_str())),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(temp_home.path().join("config.json")).unwrap();
+        assert!(!text.contains("coordinator-secret-value"), "{text}");
+        let written: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(written["profiles"]["codex"]["work"]["mode"], "api");
+        assert_eq!(written["profiles"]["codex"]["work"]["apiKeyEnv"], env_name);
+        assert_eq!(
+            written["profiles"]["codex"]["work"]["codexProfile"],
+            "litellm-ergo"
+        );
+
+        let child = crate::config::resolve_provider_config(
+            ProviderId::Codex,
+            temp_home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(child.mode, crate::types::AuthMode::Api);
+        assert_eq!(child.api_key.as_deref(), Some("coordinator-secret-value"));
+        assert_eq!(child.codex_profile.as_deref(), Some("litellm-ergo"));
+        assert_eq!(child.model, "gpt-6.4");
+        let child_env = crate::config::provider_auth_env(&child);
+        assert!(
+            child_env.contains(&(
+                "OPENAI_API_KEY".to_string(),
+                "coordinator-secret-value".to_string()
+            )),
+            "{child_env:?}"
+        );
+        assert!(
+            child_env
+                .iter()
+                .any(|(name, _)| name == crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV),
+            "{child_env:?}"
+        );
+        let flags = crate::config::codex_profile_spawn_flags(codex_home.path(), &child).unwrap();
+        assert!(
+            flags.contains(&"model=\"gpt-6.4\"".to_string()),
+            "{flags:?}"
+        );
+        std::env::remove_var(&env_name);
+    }
+
+    #[test]
+    fn coordinator_bridge_env_keeps_the_resolved_key_authoritative() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let env_name = format!("BATON_TEST_BRIDGE_KEY_{}", std::process::id());
+        std::fs::write(
+            home.path().join("config.json"),
+            format!(
+                r#"{{"codex":{{"mode":"api","api_key":"resolved-value","apiKeyEnv":"{env_name}","apiEnv":{{"{env_name}":"recipe-shadow","OPENAI_BASE_URL":"https://gateway.test/v1"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "gpt",
+            false,
+            codex_home.path(),
+        );
+        let bridge = coordinator_bridge_env(&snapshot.resolved);
+        assert!(
+            bridge.contains(&(env_name.clone(), "resolved-value".to_string())),
+            "{bridge:?}"
+        );
+        assert!(
+            bridge.contains(&("OPENAI_API_KEY".to_string(), "resolved-value".to_string())),
+            "{bridge:?}"
+        );
+        assert!(
+            !bridge
+                .iter()
+                .any(|(name, value)| name == &env_name && value == "recipe-shadow"),
+            "the recipe value must not shadow the resolved key: {bridge:?}"
+        );
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(temp_home.path(), &coordinator_spec(&snapshot, None)).unwrap();
+        std::env::set_var(&env_name, "resolved-value");
+        let child = crate::config::resolve_provider_config(
+            ProviderId::Codex,
+            temp_home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        let child_env = crate::config::provider_auth_env(&child);
+        std::env::remove_var(&env_name);
+        assert!(
+            child_env.contains(&("OPENAI_API_KEY".to_string(), "resolved-value".to_string())),
+            "{child_env:?}"
+        );
+    }
+
+    #[test]
+    fn coordinator_bridge_env_keeps_a_recipe_override_of_the_native_key() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let env_name = format!("BATON_TEST_BRIDGE_DISTINCT_{}", std::process::id());
+        std::fs::write(
+            home.path().join("config.json"),
+            format!(
+                r#"{{"codex":{{"mode":"api","api_key":"inline-key","apiKeyEnv":"{env_name}","apiEnv":{{"OPENAI_API_KEY":"recipe-key"}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "gpt",
+            false,
+            codex_home.path(),
+        );
+        let bridge = coordinator_bridge_env(&snapshot.resolved);
+        assert!(
+            bridge.contains(&("OPENAI_API_KEY".to_string(), "recipe-key".to_string())),
+            "{bridge:?}"
+        );
+        assert!(
+            bridge.contains(&(env_name.clone(), "recipe-key".to_string())),
+            "the distinct key variable must carry the final native credential: {bridge:?}"
+        );
+        assert!(
+            !bridge
+                .iter()
+                .any(|(name, value)| name == &env_name && value == "inline-key"),
+            "the inline key must not override the recipe credential in the child: {bridge:?}"
+        );
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(temp_home.path(), &coordinator_spec(&snapshot, None)).unwrap();
+        let bridged_key = bridge
+            .iter()
+            .find(|(name, _)| name == &env_name)
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        std::env::set_var(&env_name, bridged_key);
+        let child = crate::config::resolve_provider_config(
+            ProviderId::Codex,
+            temp_home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        let child_env = crate::config::provider_auth_env(&child);
+        std::env::remove_var(&env_name);
+        assert!(
+            child_env.contains(&("OPENAI_API_KEY".to_string(), "recipe-key".to_string())),
+            "{child_env:?}"
+        );
+    }
+
+    #[test]
+    fn coordinator_does_not_mirror_a_base_url_the_recipe_overrides() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"grok":{"mode":"api","api_key":"grok-key","apiBaseUrl":"https://entry.test/v1","apiEnv":{"GROK_MODELS_BASE_URL":"https://recipe.test/v1"}}}"#,
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Grok,
+            "grok-model",
+            false,
+            codex_home.path(),
+        );
+        assert_eq!(
+            snapshot.resolved.api_base_url.as_deref(),
+            Some("https://entry.test/v1")
+        );
+        assert_eq!(coordinator_mirrored_api_base_url(&snapshot.resolved), None);
+        let bridge = coordinator_bridge_env(&snapshot.resolved);
+        assert!(
+            bridge.contains(&(
+                "GROK_XAI_API_BASE_URL".to_string(),
+                "https://entry.test/v1".to_string()
+            )),
+            "{bridge:?}"
+        );
+        assert!(
+            bridge.contains(&(
+                "GROK_MODELS_BASE_URL".to_string(),
+                "https://recipe.test/v1".to_string()
+            )),
+            "the recipe override stays in the bridge: {bridge:?}"
+        );
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(temp_home.path(), &coordinator_spec(&snapshot, None)).unwrap();
+        let written = std::fs::read_to_string(temp_home.path().join("config.json")).unwrap();
+        assert!(
+            !written.contains("entry.test"),
+            "the child must not re-emit the entry base URL over the recipe: {written}"
+        );
+
+        let plain_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            plain_home.path().join("config.json"),
+            r#"{"grok":{"mode":"api","api_key":"grok-key","apiBaseUrl":"https://entry.test/v1"}}"#,
+        )
+        .unwrap();
+        let plain = coordinator_snapshot_with_codex_home(
+            plain_home.path(),
+            &cwd,
+            ProviderId::Grok,
+            "grok-model",
+            false,
+            codex_home.path(),
+        );
+        assert_eq!(
+            coordinator_mirrored_api_base_url(&plain.resolved),
+            Some("https://entry.test/v1")
+        );
+    }
+
+    #[test]
+    fn coordinator_snapshot_tracks_the_profile_model_and_digest_together() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"work"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.path().join("work.config.toml"),
+            "model = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        let (first_model, first_profile, first_digest) = coordinator_codex_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "stale-model",
+            true,
+            codex_home.path(),
+        );
+        assert_eq!(first_model, "gpt-6.4");
+        assert_eq!(first_profile.as_deref(), Some("work"));
+        std::fs::write(
+            codex_home.path().join("work.config.toml"),
+            "model = \"gpt-7\"\n",
+        )
+        .unwrap();
+        let (second_model, _, second_digest) = coordinator_codex_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "stale-model",
+            true,
+            codex_home.path(),
+        );
+        assert_eq!(second_model, "gpt-7");
+        assert_ne!(
+            first_digest, second_digest,
+            "model and digest move together"
+        );
+        let (explicit_model, _, _) = coordinator_codex_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "user-model",
+            false,
+            codex_home.path(),
+        );
+        assert_eq!(explicit_model, "user-model", "an explicit model is kept");
+    }
+
+    #[test]
+    fn coordinator_config_mirrors_mode_and_only_a_codex_profile_when_present() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"litellm-ergo"},"claude":{"mode":"api"}}"#,
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Claude,
+            "claude-opus-5-5",
+            false,
+            home.path(),
+        );
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(temp_home.path(), &coordinator_spec(&snapshot, None)).unwrap();
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(temp_home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["claude"]["mode"], "api");
+        assert!(written["claude"].get("codexProfile").is_none());
+
+        std::fs::write(home.path().join("config.json"), "{}").unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "gpt-6.2-sol",
+            false,
+            home.path(),
+        );
+        let temp_home = tempfile::tempdir().unwrap();
+        write_coordinator_config(temp_home.path(), &coordinator_spec(&snapshot, None)).unwrap();
+        let written: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(temp_home.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["codex"]["mode"], "subscription");
+        assert!(written["codex"].get("codexProfile").is_none());
+    }
+
+    #[test]
+    fn profile_derived_worker_model_stays_unset_and_reviewer_omits_m() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"codexProfile":"litellm-ergo"}}}}"#,
+        )
+        .unwrap();
+        let registry = crate::roles::load(home.path()).unwrap();
+        let implementor = registry.get(RoleId::Implementor);
+        let mut plan = fallback_plan("goal", ProviderId::Codex);
+        normalize_plan_for_role_with_codex_home(
+            &mut plan,
+            implementor,
+            home.path(),
+            codex_home.path(),
+            None,
+        );
+        assert_eq!(
+            plan.tasks[0].model, None,
+            "a profile-derived worker model stays unset"
+        );
+        assert!(explicit_worker_model(&plan.tasks[0]).is_none());
+
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"codex":"baton-default"}}"#,
+        )
+        .unwrap();
+        let mut plan = fallback_plan("goal", ProviderId::Codex);
+        normalize_plan_for_role_with_codex_home(
+            &mut plan,
+            implementor,
+            home.path(),
+            codex_home.path(),
+            None,
+        );
+        assert_eq!(plan.tasks[0].model.as_deref(), Some("baton-default"));
+        assert_eq!(
+            explicit_worker_model(&plan.tasks[0]).as_deref(),
+            Some("baton-default")
+        );
+
+        let derived = RoleModelChoice {
+            model: "gpt-6.4".to_string(),
+            derived_from_profile: true,
+            codex_profile_digest: Some("b90a7eabd017798e".to_string()),
+        };
+        let command = reviewer_command(
+            Path::new("baton"),
+            home.path(),
+            None,
+            implementor,
+            &derived,
+            "review",
+            PermissionMode::Default,
+            home.path(),
+            None,
+        );
+        assert!(
+            !command.get_args().any(|arg| arg == "-m"),
+            "a profile-derived reviewer omits -m"
+        );
+        assert!(
+            command.get_envs().any(|(key, value)| {
+                key == "BATON_COORDINATOR_CODEX_PROFILE_DIGEST"
+                    && value.is_some_and(|value| value.to_string_lossy() == "b90a7eabd017798e")
+            }),
+            "the reviewer carries the digest from the same config read as its model"
+        );
+        let explicit = RoleModelChoice {
+            model: "baton-default".to_string(),
+            derived_from_profile: false,
+            codex_profile_digest: None,
+        };
+        let command = reviewer_command(
+            Path::new("baton"),
+            home.path(),
+            None,
+            implementor,
+            &explicit,
+            "review",
+            PermissionMode::Default,
+            home.path(),
+            None,
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-m" && pair[1] == "baton-default"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn role_model_ignores_a_malformed_codex_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let registry = crate::roles::load(home.path()).unwrap();
+        let implementor = registry.get(RoleId::Implementor);
+        std::fs::write(codex_home.path().join("work.config.toml"), "model = [\n").unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"work"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            role_model_with_codex_home(implementor, home.path(), codex_home.path()),
+            implementor.model
+        );
+    }
+
+    #[test]
     fn planner_failures_fall_back_unless_the_user_cancelled() {
         let home = tempfile::tempdir().unwrap();
         let registry = crate::roles::load(home.path()).unwrap();
         let implementor = registry.get(RoleId::Implementor);
-        let fallback = fallback_plan_from_role("fix the test", implementor, home.path());
+        let fallback = fallback_plan_from_role(
+            "fix the test",
+            implementor,
+            home.path(),
+            &SourceProfiles::default(),
+        );
         let plan =
             plan_after_planner_failure(&fallback, &anyhow::anyhow!("planner returned no tasks"))
                 .unwrap();
@@ -7084,7 +9363,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             home.path(),
             home.path(),
             ProviderId::Claude,
-            "planner-model",
             4,
             None,
             PermissionMode::Default,
@@ -7105,7 +9383,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             home.path(),
             home.path(),
             ProviderId::Claude,
-            "planner-model",
             4,
             None,
             PermissionMode::Default,
@@ -7134,8 +9411,13 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
 
         let home = tempfile::tempdir().unwrap();
         let registry = crate::roles::load(home.path()).unwrap();
-        let coordinator_only =
-            planner_failure_plan("fix it", &[ProviderId::Claude], &registry, home.path());
+        let coordinator_only = planner_failure_plan(
+            "fix it",
+            &[ProviderId::Claude],
+            &registry,
+            home.path(),
+            &SourceProfiles::default(),
+        );
         assert_eq!(coordinator_only.tasks[0].provider, "claude");
         assert_eq!(
             coordinator_only.tasks[0].model.as_deref(),
@@ -7146,6 +9428,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             &[ProviderId::Claude, ProviderId::Codex],
             &registry,
             home.path(),
+            &SourceProfiles::default(),
         );
         assert_eq!(with_implementor.tasks[0].provider, "codex");
         assert_eq!(
@@ -7179,7 +9462,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             Path::new("baton"),
             Path::new("/repo"),
             ProviderId::Codex,
-            "planner-model",
+            Some("planner-model"),
             None,
             PermissionMode::Default,
         );
@@ -7195,7 +9478,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             Path::new("baton"),
             Path::new("/repo"),
             ProviderId::Codex,
-            "planner-model",
+            Some("planner-model"),
             Some("high"),
             PermissionMode::Default,
         );
@@ -7218,6 +9501,136 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
     }
 
     #[test]
+    fn coordinator_command_omits_m_for_a_profile_derived_model() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            codex_home.path().join("work.config.toml"),
+            "model = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"work"}}"#,
+        )
+        .unwrap();
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "stale-model",
+            true,
+            codex_home.path(),
+        );
+        assert_eq!(snapshot.launch_model, "gpt-6.4");
+        let launch_model = coordinator_launch_model_arg(&snapshot, ProviderId::Codex, true);
+        assert_eq!(
+            launch_model, None,
+            "a profile-derived model is resolved by the child, not passed as -m"
+        );
+        let command = coordinator_command(
+            Path::new("baton"),
+            &cwd,
+            ProviderId::Codex,
+            launch_model,
+            None,
+            PermissionMode::Default,
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!args.iter().any(|arg| arg == "-m"), "{args:?}");
+
+        let explicit = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "user-model",
+            false,
+            codex_home.path(),
+        );
+        assert_eq!(
+            coordinator_launch_model_arg(&explicit, ProviderId::Codex, false),
+            Some("user-model")
+        );
+    }
+
+    #[test]
+    fn coordinator_launch_digest_must_match_the_model_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            codex_home.path().join("work.config.toml"),
+            "model = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"work"}}"#,
+        )
+        .unwrap();
+        let registry = crate::roles::load(home.path()).unwrap();
+        let implementor = registry.get(RoleId::Implementor);
+        let choice = role_model_choice_with_codex_home(implementor, home.path(), codex_home.path());
+        assert!(choice.derived_from_profile);
+        let digest = choice.codex_profile_digest.clone().expect("profile digest");
+        let snapshot = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            &choice.model,
+            choice.derived_from_profile,
+            codex_home.path(),
+        );
+        assert!(coordinator_launch_digest_matches(
+            &snapshot.resolved,
+            Some(&digest)
+        ));
+        assert!(!coordinator_launch_digest_matches(&snapshot.resolved, None));
+
+        // Rewriting the profile changes the launch digest.
+        std::fs::write(
+            codex_home.path().join("work.config.toml"),
+            "model = \"gpt-7\"\n",
+        )
+        .unwrap();
+        let rewritten = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            &choice.model,
+            choice.derived_from_profile,
+            codex_home.path(),
+        );
+        assert!(!coordinator_launch_digest_matches(
+            &rewritten.resolved,
+            Some(&digest)
+        ));
+
+        // Base configuration: the launch digest is absent and a later profile
+        // does not match it.
+        std::fs::write(home.path().join("config.json"), "{}").unwrap();
+        let base = coordinator_snapshot_with_codex_home(
+            home.path(),
+            &cwd,
+            ProviderId::Codex,
+            "gpt-5.5-codex",
+            false,
+            codex_home.path(),
+        );
+        assert!(coordinator_launch_digest_matches(&base.resolved, None));
+        assert!(!coordinator_launch_digest_matches(
+            &base.resolved,
+            Some(&digest)
+        ));
+    }
+
+    #[test]
     fn plan_only_resolves_files_and_greetings_without_running_workers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plan.json");
@@ -7231,7 +9644,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             dir.path(),
             dir.path(),
             ProviderId::Codex,
-            "coordinator-model",
             4,
             Some(&path),
             PermissionMode::Default,
@@ -7247,7 +9659,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             dir.path(),
             dir.path(),
             ProviderId::Claude,
-            "coordinator-model",
             4,
             None,
             PermissionMode::Default,
@@ -7263,7 +9674,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             dir.path(),
             dir.path(),
             ProviderId::Codex,
-            "coordinator-model",
             0,
             Some(&path),
             PermissionMode::Default,
@@ -7276,7 +9686,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             dir.path(),
             dir.path(),
             ProviderId::Codex,
-            "coordinator-model",
             4,
             Some(&path),
             PermissionMode::Default,
@@ -7289,7 +9698,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             dir.path(),
             dir.path(),
             ProviderId::Codex,
-            "coordinator-model",
             MAX_TASKS + 1,
             Some(&path),
             PermissionMode::Default,
@@ -7311,7 +9719,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             home.path(),
             home.path(),
             ProviderId::Codex,
-            "coordinator-model",
             4,
             None,
             PermissionMode::Default,
@@ -7329,7 +9736,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             home.path(),
             home.path(),
             ProviderId::Codex,
-            "coordinator-model",
             4,
             Some(&path),
             PermissionMode::Default,
@@ -7361,7 +9767,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             Path::new("/repo"),
             home.path(),
             ProviderId::Codex,
-            "model",
             4,
             None,
             PermissionMode::Default,
@@ -7375,7 +9780,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             Path::new("/repo"),
             home.path(),
             ProviderId::Codex,
-            "model",
             4,
             None,
             PermissionMode::Default,
@@ -7432,7 +9836,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             &repo,
             home.path(),
             ProviderId::Codex,
-            "model",
             4,
             None,
             PermissionMode::Default,
@@ -7540,7 +9943,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             home.path(),
             home.path(),
             ProviderId::Codex,
-            "coordinator-model",
             4,
             Some(&path),
             PermissionMode::Default,
@@ -7578,7 +9980,6 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             home.path(),
             home.path(),
             ProviderId::Codex,
-            "coordinator-model",
             4,
             Some(&path),
             PermissionMode::Default,
@@ -7845,6 +10246,33 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             .expect("an agent worker gets a pre-created thread");
         let reserved = lines.get(thread_index + 1).expect("a thread id");
         assert_eq!(report.tasks[0].thread_id.as_deref(), Some(*reserved));
+    }
+
+    #[test]
+    fn a_configured_agent_without_a_model_omits_m_from_the_worker_command() {
+        let plan = r#"{"summary":"agent","tasks":[{"title":"worker","provider":"my-agent","prompt":"do it"}]}"#;
+        let (_repo, home, _store, report) = run_fixture_with_control_and_agents(
+            plan,
+            "printf '%s\n' \"$@\" > worker-args.txt",
+            None,
+            None,
+            Some(r#"{"my-agent":{"command":"/bin/echo"}}"#),
+        );
+        assert_eq!(report.status, "completed", "{:?}", report.tasks[0].error);
+        let worktree = report.tasks[0].worktree.as_ref().unwrap();
+        let args = std::fs::read_to_string(worktree.path.join("worker-args.txt")).unwrap();
+        let lines: Vec<&str> = args.lines().collect();
+        assert!(
+            !lines.contains(&"-m"),
+            "an agent with no model must not get an empty -m: {lines:?}"
+        );
+        let thread_id = report.tasks[0].thread_id.as_deref().unwrap();
+        let thread = BatonStore::open(&home.path().join("baton.sqlite"))
+            .unwrap()
+            .get_thread(thread_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.current_model, None);
     }
 
     #[test]
@@ -8567,6 +10995,7 @@ exit 1
             PermissionMode::Default,
             None,
             None,
+            &SourceProfiles::default(),
         )
         .unwrap();
         (repo, home, store, report)
@@ -8619,6 +11048,7 @@ exit 1
             PermissionMode::Default,
             None,
             None,
+            &SourceProfiles::default(),
         )
         .unwrap();
         (repo, home, store, report)
@@ -8728,6 +11158,7 @@ exit 1
             PermissionMode::Default,
             None,
             None,
+            &SourceProfiles::default(),
         )
         .unwrap();
         if let Some(watcher) = cancel_watcher {
@@ -9290,7 +11721,6 @@ printf 'worker\n' > worker.txt",
             cwd.path(),
             home.path(),
             ProviderId::Codex,
-            "model",
             4,
             None,
             PermissionMode::Default,
@@ -10205,6 +12635,7 @@ printf 'worker\n' > worker.txt",
             None,
             PermissionMode::Default,
             None,
+            &SourceProfiles::default(),
         );
         assert_eq!(outcome.status, REVIEW_APPROVE, "{:?}", outcome);
         let captured = std::fs::read_to_string(&captured).unwrap();

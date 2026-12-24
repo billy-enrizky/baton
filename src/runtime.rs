@@ -296,6 +296,10 @@ pub enum EngineCommand {
         display_text: Option<String>,
         permission_mode: PermissionMode,
         skip_handoff: bool,
+        /// The user explicitly declined a handoff (handoff preview `n`, CLI
+        /// `--no-handoff`, or a browser submit with skip_handoff). The runtime
+        /// must not add one back on a binding change.
+        handoff_declined: bool,
         expected_provider: Option<crate::types::ProviderKey>,
         retry: bool,
         drain_queued: bool,
@@ -391,6 +395,9 @@ pub enum EngineEvent {
         /// The profile the read used, captured before the async query so a
         /// later selection change cannot misattribute the result.
         profile: Option<String>,
+        /// The native Codex profile digest the read resolved, captured with
+        /// the same config snapshot so a later file edit cannot relabel it.
+        codex_profile_digest: Option<String>,
         info: Option<Box<RateLimitInfo>>,
         error: Option<String>,
     },
@@ -1458,33 +1465,35 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 provider,
                 request_id,
             } => {
-                let profile = {
-                    let store = store.lock().unwrap();
-                    match store
-                        .get_thread_profile(&thread_id, provider)
-                        .ok()
-                        .flatten()
-                    {
-                        Some(pin) if pin.is_empty() => None,
-                        Some(pin) => Some(pin),
-                        None => crate::config::load_config_file(&home)
-                            .and_then(|file| crate::config::active_profile_name(&file, provider)),
-                    }
-                };
+                // Keep the tri-state pin: Some("") forces the provider entry,
+                // Some(name) a named profile, None follows the global choice.
+                // The event reports the resolved profile and digest from one
+                // resolve, so a default-pinned thread never borrows a named
+                // profile's snapshot under the default label.
+                let pin = store
+                    .lock()
+                    .unwrap()
+                    .thread_effective_profile(&thread_id, provider)
+                    .ok()
+                    .flatten();
                 let home = home.clone();
                 let adapters = adapters.clone();
                 let adapter_indices = adapter_indices.clone();
                 let sender = engine_event_sender.clone();
                 tokio::spawn(async move {
-                    let result = load_provider_rate_limits(
-                        &home,
-                        &adapters,
-                        &adapter_indices,
-                        &cwd,
+                    let config = crate::config::resolve_provider_config_pinned(
                         provider,
-                        profile.as_deref(),
-                    )
-                    .await;
+                        &home,
+                        std::path::Path::new(&cwd),
+                        None,
+                        None,
+                        None,
+                        pin.as_deref(),
+                    );
+                    let profile = config.profile.clone();
+                    let codex_profile_digest = config.model_cache_tag().map(str::to_string);
+                    let result =
+                        load_provider_rate_limits(&config, &adapters, &adapter_indices).await;
                     let (info, error) = match result {
                         Ok(info) => (info, None),
                         Err(error) => (None, Some(error.to_string())),
@@ -1493,6 +1502,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                         provider,
                         request_id,
                         profile,
+                        codex_profile_digest,
                         info: info.map(Box::new),
                         error,
                     });
@@ -1504,19 +1514,14 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 provider,
                 request_id,
             } => {
-                let profile = {
-                    let store = store.lock().unwrap();
-                    match store
-                        .get_thread_profile(&thread_id, provider)
-                        .ok()
-                        .flatten()
-                    {
-                        Some(pin) if pin.is_empty() => None,
-                        Some(pin) => Some(pin),
-                        None => crate::config::load_config_file(&home)
-                            .and_then(|file| crate::config::active_profile_name(&file, provider)),
-                    }
-                };
+                // Keep the tri-state pin: Some("") forces the provider entry,
+                // Some(name) a named profile, None follows the global choice.
+                let profile = store
+                    .lock()
+                    .unwrap()
+                    .thread_effective_profile(&thread_id, provider)
+                    .ok()
+                    .flatten();
                 let home = home.clone();
                 let adapters = adapters.clone();
                 let adapter_indices = adapter_indices.clone();
@@ -1616,6 +1621,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 display_text,
                 permission_mode,
                 skip_handoff,
+                handoff_declined,
                 expected_provider,
                 retry,
                 drain_queued,
@@ -1700,6 +1706,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                     display_text,
                     permission_mode,
                     skip_handoff,
+                    handoff_declined,
                     expected_provider,
                     retry,
                     drain_queued,
@@ -1746,10 +1753,12 @@ async fn warm_adapter(
     };
     let auth_env = match key.builtin() {
         Some(provider) => {
-            let pinned = store
-                .lock()
-                .ok()
-                .and_then(|store| store.get_thread_profile(thread_id, provider).ok().flatten());
+            let pinned = store.lock().ok().and_then(|store| {
+                store
+                    .thread_effective_profile(thread_id, provider)
+                    .ok()
+                    .flatten()
+            });
             let config = crate::config::resolve_provider_config_pinned(
                 provider,
                 home,
@@ -1786,6 +1795,7 @@ struct TurnRun {
     display_text: Option<String>,
     permission_mode: PermissionMode,
     skip_handoff: bool,
+    handoff_declined: bool,
     expected_provider: Option<crate::types::ProviderKey>,
     retry: bool,
     drain_queued: bool,
@@ -1808,6 +1818,7 @@ async fn run_turn(run: TurnRun) {
         display_text,
         permission_mode,
         skip_handoff,
+        handoff_declined,
         expected_provider,
         retry,
         drain_queued,
@@ -1843,6 +1854,7 @@ async fn run_turn(run: TurnRun) {
         display_text: display_text.as_deref(),
         permission_mode,
         skip_handoff,
+        handoff_declined,
         expected_provider,
         drain_queued,
         engine_event_sender: &engine_event_sender,
@@ -1915,7 +1927,7 @@ async fn load_provider_models(
     let pinned = store
         .lock()
         .unwrap()
-        .get_thread_profile(thread_id, provider)?;
+        .thread_effective_profile(thread_id, provider)?;
     let provider_config = crate::config::resolve_provider_config_pinned(
         provider,
         home,
@@ -1927,13 +1939,16 @@ async fn load_provider_models(
     );
     let profile = provider_config.profile.clone();
     let profile = profile.as_deref();
-    let cached = crate::models::read_cached_catalog_for(home, provider, profile);
+    let cache_tag = provider_config.model_cache_tag();
+    let cached = crate::models::read_cached_catalog_tagged(home, provider, profile, cache_tag);
     if provider == ProviderId::Claude {
         let models = crate::harness_config::read_claude_model_catalog(
             &crate::paths::claude_global_settings_dir(),
         );
         if !models.is_empty() {
-            return Ok(finish_catalog(home, provider, profile, models, cached));
+            return Ok(finish_catalog(
+                home, provider, profile, cache_tag, models, cached,
+            ));
         }
     }
     let input = ModelListInput {
@@ -1949,11 +1964,14 @@ async fn load_provider_models(
                 )
                 .await;
                 return match models {
-                    Ok(Ok(models)) => Ok(finish_catalog(home, provider, profile, models, cached)),
+                    Ok(Ok(models)) => Ok(finish_catalog(
+                        home, provider, profile, cache_tag, models, cached,
+                    )),
                     Ok(Err(error)) => Ok(cached_catalog(
                         home,
                         provider,
                         profile,
+                        cache_tag,
                         cached,
                         error.to_string(),
                     )),
@@ -1961,6 +1979,7 @@ async fn load_provider_models(
                         home,
                         provider,
                         profile,
+                        cache_tag,
                         cached,
                         format!("{provider} model catalog timed out"),
                     )),
@@ -1972,6 +1991,7 @@ async fn load_provider_models(
         home,
         provider,
         profile,
+        cache_tag,
         cached,
         format!("{provider} is busy"),
     ))
@@ -1980,23 +2000,12 @@ async fn load_provider_models(
 /// Reads a rate-limit snapshot while the harness is idle. A busy adapter is
 /// reported instead of waited on, so a running turn never stalls the report.
 async fn load_provider_rate_limits(
-    home: &std::path::Path,
+    config: &crate::config::EffectiveProviderConfig,
     adapters: &[SharedAdapter],
     adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
-    cwd: &str,
-    provider: ProviderId,
-    profile: Option<&str>,
 ) -> Result<Option<RateLimitInfo>> {
-    let config = crate::config::resolve_provider_config_pinned(
-        provider,
-        home,
-        std::path::Path::new(cwd),
-        None,
-        None,
-        None,
-        profile,
-    );
-    let auth_env = provider_auth_env(&config);
+    let provider = config.provider;
+    let auth_env = provider_auth_env(config);
     let index = adapter_indices
         .get(&crate::types::ProviderKey::from(provider))
         .copied()
@@ -2053,11 +2062,13 @@ fn finish_catalog(
     home: &std::path::Path,
     provider: ProviderId,
     profile: Option<&str>,
+    cache_tag: Option<&str>,
     live: Vec<String>,
     cached: Vec<String>,
 ) -> crate::models::ModelCatalog {
     if !live.is_empty() && live.len() >= cached.len() {
-        let _ = crate::models::write_cached_catalog_for(home, provider, profile, &live);
+        let _ =
+            crate::models::write_cached_catalog_tagged(home, provider, profile, cache_tag, &live);
     }
     let cached_only = cached
         .iter()
@@ -2067,7 +2078,8 @@ fn finish_catalog(
                 .any(|live_model| live_model.trim() == model.trim())
         })
         .count();
-    let cached_age = crate::models::read_cached_catalog_age_for(home, provider, profile);
+    let cached_age =
+        crate::models::read_cached_catalog_age_tagged(home, provider, profile, cache_tag);
     let models = crate::models::merge_catalogs(provider, live.clone(), &cached);
     crate::models::ModelCatalog {
         models,
@@ -2082,10 +2094,12 @@ fn cached_catalog(
     home: &std::path::Path,
     provider: ProviderId,
     profile: Option<&str>,
+    cache_tag: Option<&str>,
     cached: Vec<String>,
     error: String,
 ) -> crate::models::ModelCatalog {
-    let cached_age = crate::models::read_cached_catalog_age_for(home, provider, profile);
+    let cached_age =
+        crate::models::read_cached_catalog_age_tagged(home, provider, profile, cache_tag);
     let models = crate::models::merge_catalogs(provider, Vec::new(), &cached);
     crate::models::ModelCatalog {
         models,
@@ -2152,15 +2166,17 @@ fn record_turn_profile_sign_out(
     store: &SharedStore,
     provider: crate::types::ProviderId,
     turn_profile: Option<&str>,
+    codex_profile_digest: Option<&str>,
     error: &str,
 ) {
     if !crate::profile_cooldown::is_sign_out_error(error) {
         return;
     }
     if let Ok(store) = store.lock() {
-        let _ = store.mark_profile_signed_out(
+        let _ = store.mark_profile_signed_out_for(
             provider,
             crate::profile_cooldown::key(turn_profile.unwrap_or("default")),
+            codex_profile_digest,
         );
     }
 }
@@ -2171,11 +2187,13 @@ fn clear_turn_profile_sign_out(
     store: &SharedStore,
     provider: crate::types::ProviderId,
     turn_profile: Option<&str>,
+    codex_profile_digest: Option<&str>,
 ) {
     if let Ok(store) = store.lock() {
-        let _ = store.clear_profile_signed_out(
+        let _ = store.clear_profile_signed_out_for(
             provider,
             crate::profile_cooldown::key(turn_profile.unwrap_or("default")),
+            codex_profile_digest,
         );
     }
 }
@@ -2193,6 +2211,7 @@ struct ExecuteTurn<'a> {
     display_text: Option<&'a str>,
     permission_mode: PermissionMode,
     skip_handoff: bool,
+    handoff_declined: bool,
     expected_provider: Option<crate::types::ProviderKey>,
     drain_queued: bool,
     engine_event_sender: &'a std::sync::mpsc::Sender<EngineEvent>,
@@ -2228,7 +2247,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         text,
         display_text,
         permission_mode,
-        skip_handoff,
+        mut skip_handoff,
+        handoff_declined,
         expected_provider,
         drain_queued,
         engine_event_sender,
@@ -2287,72 +2307,82 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let adapter_index = adapter_index_for(adapter_indices, &key)?;
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
-    let (turn_profile, model, mut auth_env, agent_api_key) = match builtin {
-        Some(provider) => {
-            let (stored_pin, session_profile) = {
-                let store = store.lock().unwrap();
-                let pinned = store.get_thread_profile(thread_id, provider)?;
-                let session = if pinned.is_none() {
-                    store
-                        .get_provider_session(thread_id, provider)?
-                        .and_then(|session| session.profile)
-                } else {
-                    None
+    let (turn_profile, codex_profile, codex_profile_digest, model, mut auth_env, agent_api_key) =
+        match builtin {
+            Some(provider) => {
+                let (stored_pin, requested_pin) = {
+                    let store = store.lock().unwrap();
+                    (
+                        store.get_thread_profile(thread_id, provider)?,
+                        store.thread_effective_profile(thread_id, provider)?,
+                    )
                 };
-                (pinned, session)
-            };
-            let requested_pin = stored_pin.as_deref().or(session_profile.as_deref());
-            let provider_config = crate::config::resolve_provider_config_pinned(
-                provider,
-                home,
-                std::path::Path::new(&cwd),
-                None,
-                None,
-                None,
-                requested_pin,
-            );
-            let effective_pin = provider_config.profile.as_deref().unwrap_or("");
-            if stored_pin.as_deref() != Some(effective_pin) {
-                store
-                    .lock()
-                    .unwrap()
-                    .set_thread_profile(thread_id, provider, effective_pin)?;
+                let provider_config = crate::config::resolve_provider_config_pinned(
+                    provider,
+                    home,
+                    std::path::Path::new(&cwd),
+                    None,
+                    None,
+                    None,
+                    requested_pin.as_deref(),
+                );
+                if provider == ProviderId::Codex {
+                    // Orchestration children carry the parent's launch digest;
+                    // check it against the same snapshot that supplies the
+                    // model, profile flags, and markers for this turn.
+                    crate::config::check_codex_profile_digest_guard(
+                        provider_config.model_cache_tag(),
+                    )?;
+                    // The guard belongs to this process only; a provider child
+                    // (and any nested Baton turn it starts) must not inherit it.
+                    std::env::remove_var(crate::config::BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV);
+                }
+                let effective_pin = provider_config.profile.as_deref().unwrap_or("");
+                if stored_pin.as_deref() != Some(effective_pin) {
+                    store
+                        .lock()
+                        .unwrap()
+                        .set_thread_profile(thread_id, provider, effective_pin)?;
+                }
+                let model = thread_model
+                    .clone()
+                    .unwrap_or_else(|| provider_config.model.clone());
+                let model = if provider == ProviderId::Antigravity {
+                    crate::models::antigravity_model_id(&model).unwrap_or(model)
+                } else {
+                    model
+                };
+                reasoning_effort = effective_reasoning_effort(
+                    provider,
+                    &model,
+                    reasoning_effort,
+                    &provider_config.model_source,
+                );
+                let api_key = provider_config.api_key.clone();
+                (
+                    provider_config.profile.clone(),
+                    provider_config.codex_profile.clone(),
+                    provider_config.codex_profile_digest.clone(),
+                    model,
+                    provider_auth_env(&provider_config),
+                    api_key,
+                )
             }
-            let model = thread_model
-                .clone()
-                .unwrap_or_else(|| provider_config.model.clone());
-            let model = if provider == ProviderId::Antigravity {
-                crate::models::antigravity_model_id(&model).unwrap_or(model)
-            } else {
-                model
-            };
-            reasoning_effort = effective_reasoning_effort(
-                provider,
-                &model,
-                reasoning_effort,
-                &provider_config.model_source,
-            );
-            let api_key = provider_config.api_key.clone();
-            (
-                provider_config.profile.clone(),
-                model,
-                provider_auth_env(&provider_config),
-                api_key,
-            )
-        }
-        None => {
-            // A configured agent already carries its environment and model.
-            let model = thread_model
-                .clone()
-                .or_else(|| {
-                    crate::config::configured_agents(home)
-                        .ok()
-                        .and_then(|agents| agents.get(&key).and_then(|agent| agent.model.clone()))
-                })
-                .unwrap_or_else(|| "default".to_string());
-            (None, model, Vec::new(), None)
-        }
-    };
+            None => {
+                // A configured agent already carries its environment and model.
+                let model = thread_model
+                    .clone()
+                    .or_else(|| {
+                        crate::config::configured_agents(home)
+                            .ok()
+                            .and_then(|agents| {
+                                agents.get(&key).and_then(|agent| agent.model.clone())
+                            })
+                    })
+                    .unwrap_or_else(|| "default".to_string());
+                (None, None, None, model, Vec::new(), None)
+            }
+        };
     if key.builtin() == Some(ProviderId::Claude) {
         if let Some((name, value)) = auto_memory_policy_env(
             managed_policy.as_ref(),
@@ -2389,15 +2419,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         None => (expanded_prompt, None),
     };
 
-    let mut secret_values: Vec<&str> = config
-        .providers
-        .values()
-        .filter_map(|provider| provider.api_key.as_deref())
-        .collect();
+    let mut secret_values = crate::config::redaction_keys(home, &config);
     if let Some(key) = agent_api_key.as_deref() {
-        secret_values.push(key);
+        secret_values.push(key.to_string());
     }
-    let secrets = crate::redact::collect(secret_values);
+    let secrets = crate::redact::collect(secret_values.iter().map(String::as_str));
 
     let (windowed, turn, session) = {
         let store = store.lock().unwrap();
@@ -2411,12 +2437,22 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             anyhow::bail!("the thread harness changed before the turn started");
         }
         let mut session = store.get_provider_session(thread_id, &key)?;
-        if session
-            .as_ref()
-            .is_some_and(|row| row.profile.as_deref() != turn_profile.as_deref())
-        {
-            store.clear_provider_session(thread_id, &key)?;
+        if session.as_ref().is_some_and(|row| {
+            !crate::provider_runtime::session_binding_matches_parts(
+                row,
+                turn_profile.as_deref(),
+                codex_profile.as_deref(),
+                codex_profile_digest.as_deref(),
+            )
+        }) {
+            // Treat the stale row as absent for this turn but keep it in the
+            // store as the binding marker. A failed spawn would otherwise
+            // erase the only evidence that the next retry needs the handoff.
             session = None;
+            // A binding change starts a new native thread. Implicit retry and
+            // auto-continuation paths ask for no handoff, but a fresh thread
+            // needs the prior context; an explicit user opt-out is honored.
+            skip_handoff = handoff_declined;
         }
         let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
         let windowed = if skip_handoff {
@@ -2643,6 +2679,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let harness_diff_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let profile_for_forwarder = turn_profile.clone();
+    let codex_profile_for_forwarder = codex_profile.clone();
+    let codex_profile_digest_for_forwarder = codex_profile_digest.clone();
     let key_for_forwarder = key.clone();
     let outcome_for_thread = outcome_slot.clone();
     let failure_for_thread = failure_slot.clone();
@@ -2657,6 +2695,21 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         let mut pre_tool_text = String::new();
         for mut event in event_receiver {
             redact_turn_event(&mut event, &secrets_for_forwarder);
+            if let TurnEvent::RateLimits {
+                profile,
+                codex_profile_digest,
+                ..
+            } = &mut event
+            {
+                // Snapshot the profile and digest the turn resolved, so a
+                // profile edit in flight cannot relabel the limits it reported.
+                // A base turn snapshots `ProviderEntry`, which keeps `None`
+                // distinct from an adapter's `Unspecified`.
+                *profile = crate::adapters::TurnProfileSnapshot::from_profile(
+                    profile_for_forwarder.clone(),
+                );
+                *codex_profile_digest = codex_profile_digest_for_forwarder.clone();
+            }
             match &event {
                 TurnEvent::ProviderTurnId { id } => {
                     if let Ok(store) = store_for_forwarder.lock() {
@@ -2669,13 +2722,15 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     rollout_path,
                 } => {
                     if let Ok(store) = store_for_forwarder.lock() {
-                        let _ = store.upsert_provider_session_with_profile(
+                        let _ = store.upsert_provider_session_with_binding(
                             &event_thread_id,
                             key_for_forwarder.clone(),
                             native_session_id,
                             Some(model_for_forwarder.clone()),
                             rollout_path.clone(),
                             profile_for_forwarder.as_deref(),
+                            codex_profile_for_forwarder.as_deref(),
+                            codex_profile_digest_for_forwarder.as_deref(),
                         );
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
@@ -2816,7 +2871,13 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
 
     if let Some(error) = failure_slot.lock().unwrap().take() {
         if let Some(provider) = builtin {
-            record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &error);
+            record_turn_profile_sign_out(
+                store,
+                provider,
+                turn_profile.as_deref(),
+                codex_profile_digest.as_deref(),
+                &error,
+            );
         }
         turn_ledger.settle(phase_for_error(&error), Some(&error));
         let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
@@ -2837,7 +2898,13 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 Err(error) => (TurnPhase::Failed, format!("provider turn failed: {error}")),
             };
             if let Some(provider) = builtin {
-                record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &message);
+                record_turn_profile_sign_out(
+                    store,
+                    provider,
+                    turn_profile.as_deref(),
+                    codex_profile_digest.as_deref(),
+                    &message,
+                );
             }
             turn_ledger.settle(phase, Some(&message));
             let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
@@ -2876,13 +2943,15 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 store.add_usage(thread_id, turn, &key, Some(&model), &usage)?;
             }
             if let Some(native_session_id) = outcome.native_session_id.as_ref() {
-                store.upsert_provider_session_with_profile(
+                store.upsert_provider_session_with_binding(
                     thread_id,
                     &key,
                     native_session_id,
                     Some(model.clone()),
                     outcome.rollout_path.clone(),
                     turn_profile.as_deref(),
+                    codex_profile.as_deref(),
+                    codex_profile_digest.as_deref(),
                 )?;
                 store.mark_provider_session_covered(thread_id, &key, turn)?;
             }
@@ -2890,7 +2959,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         record_turn_checkpoint(store, thread_id, turn, &checkpoint)?;
     }
     if let Some(provider) = builtin {
-        clear_turn_profile_sign_out(store, provider, turn_profile.as_deref());
+        clear_turn_profile_sign_out(
+            store,
+            provider,
+            turn_profile.as_deref(),
+            codex_profile_digest.as_deref(),
+        );
     }
     turn_ledger.settle(TurnPhase::Completed, None);
     // Non-TUI consumers (baton exec) read the final text from the engine
@@ -3119,6 +3193,7 @@ mod tests {
             &store,
             crate::types::ProviderId::Codex,
             Some("work"),
+            Some("b90a7eabd017798e"),
             "401 Unauthorized",
         );
         let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
@@ -3129,6 +3204,7 @@ mod tests {
             &store,
             crate::types::ProviderId::Codex,
             Some("work"),
+            Some("b90a7eabd017798e"),
             "connection timed out",
         );
         assert_eq!(
@@ -3145,13 +3221,30 @@ mod tests {
             &store,
             crate::types::ProviderId::Claude,
             None,
+            None,
             "not logged in",
         );
         let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
         assert!(rows
             .iter()
             .any(|row| row.provider == crate::types::ProviderId::Claude && row.profile.is_empty()));
-        clear_turn_profile_sign_out(&store, crate::types::ProviderId::Codex, Some("work"));
+        // A success under another digest must not clear this sign-out.
+        clear_turn_profile_sign_out(
+            &store,
+            crate::types::ProviderId::Codex,
+            Some("work"),
+            Some("0000000000000000"),
+        );
+        let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
+        assert!(rows.iter().any(|row| {
+            row.provider == crate::types::ProviderId::Codex && row.profile == "work"
+        }));
+        clear_turn_profile_sign_out(
+            &store,
+            crate::types::ProviderId::Codex,
+            Some("work"),
+            Some("b90a7eabd017798e"),
+        );
         let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
         assert!(!rows
             .iter()
@@ -3247,6 +3340,7 @@ mod tests {
                 text: "hi".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -3543,6 +3637,7 @@ mod tests {
             home.path(),
             ProviderId::Codex,
             None,
+            None,
             vec!["gpt-6.1-sol".to_string()],
             cached,
         );
@@ -3691,6 +3786,7 @@ mod tests {
         let catalog = cached_catalog(
             home.path(),
             ProviderId::Grok,
+            None,
             None,
             cached,
             "timed out".to_string(),
@@ -3918,6 +4014,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -3994,6 +4091,7 @@ mod tests {
             display_text,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4056,6 +4154,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4120,6 +4219,7 @@ mod tests {
             display_text: Some("token ***"),
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4209,6 +4309,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4325,6 +4426,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4404,6 +4506,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4508,6 +4611,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4537,6 +4641,773 @@ mod tests {
             .unwrap();
         assert_eq!(session.native_session_id, "new-personal");
         assert_eq!(session.profile.as_deref(), Some("personal"));
+    }
+
+    #[tokio::test]
+    async fn a_changed_codex_profile_binding_clears_the_native_session() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"profile-a"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "binding handoff".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .upsert_provider_session_with_binding(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "old-native",
+                    Some("m".into()),
+                    None,
+                    None,
+                    Some("profile-b"),
+                    Some("invalid"),
+                )
+                .unwrap();
+            store
+                .mark_provider_session_covered(&thread.id, ProviderId::Codex, 1)
+                .unwrap();
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("new-native".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "next",
+            None,
+        )
+        .await
+        .expect("turn completes");
+
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains(crate::handoff::NEW_HARNESS_INTRO),
+            "a changed codex profile starts a new native thread: {prompt}"
+        );
+        assert!(
+            !prompt.contains(crate::handoff::RESUME_INTRO),
+            "the old codex profile's session must not be resumed: {prompt}"
+        );
+        assert!(
+            prompt.contains("first question") && prompt.contains("first answer"),
+            "the new session receives the handoff window: {prompt}"
+        );
+        let session = store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.native_session_id, "new-native");
+        assert_eq!(session.codex_profile.as_deref(), Some("profile-a"));
+        assert_eq!(session.codex_profile_digest.as_deref(), Some("invalid"));
+    }
+
+    #[tokio::test]
+    async fn a_base_session_is_kept_after_a_legacy_null_binding() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.json"), "{}").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "legacy binding".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(&thread.id, 1, "user", Some("codex"), Some("m"), "first")
+                .unwrap();
+            store
+                .add_message(&thread.id, 2, "user", Some("codex"), Some("m"), "another")
+                .unwrap();
+            store
+                .upsert_provider_session(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "legacy-native",
+                    Some("m".into()),
+                    None,
+                )
+                .unwrap();
+            store
+                .mark_provider_session_covered(&thread.id, ProviderId::Codex, 1)
+                .unwrap();
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("legacy-native".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "next",
+            None,
+        )
+        .await
+        .expect("turn completes");
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains(crate::handoff::RESUME_INTRO),
+            "a NULL binding is base and keeps its native session: {prompt}"
+        );
+        let session = store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.native_session_id, "legacy-native");
+        assert_eq!(session.codex_profile, None);
+        assert_eq!(session.codex_profile_digest, None);
+    }
+
+    #[tokio::test]
+    async fn a_binding_change_forces_the_handoff_on_a_retry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"profile-a"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "retry binding".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .upsert_provider_session_with_binding(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "old-native",
+                    Some("m".into()),
+                    None,
+                    None,
+                    Some("profile-b"),
+                    Some("invalid"),
+                )
+                .unwrap();
+            store
+                .mark_provider_session_covered(&thread.id, ProviderId::Codex, 1)
+                .unwrap();
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("new-native".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id: &thread.id,
+            text: "retry",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: true,
+            handoff_declined: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
+        .await
+        .expect("turn completes");
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains(crate::handoff::NEW_HARNESS_INTRO),
+            "a retry across a binding change still carries the handoff: {prompt}"
+        );
+        assert!(
+            prompt.contains("first question") && prompt.contains("first answer"),
+            "the retried prompt keeps the prior context: {prompt}"
+        );
+    }
+
+    fn binding_change_retry_fixture(
+        home: &std::path::Path,
+        store: &Arc<Mutex<BatonStore>>,
+    ) -> crate::store::ThreadRow {
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"codex":{"codexProfile":"profile-a"}}"#,
+        )
+        .unwrap();
+        let cwd = home.to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "retry binding".into(),
+                cwd,
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .upsert_provider_session_with_binding(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "old-native",
+                    Some("m".into()),
+                    None,
+                    None,
+                    Some("profile-b"),
+                    Some("invalid"),
+                )
+                .unwrap();
+            store
+                .mark_provider_session_covered(&thread.id, ProviderId::Codex, 1)
+                .unwrap();
+        }
+        thread
+    }
+
+    async fn execute_test_turn(
+        store: &Arc<Mutex<BatonStore>>,
+        home: &std::path::Path,
+        adapter: SharedAdapter,
+        thread_id: &str,
+        text: &str,
+        skip_handoff: bool,
+        handoff_declined: bool,
+    ) -> Result<()> {
+        let adapters: Vec<SharedAdapter> = vec![adapter];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(ExecuteTurn {
+            store,
+            home,
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id,
+            text,
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff,
+            handoff_declined,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
+        .await
+    }
+
+    #[test]
+    fn an_absent_session_before_a_later_retry_needs_the_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.json"), "{}").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "absent session".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .start_turn_record(&thread.id, 1, ProviderId::Codex, Some("m"))
+                .unwrap();
+            store
+                .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+                .unwrap();
+        }
+        assert!(
+            !crate::provider_runtime::thread_retry_requires_handoff(
+                &store.lock().unwrap(),
+                home.path(),
+                &thread,
+                Some(1)
+            )
+            .unwrap(),
+            "a first-turn retry with no session has no prior context to send"
+        );
+        assert!(
+            crate::provider_runtime::thread_retry_requires_handoff(
+                &store.lock().unwrap(),
+                home.path(),
+                &thread,
+                Some(2)
+            )
+            .unwrap(),
+            "a later retry with no surviving session must carry the handoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_explicit_no_handoff_is_honored_on_a_binding_change() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = binding_change_retry_fixture(home.path(), &store);
+        let captured = Arc::new(Mutex::new(None));
+        let adapter: SharedAdapter = Arc::new(tokio::sync::Mutex::new(Box::new(CapturingAdapter {
+            provider: ProviderId::Codex,
+            prompt: captured.clone(),
+            session_id: Some("new-native".into()),
+        })
+            as Box<dyn BatonAdapter>));
+        execute_test_turn(
+            &store,
+            home.path(),
+            adapter,
+            &thread.id,
+            "retry",
+            true,
+            true,
+        )
+        .await
+        .expect("turn completes");
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            !prompt.contains(crate::handoff::NEW_HARNESS_INTRO)
+                && !prompt.contains("first question")
+                && !prompt.contains("first answer"),
+            "an explicit no-handoff choice must not be overridden: {prompt}"
+        );
+        assert_eq!(prompt.trim(), "retry");
+    }
+
+    #[tokio::test]
+    async fn a_failed_binding_turn_keeps_the_retry_handoff_signal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = binding_change_retry_fixture(home.path(), &store);
+        let adapter: SharedAdapter = Arc::new(tokio::sync::Mutex::new(Box::new(ScriptAdapter {
+            mode: AdapterMode::FailAfterEdit,
+        })
+            as Box<dyn BatonAdapter>));
+        let result = execute_test_turn(
+            &store,
+            home.path(),
+            adapter,
+            &thread.id,
+            "first retry",
+            false,
+            false,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the adapter failure settles as a failed turn"
+        );
+        let stale = store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .expect("the stale row must survive a failed spawn");
+        assert_eq!(stale.native_session_id, "old-native");
+        assert_eq!(stale.codex_profile.as_deref(), Some("profile-b"));
+        assert!(
+            crate::provider_runtime::thread_retry_requires_handoff(
+                &store.lock().unwrap(),
+                home.path(),
+                &thread,
+                Some(2)
+            )
+            .unwrap(),
+            "a failed turn before thread/start keeps the stale binding marker"
+        );
+
+        // A turn that starts a fresh session but fails before completing
+        // leaves a matching row with covered_turn 0; retrying still needs the
+        // handoff because the new thread never received the prior context.
+        let adapter: SharedAdapter = Arc::new(tokio::sync::Mutex::new(Box::new(ScriptAdapter {
+            mode: AdapterMode::Fail,
+        })
+            as Box<dyn BatonAdapter>));
+        let result = execute_test_turn(
+            &store,
+            home.path(),
+            adapter,
+            &thread.id,
+            "second retry",
+            false,
+            false,
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the adapter failure settles as a failed turn"
+        );
+        let fresh = store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .expect("the new session row");
+        assert_eq!(fresh.native_session_id, "native-fail");
+        assert_eq!(fresh.covered_turn, 0);
+        assert!(
+            crate::provider_runtime::thread_retry_requires_handoff(
+                &store.lock().unwrap(),
+                home.path(),
+                &thread,
+                Some(2)
+            )
+            .unwrap(),
+            "an uncovered fresh session still needs the handoff"
+        );
+    }
+
+    struct ModelRecordingAdapter {
+        provider: ProviderId,
+        model: Arc<Mutex<Option<String>>>,
+        auth_env: Arc<Mutex<Vec<(String, String)>>>,
+        session_id: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for ModelRecordingAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            self.provider.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn list_models(&mut self, _input: ModelListInput) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        async fn start_turn(
+            &mut self,
+            input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            *self.model.lock().unwrap() = Some(input.model);
+            *self.auth_env.lock().unwrap() = input.auth_env;
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "done".into(),
+                usage: None,
+                native_session_id: self.session_id.clone(),
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn read_account_usage(
+            &mut self,
+            auth_env: &[(String, String)],
+        ) -> Result<Option<crate::types::AccountUsageInfo>> {
+            *self.auth_env.lock().unwrap() = auth_env.to_vec();
+            Ok(None)
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_model_overrides_the_codex_profile_model() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex/work":"profile-model"},"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "model".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let model = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ModelRecordingAdapter {
+                provider: ProviderId::Codex,
+                model: model.clone(),
+                auth_env: Arc::new(Mutex::new(Vec::new())),
+                session_id: Some("native".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "first",
+            None,
+        )
+        .await
+        .expect("first turn");
+        assert_eq!(
+            model.lock().unwrap().clone().as_deref(),
+            Some("profile-model"),
+            "the active Baton profile defaultModels wins without a thread model"
+        );
+
+        // An external config edit applies to a thread with no stored model, so
+        // nothing stale freezes the previous profile default.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex/work":"profile-model-v2"},"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "second",
+            None,
+        )
+        .await
+        .expect("second turn");
+        assert_eq!(
+            model.lock().unwrap().clone().as_deref(),
+            Some("profile-model-v2"),
+            "an external profile edit applies when the thread stores no model"
+        );
+
+        store
+            .lock()
+            .unwrap()
+            .set_thread_model(&thread.id, "thread-model")
+            .unwrap();
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "third",
+            None,
+        )
+        .await
+        .expect("third turn");
+        assert_eq!(
+            model.lock().unwrap().clone().as_deref(),
+            Some("thread-model"),
+            "an explicit thread model overrides the profile model"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_profile_pin_carries_the_codex_profile_markers() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription","codexProfile":"baton-test-missing-profile"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "markers".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let model = Arc::new(Mutex::new(None));
+        let auth_env = Arc::new(Mutex::new(Vec::new()));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ModelRecordingAdapter {
+                provider: ProviderId::Codex,
+                model: model.clone(),
+                auth_env: auth_env.clone(),
+                session_id: Some("native".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "hello",
+            None,
+        )
+        .await
+        .expect("turn completes");
+        let env = auth_env.lock().unwrap().clone();
+        assert!(
+            env.contains(&(
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                "baton-test-missing-profile".to_string()
+            )),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&(
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                "invalid".to_string()
+            )),
+            "{env:?}"
+        );
     }
 
     #[tokio::test]
@@ -4763,6 +5634,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4794,6 +5666,109 @@ mod tests {
                 .profile
                 .as_deref(),
             Some("work")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_detached_session_profile_follows_the_global_choice() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "detached profile".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .upsert_provider_session_with_profile(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "deleted-profile-session",
+                    Some("m".into()),
+                    None,
+                    Some(""),
+                )
+                .unwrap();
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("fresh-session".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "next",
+            None,
+        )
+        .await
+        .expect("turn completes");
+
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains(crate::handoff::NEW_HARNESS_INTRO),
+            "a detached session starts a fresh thread with a handoff: {prompt}"
+        );
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store
+                .get_thread_profile(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("personal"),
+            "the unpinned thread follows the global active choice"
+        );
+        assert_eq!(
+            store
+                .get_provider_session(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("personal")
         );
     }
 
@@ -4896,6 +5871,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: true,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -4957,6 +5933,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: true,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -5088,6 +6065,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: true,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -5164,6 +6142,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: true,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -5250,6 +6229,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -5345,6 +6325,7 @@ mod tests {
             display_text: None,
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             drain_queued: false,
             engine_event_sender: &engine_sender,
@@ -5580,6 +6561,7 @@ mod tests {
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -5650,6 +6632,7 @@ mod tests {
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -5748,6 +6731,7 @@ mod tests {
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -5876,6 +6860,7 @@ mod tests {
             text: text.into(),
             permission_mode: PermissionMode::Default,
             skip_handoff: false,
+            handoff_declined: false,
             expected_provider: None,
             retry: false,
             drain_queued: false,
@@ -5979,6 +6964,7 @@ mod tests {
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -6089,6 +7075,7 @@ mod tests {
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: Some(key.clone()),
                 retry: false,
                 drain_queued: false,
@@ -6165,6 +7152,7 @@ mod tests {
                 text: "first prompt".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -6179,6 +7167,7 @@ mod tests {
                 text: "second prompt".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -6309,6 +7298,7 @@ mod tests {
                 text: "first prompt".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -6322,6 +7312,7 @@ mod tests {
                 text: "second prompt".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -6434,6 +7425,7 @@ mod tests {
                 text: "hello".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -6745,6 +7737,7 @@ mod tests {
                     text: "hello".into(),
                     permission_mode: PermissionMode::Default,
                     skip_handoff: false,
+                    handoff_declined: false,
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
@@ -6910,6 +7903,7 @@ mod tests {
                 provider,
                 request_id,
                 profile,
+                codex_profile_digest: _,
                 info,
                 error,
             } => {
@@ -6920,6 +7914,224 @@ mod tests {
                 let info = info.expect("adapter returned a snapshot");
                 assert_eq!(info.plan_type.as_deref(), Some("plus"));
                 assert_eq!(info.primary.expect("primary").used_percent, 12);
+            }
+            _ => unreachable!(),
+        }
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn rate_limit_read_keeps_a_provider_entry_pin_while_a_named_profile_is_active() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription","codexProfile":"baton-test-missing-profile"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "limits pin".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        // An explicit provider-entry pin is "" and must not follow the active
+        // named profile.
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "")
+            .unwrap();
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            IdleAdapter,
+        )
+            as Box<dyn BatonAdapter>))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+
+        let read = |request_id: u64| {
+            let command_sender = command_sender.clone();
+            let thread_id = thread.id.clone();
+            let cwd = thread.cwd.clone();
+            async move {
+                command_sender
+                    .send(EngineCommand::ReadRateLimits {
+                        thread_id,
+                        cwd,
+                        provider: ProviderId::Codex,
+                        request_id,
+                    })
+                    .unwrap();
+            }
+        };
+        read(9).await;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event @ EngineEvent::RateLimitsLoaded { .. }) = event_receiver.try_recv()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rate-limit event arrives");
+        match event {
+            EngineEvent::RateLimitsLoaded {
+                profile,
+                codex_profile_digest,
+                info,
+                ..
+            } => {
+                assert_eq!(profile, None, "the provider-entry pin wins");
+                assert_eq!(codex_profile_digest, None, "the base config has no digest");
+                assert!(info.is_some());
+            }
+            _ => unreachable!(),
+        }
+
+        // A named pin resolves the named profile and its digest together.
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        read(10).await;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event @ EngineEvent::RateLimitsLoaded { .. }) = event_receiver.try_recv()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rate-limit event arrives");
+        match event {
+            EngineEvent::RateLimitsLoaded {
+                profile,
+                codex_profile_digest,
+                ..
+            } => {
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert_eq!(codex_profile_digest.as_deref(), Some("invalid"));
+            }
+            _ => unreachable!(),
+        }
+        // An unpinned thread follows the global active profile at resolve time.
+        let unpinned = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "unpinned".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        command_sender
+            .send(EngineCommand::ReadRateLimits {
+                thread_id: unpinned.id.clone(),
+                cwd: unpinned.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 11,
+            })
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event @ EngineEvent::RateLimitsLoaded { .. }) = event_receiver.try_recv()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rate-limit event arrives");
+        match event {
+            EngineEvent::RateLimitsLoaded {
+                profile,
+                codex_profile_digest,
+                ..
+            } => {
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert_eq!(codex_profile_digest.as_deref(), Some("invalid"));
+            }
+            _ => unreachable!(),
+        }
+
+        // A legacy thread with a session profile and no pin follows the session.
+        let legacy = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "legacy".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session_with_profile(
+                &legacy.id,
+                ProviderId::Codex,
+                "native",
+                Some("m".into()),
+                None,
+                Some("work"),
+            )
+            .unwrap();
+        command_sender
+            .send(EngineCommand::ReadRateLimits {
+                thread_id: legacy.id.clone(),
+                cwd: legacy.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 12,
+            })
+            .unwrap();
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(event @ EngineEvent::RateLimitsLoaded { .. }) = event_receiver.try_recv()
+                {
+                    break event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("rate-limit event arrives");
+        match event {
+            EngineEvent::RateLimitsLoaded {
+                profile,
+                codex_profile_digest,
+                ..
+            } => {
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert_eq!(codex_profile_digest.as_deref(), Some("invalid"));
             }
             _ => unreachable!(),
         }
@@ -7002,6 +8214,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn engine_reads_account_usage_for_the_thread_effective_profile() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"codex":{"mode":"api","api_key":"base-key"},"profiles":{"codex":{"work":{"mode":"api","api_key":"work-key"},"personal":{"mode":"api","api_key":"personal-key"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "account usage profile".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let auth_env = Arc::new(Mutex::new(Vec::new()));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ModelRecordingAdapter {
+                provider: ProviderId::Codex,
+                model: Arc::new(Mutex::new(None)),
+                auth_env: auth_env.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        command_sender
+            .send(EngineCommand::ReadAccountUsage {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 9,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if event_receiver
+                    .try_recv()
+                    .is_ok_and(|event| matches!(event, EngineEvent::AccountUsageLoaded { .. }))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("account usage event arrives");
+        let captured = auth_env.lock().unwrap().clone();
+        assert!(
+            captured.contains(&("OPENAI_API_KEY".to_string(), "work-key".to_string())),
+            "account usage must resolve the pinned profile, not the global active one: {captured:?}"
+        );
+        assert!(
+            !captured.contains(&("OPENAI_API_KEY".to_string(), "personal-key".to_string())),
+            "{captured:?}"
+        );
+
+        // An explicit provider-entry pin must stay the provider entry instead
+        // of falling through to the global active profile.
+        let base_pin = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "account usage default pin".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&base_pin.id, ProviderId::Codex, "")
+            .unwrap();
+        auth_env.lock().unwrap().clear();
+        command_sender
+            .send(EngineCommand::ReadAccountUsage {
+                thread_id: base_pin.id.clone(),
+                cwd: base_pin.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 10,
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if event_receiver.try_recv().is_ok_and(|event| {
+                    matches!(
+                        event,
+                        EngineEvent::AccountUsageLoaded { request_id: 10, .. }
+                    )
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("default-pin account usage event arrives");
+        let captured = auth_env.lock().unwrap().clone();
+        assert!(
+            captured.contains(&("OPENAI_API_KEY".to_string(), "base-key".to_string())),
+            "a provider-entry pin must resolve the provider entry: {captured:?}"
+        );
+        assert!(
+            !captured.contains(&("OPENAI_API_KEY".to_string(), "personal-key".to_string())),
+            "{captured:?}"
+        );
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
     async fn engine_rejects_overlapping_turns_for_one_thread() {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let thread = store
@@ -7043,6 +8391,7 @@ mod tests {
                     text: text.into(),
                     permission_mode: PermissionMode::Default,
                     skip_handoff: false,
+                    handoff_declined: false,
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
@@ -7111,6 +8460,7 @@ mod tests {
                 text: "retry seed".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: true,
+                handoff_declined: false,
                 expected_provider: Some(crate::types::ProviderKey::from(ProviderId::Claude)),
                 retry: true,
                 drain_queued: false,
@@ -7189,6 +8539,7 @@ mod tests {
             text: "first".into(),
             permission_mode: PermissionMode::Default,
             skip_handoff: true,
+            handoff_declined: false,
             expected_provider: None,
             retry,
             drain_queued: false,
@@ -7292,6 +8643,7 @@ mod tests {
                     text: text.into(),
                     permission_mode: PermissionMode::Default,
                     skip_handoff: false,
+                    handoff_declined: false,
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
@@ -7371,6 +8723,7 @@ mod tests {
                 text: "second".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -7455,6 +8808,7 @@ mod tests {
                 text: "queued one".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: true,

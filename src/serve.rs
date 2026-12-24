@@ -586,6 +586,7 @@ impl EngineLink {
                 text: text.to_string(),
                 permission_mode,
                 skip_handoff,
+                handoff_declined: skip_handoff,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
@@ -601,6 +602,7 @@ impl EngineLink {
         text: &str,
         permission_mode: crate::types::PermissionMode,
         expected_provider: crate::types::ProviderKey,
+        skip_handoff: bool,
     ) -> bool {
         self.clear_live(thread_id);
         self.sender
@@ -609,7 +611,8 @@ impl EngineLink {
                 thread_id: thread_id.to_string(),
                 text: text.to_string(),
                 permission_mode,
-                skip_handoff: true,
+                skip_handoff,
+                handoff_declined: false,
                 expected_provider: Some(expected_provider),
                 retry: true,
                 drain_queued: false,
@@ -685,6 +688,7 @@ impl EngineLink {
                 text: text.to_string(),
                 permission_mode,
                 skip_handoff: false,
+                handoff_declined: false,
                 expected_provider: None,
                 retry: false,
                 drain_queued: true,
@@ -921,12 +925,8 @@ impl EnginePool {
 /// remote client sees it.
 fn event_secrets(home: &Path, root: &Path) -> Vec<String> {
     let config = crate::config::resolve_config(home, root);
-    crate::redact::collect(
-        config
-            .providers
-            .values()
-            .filter_map(|provider| provider.api_key.as_deref()),
-    )
+    let keys = crate::config::redaction_keys(home, &config);
+    crate::redact::collect(keys.iter().map(String::as_str))
 }
 
 fn start_engine(
@@ -3608,7 +3608,7 @@ fn handle_socket_line_with_pty(
     }
     if command == "retry" {
         let grant = grant.expect("retry requires a verified grant");
-        return retry_request(store, engine, &grant, id, &value);
+        return retry_request(store, home, engine, &grant, id, &value);
     }
     if command == "respond" {
         let grant = grant.expect("respond requires a verified grant");
@@ -3735,7 +3735,7 @@ fn handle_socket_line_with_pty(
     }
     if command == "threads" {
         let grant = grant.as_ref().expect("a read command verified its grant");
-        return match threads(store, grant, value.get("args"), engine) {
+        return match threads(store, home, grant, value.get("args"), engine) {
             Ok(mut response) => {
                 response["id"] = id;
                 response
@@ -4106,42 +4106,36 @@ fn thread_config_request(
             }
         }
     }
-    let default_model = || -> Option<String> {
-        match provider_key.builtin() {
-            Some(provider) => Some(
-                crate::config::resolve_config(home, &cwd)
-                    .for_provider(provider)
-                    .model
-                    .clone(),
-            ),
-            None => crate::config::configured_agents(home)
-                .ok()
-                .and_then(|agents| {
-                    agents
-                        .get(&provider_key)
-                        .and_then(|agent| agent.model.clone())
-                }),
-        }
-    };
-    let model = match args.get("model") {
+    // `Some(Some(model))` pins an explicit model, `Some(None)` clears the
+    // stored model so the resolved profile or provider default applies, and
+    // `None` leaves the thread's model and its provenance untouched.
+    let model_update: Option<Option<String>> = match args.get("model") {
         Some(Value::String(model)) => {
             let model = model.trim();
             if model.is_empty() || model.chars().count() > 256 {
                 return error_response(id, "malformed_line", "thread-config args.model is invalid");
             }
-            Some(model.to_string())
+            Some(Some(model.to_string()))
         }
-        Some(Value::Null) => default_model(),
+        // An explicit null clears the thread model so the resolved profile or
+        // provider default applies, and a provider switch without a model
+        // also inherits the new provider's default instead of carrying the old
+        // harness's model.
+        Some(Value::Null) => Some(None),
         None => {
             if provider_changed {
-                default_model()
+                Some(None)
             } else {
-                thread.current_model.clone()
+                None
             }
         }
         Some(_) => {
             return error_response(id, "malformed_line", "thread-config args.model is invalid")
         }
+    };
+    let model = match &model_update {
+        Some(model) => model.clone(),
+        None => thread.current_model.clone(),
     };
     let effort = match args.get("effort") {
         Some(Value::String(effort)) => {
@@ -4176,7 +4170,11 @@ fn thread_config_request(
             return error_response(id, "malformed_line", "thread-config args.effort is invalid")
         }
     };
-    if let Err(error) = store.set_thread_provider(&thread.id, &provider_key, model.clone()) {
+    let applied = match &model_update {
+        Some(model) => store.set_thread_provider(&thread.id, &provider_key, model.clone()),
+        None => store.set_thread_provider_keep_model(&thread.id, &provider_key),
+    };
+    if let Err(error) = applied {
         return error_response(id, "internal", error.to_string());
     }
     if let Err(error) = store.set_thread_effort(&thread.id, effort.as_deref()) {
@@ -4470,21 +4468,16 @@ fn task_start_request(
     let model = match args.get("model").and_then(Value::as_str) {
         Some(model) if !model.is_empty() && model.chars().count() <= 256 => Some(model.to_string()),
         Some(_) => return error_response(id, "malformed_line", "task-start args.model is invalid"),
-        None => match builtin {
-            Some(provider) => Some(
-                crate::config::resolve_config(home, &cwd)
-                    .for_provider(provider)
-                    .model
-                    .clone(),
-            ),
-            None => crate::config::configured_agents(home)
-                .ok()
-                .and_then(|agents| {
-                    agents
-                        .get(&provider_key)
-                        .and_then(|agent| agent.model.clone())
-                }),
-        },
+        // A built-in harness inherits the resolved profile/provider model;
+        // only an explicit model (or a configured agent's own model) is stored.
+        None if builtin.is_some() => None,
+        None => crate::config::configured_agents(home)
+            .ok()
+            .and_then(|agents| {
+                agents
+                    .get(&provider_key)
+                    .and_then(|agent| agent.model.clone())
+            }),
     };
     let effort = match args.get("effort").and_then(Value::as_str) {
         Some(effort) if crate::types::effort_values(&provider_key).contains(&effort) => {
@@ -4922,6 +4915,7 @@ const RETRY_OPERATION: &str = "retry";
 /// open work or a native session that already covers a later turn.
 fn retry_request(
     store: &BatonStore,
+    home: &std::path::Path,
     engine: Option<&EnginePool>,
     grant: &crate::store::GrantSummary,
     id: Value,
@@ -5038,7 +5032,9 @@ fn retry_request(
             format!("turn {turn} is not failed or unverified with a stored prompt"),
         );
     };
-    if let Ok(Some(session)) = store.get_provider_session(thread_id, thread.current_provider) {
+    if let Ok(Some(session)) =
+        crate::provider_runtime::current_session(store, home, &thread, thread.current_provider)
+    {
         if session.covered_turn > turn {
             return error_response(
                 id,
@@ -5059,6 +5055,15 @@ fn retry_request(
                 format!("turn {turn} has no stored user prompt"),
             )
         }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let needs_handoff = match crate::provider_runtime::thread_retry_requires_handoff(
+        store,
+        home,
+        &thread,
+        Some(turn),
+    ) {
+        Ok(required) => required,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
     let engine = match engine.engine_for(&cwd) {
@@ -5110,6 +5115,7 @@ fn retry_request(
         &prompt,
         thread.permission_mode,
         crate::types::ProviderKey::from(thread.current_provider),
+        !needs_handoff,
     );
     let _ = store.clear_live_reply(thread_id);
     if !accepted {
@@ -7595,6 +7601,7 @@ fn messages(
 
 fn threads(
     store: &BatonStore,
+    home: &Path,
     grant: &crate::store::GrantSummary,
     args: Option<&Value>,
     engine: Option<&EnginePool>,
@@ -7632,13 +7639,63 @@ fn threads(
     let approvals_by_thread = count_by_thread(&approvals);
     let questions_by_thread = count_by_thread(&questions);
     let mut listed = Vec::with_capacity(rows.len());
+    // Resolve each built-in (provider, effective profile, project cwd) once per
+    // request: inherited threads share the config and native profile reads
+    // instead of doing full filesystem work for every row on a hot listing RPC.
+    // The cwd is part of the key because a project `.codex/config.toml` can
+    // supply the base Codex model for its own threads. A configured agent
+    // resolves its model from one agent-map read per request, matching
+    // `provider_runtime::effective_thread_model`.
+    let configured_agents = crate::config::configured_agents(home).ok();
+    let mut model_cache: std::collections::HashMap<
+        (crate::types::ProviderId, Option<String>, String),
+        Option<String>,
+    > = std::collections::HashMap::new();
     for row in rows {
+        let model = match row.current_model.clone() {
+            Some(model) => Some(model),
+            None if row.provider_key.builtin().is_some() => {
+                let provider = row.current_provider;
+                let pin = store
+                    .thread_effective_profile(&row.id, provider)
+                    .ok()
+                    .flatten();
+                let key = (provider, pin, row.cwd.clone());
+                model_cache
+                    .entry(key.clone())
+                    .or_insert_with(|| {
+                        Some(
+                            crate::config::resolve_provider_config_pinned(
+                                provider,
+                                home,
+                                Path::new(&key.2),
+                                None,
+                                None,
+                                None,
+                                key.1.as_deref(),
+                            )
+                            .model,
+                        )
+                    })
+                    .clone()
+            }
+            None => Some(
+                configured_agents
+                    .as_ref()
+                    .and_then(|agents| {
+                        agents
+                            .get(&row.provider_key)
+                            .and_then(|agent| agent.model.clone())
+                    })
+                    .unwrap_or_else(|| "default".to_string()),
+            ),
+        };
         listed.push(json!({
             "id": row.id,
             "title": row.title,
             "cwd": row.cwd,
             "provider": row.provider_key.as_str(),
-            "model": row.current_model,
+            "model": model,
             "effort": row.reasoning_effort,
             "permission_mode": row.permission_mode.as_str(),
             "running_turns": store.count_open_turns(Some(&row.id))?,
@@ -9068,6 +9125,187 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn threads_resolve_a_configured_agent_model() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/echo","model":"agent-model"},"plain-agent":{"command":"/bin/echo"}}}"#,
+        )
+        .unwrap();
+        let with_model = store
+            .create_thread(NewThread {
+                title: "with model".into(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: Some(crate::types::ProviderKey::from_stored("my-agent")),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let plain = store
+            .create_thread(NewThread {
+                title: "plain".into(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: Some(crate::types::ProviderKey::from_stored("plain-agent")),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let listed = handle_socket_line(
+            &store,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 1,
+                "command": "threads",
+                "grant_id": &grant.summary.grant_id,
+                "secret": &grant.secret,
+                "args": null,
+            })
+            .to_string(),
+            None,
+        );
+        let rows = listed["result"]["threads"].as_array().unwrap();
+        let model_of = |id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .map(|row| row["model"].clone())
+        };
+        assert_eq!(
+            model_of(&with_model.id),
+            Some(Value::String("agent-model".into()))
+        );
+        assert_eq!(
+            model_of(&plain.id),
+            Some(Value::String("default".into())),
+            "a configured agent with no model matches effective_thread_model"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_resolve_project_codex_models_per_cwd() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{}}}}"#,
+        )
+        .unwrap();
+        for (project, model) in [
+            (&project_a, "project-a-model"),
+            (&project_b, "project-b-model"),
+        ] {
+            std::fs::create_dir_all(project.path().join(".codex")).unwrap();
+            std::fs::write(
+                project.path().join(".codex").join("config.toml"),
+                format!("model = \"{model}\"\n"),
+            )
+            .unwrap();
+        }
+        let a = store
+            .create_thread(NewThread {
+                title: "project a".into(),
+                cwd: project_a.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let b = store
+            .create_thread(NewThread {
+                title: "project b".into(),
+                cwd: project_b.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let listed = handle_socket_line(
+            &store,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 1,
+                "command": "threads",
+                "grant_id": &grant.summary.grant_id,
+                "secret": &grant.secret,
+                "args": null,
+            })
+            .to_string(),
+            None,
+        );
+        let rows = listed["result"]["threads"].as_array().unwrap();
+        let model_of = |id: &str| {
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .and_then(|row| row["model"].as_str())
+                .map(str::to_string)
+        };
+        assert_eq!(model_of(&a.id).as_deref(), Some("project-a-model"));
+        assert_eq!(model_of(&b.id).as_deref(), Some("project-b-model"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_resolve_the_profile_model_for_inherited_threads() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex/work":"profile-model"},"profiles":{"codex":{"work":{}}}}"#,
+        )
+        .unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "inherited".into(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let listed = handle_socket_line(
+            &store,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 1,
+                "command": "threads",
+                "grant_id": &grant.summary.grant_id,
+                "secret": &grant.secret,
+                "args": null,
+            })
+            .to_string(),
+            None,
+        );
+        let row = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == thread.id)
+            .expect("the inherited thread");
+        assert_eq!(row["model"], "profile-model");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn threads_report_pending_approvals_and_questions() {
         use crate::grants::{mint, GrantRequest, Scope};
 
@@ -10491,6 +10729,11 @@ exit 1
             "task-start",
             json!({"cwd": cwd, "provider": "codex"}),
         );
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{}}},"defaultModels":{"codex/work":"before-start-model"}}"#,
+        )
+        .unwrap();
         let started = request(
             &operate,
             3,
@@ -10516,6 +10759,11 @@ exit 1
         assert_eq!(missing_target["error"]["code"], "malformed_line");
         assert_eq!(started["ok"], true, "{started}");
         assert_eq!(started["result"]["thread"]["title"], "#21 Fix the uploader");
+        assert_eq!(
+            started["result"]["thread"]["model"],
+            Value::Null,
+            "task-start stores no inherited model: {started}"
+        );
         assert!(started["result"]["branch"]
             .as_str()
             .unwrap()
@@ -10524,6 +10772,26 @@ exit 1
             .as_str()
             .unwrap()
             .contains("Work on issue #21"));
+        let started_id = started["result"]["thread"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{}}},"defaultModels":{"codex/work":"after-start-model"}}"#,
+        )
+        .unwrap();
+        let relisted = request(&read, 4, "threads", Value::Null);
+        let relisted_row = relisted["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == started_id)
+            .expect("the started task thread");
+        assert_eq!(
+            relisted_row["model"], "after-start-model",
+            "the task thread follows a later profile/defaultModels edit"
+        );
         let audit = store.list_audit_events(20).unwrap();
         assert!(audit.iter().any(|event| event.action == "task.start"));
     }
@@ -10642,6 +10910,71 @@ exit 1
             json!({"thread": &thread.id, "effort": "default"}),
         );
         assert!(cleared["result"]["thread"]["effort"].is_null(), "{cleared}");
+        let after_effort = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(
+            after_effort.current_model.as_deref(),
+            Some("claude-sonnet-5-5"),
+            "an effort-only update keeps the stored model"
+        );
+        assert!(
+            after_effort.model_explicit,
+            "an effort-only update keeps the explicit provenance"
+        );
+
+        let reset = request(
+            &operate,
+            10,
+            "thread-config",
+            json!({"thread": &thread.id, "model": null}),
+        );
+        assert!(reset["result"]["thread"]["model"].is_null(), "{reset}");
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(
+            stored.current_model, None,
+            "a null model clears the stored override so the harness default applies"
+        );
+        assert!(
+            !stored.model_explicit,
+            "a null model clears the explicit provenance"
+        );
+        let quiet = request(
+            &operate,
+            12,
+            "thread-config",
+            json!({"thread": &thread.id, "effort": "high"}),
+        );
+        assert!(quiet["result"]["thread"]["model"].is_null(), "{quiet}");
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.current_model, None);
+        assert!(
+            !stored.model_explicit,
+            "an effort-only update keeps a cleared model inherited"
+        );
+        let listed = request(&read, 11, "threads", json!({"include_archived": true}));
+        let row = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"].as_str() == Some(thread.id.as_str()))
+            .unwrap();
+        let expected = crate::config::resolve_provider_config_pinned(
+            ProviderId::Claude,
+            home.path(),
+            std::path::Path::new(&stored.cwd),
+            None,
+            None,
+            None,
+            None,
+        )
+        .model;
+        assert_eq!(
+            row["model"], expected,
+            "the listing resolves the harness default for an inherited model"
+        );
+        assert_ne!(
+            row["model"], "claude-sonnet-5-5",
+            "clearing the thread model drops the previous explicit override"
+        );
 
         let audit = store.list_audit_events(20).unwrap();
         assert!(audit.iter().any(|event| {
@@ -13653,6 +13986,145 @@ exit 1
             Some(&engine),
         );
         assert_eq!(refused["error"]["code"], "session_coverage", "{refused}");
+    }
+
+    #[test]
+    fn remote_retry_honors_session_binding_changes() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"work":{},"personal":{}}}}"#,
+        )
+        .unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "retry profile".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(
+                &thread.id,
+                1,
+                "user",
+                Some("codex"),
+                None,
+                "original prompt",
+            )
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, Some("m"))
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 1, crate::types::TurnPhase::Failed, Some("boom"))
+            .unwrap();
+        let mut grant_request = GrantRequest::new(vec![Scope::Read, Scope::Operate]);
+        grant_request.project_allowlist = vec![root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()];
+        let grant = mint(&store, home.path(), &grant_request).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let engine = EnginePool::from_link(link);
+        let request = |id: u64, key: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"retry","grant_id":"{}","secret":"{}","args":{{"thread":"{}","turn":1,"idempotency_key":"{key}"}}}}"#,
+                grant.summary.grant_id, grant.secret, thread.id
+            )
+        };
+        let expect_skip =
+            |receiver: &mut tokio::sync::mpsc::UnboundedReceiver<crate::runtime::EngineCommand>,
+             expected: bool,
+             why: &str| {
+                match receiver.try_recv().expect("the retry reaches the engine") {
+                    crate::runtime::EngineCommand::Submit { skip_handoff, .. } => {
+                        assert_eq!(skip_handoff, expected, "{why}")
+                    }
+                    _ => panic!("expected a submit command"),
+                }
+            };
+
+        // A session opened under work is stale for a thread pinned to personal.
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "personal")
+            .unwrap();
+        store
+            .upsert_provider_session_with_profile(
+                &thread.id,
+                ProviderId::Codex,
+                "native-work",
+                None,
+                None,
+                Some("work"),
+            )
+            .unwrap();
+        let first =
+            handle_socket_line(&store, home.path(), &request(1, "r-profile"), Some(&engine));
+        assert_eq!(first["ok"], true, "{first}");
+        expect_skip(&mut receiver, false, "a stale binding carries the handoff");
+
+        // Returning to the session's own profile without a turn keeps it valid.
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let second = handle_socket_line(&store, home.path(), &request(2, "r-back"), Some(&engine));
+        assert_eq!(second["ok"], true, "{second}");
+        expect_skip(&mut receiver, true, "the matching session needs no handoff");
+
+        // A turn on personal replaced the session; returning to work is stale.
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "personal")
+            .unwrap();
+        store
+            .upsert_provider_session_with_profile(
+                &thread.id,
+                ProviderId::Codex,
+                "native-personal",
+                None,
+                None,
+                Some("personal"),
+            )
+            .unwrap();
+        store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let third = handle_socket_line(&store, home.path(), &request(3, "r-away"), Some(&engine));
+        assert_eq!(third["ok"], true, "{third}");
+        expect_skip(
+            &mut receiver,
+            false,
+            "a session replaced on another profile needs a fresh handoff",
+        );
+
+        // Deleting the profile that opened the session detaches it into a
+        // stale row; the next remote retry still carries the handoff.
+        store
+            .clear_profile_references(ProviderId::Codex, "personal")
+            .unwrap();
+        let fourth =
+            handle_socket_line(&store, home.path(), &request(4, "r-delete"), Some(&engine));
+        assert_eq!(fourth["ok"], true, "{fourth}");
+        expect_skip(
+            &mut receiver,
+            false,
+            "a deleted profile's detached session needs a fresh handoff",
+        );
     }
 
     #[test]

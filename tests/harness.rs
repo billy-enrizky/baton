@@ -428,6 +428,8 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
         model: "gemini-3.7-flash".into(),
         model_source: baton::config::ModelSource::Fallback,
         permission_mode: baton::types::PermissionMode::Default,
+        codex_profile: None,
+        codex_profile_digest: None,
     };
     assert_eq!(
         provider_auth_env(&config),
@@ -436,7 +438,11 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
             (
                 "GOOGLE_GEMINI_BASE_URL".to_string(),
                 "https://api.example.com".to_string()
-            )
+            ),
+            // A neutral key variable distinct from the native one also
+            // carries the resolved key, so a Baton child that resolves
+            // `apiKeyEnv` reads the same credential the parent resolved.
+            ("CODEX_API_KEY".to_string(), "provider_a-key".to_string())
         ]
     );
     let subscription = baton::config::EffectiveProviderConfig {

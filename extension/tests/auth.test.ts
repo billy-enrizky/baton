@@ -38,6 +38,7 @@ function profiles(status: "ready" | "cooling" | "signed_out"): ProviderProfiles 
         description: "subscription (harness login)",
         model: "",
         api_key_present: false,
+        codex_profile: null,
       },
     ],
   };

@@ -144,6 +144,7 @@ fn main() {
 
 fn main_result(started: Instant) -> Result<()> {
     let cli = cli::Cli::parse();
+    let launch_dir = std::env::current_dir()?;
     if let Some(grok_home) = cli
         .grok_home
         .as_deref()
@@ -153,11 +154,20 @@ fn main_result(started: Instant) -> Result<()> {
         // selected home on every spawned `grok` process, including resume.
         std::env::set_var("GROK_HOME", grok_home);
     }
-    let cwd = cli
-        .cwd
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir()?);
+    if let Some(codex_home) = cli.codex_home.as_deref().filter(|path| !path.is_empty()) {
+        // Native Codex profiles and the app-server both resolve against
+        // CODEX_HOME. Resolve a relative flag before exporting it so a resume
+        // child changing to the thread directory still reaches the selected
+        // home; keep an absolute home unchanged.
+        let codex_home = Path::new(codex_home);
+        let codex_home = if codex_home.is_absolute() {
+            codex_home.to_path_buf()
+        } else {
+            launch_dir.join(codex_home)
+        };
+        std::env::set_var("CODEX_HOME", codex_home);
+    }
+    let cwd = cli.cwd.clone().map(PathBuf::from).unwrap_or(launch_dir);
     let command = cli
         .command
         .clone()
@@ -688,16 +698,17 @@ fn main_result(started: Instant) -> Result<()> {
                         .ok()
                         .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()))
                 });
-                let model = cli.model.clone().unwrap_or_else(|| {
-                    agent_model.unwrap_or_else(|| resolved.for_provider(provider).model.clone())
-                });
+                // Keep the model unset unless the caller named one (or a
+                // configured agent carries its own): an inherited model must
+                // follow later profile/config edits.
+                let model = cli.model.clone().or(agent_model);
                 let provider_key = requested_agent.clone();
                 let mut thread = store.lock().unwrap().draft_thread(crate::store::NewThread {
                     title: baton::handoff::derive_title(&prompt),
                     cwd: cwd.to_string_lossy().to_string(),
                     current_provider: provider,
                     provider_key,
-                    current_model: Some(model),
+                    current_model: model,
                 });
                 thread.reasoning_effort = requested_effort.clone();
                 thread
@@ -785,7 +796,7 @@ fn main_result(started: Instant) -> Result<()> {
                 let guard = store.lock().unwrap();
                 if let Some(provider) = requested_provider {
                     if provider != thread.current_provider {
-                        let model = cli.model.clone().or_else(|| thread.current_model.clone());
+                        let model = cli.model.clone();
                         guard.set_thread_provider(&thread.id, provider, model.clone())?;
                         thread.current_provider = provider;
                         thread.provider_key = provider.into();
@@ -894,6 +905,7 @@ fn main_result(started: Instant) -> Result<()> {
                 text: prompt,
                 permission_mode,
                 skip_handoff,
+                handoff_declined: skip_handoff,
                 expected_provider: requested_agent.clone(),
                 retry: false,
                 drain_queued: false,
@@ -1331,8 +1343,8 @@ fn main_result(started: Instant) -> Result<()> {
                 )
             })?;
             let resolved = resolve_config(&home, &cwd);
-            let model = cli
-                .model
+            let explicit_model = cli.model.clone();
+            let coordinator_model = explicit_model
                 .clone()
                 .unwrap_or_else(|| resolved.for_provider(provider).model.clone());
             if requested_effort.is_some() && !provider.supports_effort() {
@@ -1345,7 +1357,7 @@ fn main_result(started: Instant) -> Result<()> {
             let plan = orchestrate::single_task_plan(
                 &prompt,
                 provider,
-                model.clone(),
+                explicit_model,
                 requested_effort.clone(),
             );
             std::fs::create_dir_all(&home)?;
@@ -1358,7 +1370,7 @@ fn main_result(started: Instant) -> Result<()> {
                 &home,
                 orchestrate::RunOptions {
                     coordinator_provider: provider,
-                    coordinator_model: &model,
+                    coordinator_model: &coordinator_model,
                     max_tasks: 1,
                     plan_path: Some(&plan_path),
                     permission_mode,
@@ -1685,12 +1697,8 @@ fn main_result(started: Instant) -> Result<()> {
             };
             let provider_config =
                 |thread: &baton::store::ThreadRow| -> Result<config::EffectiveProviderConfig> {
-                    let pin = match store.get_thread_profile(&thread.id, thread.current_provider)? {
-                        Some(profile) => Some(profile),
-                        None => store
-                            .get_provider_session(&thread.id, thread.current_provider)?
-                            .and_then(|session| session.profile),
-                    };
+                    let pin =
+                        store.thread_effective_profile(&thread.id, thread.current_provider)?;
                     Ok(config::resolve_provider_config_pinned(
                         thread.current_provider,
                         &home,
@@ -1858,14 +1866,7 @@ fn main_result(started: Instant) -> Result<()> {
                 .as_deref()
                 .and_then(ProviderId::parse)
                 .unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
-            let signed_out: std::collections::HashSet<String> = store
-                .list_profile_sign_outs()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|row| row.provider == provider)
-                .map(|row| row.profile)
-                .collect();
-            match baton::profile_cooldown::advance(&home, &store, provider, &signed_out) {
+            match baton::profile_cooldown::advance(&home, &store, provider) {
                 Ok(baton::profile_cooldown::Advance::NotNeeded) => {}
                 Ok(baton::profile_cooldown::Advance::Moved { from, to, reason }) => {
                     let cause = match reason {
@@ -2021,9 +2022,11 @@ fn main_result(started: Instant) -> Result<()> {
                 match result {
                     Ok(thread) => thread,
                     Err(error) => {
-                        if let Some((provider, native_id, _)) = native_session.as_ref() {
+                        if let Some(fork) = native_session.as_ref() {
                             anyhow::bail!(
-                                "{provider} native fork {native_id} was created, but the transcript fork failed: {error}"
+                                "{} native fork {} was created, but the transcript fork failed: {error}",
+                                fork.provider,
+                                fork.native_session_id
                             );
                         }
                         return Err(error);
@@ -2036,18 +2039,8 @@ fn main_result(started: Instant) -> Result<()> {
                 transcript_turn = Some(cutoff);
                 forked
             };
-            if let Some((native_provider, native_id, model)) = native_session.as_ref() {
-                let profile = store
-                    .get_provider_session(&source.id, *native_provider)?
-                    .and_then(|session| session.profile);
-                store.upsert_provider_session_with_profile(
-                    &forked.id,
-                    *native_provider,
-                    native_id,
-                    Some(model.clone()),
-                    None,
-                    profile.as_deref(),
-                )?;
+            if let Some(fork) = native_session.as_ref() {
+                provider_runtime::copy_provider_session_binding(&store, &forked.id, fork)?;
             }
             if json {
                 println!(
@@ -2064,8 +2057,10 @@ fn main_result(started: Instant) -> Result<()> {
                         "native": native,
                         "native_session_provider": native_session
                             .as_ref()
-                            .map(|(provider, _, _)| provider.as_str()),
-                        "native_session_id": native_session.as_ref().map(|(_, id, _)| id),
+                            .map(|fork| fork.provider.as_str()),
+                        "native_session_id": native_session
+                            .as_ref()
+                            .map(|fork| fork.native_session_id.as_str()),
                     }))?
                 );
             } else {
@@ -2312,7 +2307,6 @@ fn main_result(started: Instant) -> Result<()> {
                     &cwd,
                     &home,
                     provider,
-                    &model,
                     max_tasks,
                     plan_path.as_deref(),
                     permission_mode,
@@ -3181,7 +3175,6 @@ fn main_result(started: Instant) -> Result<()> {
                 }
                 return Ok(());
             }
-            let resolved = resolve_config(&home, &cwd);
             let threads = match thread_id {
                 Some(thread_id) => vec![resolve_thread(&store, &thread_id)?],
                 None => store.list_threads(None)?,
@@ -3196,9 +3189,8 @@ fn main_result(started: Instant) -> Result<()> {
                     continue;
                 }
                 let totals = sum_usage(&rows);
-                let model = thread.current_model.clone().unwrap_or_else(|| {
-                    resolved.for_provider(thread.current_provider).model.clone()
-                });
+                let model =
+                    baton::provider_runtime::effective_thread_model(&store, &home, &thread)?;
                 if json {
                     entries.push(serde_json::json!({
                         "thread_id": thread.id,
@@ -4445,11 +4437,7 @@ fn main_result(started: Instant) -> Result<()> {
                     }
                 },
             };
-            let resolved = resolve_config(&home, Path::new(&thread.cwd));
-            let model = thread
-                .current_model
-                .clone()
-                .unwrap_or_else(|| resolved.for_provider(thread.current_provider).model.clone());
+            let model = baton::provider_runtime::effective_thread_model(&store, &home, &thread)?;
             let turn_records = store.list_turn_records(&thread.id)?;
             let turn_count = turn_records.len();
             let latest_turn = turn_records
@@ -4542,10 +4530,7 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                 }
             };
-            let pin = match store.get_thread_profile(&thread.id, provider)? {
-                Some(profile) => Some(profile),
-                None => session.profile.clone(),
-            };
+            let pin = store.thread_effective_profile(&thread.id, provider)?;
             let provider_config = config::resolve_provider_config_pinned(
                 provider,
                 &home,
@@ -4555,19 +4540,28 @@ fn main_result(started: Instant) -> Result<()> {
                 None,
                 pin.as_deref(),
             );
-            crate::provider_runtime::ensure_session_profile(
-                provider,
-                &session,
-                provider_config.profile.as_deref(),
-            )?;
-            let command = resume::build(provider, &session.native_session_id, fork)?;
+            crate::provider_runtime::ensure_session_profile(provider, &session, &provider_config)?;
+            let codex_home = paths::codex_global_home();
             if print {
+                // Marker-only: never call provider_auth_env here, so a lazy
+                // apiKeyCommand cannot run for a command that only prints.
+                let flags = config::codex_profile_spawn_flags(&codex_home, &provider_config)?;
+                let command = resume::build_with_codex_flags(
+                    provider,
+                    &session.native_session_id,
+                    fork,
+                    &flags,
+                )?;
                 println!("{}", command.shell_line());
                 return Ok(());
             }
+            let auth_env = config::provider_auth_env(&provider_config);
+            let flags = config::codex_profile_spawn_flags_for(&codex_home, &auth_env)?;
+            let command =
+                resume::build_with_codex_flags(provider, &session.native_session_id, fork, &flags)?;
             let mut process = std::process::Command::new(&command.program);
             process.args(&command.args).current_dir(&thread.cwd);
-            for (key, value) in config::provider_auth_env(&provider_config) {
+            for (key, value) in auth_env {
                 process.env(key, value);
             }
             let status = process
@@ -6944,11 +6938,7 @@ fn run_chat(
                     .ok()
                     .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()))
             });
-            let model = cli
-                .model
-                .clone()
-                .or(agent_model)
-                .or_else(|| Some(resolved.for_provider(provider).model.clone()));
+            let model = cli.model.clone().or(agent_model);
             let mut thread = guard_draft_thread(&store, provider, model, cwd)?;
             if let Some(agent) = requested_agent.as_ref() {
                 thread.provider_key = agent.clone();

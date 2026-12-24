@@ -68,6 +68,12 @@ pub struct ThreadRow {
     /// reported as a built-in one.
     pub provider_key: crate::types::ProviderKey,
     pub current_model: Option<String>,
+    /// True when `current_model` is the user's explicit choice, false when the
+    /// model is inherited from the resolved profile or provider default. A
+    /// profile switch, edit, or delete clears only an inherited model; a
+    /// legacy row with a stored model defaults to false so a switch still
+    /// follows the new profile.
+    pub model_explicit: bool,
     pub reasoning_effort: Option<String>,
     pub permission_mode: PermissionMode,
     pub goal: Option<String>,
@@ -477,6 +483,11 @@ pub struct ProviderSessionRow {
     /// The named profile that opened this native session, if any. A turn with
     /// a different profile must not resume it.
     pub profile: Option<String>,
+    /// The native Codex profile that opened this session, if any. A turn or
+    /// native operation under a different binding must not reuse it.
+    pub codex_profile: Option<String>,
+    /// The digest of that native Codex profile's args, or `"invalid"`.
+    pub codex_profile_digest: Option<String>,
     /// Highest turn this provider's native session has already seen.
     pub covered_turn: i64,
 }
@@ -689,6 +700,9 @@ pub struct ProfileCooldownRow {
     pub profile: String,
     pub until: String,
     pub updated_at: String,
+    /// The native Codex profile digest that was active when the cooldown was
+    /// recorded. A different current binding makes the row stale.
+    pub codex_profile_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -696,6 +710,9 @@ pub struct ProfileSignOutRow {
     pub provider: ProviderId,
     pub profile: String,
     pub signed_out_at: String,
+    /// The native Codex profile digest that was active when the sign-out was
+    /// recorded. A different current binding makes the row stale.
+    pub codex_profile_digest: Option<String>,
 }
 
 /// One provider child to record: its identity, its owner, and where it runs.
@@ -920,7 +937,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 36;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -975,6 +992,7 @@ CREATE TABLE IF NOT EXISTS threads (
   cwd TEXT NOT NULL,
   current_provider TEXT NOT NULL,
   current_model TEXT,
+  model_explicit INTEGER NOT NULL DEFAULT 0,
   reasoning_effort TEXT,
   permission_mode TEXT NOT NULL DEFAULT 'default',
   goal TEXT,
@@ -1398,6 +1416,7 @@ const SCHEMA_COMPLETENESS_SQL: &str = "\
 SELECT
     threads.permission_mode,
     threads.reasoning_effort,
+    threads.model_explicit,
     threads.goal,
     threads.goal_paused,
     threads.goal_started_at,
@@ -1415,6 +1434,8 @@ SELECT
     threads.context_model,
     provider_sessions.covered_turn,
     provider_sessions.profile,
+    provider_sessions.codex_profile,
+    provider_sessions.codex_profile_digest,
     provider_processes.process_start,
     turns.owner_grant_id,
     turns.profile,
@@ -1445,9 +1466,12 @@ SELECT
     profile_cooldowns.profile,
     profile_cooldowns.until,
     profile_cooldowns.updated_at,
+    profile_cooldowns.codex_profile_digest,
     profile_sign_outs.provider,
     profile_sign_outs.profile,
     profile_sign_outs.signed_out_at,
+    profile_sign_outs.codex_profile_digest,
+    provider_rate_limits.codex_profile_digest,
     live_replies.thread_id,
     live_replies.text,
     live_replies.updated_at,
@@ -1472,6 +1496,7 @@ fn schema_is_complete(db: &Connection) -> bool {
 const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("threads", "permission_mode"),
     ("threads", "reasoning_effort"),
+    ("threads", "model_explicit"),
     ("threads", "goal"),
     ("threads", "goal_paused"),
     ("threads", "session_mode"),
@@ -1486,6 +1511,8 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("threads", "context_model"),
     ("provider_sessions", "covered_turn"),
     ("provider_sessions", "profile"),
+    ("provider_sessions", "codex_profile"),
+    ("provider_sessions", "codex_profile_digest"),
     ("provider_processes", "process_start"),
     ("turns", "owner_grant_id"),
     ("turns", "profile"),
@@ -1521,9 +1548,12 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("profile_cooldowns", "profile"),
     ("profile_cooldowns", "until"),
     ("profile_cooldowns", "updated_at"),
+    ("profile_cooldowns", "codex_profile_digest"),
     ("profile_sign_outs", "provider"),
     ("profile_sign_outs", "profile"),
     ("profile_sign_outs", "signed_out_at"),
+    ("profile_sign_outs", "codex_profile_digest"),
+    ("provider_rate_limits", "codex_profile_digest"),
     ("live_replies", "thread_id"),
     ("live_replies", "text"),
     ("live_replies", "updated_at"),
@@ -1572,8 +1602,19 @@ fn apply_schema(db: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column(db, "provider_sessions", "profile", "TEXT")?;
+    ensure_column(db, "provider_sessions", "codex_profile", "TEXT")?;
+    ensure_column(db, "provider_sessions", "codex_profile_digest", "TEXT")?;
+    ensure_column(db, "profile_cooldowns", "codex_profile_digest", "TEXT")?;
+    ensure_column(db, "profile_sign_outs", "codex_profile_digest", "TEXT")?;
+    ensure_column(db, "provider_rate_limits", "codex_profile_digest", "TEXT")?;
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
     ensure_column(db, "threads", "role", "TEXT")?;
+    ensure_column(
+        db,
+        "threads",
+        "model_explicit",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column(db, "turns", "owner_grant_id", "TEXT")?;
     ensure_column(db, "turns", "profile", "TEXT")?;
     ensure_column(db, "turns", "owner_pid", "INTEGER")?;
@@ -1886,6 +1927,7 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         provider_key: crate::types::ProviderKey::from_stored(&provider),
         current_provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
         current_model: row.get(4)?,
+        model_explicit: row.get::<_, i64>(21)? != 0,
         reasoning_effort: row.get(11)?,
         permission_mode: PermissionMode::parse(&permission_mode).unwrap_or(PermissionMode::Default),
         goal: row.get(8)?,
@@ -1954,11 +1996,11 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
     })
 }
 
-const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at";
+const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at, model_explicit";
 
 /// The same list with table aliases, for queries that join another table.
 /// Keep the order identical to `THREAD_COLUMNS`: `map_thread` reads positions.
-const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at";
+const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at, t.model_explicit";
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
@@ -2207,8 +2249,8 @@ impl BatonStore {
             .map(|path| path.to_string_lossy().to_string())
             .or_else(|| Path::new(&input.cwd).is_dir().then(|| input.cwd.clone()));
         self.write_execute(
-            "INSERT INTO threads (id, title, cwd, current_provider, current_model, permission_mode, goal, goal_paused, session_mode, created_at, updated_at, project_root) VALUES (?, ?, ?, ?, ?, 'default', NULL, 0, ?, ?, ?, ?)",
-            params![id, input.title, input.cwd, provider_key.as_str(), input.current_model, session_mode.as_str(), now, now, project_root],
+            "INSERT INTO threads (id, title, cwd, current_provider, current_model, model_explicit, permission_mode, goal, goal_paused, session_mode, created_at, updated_at, project_root) VALUES (?, ?, ?, ?, ?, ?, 'default', NULL, 0, ?, ?, ?, ?)",
+            params![id, input.title, input.cwd, provider_key.as_str(), input.current_model, input.current_model.is_some() as i64, session_mode.as_str(), now, now, project_root],
         )?;
         Ok(ThreadRow {
             id,
@@ -2216,6 +2258,7 @@ impl BatonStore {
             cwd: input.cwd,
             provider_key,
             current_provider: input.current_provider,
+            model_explicit: input.current_model.is_some(),
             current_model: input.current_model,
             reasoning_effort: None,
             permission_mode: PermissionMode::Default,
@@ -2676,13 +2719,14 @@ impl BatonStore {
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         tx.execute(
-            "INSERT INTO threads (id, title, cwd, current_provider, current_model, reasoning_effort, permission_mode, goal, goal_paused, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO threads (id, title, cwd, current_provider, current_model, model_explicit, reasoning_effort, permission_mode, goal, goal_paused, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 title,
                 source.cwd,
                 source.provider_key.as_str(),
                 source.current_model,
+                source.model_explicit as i64,
                 source.reasoning_effort,
                 source.permission_mode.as_str(),
                 source.goal,
@@ -3593,6 +3637,7 @@ impl BatonStore {
             cwd: input.cwd,
             provider_key,
             current_provider: input.current_provider,
+            model_explicit: input.current_model.is_some(),
             current_model: input.current_model,
             reasoning_effort: None,
             permission_mode: PermissionMode::Default,
@@ -3799,27 +3844,60 @@ impl BatonStore {
         provider: ProviderId,
         info: &crate::types::RateLimitInfo,
     ) -> Result<()> {
+        self.save_rate_limits_for(provider, None, info)
+    }
+
+    /// Records the snapshot with the native Codex profile digest that produced
+    /// it, so a later binding change does not surface another provider's
+    /// windows.
+    pub fn save_rate_limits_for(
+        &self,
+        provider: ProviderId,
+        codex_profile_digest: Option<&str>,
+        info: &crate::types::RateLimitInfo,
+    ) -> Result<()> {
         self.write_execute(
-            "INSERT INTO provider_rate_limits (provider, info, updated_at) VALUES (?, ?, ?)
-             ON CONFLICT(provider) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at",
-            params![provider.as_str(), serde_json::to_string(info)?, now_iso()],
+            "INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest) VALUES (?, ?, ?, ?)
+             ON CONFLICT(provider) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at, codex_profile_digest = excluded.codex_profile_digest",
+            params![
+                provider.as_str(),
+                serde_json::to_string(info)?,
+                now_iso(),
+                codex_profile_digest
+            ],
         )?;
         Ok(())
     }
 
     pub fn load_rate_limits(&self) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
+        self.load_rate_limits_matching(|_| None)
+    }
+
+    /// Loads only the snapshots whose stored digest matches the caller's
+    /// expected digest for that provider.
+    pub fn load_rate_limits_matching(
+        &self,
+        expected: impl Fn(ProviderId) -> Option<String>,
+    ) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
         let mut statement = self
             .db
-            .prepare("SELECT provider, info FROM provider_rate_limits")?;
+            .prepare("SELECT provider, info, codex_profile_digest FROM provider_rate_limits")?;
         let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })?;
         let mut limits = HashMap::new();
         for row in rows {
-            let (provider, info) = row?;
+            let (provider, info, digest) = row?;
             let Some(provider) = ProviderId::parse(&provider) else {
                 continue;
             };
+            if digest != expected(provider) {
+                continue;
+            }
             if let Ok(info) = serde_json::from_str(&info) {
                 limits.insert(provider, info);
             }
@@ -4045,17 +4123,44 @@ impl BatonStore {
         model: Option<String>,
     ) -> Result<()> {
         let provider: crate::types::ProviderKey = provider.into();
+        let explicit = model.is_some() as i64;
         self.write_execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, updated_at = ? WHERE id = ?",
-            params![provider.as_str(), model, now_iso(), id],
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, updated_at = ? WHERE id = ?",
+            params![provider.as_str(), model, explicit, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Re-points a thread at a provider without touching its stored model or
+    /// its explicit/inherited provenance, for a config update that leaves the
+    /// model as it found it.
+    pub fn set_thread_provider_keep_model(
+        &self,
+        id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+    ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
+        self.write_execute(
+            "UPDATE threads SET current_provider = ?, updated_at = ? WHERE id = ?",
+            params![provider.as_str(), now_iso(), id],
         )?;
         Ok(())
     }
 
     pub fn set_thread_model(&self, id: &str, model: &str) -> Result<()> {
         self.write_execute(
-            "UPDATE threads SET current_model = ?, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET current_model = ?, model_explicit = 1, updated_at = ? WHERE id = ?",
             params![model, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a thread's explicit model so its resolved profile/config default
+    /// applies again.
+    pub fn clear_thread_model(&self, id: &str) -> Result<()> {
+        self.write_execute(
+            "UPDATE threads SET current_model = NULL, model_explicit = 0, updated_at = ? WHERE id = ?",
+            params![now_iso(), id],
         )?;
         Ok(())
     }
@@ -4066,14 +4171,15 @@ impl BatonStore {
         &self,
         id: &str,
         provider: impl Into<crate::types::ProviderKey>,
-        model: &str,
+        model: Option<&str>,
         effort: Option<&str>,
         role: &str,
     ) -> Result<()> {
         let provider: crate::types::ProviderKey = provider.into();
+        let explicit = model.is_some() as i64;
         let changed = self.write_execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, reasoning_effort = ?, role = ?, session_mode = 'single', updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = ?)",
-            params![provider.as_str(), model, effort, role, now_iso(), id, id],
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = ?, reasoning_effort = ?, role = ?, session_mode = 'single', updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = ?)",
+            params![provider.as_str(), model, explicit, effort, role, now_iso(), id, id],
         )?;
         if changed != 1 {
             anyhow::bail!("a role can only be pinned on a thread with no turns");
@@ -4663,17 +4769,57 @@ impl BatonStore {
         rollout_path: Option<String>,
         profile: Option<&str>,
     ) -> Result<()> {
+        self.upsert_provider_session_with_binding(
+            thread_id,
+            provider,
+            native_session_id,
+            model,
+            rollout_path,
+            profile,
+            None,
+            None,
+        )
+    }
+
+    /// Records the Baton profile and native Codex profile binding that opened
+    /// this session. A later turn or native operation under a different
+    /// binding must not resume it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_provider_session_with_binding(
+        &self,
+        thread_id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+        native_session_id: &str,
+        model: Option<String>,
+        rollout_path: Option<String>,
+        profile: Option<&str>,
+        codex_profile: Option<&str>,
+        codex_profile_digest: Option<&str>,
+    ) -> Result<()> {
         let provider = provider.into();
         self.write_execute(
-            r#"INSERT INTO provider_sessions (thread_id, provider, native_session_id, model, rollout_path, profile, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+            r#"INSERT INTO provider_sessions (thread_id, provider, native_session_id, model, rollout_path, profile, codex_profile, codex_profile_digest, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (thread_id, provider) DO UPDATE SET
+                 covered_turn = CASE WHEN native_session_id = excluded.native_session_id THEN covered_turn ELSE 0 END,
                  native_session_id = excluded.native_session_id,
                  model = COALESCE(excluded.model, model),
                  rollout_path = COALESCE(excluded.rollout_path, rollout_path),
                  profile = excluded.profile,
+                 codex_profile = excluded.codex_profile,
+                 codex_profile_digest = excluded.codex_profile_digest,
                  updated_at = excluded.updated_at"#,
-            params![thread_id, provider.as_str(), native_session_id, model, rollout_path, profile, now_iso()],
+            params![
+                thread_id,
+                provider.as_str(),
+                native_session_id,
+                model,
+                rollout_path,
+                profile,
+                codex_profile,
+                codex_profile_digest,
+                now_iso()
+            ],
         )?;
         Ok(())
     }
@@ -4706,6 +4852,26 @@ impl BatonStore {
         Ok(())
     }
 
+    /// The Baton profile a thread's provider resolves: the explicit pin
+    /// (including an empty pin for the provider entry), then the profile that
+    /// opened its native session, then `None` to follow the active choice.
+    pub fn thread_effective_profile(
+        &self,
+        thread_id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+    ) -> Result<Option<String>> {
+        let provider = provider.into();
+        if let Some(pin) = self.get_thread_profile(thread_id, provider.clone())? {
+            return Ok(Some(pin));
+        }
+        Ok(self
+            .get_provider_session(thread_id, provider)?
+            .and_then(|session| session.profile)
+            // A detached session row (`''` after its profile was deleted) is
+            // not a pin; let an unpinned thread follow the global choice.
+            .filter(|profile| !profile.is_empty()))
+    }
+
     pub fn get_thread_profile(
         &self,
         thread_id: &str,
@@ -4731,17 +4897,34 @@ impl BatonStore {
         profile: &str,
         until: &str,
     ) -> Result<()> {
+        self.set_profile_cooldown_for(provider, profile, None, until)
+    }
+
+    /// Records the native Codex profile digest active when the cooldown was
+    /// observed. A later binding change makes this row stale for that profile.
+    pub fn set_profile_cooldown_for(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        codex_profile_digest: Option<&str>,
+        until: &str,
+    ) -> Result<()> {
         let now = now_iso();
         self.write_execute(
-            r#"INSERT INTO profile_cooldowns (provider, profile, until, updated_at)
-               VALUES (?, ?, ?, ?)
+            r#"INSERT INTO profile_cooldowns (provider, profile, until, updated_at, codex_profile_digest)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT (provider, profile) DO UPDATE SET
                  until = CASE
-                   WHEN excluded.until > profile_cooldowns.until THEN excluded.until
-                   ELSE profile_cooldowns.until
+                   WHEN profile_cooldowns.codex_profile_digest IS excluded.codex_profile_digest
+                     THEN CASE
+                       WHEN excluded.until > profile_cooldowns.until THEN excluded.until
+                       ELSE profile_cooldowns.until
+                     END
+                   ELSE excluded.until
                  END,
-                 updated_at = excluded.updated_at"#,
-            params![provider.as_str(), profile, until, now],
+                 updated_at = excluded.updated_at,
+                 codex_profile_digest = excluded.codex_profile_digest"#,
+            params![provider.as_str(), profile, until, now, codex_profile_digest],
         )?;
         Ok(())
     }
@@ -4754,10 +4937,21 @@ impl BatonStore {
         provider: ProviderId,
         profile: &str,
     ) -> Result<Option<String>> {
+        self.get_profile_cooldown_for(provider, profile, None)
+    }
+
+    /// The stored reset instant only when the row belongs to `codex_profile_digest`.
+    /// A row from another native profile is stale and reports no cooldown.
+    pub fn get_profile_cooldown_for(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        codex_profile_digest: Option<&str>,
+    ) -> Result<Option<String>> {
         self.db
             .query_row(
-                "SELECT until FROM profile_cooldowns WHERE provider = ? AND profile = ?",
-                params![provider.as_str(), profile],
+                "SELECT until FROM profile_cooldowns WHERE provider = ? AND profile = ? AND codex_profile_digest IS ?",
+                params![provider.as_str(), profile, codex_profile_digest],
                 |row| row.get(0),
             )
             .optional()
@@ -4775,9 +4969,18 @@ impl BatonStore {
     /// Marks a named profile signed out. The mark is set only when Baton saw
     /// the failure or a sign-out, and a successful turn clears it.
     pub fn mark_profile_signed_out(&self, provider: ProviderId, profile: &str) -> Result<()> {
+        self.mark_profile_signed_out_for(provider, profile, None)
+    }
+
+    pub fn mark_profile_signed_out_for(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        codex_profile_digest: Option<&str>,
+    ) -> Result<()> {
         self.write_execute(
-            "INSERT OR REPLACE INTO profile_sign_outs (provider, profile, signed_out_at) VALUES (?, ?, ?)",
-            params![provider.as_str(), profile, now_iso()],
+            "INSERT OR REPLACE INTO profile_sign_outs (provider, profile, signed_out_at, codex_profile_digest) VALUES (?, ?, ?, ?)",
+            params![provider.as_str(), profile, now_iso(), codex_profile_digest],
         )?;
         Ok(())
     }
@@ -4790,17 +4993,33 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Clears a sign-out marker only when it belongs to the same native Codex
+    /// profile digest. A successful turn under one digest must not erase a
+    /// sign-out recorded under another.
+    pub fn clear_profile_signed_out_for(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        codex_profile_digest: Option<&str>,
+    ) -> Result<()> {
+        self.write_execute(
+            "DELETE FROM profile_sign_outs WHERE provider = ? AND profile = ? AND codex_profile_digest IS ?",
+            params![provider.as_str(), profile, codex_profile_digest],
+        )?;
+        Ok(())
+    }
+
     pub fn list_profile_sign_outs(&self) -> Result<Vec<ProfileSignOutRow>> {
         let mut statement = self.db.prepare(
-            "SELECT provider, profile, signed_out_at FROM profile_sign_outs ORDER BY provider, profile",
+            "SELECT provider, profile, signed_out_at, codex_profile_digest FROM profile_sign_outs ORDER BY provider, profile",
         )?;
         let rows = statement.query_map([], |row| {
             let provider: String = row.get(0)?;
-            Ok((provider, row.get(1)?, row.get(2)?))
+            Ok((provider, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
         let mut sign_outs = Vec::new();
         for row in rows {
-            let (provider, profile, signed_out_at) = row?;
+            let (provider, profile, signed_out_at, codex_profile_digest) = row?;
             let Some(provider) = ProviderId::parse(&provider) else {
                 continue;
             };
@@ -4808,6 +5027,7 @@ impl BatonStore {
                 provider,
                 profile,
                 signed_out_at,
+                codex_profile_digest,
             });
         }
         Ok(sign_outs)
@@ -4815,15 +5035,15 @@ impl BatonStore {
 
     pub fn list_profile_cooldowns(&self) -> Result<Vec<ProfileCooldownRow>> {
         let mut statement = self.db.prepare(
-            "SELECT provider, profile, until, updated_at FROM profile_cooldowns ORDER BY provider, profile",
+            "SELECT provider, profile, until, updated_at, codex_profile_digest FROM profile_cooldowns ORDER BY provider, profile",
         )?;
         let rows = statement.query_map([], |row| {
             let provider: String = row.get(0)?;
-            Ok((provider, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((provider, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
         })?;
         let mut cooldowns = Vec::new();
         for row in rows {
-            let (provider, profile, until, updated_at) = row?;
+            let (provider, profile, until, updated_at, codex_profile_digest) = row?;
             let Some(provider) = ProviderId::parse(&provider) else {
                 continue;
             };
@@ -4832,6 +5052,7 @@ impl BatonStore {
                 profile,
                 until,
                 updated_at,
+                codex_profile_digest,
             });
         }
         Ok(cooldowns)
@@ -4942,6 +5163,10 @@ impl BatonStore {
     /// provider entry, and native sessions opened under that profile are
     /// deleted so a later turn cannot adopt the missing account. Returns
     /// `(pins_cleared, sessions_cleared)`.
+    /// Detaches a deleted profile from every thread. Pins move to the provider
+    /// entry and native sessions keep their row with an empty profile, which
+    /// makes the binding predicate treat them as stale so the next turn (or
+    /// retry) starts a fresh native session with the handoff window.
     pub fn clear_profile_references(
         &self,
         provider: impl Into<crate::types::ProviderKey>,
@@ -4957,7 +5182,7 @@ impl BatonStore {
             params![now_iso(), provider.as_str(), profile],
         )?;
         let sessions = write.execute(
-            "DELETE FROM provider_sessions WHERE provider = ? AND profile = ?",
+            "UPDATE provider_sessions SET profile = '' WHERE provider = ? AND profile = ?",
             params![provider.as_str(), profile],
         )?;
         write.execute(
@@ -5082,7 +5307,7 @@ impl BatonStore {
         let provider = provider.into();
         self.db
             .query_row(
-                "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn, profile FROM provider_sessions WHERE thread_id = ? AND provider = ?",
+                "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn, profile, codex_profile, codex_profile_digest FROM provider_sessions WHERE thread_id = ? AND provider = ?",
                 params![thread_id, provider.as_str()],
                 |row| {
                     let provider: String = row.get(1)?;
@@ -5094,6 +5319,8 @@ impl BatonStore {
                         rollout_path: row.get(4)?,
                         updated_at: row.get(5)?,
                         profile: row.get(7)?,
+                        codex_profile: row.get(8)?,
+                        codex_profile_digest: row.get(9)?,
                         covered_turn: row.get(6)?,
                     })
                 },
@@ -5166,7 +5393,7 @@ impl BatonStore {
 
     pub fn list_provider_sessions(&self, thread_id: &str) -> Result<Vec<ProviderSessionRow>> {
         let mut statement = self.db.prepare(
-            "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn, profile FROM provider_sessions WHERE thread_id = ? ORDER BY provider",
+            "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn, profile, codex_profile, codex_profile_digest FROM provider_sessions WHERE thread_id = ? ORDER BY provider",
         )?;
         let rows = statement
             .query_map(params![thread_id], |row| {
@@ -5179,6 +5406,8 @@ impl BatonStore {
                     rollout_path: row.get(4)?,
                     updated_at: row.get(5)?,
                     profile: row.get(7)?,
+                    codex_profile: row.get(8)?,
+                    codex_profile_digest: row.get(9)?,
                     covered_turn: row.get(6)?,
                 })
             })?
@@ -5208,6 +5437,7 @@ impl BatonStore {
                         provider_key: crate::types::ProviderKey::from_stored(&provider),
                         current_provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
                         current_model: row.get(4)?,
+                        model_explicit: row.get::<_, i64>(21)? != 0,
                         reasoning_effort: row.get(11)?,
                         permission_mode: PermissionMode::parse(&permission_mode)
                             .unwrap_or(PermissionMode::Default),
@@ -9125,6 +9355,38 @@ mod tests {
     }
 
     #[test]
+    fn clear_profile_signed_out_for_matches_the_digest() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .mark_profile_signed_out_for(ProviderId::Codex, "work", Some("aaaaaaaaaaaaaaaa"))
+            .unwrap();
+        store
+            .clear_profile_signed_out_for(ProviderId::Codex, "work", Some("bbbbbbbbbbbbbbbb"))
+            .unwrap();
+        let rows = store.list_profile_sign_outs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].codex_profile_digest.as_deref(),
+            Some("aaaaaaaaaaaaaaaa")
+        );
+        store
+            .clear_profile_signed_out_for(ProviderId::Codex, "work", Some("aaaaaaaaaaaaaaaa"))
+            .unwrap();
+        assert!(store.list_profile_sign_outs().unwrap().is_empty());
+        store
+            .mark_profile_signed_out_for(ProviderId::Codex, "", None)
+            .unwrap();
+        store
+            .clear_profile_signed_out_for(ProviderId::Codex, "", Some("aaaaaaaaaaaaaaaa"))
+            .unwrap();
+        assert_eq!(store.list_profile_sign_outs().unwrap().len(), 1);
+        store
+            .clear_profile_signed_out_for(ProviderId::Codex, "", None)
+            .unwrap();
+        assert!(store.list_profile_sign_outs().unwrap().is_empty());
+    }
+
+    #[test]
     fn a_current_version_store_repairs_a_missing_profile_sign_outs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");
@@ -10118,6 +10380,145 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the full path adds the missing column");
+    }
+
+    #[test]
+    fn a_version_34_store_gains_the_codex_binding_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE provider_sessions;
+             CREATE TABLE provider_sessions (
+               thread_id TEXT,
+               provider TEXT,
+               native_session_id TEXT,
+               model TEXT,
+               rollout_path TEXT,
+               updated_at TEXT,
+               covered_turn INTEGER NOT NULL DEFAULT 0,
+               profile TEXT,
+               PRIMARY KEY (thread_id, provider)
+             );
+             DROP TABLE profile_cooldowns;
+             CREATE TABLE profile_cooldowns (
+               provider TEXT,
+               profile TEXT,
+               until TEXT,
+               updated_at TEXT,
+               PRIMARY KEY (provider, profile)
+             );
+             DROP TABLE profile_sign_outs;
+             CREATE TABLE profile_sign_outs (
+               provider TEXT,
+               profile TEXT,
+               signed_out_at TEXT,
+               PRIMARY KEY (provider, profile)
+             );
+             DROP TABLE provider_rate_limits;
+             CREATE TABLE provider_rate_limits (
+               provider TEXT PRIMARY KEY,
+               info TEXT NOT NULL,
+               updated_at TEXT NOT NULL
+             );
+             PRAGMA user_version = 34;",
+        )
+        .unwrap();
+        drop(db);
+
+        let store = BatonStore::open(&path).unwrap();
+        for (table, column) in [
+            ("provider_sessions", "codex_profile"),
+            ("provider_sessions", "codex_profile_digest"),
+            ("profile_cooldowns", "codex_profile_digest"),
+            ("profile_sign_outs", "codex_profile_digest"),
+            ("provider_rate_limits", "codex_profile_digest"),
+            ("threads", "model_explicit"),
+        ] {
+            let found: i64 = store
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "{table}.{column} is added on reopen");
+        }
+        let thread = store
+            .create_thread(NewThread {
+                title: "upgrade".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "native",
+                None,
+                None,
+                None,
+                Some("litellm-ergo"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        let row = store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.codex_profile.as_deref(), Some("litellm-ergo"));
+        assert_eq!(
+            row.codex_profile_digest.as_deref(),
+            Some("b90a7eabd017798e")
+        );
+    }
+
+    #[test]
+    fn set_thread_provider_keep_model_preserves_the_model_and_its_provenance() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "keep".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        // A legacy row carries a stored model with inherited provenance.
+        store
+            .db
+            .execute(
+                "UPDATE threads SET current_model = 'legacy', model_explicit = 0 WHERE id = ?",
+                params![thread.id],
+            )
+            .unwrap();
+        store
+            .set_thread_provider_keep_model(&thread.id, ProviderId::Claude)
+            .unwrap();
+        let row = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(row.current_provider, ProviderId::Claude);
+        assert_eq!(row.current_model.as_deref(), Some("legacy"));
+        assert!(
+            !row.model_explicit,
+            "keeping the model keeps its inherited provenance"
+        );
+
+        store
+            .set_thread_provider(&thread.id, ProviderId::Codex, Some("explicit".into()))
+            .unwrap();
+        store
+            .set_thread_provider_keep_model(&thread.id, ProviderId::Claude)
+            .unwrap();
+        let row = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(row.current_model.as_deref(), Some("explicit"));
+        assert!(row.model_explicit, "an explicit model stays explicit");
     }
 
     #[test]
@@ -13963,5 +14364,230 @@ CREATE TABLE audit_events (
         assert!(stored.goal.is_none());
         assert!(stored.goal_started_at.is_none());
         assert!(stored.goal_paused_at.is_none());
+    }
+
+    #[test]
+    fn provider_session_codex_binding_round_trips_and_legacy_rows_are_base() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "binding".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session(&thread.id, ProviderId::Codex, "legacy", None, None)
+            .unwrap();
+        let legacy = store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.codex_profile, None);
+        assert_eq!(legacy.codex_profile_digest, None);
+
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "bound",
+                Some("gpt-6.4".into()),
+                None,
+                Some("work"),
+                Some("litellm-ergo"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        let bound = store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bound.native_session_id, "bound");
+        assert_eq!(bound.profile.as_deref(), Some("work"));
+        assert_eq!(bound.codex_profile.as_deref(), Some("litellm-ergo"));
+        assert_eq!(
+            bound.codex_profile_digest.as_deref(),
+            Some("b90a7eabd017798e")
+        );
+        let listed = store.list_provider_sessions(&thread.id).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].codex_profile.as_deref(), Some("litellm-ergo"));
+
+        // Updating the same native session keeps its coverage, while a fresh
+        // native session starts at covered_turn 0 so a retry after a binding
+        // change still carries the handoff.
+        store
+            .mark_provider_session_covered(&thread.id, ProviderId::Codex, 3)
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "bound",
+                None,
+                None,
+                Some("work"),
+                Some("litellm-ergo"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_provider_session(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .covered_turn,
+            3
+        );
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "fresh",
+                None,
+                None,
+                Some("work"),
+                Some("litellm-ergo"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        let fresh = store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.native_session_id, "fresh");
+        assert_eq!(fresh.covered_turn, 0);
+
+        // Clearing the profile columns writes NULL, which a base config matches.
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "bound",
+                None,
+                None,
+                Some("work"),
+                None,
+                None,
+            )
+            .unwrap();
+        let base = store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(base.codex_profile, None);
+        assert_eq!(base.codex_profile_digest, None);
+    }
+
+    #[test]
+    fn profile_state_is_tagged_by_codex_profile_digest() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .set_profile_cooldown_for(
+                ProviderId::Codex,
+                "work",
+                Some("b90a7eabd017798e"),
+                "2026-12-30T00:00:00Z",
+            )
+            .unwrap();
+        let cooldowns = store.list_profile_cooldowns().unwrap();
+        assert_eq!(cooldowns.len(), 1);
+        assert_eq!(
+            cooldowns[0].codex_profile_digest.as_deref(),
+            Some("b90a7eabd017798e")
+        );
+
+        store
+            .mark_profile_signed_out_for(ProviderId::Codex, "work", Some("b90a7eabd017798e"))
+            .unwrap();
+        let sign_outs = store.list_profile_sign_outs().unwrap();
+        assert_eq!(sign_outs.len(), 1);
+        assert_eq!(
+            sign_outs[0].codex_profile_digest.as_deref(),
+            Some("b90a7eabd017798e")
+        );
+
+        let info = crate::types::RateLimitInfo {
+            plan_type: Some("plus".into()),
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reported_at: "2026-12-24T03:00:00Z".into(),
+        };
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("b90a7eabd017798e"), &info)
+            .unwrap();
+        let matching = store
+            .load_rate_limits_matching(|_| Some("b90a7eabd017798e".to_string()))
+            .unwrap();
+        assert!(matching.contains_key(&ProviderId::Codex));
+        let stale = store
+            .load_rate_limits_matching(|_| Some("0123456789abcdef".to_string()))
+            .unwrap();
+        assert!(!stale.contains_key(&ProviderId::Codex));
+        assert!(
+            !store
+                .load_rate_limits()
+                .unwrap()
+                .contains_key(&ProviderId::Codex),
+            "an untagged read does not match a tagged snapshot"
+        );
+    }
+
+    #[test]
+    fn a_cooldown_from_another_digest_is_replaced_not_extended() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .set_profile_cooldown_for(
+                ProviderId::Codex,
+                "work",
+                Some("digest-a"),
+                "2026-12-30T18:00:00Z",
+            )
+            .unwrap();
+        // Same digest keeps the later instant.
+        store
+            .set_profile_cooldown_for(
+                ProviderId::Codex,
+                "work",
+                Some("digest-a"),
+                "2026-12-29T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_profile_cooldown_for(ProviderId::Codex, "work", Some("digest-a"))
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-30T18:00:00Z")
+        );
+        // A different digest replaces the row instead of inheriting the old reset.
+        store
+            .set_profile_cooldown_for(
+                ProviderId::Codex,
+                "work",
+                Some("digest-b"),
+                "2026-12-29T00:00:00Z",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_profile_cooldown_for(ProviderId::Codex, "work", Some("digest-b"))
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-29T00:00:00Z")
+        );
+        assert_eq!(
+            store
+                .get_profile_cooldown_for(ProviderId::Codex, "work", Some("digest-a"))
+                .unwrap(),
+            None
+        );
     }
 }

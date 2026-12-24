@@ -172,7 +172,7 @@ writeFileSync(
   JSON.stringify({
     profiles: {
       codex: {
-        work: { mode: "subscription" },
+        work: { mode: "subscription", codexProfile: "litellm-ergo" },
         personal: { mode: "api", apiKeyEnv: "BATON_PROFILE_TEST_KEY" },
       },
     },
@@ -241,6 +241,10 @@ writeFileSync(
 writeFileSync(
   join(codexHome, "config.toml"),
   'model = "gpt-fixture"\n\n[mcp_servers.fixture-mcp]\ncommand = "echo"\n\n[mcp_servers.fixture-mcp.env]\nAPI_KEY = "fixture-secret"\n',
+);
+writeFileSync(
+  join(codexHome, "litellm-ergo.config.toml"),
+  'model_provider = "litellm"\nmodel = "gpt-fixture-native"\n',
 );
 const codexSessionDir = join(codexHome, "sessions", "2026", "12", "23");
 mkdirSync(codexSessionDir, { recursive: true });
@@ -3959,10 +3963,18 @@ try {
   if ((await codexProfiles.getAttribute("data-profile-active")) !== "default") {
     throw new Error("Codex did not start on the default profile");
   }
+  const workLabel = await codexProfiles
+    .locator('select[name="profile-codex"] option[value="work"]')
+    .textContent();
+  if (workLabel?.trim() !== "work (codex: litellm-ergo)") {
+    throw new Error(`profile option label is wrong: ${workLabel}`);
+  }
   await codexProfiles.locator('select[name="profile-codex"]').selectOption("work");
   await codexProfiles.locator('[data-action="use-profile"]').click();
   await workspace
-    .locator("[data-profile-message]", { hasText: "codex account set to work" })
+    .locator("[data-profile-message]", {
+      hasText: "codex account set to work (codex: litellm-ergo)",
+    })
     .waitFor({ timeout: 15000 });
   const profileConfig = JSON.parse(
     readFileSync(join(batonHome, "config.json"), "utf8"),

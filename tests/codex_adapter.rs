@@ -2898,3 +2898,159 @@ async fn codex_adapter_reports_collab_and_subagent_activity() {
         "subAgentActivity finish: {finished:?}"
     );
 }
+
+async fn fake_server_recording_start(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    recorded: tokio::sync::mpsc::UnboundedSender<(String, Value)>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                let _ = recorded.send((
+                    method.clone(),
+                    frame.get("params").cloned().unwrap_or(Value::Null),
+                ));
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-t1", "path": "/rollout.jsonl" } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                let _ = recorded.send((
+                    method.clone(),
+                    frame.get("params").cloned().unwrap_or(Value::Null),
+                ));
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-1", "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": { "threadId": "native-t1", "delta": "ok" }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "turn": { "id": "turn-1", "status": "completed" }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn recorded_start_params(effort: Option<&str>) -> (Value, Value) {
+    let (recorded_sender, mut recorded) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_recording_start(
+                server_read,
+                server_write,
+                recorded_sender.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "native-model".into(),
+                effort: effort.map(str::to_string),
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        )
+        .await
+        .expect("turn should complete");
+    let mut thread_start = None;
+    let mut turn_start = None;
+    for _ in 0..2 {
+        let (method, params) = tokio::time::timeout(Duration::from_secs(2), recorded.recv())
+            .await
+            .expect("start params arrive")
+            .expect("start params channel");
+        if method == "thread/start" {
+            thread_start = Some(params);
+        } else if method == "turn/start" {
+            turn_start = Some(params);
+        }
+    }
+    adapter.dispose().await.unwrap();
+    (
+        thread_start.expect("thread/start captured"),
+        turn_start.expect("turn/start captured"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_start_payload_matches_the_codex_profile_model() {
+    let (thread_start, turn_start) = recorded_start_params(Some("high")).await;
+    assert_eq!(thread_start["model"], "native-model");
+    assert_eq!(turn_start["model"], "native-model");
+    assert_eq!(turn_start["summary"], "detailed");
+    assert_eq!(turn_start["effort"], "high");
+
+    let (thread_start, turn_start) = recorded_start_params(None).await;
+    assert_eq!(thread_start["model"], "native-model");
+    assert_eq!(turn_start["model"], "native-model");
+    assert_eq!(turn_start["summary"], "detailed");
+    assert!(
+        turn_start.get("effort").is_none(),
+        "effort is omitted when the thread stores none: {turn_start}"
+    );
+}

@@ -120,7 +120,10 @@ pub fn build(
                 .as_deref()
                 .and_then(ProviderId::parse)
                 .or(Some(thread.current_provider)),
-            model: message.model.clone().or_else(|| thread.current_model.clone()),
+            model: message
+                .model
+                .clone()
+                .or_else(|| thread.current_model.clone()),
             phase: Some("imported".to_string()),
             started_at: Some(message.created_at.clone()),
             ended_at: Some(message.created_at.clone()),
@@ -263,6 +266,7 @@ mod tests {
             provider_key: ProviderId::Codex.into(),
             current_provider: ProviderId::Codex,
             current_model: Some("model".into()),
+            model_explicit: true,
             reasoning_effort: None,
             permission_mode: crate::types::PermissionMode::Default,
             goal: None,
@@ -337,7 +341,12 @@ mod tests {
             },
             created_at: String::new(),
         }];
-        let rows = build(&thread(), &[turn(1, TurnPhase::Completed)], &messages, &usage);
+        let rows = build(
+            &thread(),
+            &[turn(1, TurnPhase::Completed)],
+            &messages,
+            &usage,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].tool_calls.len(), 2);
         assert_eq!(rows[0].tool_calls[0].ok, Some(true));

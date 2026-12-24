@@ -227,6 +227,7 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             provider,
             key,
             info,
+            ..
         } => json!({
             "type": "rate_limits",
             "provider": provider.as_str(),
@@ -355,6 +356,8 @@ mod tests {
                 local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }),
+            profile: crate::adapters::TurnProfileSnapshot::Unspecified,
+            codex_profile_digest: None,
         };
         let value = turn_event_json("thread-1", &event);
         assert_eq!(value["type"], "rate_limits");
@@ -386,13 +389,12 @@ mod tests {
                 local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }),
+            profile: crate::adapters::TurnProfileSnapshot::Unspecified,
+            codex_profile_digest: None,
         };
         let value = turn_event_json("thread-1", &event);
         assert_eq!(value["provider"], "antigravity");
-        assert_eq!(
-            value["rate_limits"]["windows"][0]["label"],
-            "Gemini 5-hour"
-        );
+        assert_eq!(value["rate_limits"]["windows"][0]["label"], "Gemini 5-hour");
         assert_eq!(value["rate_limits"]["windows"][0]["used_percent"], 10);
     }
 
@@ -419,6 +421,8 @@ mod tests {
                 local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }),
+            profile: crate::adapters::TurnProfileSnapshot::Unspecified,
+            codex_profile_digest: None,
         };
         let value = turn_event_json("thread-1", &event);
         assert_eq!(value["rate_limits"]["spend"]["unit"], "usd");

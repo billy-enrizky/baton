@@ -47,18 +47,49 @@ pub fn build_codex_adapter_with_recorder(
     cwd: &std::path::Path,
     recorder: ProcessRecorder,
 ) -> SharedAdapter {
+    build_codex_adapter_with_recorder_and_home(cwd, recorder, crate::paths::codex_global_home())
+}
+
+pub fn build_codex_adapter_with_recorder_and_home(
+    cwd: &std::path::Path,
+    recorder: ProcessRecorder,
+    codex_home: std::path::PathBuf,
+) -> SharedAdapter {
     // Every Codex spawn path (engine, fork, resume, compact) builds here, so a
     // configured wrapper cannot be bypassed.
     let (program, leading) = crate::config::configured_command_override(ProviderId::Codex)
         .unwrap_or_else(|| ("codex".to_string(), Vec::new()));
+    codex_adapter_for_command(program, leading, cwd, recorder, codex_home)
+}
+
+/// The full argv for a Codex spawn: the configured override's leading arguments,
+/// the native profile `-c` flags, then `app-server`.
+fn codex_spawn_args(
+    leading: &[String],
+    codex_home: &std::path::Path,
+    auth_env: &[(String, String)],
+) -> Result<Vec<String>> {
+    let profile_flags = crate::config::codex_profile_spawn_flags_for(codex_home, auth_env)?;
+    let mut args = leading.to_vec();
+    args.extend(profile_flags);
+    args.push("app-server".to_string());
+    Ok(args)
+}
+
+fn codex_adapter_for_command(
+    program: String,
+    leading: Vec<String>,
+    cwd: &std::path::Path,
+    recorder: ProcessRecorder,
+    codex_home: std::path::PathBuf,
+) -> SharedAdapter {
     let cwd_for_codex = cwd.to_path_buf();
     let spawn_program = program.clone();
-    let spawn_leading = leading.clone();
     let spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> Result<TransportHalves> {
+            let args = codex_spawn_args(&leading, &codex_home, auth_env)?;
             let mut command = tokio::process::Command::new(&spawn_program);
-            command.args(&spawn_leading);
-            command.args(["app-server"]);
+            command.args(&args);
             command.current_dir(&cwd_for_codex);
             command.stdin(std::process::Stdio::piped());
             command.stdout(std::process::Stdio::piped());
@@ -249,12 +280,7 @@ fn pinned_provider_config(
     source: &ThreadRow,
     provider: ProviderId,
 ) -> Result<crate::config::EffectiveProviderConfig> {
-    let pin = match store.get_thread_profile(&source.id, provider)? {
-        Some(profile) => Some(profile),
-        None => store
-            .get_provider_session(&source.id, provider)?
-            .and_then(|session| session.profile),
-    };
+    let pin = store.thread_effective_profile(&source.id, provider)?;
     Ok(crate::config::resolve_provider_config_pinned(
         provider,
         home,
@@ -266,22 +292,202 @@ fn pinned_provider_config(
     ))
 }
 
-/// A native session belongs to the account that opened it. A fork, rewind, or
-/// resume under a different profile must not reuse that session id.
+/// The thread model for display and diagnostics: an explicit thread model
+/// wins, otherwise the pin/session profile's resolved harness default applies.
+/// A stored model is cleared whenever a binding changes, so an inherited model
+/// never sticks after a profile or config edit.
+pub fn effective_thread_model(
+    store: &BatonStore,
+    home: &Path,
+    thread: &ThreadRow,
+) -> Result<String> {
+    if let Some(model) = thread.current_model.clone() {
+        return Ok(model);
+    }
+    if thread.provider_key.builtin().is_some() {
+        let config = pinned_provider_config(store, home, thread, thread.current_provider)?;
+        return Ok(config.model);
+    }
+    Ok(crate::config::configured_agents(home)
+        .ok()
+        .and_then(|agents| {
+            agents
+                .get(&thread.provider_key)
+                .and_then(|agent| agent.model.clone())
+        })
+        .unwrap_or_else(|| "default".to_string()))
+}
+
+/// Whether a retry or auto-continuation must carry the handoff window. A
+/// surviving stale session row, a provider/profile change since the last turn
+/// (including a profile the user switched away from and back to after another
+/// turn replaced the session), or a lost session after a profile change all
+/// require it.
+pub fn thread_retry_requires_handoff(
+    store: &BatonStore,
+    home: &Path,
+    thread: &ThreadRow,
+    retry_turn: Option<i64>,
+) -> Result<bool> {
+    let provider = thread.current_provider;
+    let config = pinned_provider_config(store, home, thread, provider)?;
+    if let Some(session) = store.get_provider_session(&thread.id, provider)? {
+        if !session_binding_matches(&session, &config) {
+            return Ok(true);
+        }
+        if let Some(turn) = retry_turn {
+            // A fresh session records its id before its first turn completes.
+            // Retrying a later turn while it still covers nothing before that
+            // turn means the new thread never received the prior context.
+            if session.covered_turn < turn.saturating_sub(1) {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let last_turn = store
+        .list_turn_records(&thread.id)?
+        .into_iter()
+        .rev()
+        .find(|turn| turn.turn > 0);
+    // No surviving session row means no native context: retrying a later turn
+    // must carry the handoff even when the profile did not change.
+    Ok(retry_turn.is_some_and(|turn| turn > 1)
+        || last_turn
+            .is_some_and(|turn| turn.provider != provider || turn.profile != config.profile))
+}
+
+/// True when a stored native session still belongs to the current Baton
+/// profile and native Codex profile binding.
+pub fn session_binding_matches(
+    session: &crate::store::ProviderSessionRow,
+    current: &crate::config::EffectiveProviderConfig,
+) -> bool {
+    session_binding_matches_parts(
+        session,
+        current.profile.as_deref(),
+        current.codex_profile.as_deref(),
+        current.codex_profile_digest.as_deref(),
+    )
+}
+
+pub fn session_binding_matches_parts(
+    session: &crate::store::ProviderSessionRow,
+    profile: Option<&str>,
+    codex_profile: Option<&str>,
+    codex_profile_digest: Option<&str>,
+) -> bool {
+    session.profile.as_deref() == profile
+        && session.codex_profile.as_deref() == codex_profile
+        && session.codex_profile_digest.as_deref() == codex_profile_digest
+}
+
+/// The thread's provider session only when it still matches the current
+/// profile and native Codex profile binding. A stale session reads as absent
+/// so previews, coverage checks, and retry guards never trust its coverage.
+pub fn current_session(
+    store: &BatonStore,
+    home: &Path,
+    thread: &ThreadRow,
+    provider: ProviderId,
+) -> Result<Option<crate::store::ProviderSessionRow>> {
+    let Some(session) = store.get_provider_session(&thread.id, provider)? else {
+        return Ok(None);
+    };
+    let current = pinned_provider_config(store, home, thread, provider)?;
+    Ok(session_binding_matches(&session, &current).then_some(session))
+}
+
+/// A native session belongs to the account and native profile that opened it.
+/// A fork, rewind, resume, or compaction under a different binding must not
+/// reuse that session id.
 pub fn ensure_session_profile(
     provider: ProviderId,
     session: &crate::store::ProviderSessionRow,
-    current_profile: Option<&str>,
+    current: &crate::config::EffectiveProviderConfig,
 ) -> Result<()> {
-    if session.profile.as_deref() != current_profile {
+    if session.profile.as_deref() != current.profile.as_deref() {
+        let active = current.profile.as_deref().unwrap_or("default");
+        if session.profile.as_deref() == Some("") {
+            anyhow::bail!(
+                "the {provider} session was opened with a profile that has been deleted, but the active profile is {active}; switch the profile or start a new session"
+            );
+        }
         anyhow::bail!(
             "the {provider} session was opened with profile {}, but the active profile is {}; switch the profile or start a new session",
             session.profile.as_deref().unwrap_or("default"),
-            current_profile.unwrap_or("default")
+            active
+        );
+    }
+    if provider == ProviderId::Codex
+        && (session.codex_profile.as_deref() != current.codex_profile.as_deref()
+            || session.codex_profile_digest.as_deref() != current.codex_profile_digest.as_deref())
+    {
+        anyhow::bail!(
+            "the {provider} session was opened with codex profile {} (digest {}), but the active codex profile is {} (digest {}); switch the profile or start a new session",
+            session.codex_profile.as_deref().unwrap_or("none"),
+            session.codex_profile_digest.as_deref().unwrap_or("none"),
+            current.codex_profile.as_deref().unwrap_or("none"),
+            current.codex_profile_digest.as_deref().unwrap_or("none"),
         );
     }
     Ok(())
 }
+
+/// The profile binding a native fork inherits from the source row validated
+/// before the provider call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionBindingSnapshot {
+    pub profile: Option<String>,
+    pub codex_profile: Option<String>,
+    pub codex_profile_digest: Option<String>,
+}
+
+impl SessionBindingSnapshot {
+    fn from_row(row: &crate::store::ProviderSessionRow) -> Self {
+        Self {
+            profile: row.profile.clone(),
+            codex_profile: row.codex_profile.clone(),
+            codex_profile_digest: row.codex_profile_digest.clone(),
+        }
+    }
+}
+
+/// A native fork result: the provider session id, the model, and the binding
+/// snapshot validated against the source row before the provider call. The
+/// caller copies this snapshot instead of re-reading the source row after the
+/// provider fork.
+#[derive(Debug, Clone)]
+pub struct NativeFork {
+    pub provider: ProviderId,
+    pub native_session_id: String,
+    pub model: String,
+    pub binding: SessionBindingSnapshot,
+}
+
+/// Copies a forked native session row, including the Baton profile and native
+/// Codex profile binding that opened it, onto the new thread.
+pub fn copy_provider_session_binding(
+    store: &BatonStore,
+    target_thread: &str,
+    fork: &NativeFork,
+) -> Result<()> {
+    store.upsert_provider_session_with_binding(
+        target_thread,
+        fork.provider,
+        &fork.native_session_id,
+        Some(fork.model.clone()),
+        None,
+        fork.binding.profile.as_deref(),
+        fork.binding.codex_profile.as_deref(),
+        fork.binding.codex_profile_digest.as_deref(),
+    )
+}
+
+type ValidatedNativeSession<'a> = (
+    &'a crate::store::ProviderSessionRow,
+    &'a crate::config::EffectiveProviderConfig,
+);
 
 /// What a native fork should copy. A default fork carries the cutoff resolved
 /// before the provider call so the call can recheck the source and the commit
@@ -299,26 +505,49 @@ pub async fn fork_native_session(
     source: &ThreadRow,
     scope: NativeForkScope<'_>,
     recorder: ProcessRecorder,
-) -> Result<Option<(ProviderId, String, String)>> {
-    if let Some(session) = store.get_provider_session(&source.id, source.current_provider)? {
-        let current = pinned_provider_config(store, home, source, source.current_provider)?;
-        ensure_session_profile(
-            source.current_provider,
-            &session,
-            current.profile.as_deref(),
-        )?;
-    }
+) -> Result<Option<NativeFork>> {
+    // Resolve and check the profile binding once from the session row that the
+    // fork will copy, then hand that same snapshot to the provider fork and
+    // the copy helper so a concurrent turn cannot swap the row in between.
+    let current = match store.get_provider_session(&source.id, source.current_provider)? {
+        Some(session) => {
+            let config = pinned_provider_config(store, home, source, source.current_provider)?;
+            ensure_session_profile(source.current_provider, &session, &config)?;
+            Some((session, config))
+        }
+        None => None,
+    };
     match source.current_provider {
-        ProviderId::Codex => Ok(fork_codex_session(store, home, source, scope, recorder)
-            .await?
-            .map(|(id, model)| (ProviderId::Codex, id, model))),
+        ProviderId::Codex => {
+            let validated = current.as_ref().map(|(session, config)| (session, config));
+            let fork = fork_codex_session(store, source, scope, recorder, validated).await?;
+            let Some((session, _)) = current.as_ref() else {
+                return Ok(None);
+            };
+            Ok(fork.map(|(id, model)| NativeFork {
+                provider: ProviderId::Codex,
+                native_session_id: id,
+                model,
+                binding: SessionBindingSnapshot::from_row(session),
+            }))
+        }
         ProviderId::OpenCode => {
             if matches!(scope, NativeForkScope::Through(_)) {
                 anyhow::bail!("opencode native fork supports whole sessions only; omit --turn");
             }
-            Ok(fork_opencode_session(store, home, source, recorder)
-                .await?
-                .map(|(id, model)| (ProviderId::OpenCode, id, model)))
+            let Some((session, config)) = current.as_ref() else {
+                anyhow::bail!("source thread has no opencode session");
+            };
+            Ok(
+                fork_opencode_session(store, source, recorder, session, config)
+                    .await?
+                    .map(|(id, model)| NativeFork {
+                        provider: ProviderId::OpenCode,
+                        native_session_id: id,
+                        model,
+                        binding: SessionBindingSnapshot::from_row(session),
+                    }),
+            )
         }
         _ => anyhow::bail!(
             "{} has no native fork; omit --native to fork this transcript",
@@ -329,16 +558,13 @@ pub async fn fork_native_session(
 
 async fn fork_opencode_session(
     store: &BatonStore,
-    home: &Path,
     source: &ThreadRow,
     recorder: ProcessRecorder,
+    session: &crate::store::ProviderSessionRow,
+    provider_config: &crate::config::EffectiveProviderConfig,
 ) -> Result<Option<(String, String)>> {
-    let session = store
-        .get_provider_session(&source.id, ProviderId::OpenCode)?
-        .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
     let cutoff = store.latest_fork_turn(&source.id)?;
     store.ensure_fork_turn_provider(&source.id, cutoff, ProviderId::OpenCode)?;
-    let provider_config = pinned_provider_config(store, home, source, ProviderId::OpenCode)?;
     let model = source
         .current_model
         .clone()
@@ -350,10 +576,10 @@ async fn fork_opencode_session(
             cwd: source.cwd.clone(),
             model: model.clone(),
             session: NativeSessionRef {
-                native_session_id: session.native_session_id,
-                rollout_path: session.rollout_path,
+                native_session_id: session.native_session_id.clone(),
+                rollout_path: session.rollout_path.clone(),
             },
-            auth_env: provider_auth_env(&provider_config),
+            auth_env: provider_auth_env(provider_config),
             last_turn_id: None,
         })
         .await;
@@ -402,11 +628,15 @@ pub async fn rewind_to_turn(
         });
     }
     let provider = source.current_provider;
-    if let Some(session) = store.get_provider_session(&source.id, provider)? {
-        let current = pinned_provider_config(store, home, source, provider)?;
-        ensure_session_profile(provider, &session, current.profile.as_deref())?;
-    }
-    let reverted = revert_native_session(store, home, source, turn, recorder).await?;
+    let current = match store.get_provider_session(&source.id, provider)? {
+        Some(session) => {
+            let config = pinned_provider_config(store, home, source, provider)?;
+            ensure_session_profile(provider, &session, &config)?;
+            Some((session, config))
+        }
+        None => None,
+    };
+    let reverted = revert_native_session(store, source, turn, recorder, current.as_ref()).await?;
     if !reverted {
         anyhow::bail!("{provider} did not confirm native rewind");
     }
@@ -428,15 +658,24 @@ pub async fn rewind_to_turn(
 
 async fn revert_native_session(
     store: &BatonStore,
-    home: &Path,
     source: &ThreadRow,
     from_turn: i64,
     recorder: ProcessRecorder,
+    validated: Option<&(
+        crate::store::ProviderSessionRow,
+        crate::config::EffectiveProviderConfig,
+    )>,
 ) -> Result<bool> {
     match source.current_provider {
-        ProviderId::Codex => revert_codex_session(store, home, source, from_turn, recorder).await,
+        ProviderId::Codex => {
+            let (session, config) =
+                validated.ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
+            revert_codex_session(store, source, from_turn, recorder, session, config).await
+        }
         ProviderId::OpenCode => {
-            revert_opencode_session(store, home, source, from_turn, recorder).await
+            let (session, config) = validated
+                .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
+            revert_opencode_session(store, source, from_turn, recorder, session, config).await
         }
         other => anyhow::bail!("native rewind is implemented for codex and opencode, not {other}"),
     }
@@ -448,29 +687,26 @@ async fn revert_native_session(
 /// checkpoints.
 pub async fn revert_opencode_session(
     store: &BatonStore,
-    home: &Path,
     source: &ThreadRow,
     from_turn: i64,
     recorder: ProcessRecorder,
+    session: &crate::store::ProviderSessionRow,
+    provider_config: &crate::config::EffectiveProviderConfig,
 ) -> Result<bool> {
     if source.current_provider != ProviderId::OpenCode {
         anyhow::bail!("opencode native rewind requires an opencode thread");
     }
-    let session = store
-        .get_provider_session(&source.id, ProviderId::OpenCode)?
-        .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
     let message_id = opencode_revert_message_id(store, &source.id, from_turn)?;
-    let provider_config = pinned_provider_config(store, home, source, ProviderId::OpenCode)?;
     let adapter = build_opencode_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
     let mut adapter = adapter.lock().await;
     let result = adapter
         .revert_session(RevertSessionInput {
             session: NativeSessionRef {
-                native_session_id: session.native_session_id,
-                rollout_path: session.rollout_path,
+                native_session_id: session.native_session_id.clone(),
+                rollout_path: session.rollout_path.clone(),
             },
             before_turn_id: message_id,
-            auth_env: provider_auth_env(&provider_config),
+            auth_env: provider_auth_env(provider_config),
         })
         .await;
     let _ = adapter.dispose().await;
@@ -501,17 +737,15 @@ fn opencode_revert_message_id(
 /// caller must keep the provider session row when it rewinds Baton state.
 pub async fn revert_codex_session(
     store: &BatonStore,
-    home: &Path,
     source: &ThreadRow,
     from_turn: i64,
     recorder: ProcessRecorder,
+    session: &crate::store::ProviderSessionRow,
+    provider_config: &crate::config::EffectiveProviderConfig,
 ) -> Result<bool> {
     if source.current_provider != ProviderId::Codex {
         anyhow::bail!("native rewind is implemented for codex only");
     }
-    let session = store
-        .get_provider_session(&source.id, ProviderId::Codex)?
-        .ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
     let turn = store
         .get_turn_record(&source.id, from_turn)?
         .ok_or_else(|| anyhow::anyhow!("turn {from_turn} not found in thread"))?;
@@ -523,17 +757,16 @@ pub async fn revert_codex_session(
     let before_turn_id = turn
         .provider_turn_id
         .ok_or_else(|| anyhow::anyhow!("turn {from_turn} has no codex provider turn id"))?;
-    let provider_config = pinned_provider_config(store, home, source, ProviderId::Codex)?;
     let adapter = build_codex_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
     let mut adapter = adapter.lock().await;
     let result = adapter
         .revert_session(RevertSessionInput {
             session: NativeSessionRef {
-                native_session_id: session.native_session_id,
-                rollout_path: session.rollout_path,
+                native_session_id: session.native_session_id.clone(),
+                rollout_path: session.rollout_path.clone(),
             },
             before_turn_id,
-            auth_env: provider_auth_env(&provider_config),
+            auth_env: provider_auth_env(provider_config),
         })
         .await;
     let _ = adapter.dispose().await;
@@ -556,6 +789,7 @@ pub async fn compact_codex_session(
         .get_provider_session(&source.id, ProviderId::Codex)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
     let provider_config = pinned_provider_config(store, home, source, ProviderId::Codex)?;
+    ensure_session_profile(ProviderId::Codex, &session, &provider_config)?;
     let adapter = build_codex_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
     let mut adapter = adapter.lock().await;
     let result = adapter
@@ -635,10 +869,10 @@ pub async fn compact_native_session(
 /// the baton thread and attaches the session after this succeeds.
 pub async fn fork_codex_session(
     store: &BatonStore,
-    home: &Path,
     source: &ThreadRow,
     scope: NativeForkScope<'_>,
     recorder: ProcessRecorder,
+    validated: Option<ValidatedNativeSession<'_>>,
 ) -> Result<Option<(String, String)>> {
     if source.current_provider != ProviderId::Codex {
         anyhow::bail!("native fork is implemented for codex only");
@@ -660,10 +894,8 @@ pub async fn fork_codex_session(
         NativeForkScope::Through(turn) => Some(turn),
         NativeForkScope::Whole => None,
     };
-    let session = store
-        .get_provider_session(&source.id, ProviderId::Codex)?
-        .ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
-    let provider_config = pinned_provider_config(store, home, source, ProviderId::Codex)?;
+    let (session, provider_config) =
+        validated.ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
     let model = source
         .current_model
         .clone()
@@ -679,10 +911,10 @@ pub async fn fork_codex_session(
             cwd: source.cwd.clone(),
             model: model.clone(),
             session: NativeSessionRef {
-                native_session_id: session.native_session_id,
-                rollout_path: session.rollout_path,
+                native_session_id: session.native_session_id.clone(),
+                rollout_path: session.rollout_path.clone(),
             },
-            auth_env: provider_auth_env(&provider_config),
+            auth_env: provider_auth_env(provider_config),
             last_turn_id,
         })
         .await;
@@ -1310,6 +1542,235 @@ printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
         );
     }
 
+    fn session_config(
+        profile: Option<&str>,
+        codex_profile: Option<&str>,
+        digest: Option<&str>,
+    ) -> crate::config::EffectiveProviderConfig {
+        crate::config::EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: profile.map(str::to_string),
+            mode: crate::config::AuthMode::Subscription,
+            api_key: None,
+            api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_key_command: Vec::new(),
+            api_base_url: None,
+            api_source: None,
+            api_env: Default::default(),
+            model: "gpt-6.3-astra".to_string(),
+            model_source: crate::config::ModelSource::Fallback,
+            permission_mode: crate::types::PermissionMode::Default,
+            codex_profile: codex_profile.map(str::to_string),
+            codex_profile_digest: digest.map(str::to_string),
+        }
+    }
+
+    fn codex_markers(name: &str, digest: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                name.to_string(),
+            ),
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                digest.to_string(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn codex_profile_flags_precede_app_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("work.config.toml"),
+            "model_provider = \"litellm\"\nmodel_context_window = 1048576\n",
+        )
+        .unwrap();
+        let args = crate::config::codex_profile_args(home.path(), "work").unwrap();
+        let digest = crate::config::codex_profile_digest(&args);
+        let spawn_args = codex_spawn_args(
+            &["--wrapper".to_string()],
+            home.path(),
+            &codex_markers("work", &digest),
+        )
+        .unwrap();
+        assert_eq!(
+            spawn_args,
+            vec![
+                "--wrapper",
+                "-c",
+                "model_context_window=1048576",
+                "-c",
+                "model_provider=\"litellm\"",
+                "app-server"
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_profile_flags_fail_without_spawning() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("work.config.toml"),
+            "model_provider = \"litellm\"\n",
+        )
+        .unwrap();
+        let args = crate::config::codex_profile_args(home.path(), "work").unwrap();
+        let digest = crate::config::codex_profile_digest(&args);
+        let leading: Vec<String> = Vec::new();
+
+        // Missing, malformed, symlink, and oversized profiles fail at spawn.
+        let missing = codex_spawn_args(
+            &leading,
+            home.path(),
+            &codex_markers("absent", &"0".repeat(16)),
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("does not exist"), "{missing}");
+        std::fs::write(home.path().join("broken.config.toml"), "model = [\n").unwrap();
+        let broken = codex_spawn_args(
+            &leading,
+            home.path(),
+            &codex_markers("broken", &"0".repeat(16)),
+        )
+        .unwrap_err();
+        assert!(broken.to_string().contains("not valid TOML"), "{broken}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                home.path().join("work.config.toml"),
+                home.path().join("linked.config.toml"),
+            )
+            .unwrap();
+            let linked = codex_spawn_args(
+                &leading,
+                home.path(),
+                &codex_markers("linked", &"0".repeat(16)),
+            )
+            .unwrap_err();
+            assert!(
+                linked.to_string().contains("not a regular file"),
+                "{linked}"
+            );
+        }
+        std::fs::write(home.path().join("big.config.toml"), "#".repeat(70_000)).unwrap();
+        let big = codex_spawn_args(
+            &leading,
+            home.path(),
+            &codex_markers("big", &"0".repeat(16)),
+        )
+        .unwrap_err();
+        assert!(big.to_string().contains("larger than 64 KiB"), "{big}");
+
+        // Marker pair problems fail before a profile file is read.
+        assert!(
+            codex_spawn_args(&leading, home.path(), &codex_markers("work", &digest)[..1])
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete codex profile markers")
+        );
+        let duplicate = vec![
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                "work".to_string(),
+            ),
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                "work".to_string(),
+            ),
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                digest.clone(),
+            ),
+        ];
+        assert!(codex_spawn_args(&leading, home.path(), &duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+        for bad_name in ["", "../escape", "has space"] {
+            assert!(
+                codex_spawn_args(&leading, home.path(), &codex_markers(bad_name, &digest))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a safe profile name")
+            );
+        }
+        let long_name = "a".repeat(crate::config::MAX_CODEX_PROFILE_NAME_BYTES + 1);
+        assert!(
+            codex_spawn_args(&leading, home.path(), &codex_markers(&long_name, &digest))
+                .unwrap_err()
+                .to_string()
+                .contains("not a safe profile name")
+        );
+        assert!(codex_spawn_args(
+            &leading,
+            home.path(),
+            &codex_markers("work", "not-a-digest")
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("invalid digest marker"));
+
+        // `"invalid"` returns the underlying error, or a mismatch when the
+        // file became valid after resolution.
+        let invalid = codex_spawn_args(&leading, home.path(), &codex_markers("absent", "invalid"))
+            .unwrap_err();
+        assert!(invalid.to_string().contains("does not exist"), "{invalid}");
+        let changed =
+            codex_spawn_args(&leading, home.path(), &codex_markers("work", "invalid")).unwrap_err();
+        assert!(
+            changed.to_string().contains("changed after resolution"),
+            "{changed}"
+        );
+
+        // A changed digest after resolution is refused.
+        std::fs::write(
+            home.path().join("work.config.toml"),
+            "model_provider = \"litellm\"\nmodel = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        let changed =
+            codex_spawn_args(&leading, home.path(), &codex_markers("work", &digest)).unwrap_err();
+        assert!(
+            changed.to_string().contains("changed after resolution"),
+            "{changed}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_profile_flags_fail_before_the_child_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("spawned");
+        let store: SharedStore = Arc::new(std::sync::Mutex::new(
+            crate::store::BatonStore::memory().unwrap(),
+        ));
+        let recorder = ProcessRecorder::new(store.clone(), "/tmp".to_string());
+        let adapter = codex_adapter_for_command(
+            "/bin/sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!("touch {}", marker.display()),
+                "sh".to_string(),
+            ],
+            std::path::Path::new("/tmp"),
+            recorder,
+            home.path().to_path_buf(),
+        );
+        let mut adapter = adapter.lock().await;
+        let result = adapter
+            .warm(crate::adapters::WarmInput {
+                cwd: "/tmp".to_string(),
+                auth_env: vec![(
+                    crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                    "work".to_string(),
+                )],
+            })
+            .await;
+        assert!(result.is_err(), "partial markers fail before spawning");
+        assert!(!marker.exists(), "the child program never started");
+    }
+
     #[test]
     fn a_native_session_requires_the_active_profile() {
         let session = crate::store::ProviderSessionRow {
@@ -1320,12 +1781,23 @@ printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
             rollout_path: None,
             updated_at: "now".to_string(),
             profile: Some("work".to_string()),
+            codex_profile: None,
+            codex_profile_digest: None,
             covered_turn: 0,
         };
-        assert!(ensure_session_profile(ProviderId::Codex, &session, Some("work")).is_ok());
-        let error = ensure_session_profile(ProviderId::Codex, &session, Some("personal"))
-            .unwrap_err()
-            .to_string();
+        assert!(ensure_session_profile(
+            ProviderId::Codex,
+            &session,
+            &session_config(Some("work"), None, None)
+        )
+        .is_ok());
+        let error = ensure_session_profile(
+            ProviderId::Codex,
+            &session,
+            &session_config(Some("personal"), None, None),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("opened with profile work"), "{error}");
         assert!(error.contains("active profile is personal"), "{error}");
 
@@ -1333,8 +1805,113 @@ printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
             profile: None,
             ..session
         };
-        assert!(ensure_session_profile(ProviderId::Codex, &default, None).is_ok());
-        assert!(ensure_session_profile(ProviderId::Codex, &default, Some("work")).is_err());
+        assert!(ensure_session_profile(
+            ProviderId::Codex,
+            &default,
+            &session_config(None, None, None)
+        )
+        .is_ok());
+        assert!(ensure_session_profile(
+            ProviderId::Codex,
+            &default,
+            &session_config(Some("work"), None, None)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_native_session_requires_the_active_codex_profile_binding() {
+        let session = crate::store::ProviderSessionRow {
+            thread_id: "t".to_string(),
+            provider: crate::types::ProviderKey::from_stored("codex"),
+            native_session_id: "s".to_string(),
+            model: None,
+            rollout_path: None,
+            updated_at: "now".to_string(),
+            profile: None,
+            codex_profile: Some("litellm-ergo".to_string()),
+            codex_profile_digest: Some("b90a7eabd017798e".to_string()),
+            covered_turn: 0,
+        };
+        assert!(ensure_session_profile(
+            ProviderId::Codex,
+            &session,
+            &session_config(None, Some("litellm-ergo"), Some("b90a7eabd017798e"))
+        )
+        .is_ok());
+
+        let renamed = ensure_session_profile(
+            ProviderId::Codex,
+            &session,
+            &session_config(None, Some("work"), Some("b90a7eabd017798e")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            renamed.contains("opened with codex profile litellm-ergo (digest b90a7eabd017798e)"),
+            "{renamed}"
+        );
+        assert!(
+            renamed.contains("active codex profile is work (digest b90a7eabd017798e)"),
+            "{renamed}"
+        );
+
+        let redigested = ensure_session_profile(
+            ProviderId::Codex,
+            &session,
+            &session_config(None, Some("litellm-ergo"), Some("0123456789abcdef")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            redigested.contains("digest b90a7eabd017798e"),
+            "{redigested}"
+        );
+        assert!(
+            redigested.contains("digest 0123456789abcdef"),
+            "{redigested}"
+        );
+
+        let cleared = ensure_session_profile(
+            ProviderId::Codex,
+            &session,
+            &session_config(None, None, None),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            cleared.contains("active codex profile is none (digest none)"),
+            "{cleared}"
+        );
+
+        // A legacy NULL row is a base session and matches a base config only.
+        let base = crate::store::ProviderSessionRow {
+            profile: None,
+            codex_profile: None,
+            codex_profile_digest: None,
+            ..session.clone()
+        };
+        assert!(ensure_session_profile(
+            ProviderId::Codex,
+            &base,
+            &session_config(None, None, None)
+        )
+        .is_ok());
+        let profile_error = ensure_session_profile(
+            ProviderId::Codex,
+            &base,
+            &session_config(None, Some("litellm-ergo"), Some("b90a7eabd017798e")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            profile_error.contains("opened with codex profile none"),
+            "{profile_error}"
+        );
+        assert!(
+            profile_error.contains("active codex profile is litellm-ergo"),
+            "{profile_error}"
+        );
     }
 
     #[tokio::test]
@@ -1471,6 +2048,343 @@ printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
                 .to_string()
                 .contains("source thread has no codex session"),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_fork_rejects_a_stale_codex_profile_binding() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"baton-test-missing-profile"}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "codex".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "native-session",
+                None,
+                None,
+                None,
+                Some("old-profile"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        let error = fork_native_session(
+            &store,
+            home.path(),
+            &thread,
+            NativeForkScope::Whole,
+            ProcessRecorder::disabled(),
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("opened with codex profile old-profile"),
+            "{message}"
+        );
+        assert!(message.contains("baton-test-missing-profile"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn native_rewind_rejects_a_stale_codex_profile_binding() {
+        use crate::types::TurnPhase;
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"baton-test-missing-profile"}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "codex".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "native-session",
+                None,
+                None,
+                None,
+                Some("old-profile"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, Some("gpt"))
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        store.set_turn_provider_id(&thread.id, 1, "turn-1").unwrap();
+        let error = rewind_to_turn(&store, home.path(), &thread, 1, ProcessRecorder::disabled())
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("opened with codex profile old-profile"),
+            "{message}"
+        );
+        assert!(message.contains("baton-test-missing-profile"), "{message}");
+        assert!(
+            store.native_rewind_pending(&thread.id).unwrap().is_none(),
+            "a refused rewind leaves no recovery marker"
+        );
+        assert_eq!(
+            store
+                .get_provider_session(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .native_session_id,
+            "native-session"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_codex_session_uses_the_validated_snapshot() {
+        use crate::types::TurnPhase;
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous_baton_home = std::env::var_os("BATON_HOME");
+        let previous_codex_home = std::env::var_os("CODEX_HOME");
+
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("passed.config.toml"),
+            "model = \"gpt-passed\"\nmodel_provider = \"litellm\"\n",
+        )
+        .unwrap();
+        let args = crate::config::codex_profile_args(codex_home.path(), "passed").unwrap();
+        let digest = crate::config::codex_profile_digest(&args);
+
+        let baton_home = tempfile::tempdir().unwrap();
+        let log = baton_home.path().join("codex.log");
+        let fake = baton_home.path().join("fake-codex");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "printf 'argv=%s\\n' \"$*\" >> '{log}'\n",
+                "printf 'profile=%s\\n' \"${{BATON_INTERNAL_CODEX_PROFILE:-}}\" >> '{log}'\n",
+                "printf 'digest=%s\\n' \"${{BATON_INTERNAL_CODEX_PROFILE_DIGEST:-}}\" >> '{log}'\n",
+                "while IFS= read -r line; do\n",
+                "  printf 'line=%s\\n' \"$line\" >> '{log}'\n",
+                "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n",
+                "  if [ -n \"$id\" ]; then\n",
+                "    printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\"\n",
+                "  fi\n",
+                "done\n",
+            ),
+            log = log.display()
+        );
+        crate::test_support::write_executable(&fake, &script);
+        std::fs::write(
+            baton_home.path().join("config.json"),
+            serde_json::json!({ "commandOverrides": { "codex": [fake.display().to_string()] } })
+                .to_string(),
+        )
+        .unwrap();
+        std::env::set_var("BATON_HOME", baton_home.path());
+        std::env::set_var("CODEX_HOME", codex_home.path());
+
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "codex".to_string(),
+                cwd: codex_home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, Some("gpt"))
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        store.set_turn_provider_id(&thread.id, 1, "turn-1").unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "stored-native",
+                None,
+                None,
+                None,
+                Some("stored"),
+                Some("0123456789abcdef"),
+            )
+            .unwrap();
+        let session = crate::store::ProviderSessionRow {
+            thread_id: thread.id.clone(),
+            provider: crate::types::ProviderKey::from_stored("codex"),
+            native_session_id: "passed-native".to_string(),
+            model: None,
+            rollout_path: Some("/tmp/passed.jsonl".to_string()),
+            updated_at: "now".to_string(),
+            profile: None,
+            codex_profile: Some("passed".to_string()),
+            codex_profile_digest: Some(digest.clone()),
+            covered_turn: 0,
+        };
+        let config = session_config(None, Some("passed"), Some(&digest));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(revert_codex_session(
+            &store,
+            &thread,
+            1,
+            ProcessRecorder::disabled(),
+            &session,
+            &config,
+        ));
+        match previous_baton_home {
+            Some(value) => std::env::set_var("BATON_HOME", value),
+            None => std::env::remove_var("BATON_HOME"),
+        }
+        match previous_codex_home {
+            Some(value) => std::env::set_var("CODEX_HOME", value),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        assert!(result.unwrap(), "the fake app-server confirms the revert");
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text.contains("-c model=\"gpt-passed\" -c model_provider=\"litellm\""),
+            "{log_text}"
+        );
+        assert!(log_text.contains("profile=passed"), "{log_text}");
+        assert!(log_text.contains(&format!("digest={digest}")), "{log_text}");
+        assert!(
+            log_text.contains("\"threadId\":\"passed-native\""),
+            "{log_text}"
+        );
+        assert!(!log_text.contains("stored-native"), "{log_text}");
+        assert!(!log_text.contains("profile=stored"), "{log_text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revert_opencode_session_uses_the_validated_snapshot() {
+        use crate::types::TurnPhase;
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous_baton_home = std::env::var_os("BATON_HOME");
+
+        let baton_home = tempfile::tempdir().unwrap();
+        let log = baton_home.path().join("opencode.log");
+        let fake = baton_home.path().join("fake-opencode");
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "printf 'argv=%s\\n' \"$*\" >> '{log}'\n",
+                "printf 'key=%s\\n' \"${{OPENCODE_API_KEY:-}}\" >> '{log}'\n",
+                "exit 1\n",
+            ),
+            log = log.display()
+        );
+        crate::test_support::write_executable(&fake, &script);
+        std::fs::write(
+            baton_home.path().join("config.json"),
+            serde_json::json!({ "commandOverrides": { "opencode": [fake.display().to_string()] } })
+                .to_string(),
+        )
+        .unwrap();
+        std::env::set_var("BATON_HOME", baton_home.path());
+
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "opencode".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::OpenCode,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::OpenCode, Some("model"))
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        store.set_turn_provider_id(&thread.id, 1, "msg_1").unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::OpenCode,
+                "stored-session",
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let session = crate::store::ProviderSessionRow {
+            thread_id: thread.id.clone(),
+            provider: crate::types::ProviderKey::from_stored("opencode"),
+            native_session_id: "passed-session".to_string(),
+            model: None,
+            rollout_path: None,
+            updated_at: "now".to_string(),
+            profile: None,
+            codex_profile: None,
+            codex_profile_digest: None,
+            covered_turn: 0,
+        };
+        let mut config = session_config(None, None, None);
+        config.provider = ProviderId::OpenCode;
+        config.mode = crate::config::AuthMode::Api;
+        config.api_key = Some("passed-key".to_string());
+        config.api_key_env_name = "OC_TEST_KEY".to_string();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(revert_opencode_session(
+            &store,
+            &thread,
+            1,
+            ProcessRecorder::disabled(),
+            &session,
+            &config,
+        ));
+        match previous_baton_home {
+            Some(value) => std::env::set_var("BATON_HOME", value),
+            None => std::env::remove_var("BATON_HOME"),
+        }
+        assert!(result.is_err(), "the fake server never answers");
+        let log_text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            log_text.contains("argv=serve --hostname=127.0.0.1 --port"),
+            "{log_text}"
+        );
+        assert!(
+            log_text.contains("key=passed-key"),
+            "the passed snapshot's key reaches the server: {log_text}"
         );
     }
 
@@ -1653,6 +2567,130 @@ printf '%s\n' '{"type":"response","id":"load","error":{"message":"no session"}}'
         assert!(
             rewind_error.to_string().contains("codex and opencode"),
             "{rewind_error}"
+        );
+    }
+
+    #[test]
+    fn codex_compaction_rejects_a_changed_profile_binding() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"baton-test-missing-profile"}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "compact".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &thread.id,
+                ProviderId::Codex,
+                "native",
+                Some("m".into()),
+                None,
+                None,
+                Some("litellm-ergo"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(compact_codex_session(
+                &store,
+                home.path(),
+                &thread,
+                ProcessRecorder::disabled(),
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("opened with codex profile litellm-ergo"),
+            "{error}"
+        );
+        assert!(
+            error.contains("active codex profile is baton-test-missing-profile"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_native_fork_copy_carries_the_codex_profile_binding() {
+        let store = BatonStore::memory().unwrap();
+        let source = store
+            .create_thread(NewThread {
+                title: "source".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let target = store
+            .create_thread(NewThread {
+                title: "fork".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                &source.id,
+                ProviderId::Codex,
+                "source-native",
+                Some("gpt-6.4".into()),
+                None,
+                Some("work"),
+                Some("litellm-ergo"),
+                Some("b90a7eabd017798e"),
+            )
+            .unwrap();
+        let validated = store
+            .get_provider_session(&source.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        let fork = NativeFork {
+            provider: ProviderId::Codex,
+            native_session_id: "fork-native".to_string(),
+            model: "gpt-6.4".to_string(),
+            binding: SessionBindingSnapshot::from_row(&validated),
+        };
+        // A concurrent turn swaps the source row after validation; the fork
+        // keeps the binding that opened the native session it forked.
+        store
+            .upsert_provider_session_with_binding(
+                &source.id,
+                ProviderId::Codex,
+                "other-native",
+                Some("other-model".into()),
+                None,
+                Some("personal"),
+                Some("other-profile"),
+                Some("0000000000000000"),
+            )
+            .unwrap();
+        copy_provider_session_binding(&store, &target.id, &fork).unwrap();
+        let row = store
+            .get_provider_session(&target.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.native_session_id, "fork-native");
+        assert_eq!(row.profile.as_deref(), Some("work"));
+        assert_eq!(row.codex_profile.as_deref(), Some("litellm-ergo"));
+        assert_eq!(
+            row.codex_profile_digest.as_deref(),
+            Some("b90a7eabd017798e")
         );
     }
 }

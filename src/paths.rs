@@ -33,15 +33,18 @@ pub fn claude_global_settings_dir() -> PathBuf {
 }
 
 pub fn codex_global_home() -> PathBuf {
-    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
-        let trimmed = codex_home.trim().to_string();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    codex_home_from(std::env::var("CODEX_HOME").ok().as_deref())
+}
+
+/// Codex uses a non-empty `CODEX_HOME` verbatim, so do not trim here or the
+/// native profile files and the child would disagree on the directory.
+fn codex_home_from(codex_home: Option<&str>) -> PathBuf {
+    match codex_home.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".codex"),
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".codex")
 }
 
 pub fn openclaude_config_dir() -> PathBuf {
@@ -199,6 +202,26 @@ pub fn muse_global_config_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_home_uses_the_raw_non_empty_env_value() {
+        assert_eq!(
+            codex_home_from(Some(" /tmp/padded ")),
+            PathBuf::from(" /tmp/padded "),
+            "a non-empty CODEX_HOME is used verbatim, matching Codex"
+        );
+        assert_eq!(codex_home_from(Some("")), {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".codex")
+        });
+        assert_eq!(
+            codex_home_from(None),
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".codex")
+        );
+    }
 
     #[test]
     fn qwen_code_skill_homes_follow_each_override_shape() {

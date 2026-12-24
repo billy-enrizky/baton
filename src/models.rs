@@ -226,6 +226,18 @@ pub fn read_cached_catalog_for(
     provider: ProviderId,
     profile: Option<&str>,
 ) -> Vec<String> {
+    read_cached_catalog_tagged(home, provider, profile, None)
+}
+
+/// Reads the cached listing only when its stored tag matches `tag`. A codex
+/// profile change writes a new digest tag, so the old profile's models are not
+/// merged into the new profile's picker.
+pub fn read_cached_catalog_tagged(
+    home: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+    tag: Option<&str>,
+) -> Vec<String> {
     if !real_cache_directory(home) {
         return Vec::new();
     }
@@ -242,6 +254,9 @@ pub fn read_cached_catalog_for(
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Vec::new();
     };
+    if value.get("tag").and_then(serde_json::Value::as_str) != tag {
+        return Vec::new();
+    }
     let models = value
         .get("models")
         .and_then(|models| models.as_array())
@@ -262,6 +277,15 @@ pub fn read_cached_catalog_age_for(
     provider: ProviderId,
     profile: Option<&str>,
 ) -> Option<std::time::Duration> {
+    read_cached_catalog_age_tagged(home, provider, profile, None)
+}
+
+pub fn read_cached_catalog_age_tagged(
+    home: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+    tag: Option<&str>,
+) -> Option<std::time::Duration> {
     if !real_cache_directory(home) {
         return None;
     }
@@ -272,6 +296,9 @@ pub fn read_cached_catalog_age_for(
     }
     let text = std::fs::read_to_string(&path).ok()?;
     let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    if value.get("tag").and_then(serde_json::Value::as_str) != tag {
+        return None;
+    }
     let updated = value.get("updatedAt")?.as_str()?;
     let updated = chrono::DateTime::parse_from_rfc3339(updated)
         .ok()?
@@ -293,6 +320,16 @@ pub fn write_cached_catalog_for(
     home: &Path,
     provider: ProviderId,
     profile: Option<&str>,
+    models: &[String],
+) -> Result<()> {
+    write_cached_catalog_tagged(home, provider, profile, None, models)
+}
+
+pub fn write_cached_catalog_tagged(
+    home: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+    tag: Option<&str>,
     models: &[String],
 ) -> Result<()> {
     let cleaned = cleaned_models(models.iter().cloned());
@@ -324,12 +361,11 @@ pub fn write_cached_catalog_for(
         std::process::id()
     ));
     let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let payload = format!(
-        "{}\n",
-        serde_json::to_string_pretty(
-            &serde_json::json!({ "models": cleaned, "updatedAt": updated_at })
-        )?
-    );
+    let mut payload_json = serde_json::json!({ "models": cleaned, "updatedAt": updated_at });
+    if let Some(tag) = tag {
+        payload_json["tag"] = serde_json::json!(tag);
+    }
+    let payload = format!("{}\n", serde_json::to_string_pretty(&payload_json)?);
     let result = (|| -> Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -454,13 +490,27 @@ pub struct ProviderCapabilities {
 
 pub fn capabilities(provider: ProviderId) -> ProviderCapabilities {
     match provider {
-        ProviderId::Antigravity => ProviderCapabilities { custom_base_url: true, api_key: true, vendor_login: false },
-        ProviderId::Grok => ProviderCapabilities { custom_base_url: true, api_key: true, vendor_login: true },
+        ProviderId::Antigravity => ProviderCapabilities {
+            custom_base_url: true,
+            api_key: true,
+            vendor_login: false,
+        },
+        ProviderId::Grok => ProviderCapabilities {
+            custom_base_url: true,
+            api_key: true,
+            vendor_login: true,
+        },
         // Cursor validates its own keys and has no custom-endpoint mode.
-        ProviderId::Cursor => ProviderCapabilities { custom_base_url: false, api_key: true, vendor_login: true },
-        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => {
-            ProviderCapabilities { custom_base_url: false, api_key: true, vendor_login: true }
-        }
+        ProviderId::Cursor => ProviderCapabilities {
+            custom_base_url: false,
+            api_key: true,
+            vendor_login: true,
+        },
+        ProviderId::Claude | ProviderId::Codex | ProviderId::OpenCode => ProviderCapabilities {
+            custom_base_url: false,
+            api_key: true,
+            vendor_login: true,
+        },
     }
 }
 
@@ -859,5 +909,68 @@ mod tests {
             .map(|model| (*model).to_string())
             .collect::<Vec<_>>();
         assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn model_cache_is_tagged_by_digest() {
+        let home = tempfile::tempdir().unwrap();
+        let models = vec!["gpt-6.4".to_string()];
+        write_cached_catalog_tagged(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            Some("b90a7eabd017798e"),
+            &models,
+        )
+        .unwrap();
+        assert_eq!(
+            read_cached_catalog_tagged(
+                home.path(),
+                ProviderId::Codex,
+                Some("work"),
+                Some("b90a7eabd017798e")
+            ),
+            models
+        );
+        assert!(read_cached_catalog_tagged(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            Some("0123456789abcdef")
+        )
+        .is_empty());
+        assert!(
+            read_cached_catalog_tagged(home.path(), ProviderId::Codex, Some("work"), None)
+                .is_empty()
+        );
+        assert!(read_cached_catalog_age_tagged(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            Some("0123456789abcdef")
+        )
+        .is_none());
+        assert!(read_cached_catalog_age_tagged(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            Some("b90a7eabd017798e")
+        )
+        .is_some());
+
+        // An untagged cache never matches a tagged read, and a tagged cache
+        // never matches an untagged read.
+        write_cached_catalog_for(home.path(), ProviderId::Codex, Some("base"), &models).unwrap();
+        assert_eq!(
+            read_cached_catalog_for(home.path(), ProviderId::Codex, Some("base")),
+            models
+        );
+        assert!(read_cached_catalog_tagged(
+            home.path(),
+            ProviderId::Codex,
+            Some("base"),
+            Some("b90a7eabd017798e")
+        )
+        .is_empty());
     }
 }

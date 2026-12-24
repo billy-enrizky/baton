@@ -612,6 +612,26 @@ impl RetryKind {
     }
 }
 
+/// The Baton profile a turn resolved when it started. Adapters leave
+/// `Unspecified`; the runtime forwarder fills `ProviderEntry` or `Named` so a
+/// profile edit in flight cannot relabel the rate limits the turn reported.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TurnProfileSnapshot {
+    #[default]
+    Unspecified,
+    ProviderEntry,
+    Named(String),
+}
+
+impl TurnProfileSnapshot {
+    pub fn from_profile(profile: Option<String>) -> Self {
+        match profile {
+            Some(name) => Self::Named(name),
+            None => Self::ProviderEntry,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TurnEvent {
     ProviderTurnId {
@@ -744,6 +764,12 @@ pub enum TurnEvent {
         /// agent keeps its own key instead of cooling the nearest built-in.
         key: crate::types::ProviderKey,
         info: Box<crate::types::RateLimitInfo>,
+        /// The Baton profile snapshot the turn resolved at start. The runtime
+        /// forwarder fills it; adapters leave `Unspecified`.
+        profile: TurnProfileSnapshot,
+        /// The native Codex profile digest that was active when the turn
+        /// started. The runtime forwarder fills it; adapters leave it `None`.
+        codex_profile_digest: Option<String>,
     },
     /// A child agent started. The id is the provider's tool call or child
     /// thread id when it exposes one. The effort is the configured reasoning

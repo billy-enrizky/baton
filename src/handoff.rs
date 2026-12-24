@@ -150,15 +150,11 @@ pub fn preview_inputs(
     provider: ProviderId,
     home: &Path,
 ) -> Result<Option<PreviewInputs>> {
-    let session = store.get_provider_session(&thread.id, provider)?;
+    let session = crate::provider_runtime::current_session(store, home, thread, provider)?;
     let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
     let config = crate::config::resolve_config(home, Path::new(&thread.cwd));
-    let secrets = crate::redact::collect(
-        config
-            .providers
-            .values()
-            .filter_map(|provider| provider.api_key.as_deref()),
-    );
+    let secret_values = crate::config::redaction_keys(home, &config);
+    let secrets = crate::redact::collect(secret_values.iter().map(String::as_str));
     let Some(windowed) = windowed_messages(store, &thread.id, covered_turn, &secrets, None)? else {
         return Ok(None);
     };
@@ -219,7 +215,13 @@ pub fn preview_from_store(
     Ok(Some(preview_from_inputs(thread, provider, prompt, inputs)))
 }
 
-pub fn build_handoff(cwd: &str, thread_title: &str, messages: &[HandoffMessage], git_status: Option<&str>, char_budget: Option<usize>) -> String {
+pub fn build_handoff(
+    cwd: &str,
+    thread_title: &str,
+    messages: &[HandoffMessage],
+    git_status: Option<&str>,
+    char_budget: Option<usize>,
+) -> String {
     build_handoff_with_intro(
         cwd,
         thread_title,
@@ -268,7 +270,11 @@ pub fn build_handoff_with_intro_and_omitted(
     sections.push(format!("Working directory: {cwd}"));
     sections.push(String::new());
     sections.push("## Prior conversation (oldest first)".to_string());
-    let fixed_estimate: usize = sections.iter().map(|section| section.len() + 1).sum::<usize>() + 200;
+    let fixed_estimate: usize = sections
+        .iter()
+        .map(|section| section.len() + 1)
+        .sum::<usize>()
+        + 200;
     let git_len = git_status.map(|status| status.len()).unwrap_or(0);
     let rendered = render_messages(
         messages,
@@ -363,7 +369,11 @@ fn render_block(message: &HandoffMessage) -> String {
     let speaker = if message.role == "user" {
         "user".to_string()
     } else {
-        format!("assistant ({}/{})", message.provider.as_deref().unwrap_or("?"), message.model.as_deref().unwrap_or("?"))
+        format!(
+            "assistant ({}/{})",
+            message.provider.as_deref().unwrap_or("?"),
+            message.model.as_deref().unwrap_or("?")
+        )
     };
     format!("[{speaker}]\n{text}")
 }
@@ -424,7 +434,10 @@ pub fn git_status_summary(cwd: &Path, max_lines: usize) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     let capped: Vec<&str> = lines.iter().take(max_lines).copied().collect();
     if capped.is_empty() {
         None
@@ -797,5 +810,83 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    #[test]
+    fn a_stale_codex_profile_binding_is_not_trusted_for_coverage() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.json"), "{}").unwrap();
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        let thread = store
+            .create_thread_with_id(
+                NewThread {
+                    title: "binding".into(),
+                    cwd: home.path().to_string_lossy().to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                },
+                "thread-binding".into(),
+            )
+            .unwrap();
+        store
+            .add_message(
+                "thread-binding",
+                1,
+                "user",
+                Some("codex"),
+                None,
+                "first question",
+            )
+            .unwrap();
+        store
+            .add_message(
+                "thread-binding",
+                2,
+                "assistant",
+                Some("codex"),
+                None,
+                "first answer",
+            )
+            .unwrap();
+        store
+            .upsert_provider_session_with_binding(
+                "thread-binding",
+                ProviderId::Codex,
+                "native",
+                None,
+                None,
+                None,
+                Some("baton-test-missing-profile"),
+                Some("invalid"),
+            )
+            .unwrap();
+        store
+            .mark_provider_session_covered("thread-binding", ProviderId::Codex, 2)
+            .unwrap();
+
+        let inputs = preview_inputs(&store, &thread, ProviderId::Codex, home.path())
+            .unwrap()
+            .expect("a stale binding needs a full handoff preview");
+        assert_eq!(inputs.unseen, 2);
+        assert!(!inputs.has_session, "the stale session is not resumed");
+        let preview = preview_from_inputs(&thread, ProviderId::Codex, "next", inputs);
+        assert!(preview.payload.contains(NEW_HARNESS_INTRO));
+        assert!(preview.payload.contains("first question"));
+        assert!(preview.payload.contains("first answer"));
+
+        // The same row matches once the config binds the same native profile
+        // (the missing profile file makes both digests "invalid").
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"baton-test-missing-profile"}}"#,
+        )
+        .unwrap();
+        assert!(
+            preview_inputs(&store, &thread, ProviderId::Codex, home.path())
+                .unwrap()
+                .is_none(),
+            "a matching binding keeps covered turns covered"
+        );
     }
 }

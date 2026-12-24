@@ -992,6 +992,22 @@ pub fn configured_command_override(provider: ProviderId) -> Option<(String, Vec<
     load_config_file(&crate::paths::baton_home()).and_then(|file| command_override(&file, provider))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelSource {
+    BatonConfig,
+    Harness(String),
+    Fallback,
+}
+
+impl ModelSource {
+    pub fn harness_model(&self) -> Option<&str> {
+        match self {
+            ModelSource::Harness(model) => Some(model),
+            ModelSource::BatonConfig | ModelSource::Fallback => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EffectiveProviderConfig {
     pub provider: ProviderId,
@@ -1011,6 +1027,7 @@ pub struct EffectiveProviderConfig {
     /// Extra environment variables passed to the harness in API mode.
     pub api_env: BTreeMap<String, String>,
     pub model: String,
+    pub model_source: ModelSource,
     pub permission_mode: PermissionMode,
 }
 
@@ -1026,6 +1043,7 @@ impl std::fmt::Debug for EffectiveProviderConfig {
             .field("api_source", &self.api_source)
             .field("api_env", &redacted_env(&self.api_env))
             .field("model", &self.model)
+            .field("model_source", &self.model_source)
             .field("permission_mode", &self.permission_mode)
             .finish()
     }
@@ -1411,6 +1429,18 @@ fn save_config_file_unlocked(home: &Path, file: &BatonConfigFile) -> Result<()> 
     result
 }
 
+fn resolve_effective_model(
+    file_model: Option<String>,
+    harness_model: Option<String>,
+    fallback_model: String,
+) -> (String, ModelSource) {
+    match (file_model, harness_model) {
+        (Some(model), _) => (model, ModelSource::BatonConfig),
+        (None, Some(model)) => (model.clone(), ModelSource::Harness(model)),
+        (None, None) => (fallback_model, ModelSource::Fallback),
+    }
+}
+
 pub fn resolve_provider_config(
     provider: ProviderId,
     home: &Path,
@@ -1625,6 +1655,7 @@ fn resolve_provider_config_with_source_and_profile(
         _ => crate::models::default_model(provider).to_string(),
     };
 
+    let (model, model_source) = resolve_effective_model(file_model, harness.model, fallback_model);
     let effective = EffectiveProviderConfig {
         provider,
         profile: active.map(|(name, _)| name.to_string()),
@@ -1647,7 +1678,8 @@ fn resolve_provider_config_with_source_and_profile(
             .as_ref()
             .map(|auth| auth.api_env.clone())
             .unwrap_or_default(),
-        model: file_model.or(harness.model).unwrap_or(fallback_model),
+        model,
+        model_source,
         permission_mode: harness.permission_mode.unwrap_or(PermissionMode::Default),
     };
     (effective, key_source)
@@ -2004,6 +2036,10 @@ mod tests {
             Some(&opencode),
         );
         assert_eq!(config.model, "myprovider/fast");
+        assert_eq!(
+            config.model_source,
+            ModelSource::Harness("myprovider/fast".to_string())
+        );
     }
 
     #[test]
@@ -2032,6 +2068,36 @@ mod tests {
             Some(&opencode),
         );
         assert_eq!(config.model, "baton/custom");
+        assert_eq!(config.model_source, ModelSource::BatonConfig);
+    }
+
+    #[test]
+    fn effective_model_source_distinguishes_baton_harness_and_fallback() {
+        let (model, source) = resolve_effective_model(
+            Some("gemini-4-carbon".to_string()),
+            Some("gemini-4-neon-xhigh".to_string()),
+            "gemini-4-neon".to_string(),
+        );
+        assert_eq!(model, "gemini-4-carbon");
+        assert_eq!(source, ModelSource::BatonConfig);
+        assert_eq!(source.harness_model(), None);
+
+        let (model, source) = resolve_effective_model(
+            None,
+            Some("gemini-4-neon-xhigh".to_string()),
+            "gemini-4-neon".to_string(),
+        );
+        assert_eq!(model, "gemini-4-neon-xhigh");
+        assert_eq!(
+            source,
+            ModelSource::Harness("gemini-4-neon-xhigh".to_string())
+        );
+        assert_eq!(source.harness_model(), Some("gemini-4-neon-xhigh"));
+
+        let (model, source) = resolve_effective_model(None, None, "gemini-4-neon".to_string());
+        assert_eq!(model, "gemini-4-neon");
+        assert_eq!(source, ModelSource::Fallback);
+        assert_eq!(source.harness_model(), None);
     }
 
     #[test]
@@ -3099,6 +3165,7 @@ mod tests {
             api_source: None,
             api_env: Default::default(),
             model: "gpt-6.1-sol".to_string(),
+            model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
         };
         let text = format!("{effective:?}");
@@ -3145,6 +3212,7 @@ mod tests {
             api_source: Some(ApiSource::ThirdParty),
             api_env,
             model: "gpt-6.2-sol".to_string(),
+            model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
         };
         let env = provider_auth_env(&auth);
@@ -3181,6 +3249,7 @@ mod tests {
             api_source: Some(ApiSource::Bedrock),
             api_env,
             model: "claude-sonnet-5-5".to_string(),
+            model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
         };
         assert!(provider_auth_env(&auth).is_empty());
@@ -3202,6 +3271,7 @@ mod tests {
             api_source: Some(ApiSource::Bedrock),
             api_env,
             model: "claude-sonnet-5-5".to_string(),
+            model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
         };
         assert!(api_credentials_present(&auth));
@@ -3298,6 +3368,7 @@ mod tests {
             api_source: Some(ApiSource::ThirdParty),
             api_env,
             model: "gpt-6.2-sol".to_string(),
+            model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
         };
         assert!(api_credentials_present(&auth));
@@ -3319,6 +3390,7 @@ mod tests {
             api_source: Some(ApiSource::Vercel),
             api_env,
             model: "gpt-6.2-sol".to_string(),
+            model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
         };
         assert!(api_credentials_present(&auth));

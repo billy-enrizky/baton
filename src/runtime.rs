@@ -2185,6 +2185,23 @@ struct ExecuteTurn<'a> {
     turn_event_sender: &'a ThreadTurnEventSender,
 }
 
+fn effective_reasoning_effort(
+    provider: ProviderId,
+    model: &str,
+    effort: Option<String>,
+    model_source: &crate::config::ModelSource,
+) -> Option<String> {
+    if provider != ProviderId::Antigravity {
+        return effort;
+    }
+    crate::models::antigravity_inherited_effort(
+        model,
+        effort.as_deref(),
+        model_source.harness_model(),
+    )
+    .or(effort)
+}
+
 async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let ExecuteTurn {
         store,
@@ -2206,7 +2223,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     // A machine that sleeps mid-turn kills the work; hold the platform
     // inhibitor for the whole attempt, including setup and cleanup.
     let _keep_awake = crate::keep_awake::KeepAwake::acquire();
-    let (key, cwd, thread_title, thread_model, reasoning_effort, project_root, thread_role) = {
+    let (key, cwd, thread_title, thread_model, mut reasoning_effort, project_root, thread_role) = {
         let store = store.lock().unwrap();
         let thread = store
             .get_thread(thread_id)?
@@ -2290,6 +2307,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             let model = thread_model
                 .clone()
                 .unwrap_or_else(|| provider_config.model.clone());
+            reasoning_effort = effective_reasoning_effort(
+                provider,
+                &model,
+                reasoning_effort,
+                &provider_config.model_source,
+            );
             let api_key = provider_config.api_key.clone();
             (
                 provider_config.profile.clone(),
@@ -3019,6 +3042,44 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn antigravity_picked_family_inherits_the_configured_level() {
+        let source = crate::config::ModelSource::Harness("gemini-4-neon-xhigh".to_string());
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Antigravity,
+                "gemini-4-neon",
+                None,
+                &source
+            )
+            .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Antigravity,
+                "gemini-4-neon",
+                Some("low".to_string()),
+                &source
+            )
+            .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Antigravity,
+                "gemini-4-carbon",
+                None,
+                &source
+            ),
+            None
+        );
+        assert_eq!(
+            super::effective_reasoning_effort(ProviderId::Codex, "gpt-6.3-astra", None, &source),
+            None
+        );
+    }
+
     #[test]
     fn sign_out_errors_mark_the_turn_profile_and_success_clears_it() {
         let store: SharedStore = std::sync::Arc::new(std::sync::Mutex::new(

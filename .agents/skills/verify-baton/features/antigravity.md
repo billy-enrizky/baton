@@ -4,6 +4,7 @@
 - The CLI is `agy`; baton spawns `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`
 - The ACP server requires an explicit `authenticate` with `gemini-api-key` on a fresh profile
 - The model is a config family selected with `session/set_config_option` (`configId: "model"`), not `session/set_model`
+- The host `~/.gemini/antigravity-cli/settings.json` model supplies the default when Baton has no explicit default. A model pick naming that family without a level or explicit effort inherits the configured `-low`, `-medium`, `-high`, or `-xhigh` suffix. Display labels such as `Gemini 4 Carbon (High)` are not mapped yet
 - The catalog advertises leveled ids such as `gemini-4-neon-xhigh`. A picked level is written to the session's own `thought_level` select, whose id and opening value are read from the `session/new` response (`thinking_level` today). The first captured opening value wins, because a resume response reports the current state, which can be the level Baton itself applied. A family picked without a level restores the opening value only when a level was applied. A missing option, a refused value, or an unreported opening value produces a notice and the turn continues
 - The catalog depends on the auth mode. A subscription profile reports `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, the orchestrator families, and `claude-opus-5-5`/`claude-sonnet-5-5`. An API profile reports the Gemini API names, including `gemini-3.7-flash`
 - `session/new` returns the model `currentValue` and the live option list. `/model` reads that list, so it never offers a family the server rejects
@@ -56,7 +57,9 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_API_K
 - `adapters::acp::tests::a_search_names_its_output_and_a_fetch_keeps_the_agent_title`
 - `adapters::tests::output_tail_strips_osc_and_dcs_sequences`
 - `scripts/acp_command_output_probe.py`, 19/19 at `48bf4c2f` in `acp-command-output-1797652931` with the 55-line viewport and the release 0.4.354 negative control
-- `scripts/antigravity_model_level_probe.py` drives `/model` to `gemini-4-neon-xhigh`, sends one turn, and asserts the `model` family frame and the `thinking_level=xhigh` frame; 9/9 on the fixed build at `antigravity-model-level-1797658491`, and installed 0.4.356 fails only the thinking level frame at `antigravity-model-level-1797658510`
+- `scripts/antigravity_model_level_probe.py` drives `/model` to `gemini-4-neon-xhigh`, then proves a `-m gemini-4-neon` pick inherits the host-configured `gemini-4-neon-xhigh` level, and proves an unpicked turn applies the configured model and level; 16/16 on the fixed build at `antigravity-model-level-1798076613`, and the previous binary fails only the inherited-level check at `/tmp/baton-agy-negative/antigravity-model-level-1798076659`
+- `models::tests::antigravity_inherits_a_configured_level_only_for_the_same_family`, `config::tests::effective_model_source_distinguishes_baton_harness_and_fallback`, and `runtime::tests::antigravity_picked_family_inherits_the_configured_level`
+- `local_docs/verification/acp-effort-state-machine`, 2592 distinct states and eight caught mutants
 - `adapters::acp::tests::acp_usage_updates_report_used_and_context_size`
 - `tui::tests::an_acp_context_used_event_updates_the_cached_usage`
 - `tests/acp_adapter.rs::an_acp_agent_exit_fails_the_turn_and_restarts_cleanly`
@@ -105,6 +108,7 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_API_K
 - A fresh ACP profile answers `Authentication required` until the client sends `authenticate {methodId: "gemini-api-key"}`. A stored OAuth profile needs no authenticate call.
 - Do not use `session/set_model` with an Antigravity `-high` id; the server silently keeps its default. Use the family with `session/set_config_option`.
 - The user's `~/.gemini` profile is not used; baton keeps an isolated profile under `~/.baton/antigravity/gemini`. The one exception is MCP configuration: when `~/.gemini/config/mcp_config.json` is a file and the isolated profile has no MCP file of its own, baton links the global file into the profile. A nonempty profile-owned file is preserved. On Windows, baton copies the file instead of linking it.
+- `settings.json` is read only as a bounded regular non-symlink file through `read_antigravity_harness_config`; the model must be an id with an optional `-low`, `-medium`, `-high`, or `-xhigh` suffix. Display labels are ignored rather than sent as a family.
 
 ## Permission modes
 

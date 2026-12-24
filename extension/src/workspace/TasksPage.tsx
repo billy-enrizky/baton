@@ -1,6 +1,7 @@
 import {
   ExternalLinkIcon,
   GitHubLogoIcon,
+  LayersIcon,
   LightningBoltIcon,
   MagnifyingGlassIcon,
 } from "@radix-ui/react-icons";
@@ -8,6 +9,7 @@ import {
   filterTaskIssues,
   taskCounts,
   taskKey,
+  type TaskIssue,
   type TaskReport,
   type TaskStart,
 } from "./tasks";
@@ -23,6 +25,8 @@ type TasksPageProps = {
   onStart: (target: TaskStart) => void;
 };
 
+type IssueSource = "github" | "gitlab";
+
 export function TasksPage({
   report,
   busy,
@@ -34,8 +38,101 @@ export function TasksPage({
   onStart,
 }: TasksPageProps) {
   const counts = taskCounts(report);
-  const issues = filterTaskIssues(report?.issues ?? [], query);
   const linear = filterTaskIssues(report?.linear ?? [], query);
+
+  function issuePanel(source: IssueSource) {
+    const isGitlab = source === "gitlab";
+    const rows: TaskIssue[] = isGitlab ? (report?.gitlab ?? []) : (report?.issues ?? []);
+    const issues = filterTaskIssues(rows, query);
+    const total = isGitlab ? counts.gitlab : counts.github;
+    const error = isGitlab ? report?.gitlab_error : report?.github_error;
+    const SourceIcon = isGitlab ? LayersIcon : GitHubLogoIcon;
+    const label = isGitlab ? "GitLab" : "GitHub";
+    return (
+      <section
+        key={source}
+        className="tasks__panel"
+        aria-labelledby={`tasks-${source}-heading`}
+        data-task-source={source}
+      >
+        <div className="tasks__panel-head">
+          <h3 id={`tasks-${source}-heading`}>
+            <SourceIcon aria-hidden width={14} height={14} />
+            {label} issues
+          </h3>
+          <span>
+            {issues.length} of {total}
+          </span>
+        </div>
+        {busy && !report ? (
+          <p className="tasks__empty">Loading issues...</p>
+        ) : error ? (
+          <p className="tasks__empty" data-tasks-error={source}>
+            {error}
+          </p>
+        ) : issues.length === 0 ? (
+          <p className="tasks__empty">
+            {total === 0
+              ? `No open ${label} issues for this repository.`
+              : "No tasks match this search."}
+          </p>
+        ) : (
+          <ul className="tasks__list">
+            {issues.map((issue) => {
+              const target: TaskStart = isGitlab
+                ? { gitlab: issue.number }
+                : { number: issue.number };
+              const key = taskKey(target);
+              return (
+                <li
+                  key={issue.number}
+                  data-task-issue={isGitlab ? undefined : issue.number}
+                  data-task-gitlab={isGitlab ? issue.number : undefined}
+                >
+                  <div className="tasks__item-head">
+                    <strong>{issue.title}</strong>
+                    <span className="tasks__ref">#{issue.number}</span>
+                  </div>
+                  {issue.labels.length > 0 ? (
+                    <div className="tasks__labels">
+                      {issue.labels.map((item) => (
+                        <span key={item} className="tasks__pill">
+                          {item}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="tasks__actions">
+                    {issue.url ? (
+                      <a
+                        className="tasks__link"
+                        href={issue.url}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                      >
+                        <ExternalLinkIcon aria-hidden width={12} height={12} />
+                        Open issue
+                      </a>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-action="start-task"
+                      data-task-key={key}
+                      disabled={starting !== null}
+                      onClick={() => onStart(target)}
+                    >
+                      {starting === key ? "Starting..." : "Start task"}
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="tasks" aria-labelledby="tasks-heading" data-tasks>
       <div className="section-header">
@@ -52,14 +149,16 @@ export function TasksPage({
         </div>
       </div>
       <p className="workspace__detail">
-        Open GitHub and Linear issues for this project. Starting a task creates
-        a worktree, a new thread, and fills the composer with the issue prompt.
+        Open GitHub, GitLab, and Linear issues for this project. Starting a task
+        creates a worktree, a new thread, and fills the composer with the issue
+        prompt.
       </p>
       <div
         className="tasks__summary"
         data-tasks-summary
         data-repo={report?.repo ?? ""}
         data-github-count={counts.github}
+        data-gitlab-count={counts.gitlab}
         data-linear-count={counts.linear}
       >
         <div>
@@ -69,6 +168,10 @@ export function TasksPage({
         <div>
           <strong>{counts.github}</strong>
           <span>GitHub open</span>
+        </div>
+        <div>
+          <strong>{counts.gitlab}</strong>
+          <span>GitLab open</span>
         </div>
         <div>
           <strong>{counts.linear}</strong>
@@ -96,79 +199,8 @@ export function TasksPage({
         ) : null}
       </label>
       <div className="tasks__grid">
-        <section
-          className="tasks__panel"
-          aria-labelledby="tasks-github-heading"
-          data-task-source="github"
-        >
-          <div className="tasks__panel-head">
-            <h3 id="tasks-github-heading">
-              <GitHubLogoIcon aria-hidden width={14} height={14} />
-              GitHub issues
-            </h3>
-            <span>
-              {issues.length} of {counts.github}
-            </span>
-          </div>
-          {busy && !report ? (
-            <p className="tasks__empty">Loading issues...</p>
-          ) : report?.github_error ? (
-            <p className="tasks__empty" data-tasks-error="github">
-              {report.github_error}
-            </p>
-          ) : issues.length === 0 ? (
-            <p className="tasks__empty">
-              {counts.github === 0
-                ? "No open issues for this repository."
-                : "No tasks match this search."}
-            </p>
-          ) : (
-            <ul className="tasks__list">
-              {issues.map((issue) => {
-                const key = taskKey({ number: issue.number });
-                return (
-                  <li key={issue.number} data-task-issue={issue.number}>
-                    <div className="tasks__item-head">
-                      <strong>{issue.title}</strong>
-                      <span className="tasks__ref">#{issue.number}</span>
-                    </div>
-                    {issue.labels.length > 0 ? (
-                      <div className="tasks__labels">
-                        {issue.labels.map((label) => (
-                          <span key={label} className="tasks__pill">
-                            {label}
-                          </span>
-                        ))}
-                      </div>
-                    ) : null}
-                    <div className="tasks__actions">
-                      {issue.url ? (
-                        <a
-                          className="tasks__link"
-                          href={issue.url}
-                          target="_blank"
-                          rel="noreferrer noopener"
-                        >
-                          <ExternalLinkIcon aria-hidden width={12} height={12} />
-                          Open issue
-                        </a>
-                      ) : null}
-                      <button
-                        type="button"
-                        data-action="start-task"
-                        data-task-key={key}
-                        disabled={starting !== null}
-                        onClick={() => onStart({ number: issue.number })}
-                      >
-                        {starting === key ? "Starting..." : "Start task"}
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
+        {issuePanel("github")}
+        {issuePanel("gitlab")}
         <section
           className="tasks__panel"
           aria-labelledby="tasks-linear-heading"
@@ -246,9 +278,10 @@ export function TasksPage({
         </p>
       ) : null}
       <p className="tasks__footnote">
-        Tasks read GitHub through the local gh CLI bound to origin and Linear
-        through LINEAR_API_KEY. Starting a task writes a task.start audit row
-        and creates the worktree at the first commit of the project.
+        Tasks read GitHub through the local gh CLI bound to origin, GitLab
+        through glab when origin is a GitLab remote, and Linear through
+        LINEAR_API_KEY. Starting a task writes a task.start audit row and
+        creates the worktree at the first commit of the project.
       </p>
     </section>
   );

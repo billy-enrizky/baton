@@ -5356,7 +5356,7 @@ button:active:not(:disabled) {
 
 .tasks__grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   align-items: start;
   gap: 12px;
 }

@@ -18,12 +18,14 @@ export type TaskReport = {
   cwd: string;
   repo: string;
   issues: TaskIssue[];
+  gitlab: TaskIssue[];
   linear: LinearTaskIssue[];
   github_error: string | null;
+  gitlab_error: string | null;
   linear_error: string | null;
 };
 
-export type TaskStart = { number: number } | { linear: string };
+export type TaskStart = { number: number } | { gitlab: number } | { linear: string };
 
 export function filterTaskIssues<T extends { title: string }>(issues: T[], query: string) {
   const needle = query.trim().toLowerCase();
@@ -32,13 +34,21 @@ export function filterTaskIssues<T extends { title: string }>(issues: T[], query
 }
 
 export function taskCounts(report: TaskReport | null) {
-  return { github: report?.issues.length ?? 0, linear: report?.linear.length ?? 0 };
+  return {
+    github: report?.issues.length ?? 0,
+    gitlab: report?.gitlab.length ?? 0,
+    linear: report?.linear.length ?? 0,
+  };
 }
 
 export function taskKey(target: TaskStart) {
-  return "number" in target ? `github:${target.number}` : `linear:${target.linear}`;
+  if ("number" in target) return `github:${target.number}`;
+  if ("gitlab" in target) return `gitlab:${target.gitlab}`;
+  return `linear:${target.linear}`;
 }
 
 export function taskStartLabel(target: TaskStart) {
-  return "number" in target ? `#${target.number}` : target.linear;
+  if ("number" in target) return `#${target.number}`;
+  if ("gitlab" in target) return `#${target.gitlab}`;
+  return target.linear;
 }

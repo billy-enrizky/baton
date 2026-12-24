@@ -2288,6 +2288,31 @@ try {
     .locator("[data-workspace-list]")
     .waitFor({ state: "detached", timeout: 15000 });
   await selectProjectScope(workspace, "");
+  // Sidebar footer mirrors the T3 utility row: Settings, Tasks, Changes,
+  // Usage, and Activity, with the current page marked aria-current.
+  for (const action of [
+    "footer-settings",
+    "footer-tasks",
+    "footer-changes",
+    "footer-usage",
+    "footer-activity",
+  ]) {
+    await workspace.locator(`[data-action="${action}"]`).waitFor({ timeout: 15000 });
+  }
+  await workspace.locator('[data-action="footer-tasks"]').click();
+  await workspace.locator("[data-tasks]").waitFor({ timeout: 15000 });
+  if (
+    (await workspace.locator('[data-action="footer-tasks"]').getAttribute("aria-current")) !==
+    "page"
+  ) {
+    throw new Error("footer tasks button was not marked current");
+  }
+  await workspace.locator('[data-action="footer-changes"]').click();
+  await workspace.locator("[data-changes]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="footer-usage"]').click();
+  await workspace.locator("[data-usage]").waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="footer-activity"]').click();
+  await workspace.locator("[data-activity]").waitFor({ timeout: 15000 });
   await workspace.locator('[data-action="footer-settings"]').click();
   await workspace.waitForFunction(
     () => {
@@ -2299,6 +2324,15 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  const footerBox = await workspace.locator(".sidebar__footer").boundingBox();
+  if (!footerBox || footerBox.y + footerBox.height > 900 + 1) {
+    throw new Error(
+      `sidebar footer is not pinned inside the viewport: ${JSON.stringify(footerBox)}`,
+    );
+  }
+  if (process.env.BATON_E2E_FOOTER_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_FOOTER_SCREENSHOT });
+  }
 
   // Drafts: a composer draft persists, restores from the sidebar, and discards.
   await workspace.locator('[data-rail="threads"]').click();

@@ -1646,10 +1646,20 @@ textarea:focus-visible {
 .sidebar {
   position: sticky;
   top: 0;
+  display: flex;
+  flex-direction: column;
   height: 100dvh;
-  overflow-y: auto;
+  overflow: hidden;
   border-right: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
   padding: 16px;
+}
+
+.sidebar__scroll {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .sidebar__actions {
@@ -3491,6 +3501,11 @@ button:active:not(:disabled) {
 .sidebar__footer button:hover,
 .sidebar__footer button:focus-visible {
   background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.sidebar__footer button[aria-current="page"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--canvas-text);
 }
 

@@ -2494,6 +2494,57 @@ try {
   if (storedPanel.open !== true || storedPanel.tab !== "files") {
     throw new Error(`right panel state was not persisted: ${JSON.stringify(storedPanel)}`);
   }
+  // T3-style surface launcher: the plus button lists every surface with a key
+  // badge, Escape closes it, and a badge key opens that surface.
+  await workspace.locator('[data-action="open-surface-launcher"]').click();
+  await workspace.locator("[data-surface-launcher]").waitFor({ timeout: 15000 });
+  const launcherEntries = await workspace
+    .locator("[data-surface-entry]")
+    .evaluateAll((entries) =>
+      entries.map((entry) => entry.getAttribute("data-surface-entry")),
+    );
+  for (const expected of [
+    "files",
+    "changes",
+    "terminal",
+    "worktrees",
+    "usage",
+    "activity",
+    "agents",
+  ]) {
+    if (!launcherEntries.includes(expected)) {
+      throw new Error(`surface launcher is missing ${expected}: ${launcherEntries}`);
+    }
+  }
+  if (process.env.BATON_E2E_SURFACE_LAUNCHER_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SURFACE_LAUNCHER_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-surface-launcher]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator('.right-panel [data-surface="files"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="open-surface-launcher"]').click();
+  await workspace.locator("[data-surface-launcher]").waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("a");
+  await workspace
+    .locator('.right-panel [data-surface="activity"]')
+    .waitFor({ timeout: 15000 });
+  await workspace
+    .locator("[data-surface-launcher]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.locator('[data-right-tab="files"]').click();
+  await workspace
+    .locator('.right-panel [data-surface="files"]')
+    .waitFor({ timeout: 15000 });
   await workspace.locator('[data-right-tab="activity"]').click();
   await workspace
     .locator('.right-panel [data-surface="activity"]')

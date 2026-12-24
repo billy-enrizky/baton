@@ -54,6 +54,7 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
+import { SurfaceLauncher } from "./SurfaceLauncher";
 import { formatRelativeTime } from "./relativeTime";
 import {
   composerSendState,
@@ -210,13 +211,13 @@ function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
 }
 
 const RIGHT_TABS = [
-  { id: "files", label: "Files" },
-  { id: "changes", label: "Changes" },
-  { id: "terminal", label: "Terminal" },
-  { id: "worktrees", label: "Worktrees" },
-  { id: "usage", label: "Usage" },
-  { id: "activity", label: "Activity" },
-  { id: "agents", label: "Agents" },
+  { id: "files", label: "Files", badge: "F" },
+  { id: "changes", label: "Changes", badge: "D" },
+  { id: "terminal", label: "Terminal", badge: "T" },
+  { id: "worktrees", label: "Worktrees", badge: "W" },
+  { id: "usage", label: "Usage", badge: "U" },
+  { id: "activity", label: "Activity", badge: "A" },
+  { id: "agents", label: "Agents", badge: "G" },
 ] as const;
 
 type RightTab = (typeof RIGHT_TABS)[number]["id"] | "side";
@@ -567,6 +568,7 @@ export function App() {
   const [rightPanelTab, setRightPanelTab] = useState<RightTab>("files");
   const [rightPanelWidth, setRightPanelWidth] = useState(480);
   const [rightPanelSlot, setRightPanelSlot] = useState<HTMLDivElement | null>(null);
+  const [surfaceLauncherOpen, setSurfaceLauncherOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [paletteFiles, setPaletteFiles] = useState<string[]>([]);
@@ -590,7 +592,10 @@ export function App() {
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const rightTabs = sideThread
-    ? [...RIGHT_TABS, { id: "side" as const, label: sideThread.title || "Side chat" }]
+    ? [
+        ...RIGHT_TABS,
+        { id: "side" as const, label: sideThread.title || "Side chat", badge: "S" },
+      ]
     : RIGHT_TABS;
   const cursor = useRef(0);
   const harnessSelections = useRef<Record<string, HarnessSelection>>({});
@@ -2037,6 +2042,7 @@ export function App() {
   }
 
   function toggleRightPanel() {
+    setSurfaceLauncherOpen(false);
     setRightPanelOpen((current) => {
       const next = !current;
       void chrome.storage.local.set({ rightPanelOpen: next });
@@ -2046,6 +2052,7 @@ export function App() {
   }
 
   function openRightPanel(tab: RightTab) {
+    setSurfaceLauncherOpen(false);
     setRightPanelTab(tab);
     setRightPanelOpen(true);
     void chrome.storage.local.set({ rightPanelTab: tab, rightPanelOpen: true });
@@ -6349,6 +6356,18 @@ export function App() {
           }
         >
           <div className="right-panel__header">
+            <button
+              type="button"
+              className="right-panel__launcher"
+              data-action="open-surface-launcher"
+              aria-label="Open a surface"
+              aria-expanded={surfaceLauncherOpen}
+              aria-controls="right-panel-body"
+              title="Open a surface"
+              onClick={() => setSurfaceLauncherOpen((open) => !open)}
+            >
+              <PlusIcon aria-hidden width={14} height={14} />
+            </button>
             <div className="right-panel__tabs" role="tablist" aria-label="Surfaces">
               {rightTabs.map((tab, index) => (
                 <button
@@ -6393,7 +6412,29 @@ export function App() {
         </aside>
       ) : null}
       {rightPanelOpen && rightPanelSlot
-        ? createPortal(surfaces, rightPanelSlot)
+        ? createPortal(
+            surfaceLauncherOpen ? (
+              <SurfaceLauncher
+                entries={rightTabs.map((tab) => ({
+                  id: tab.id,
+                  label: tab.label,
+                  badge: tab.badge,
+                }))}
+                onSelect={(id) => openRightTab(id as RightTab)}
+                onClose={() => {
+                  setSurfaceLauncherOpen(false);
+                  document
+                    .querySelector<HTMLButtonElement>(
+                      '[data-action="open-surface-launcher"]',
+                    )
+                    ?.focus();
+                }}
+              />
+            ) : (
+              surfaces
+            ),
+            rightPanelSlot,
+          )
         : null}
       {selectedSubagent ? (
         <aside className="subagent-sheet" aria-label="Subagent detail" data-subagent-sheet>

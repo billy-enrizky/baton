@@ -1953,6 +1953,13 @@ fn find_socket_schedule(store: &BatonStore, id: &str) -> Result<crate::store::Sc
         .ok_or_else(|| "schedule was not found".to_string())
 }
 
+fn local_import_limit(args: Option<&Map<String, Value>>) -> usize {
+    args.and_then(|args| args.get("limit"))
+        .and_then(Value::as_u64)
+        .unwrap_or(crate::local_import::DEFAULT_IMPORT_LIMIT as u64)
+        .min(crate::scanner::SESSION_SCAN_LIMIT as u64) as usize
+}
+
 fn next_socket_schedule_run(expression: &str) -> Result<String, String> {
     let parsed = crate::schedule::parse(expression).map_err(|error| error.to_string())?;
     let next = crate::schedule::next_after_in(&parsed, chrono::Local::now())
@@ -2167,11 +2174,7 @@ fn handle_socket_line_with_pty(
             .and_then(Value::as_str)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.to_path_buf());
-        let limit = args
-            .and_then(|args| args.get("limit"))
-            .and_then(Value::as_u64)
-            .unwrap_or(crate::scanner::SESSION_SCAN_LIMIT as u64)
-            .min(crate::scanner::SESSION_SCAN_LIMIT as u64) as usize;
+        let limit = local_import_limit(args);
         let sources = crate::local_import::LocalSources::from_environment();
         return match crate::local_import::import_local(store, home, &cwd, &sources, limit) {
             Ok(report) => {
@@ -8105,6 +8108,25 @@ mod tests {
         assert!(error.to_string().contains("absolute"), "{error}");
         let error = parse_pair(vec!["--bogus"]).unwrap_err();
         assert!(error.to_string().contains("unknown pair option"), "{error}");
+    }
+
+    #[test]
+    fn local_import_defaults_to_the_manual_limit_and_clamps() {
+        let limit = |value: serde_json::Value| local_import_limit(value.as_object());
+        assert_eq!(
+            local_import_limit(None),
+            crate::local_import::DEFAULT_IMPORT_LIMIT
+        );
+        assert_eq!(limit(json!({})), 50);
+        assert_eq!(limit(json!({"limit": 0})), 0);
+        assert_eq!(limit(json!({"limit": 7})), 7);
+        assert_eq!(limit(json!({"limit": 500})), 500);
+        assert_eq!(limit(json!({"limit": 501})), 500);
+        assert_eq!(limit(json!({"limit": 10_000})), 500);
+        assert_eq!(limit(json!({"limit": -1})), 50);
+        assert_eq!(limit(json!({"limit": 1.5})), 50);
+        assert_eq!(limit(json!({"limit": "10"})), 50);
+        assert_eq!(limit(json!({"limit": null})), 50);
     }
 
     #[cfg(unix)]

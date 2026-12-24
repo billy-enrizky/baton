@@ -108,6 +108,9 @@ pub struct LocalImportReport {
     pub diagnostics: Vec<LocalDiagnostic>,
 }
 
+/// The number of sessions the browser `local-import` command imports when the
+/// request omits `limit`.
+pub const DEFAULT_IMPORT_LIMIT: usize = 50;
 const MAX_REPORT_ROWS: usize = 200;
 const MAX_FAILURES: usize = 50;
 

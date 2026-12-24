@@ -1,6 +1,7 @@
 use anyhow::{bail, Context};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use crate::types::ProviderId;
@@ -36,9 +37,166 @@ pub struct DiscoveredSession {
 const MAX_RECORDS: usize = 4000;
 const MAX_MESSAGES: usize = 200;
 const MAX_SCAN_FILES: usize = 500;
-/// The number of newest candidates the import and picker paths inspect before
-/// removing sessions the store already holds.
+const MAX_HINT_LINES: usize = 8;
+/// The newest candidate files per provider the import and picker paths inspect,
+/// and the largest limit one provider can return. The five file-backed
+/// scanners early-stop at the requested limit; OpenCode keeps one 500-row
+/// database query and post-filters imported rows.
 pub const SESSION_SCAN_LIMIT: usize = MAX_SCAN_FILES;
+
+#[cfg(test)]
+mod counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PARSE: Cell<usize> = const { Cell::new(0) };
+        static HINT: Cell<usize> = const { Cell::new(0) };
+        static READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn parse() {
+        PARSE.with(|value| value.set(value.get() + 1));
+    }
+
+    pub fn hint() {
+        HINT.with(|value| value.set(value.get() + 1));
+    }
+
+    pub fn read() {
+        READ.with(|value| value.set(value.get() + 1));
+    }
+
+    pub fn reset() {
+        PARSE.with(|value| value.set(0));
+        HINT.with(|value| value.set(0));
+        READ.with(|value| value.set(0));
+    }
+
+    pub fn snapshot() -> (usize, usize, usize) {
+        (
+            PARSE.with(Cell::get),
+            HINT.with(Cell::get),
+            READ.with(Cell::get),
+        )
+    }
+}
+
+fn read_bounded_lines_from(reader: impl BufRead) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if lines.len() >= MAX_RECORDS {
+            return None;
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
+/// Reads non-empty transcript lines, stopping at `MAX_RECORDS + 1` so an
+/// oversized transcript is rejected without reading the rest of the file.
+fn read_bounded_lines(path: &Path) -> Option<Vec<String>> {
+    #[cfg(test)]
+    counters::read();
+    let file = std::fs::File::open(path).ok()?;
+    read_bounded_lines_from(BufReader::new(file))
+}
+
+fn is_claude_subagent_path(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "subagents")
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("agent-"))
+}
+
+fn claude_session_hint(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    let mut seen = 0usize;
+    let mut matched_stem = false;
+    let mut mismatched = false;
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        seen += 1;
+        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            let sidechain = value.get("isSidechain").and_then(Value::as_bool) == Some(true);
+            let meta = value.get("isMeta").and_then(Value::as_bool) == Some(true)
+                || value.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+            if !sidechain && !meta {
+                if let Some(session_id) = value
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|session_id| !session_id.is_empty())
+                {
+                    if stem == Some(session_id) {
+                        matched_stem = true;
+                    } else {
+                        mismatched = true;
+                    }
+                }
+            }
+        }
+        if seen >= MAX_HINT_LINES {
+            break;
+        }
+    }
+    if matched_stem && !mismatched {
+        stem.map(str::to_string)
+    } else {
+        None
+    }
+}
+
+fn codex_meta_session_id(payload: &Value) -> Option<&str> {
+    ["id", "session_id"].iter().find_map(|key| {
+        payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())
+    })
+}
+
+/// Mirrors `parse_codex_lines`: the first `session_meta` record with a
+/// non-empty payload `id` (else `session_id`) wins. Codex rollout filenames
+/// do not encode the session id, so there is no path comparison.
+fn codex_session_hint(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    let mut seen = 0usize;
+    for line in reader.lines() {
+        let line = line.ok()?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        seen += 1;
+        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+                if let Some(session_id) = value.get("payload").and_then(codex_meta_session_id) {
+                    return Some(session_id.to_string());
+                }
+            }
+        }
+        if seen >= MAX_HINT_LINES {
+            break;
+        }
+    }
+    None
+}
 
 fn extract_text(content: &Value) -> String {
     match content {
@@ -197,9 +355,21 @@ pub fn parse_claude_transcript(contents: &str, path: &Path, last_active_ms: i64,
     if lines.is_empty() || lines.len() > MAX_RECORDS {
         return None;
     }
+    parse_claude_lines(lines.into_iter(), path, last_active_ms, fallback_session_id)
+}
+
+fn parse_claude_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    path: &Path,
+    last_active_ms: i64,
+    fallback_session_id: &str,
+) -> Option<DiscoveredSession> {
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
+    if is_claude_subagent_path(path) {
+        return None;
+    }
     let mut provider_session_id = fallback_session_id.to_string();
     let mut title: Option<String> = None;
     let mut model: Option<String> = None;
@@ -218,8 +388,9 @@ pub fn parse_claude_transcript(contents: &str, path: &Path, last_active_ms: i64,
             continue;
         }
         if let Some(session_id) = record.get("sessionId").and_then(Value::as_str) {
-            if !session_id.trim().is_empty() {
-                provider_session_id = session_id.trim().to_string();
+            let trimmed = session_id.trim();
+            if !trimmed.is_empty() {
+                provider_session_id = trimmed.to_string();
             }
         }
         if let Some(ai_title) = record.get("aiTitle").and_then(Value::as_str) {
@@ -272,6 +443,14 @@ pub fn parse_codex_transcript(contents: &str, path: &Path, last_active_ms: i64) 
     if lines.is_empty() || lines.len() > MAX_RECORDS {
         return None;
     }
+    parse_codex_lines(lines.into_iter(), path, last_active_ms)
+}
+
+fn parse_codex_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    path: &Path,
+    last_active_ms: i64,
+) -> Option<DiscoveredSession> {
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
@@ -340,13 +519,7 @@ pub fn parse_codex_transcript(contents: &str, path: &Path, last_active_ms: i64) 
         let payload = record.get("payload").cloned().unwrap_or(Value::Null);
         let payload_type = payload.get("type").and_then(Value::as_str);
         if record_type == "session_meta" {
-            let session_id = payload
-                .get("id")
-                .or_else(|| payload.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
-            if let Some(session_id) = session_id {
+            if let Some(session_id) = codex_meta_session_id(&payload) {
                 if !has_session_id {
                     provider_session_id = session_id.to_string();
                     has_session_id = true;
@@ -508,6 +681,24 @@ pub fn parse_cursor_transcript(
     if lines.is_empty() || lines.len() > MAX_RECORDS {
         return None;
     }
+    parse_cursor_lines(
+        lines.into_iter(),
+        path,
+        last_active_ms,
+        fallback_session_id,
+        cwd,
+    )
+}
+
+fn parse_cursor_lines<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    path: &Path,
+    last_active_ms: i64,
+    fallback_session_id: &str,
+    cwd: Option<String>,
+) -> Option<DiscoveredSession> {
+    #[cfg(test)]
+    counters::parse();
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
@@ -654,45 +845,55 @@ fn cursor_last_active_ms(path: &Path, metadata: &HashMap<String, CursorSessionMe
 /// transcript with no metadata and no absolute tool directory is skipped
 /// instead of inheriting an unrelated working directory.
 pub fn scan_cursor_sessions(cursor_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    scan_cursor_sessions_filtered(cursor_home, &HashSet::new(), limit)
+}
+
+fn scan_cursor_sessions_filtered(
+    cursor_home: &Path,
+    imported: &HashSet<(ProviderId, String)>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let metadata = cursor_session_metadata(&cursor_home.join("chats"));
     let projects_dir = cursor_home.join("projects");
     let mut files = list_transcript_files(&projects_dir, is_cursor_transcript);
     files.sort_by_key(|path| std::cmp::Reverse(cursor_last_active_ms(path, &metadata)));
     files.truncate(MAX_SCAN_FILES);
+    let mut seen = HashSet::new();
     let mut sessions = Vec::new();
     for path in files {
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(_) => continue,
-        };
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        if session_id.is_empty() {
+        if session_id.is_empty() || imported.contains(&(ProviderId::Cursor, session_id.to_string()))
+        {
             continue;
         }
         let meta = metadata.get(session_id);
         let last_active_ms = cursor_last_active_ms(&path, &metadata);
         let cwd = meta.and_then(|meta| meta.cwd.clone());
-        if let Some(session) =
-            parse_cursor_transcript(&contents, &path, last_active_ms, session_id, cwd)
-        {
-            if session.cwd.is_some() {
+        let Some(lines) = read_bounded_lines(&path) else {
+            continue;
+        };
+        if let Some(session) = parse_cursor_lines(
+            lines.iter().map(String::as_str),
+            &path,
+            last_active_ms,
+            session_id,
+            cwd,
+        ) {
+            let key = (session.provider, session.native_session_id.clone());
+            if session.cwd.is_some() && !imported.contains(&key) && seen.insert(key) {
                 sessions.push(session);
+                if sessions.len() >= limit {
+                    break;
+                }
             }
         }
     }
-    let mut seen = HashSet::new();
     sessions
-        .into_iter()
-        .filter(|session| {
-            seen.insert(format!(
-                "{}:{}",
-                session.provider, session.native_session_id
-            ))
-        })
-        .take(limit)
-        .collect()
 }
 
 fn grok_update_timestamp(record: &Value) -> Option<String> {
@@ -765,6 +966,8 @@ pub fn parse_grok_updates(
     model: Option<String>,
     cwd: Option<String>,
 ) -> Option<DiscoveredSession> {
+    #[cfg(test)]
+    counters::parse();
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
@@ -834,6 +1037,17 @@ pub fn parse_grok_updates(
 /// Forked, restored, or subagent sessions carry a parent id and are skipped so
 /// importing a parent does not also create a duplicate child thread.
 pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    scan_grok_sessions_filtered(grok_home, &HashSet::new(), limit)
+}
+
+fn scan_grok_sessions_filtered(
+    grok_home: &Path,
+    imported: &HashSet<(ProviderId, String)>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let sessions_dir = grok_home.join("sessions");
     let mut candidates = Vec::new();
     for updates in list_transcript_files(&sessions_dir, |path| {
@@ -857,6 +1071,7 @@ pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSessi
     }
     candidates.sort_by_key(|(last_active_ms, _, _)| std::cmp::Reverse(*last_active_ms));
     candidates.truncate(MAX_SCAN_FILES);
+    let mut seen = HashSet::new();
     let mut sessions = Vec::new();
     for (last_active_ms, updates, summary) in candidates {
         let Some(session_dir) = updates.parent() else {
@@ -874,6 +1089,9 @@ pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSessi
             })
             .unwrap_or_default();
         if session_id.is_empty() {
+            continue;
+        }
+        if imported.contains(&(ProviderId::Grok, session_id.clone())) {
             continue;
         }
         let Some(cwd) = grok_cwd(&summary, session_dir) else {
@@ -895,6 +1113,8 @@ pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSessi
             .map(str::trim)
             .filter(|model| !model.is_empty())
             .map(str::to_string);
+        #[cfg(test)]
+        counters::read();
         let contents = match std::fs::read_to_string(&updates) {
             Ok(contents) => contents,
             Err(_) => continue,
@@ -908,20 +1128,16 @@ pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSessi
             model,
             Some(cwd),
         ) {
-            sessions.push(session);
+            let key = (session.provider, session.native_session_id.clone());
+            if !imported.contains(&key) && seen.insert(key) {
+                sessions.push(session);
+                if sessions.len() >= limit {
+                    break;
+                }
+            }
         }
     }
-    let mut seen = HashSet::new();
     sessions
-        .into_iter()
-        .filter(|session| {
-            seen.insert(format!(
-                "{}:{}",
-                session.provider, session.native_session_id
-            ))
-        })
-        .take(limit)
-        .collect()
 }
 
 fn list_transcript_files(root: &Path, filter: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
@@ -955,59 +1171,126 @@ fn mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-fn scan_sessions(paths: Vec<PathBuf>) -> Vec<DiscoveredSession> {
-    let mut sessions = Vec::new();
-    for path in paths {
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(_) => continue,
-        };
-        let session = if path.to_string_lossy().contains("rollout-") {
-            parse_codex_transcript(&contents, &path, mtime_ms(&path))
-        } else {
-            let fallback = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("").to_string();
-            parse_claude_transcript(&contents, &path, mtime_ms(&path), &fallback)
-        };
-        if let Some(session) = session {
-            sessions.push(session);
+#[derive(Clone, Copy)]
+enum TranscriptKind {
+    Claude,
+    Codex,
+}
+
+fn parse_transcript_file(
+    path: &Path,
+    last_active_ms: i64,
+    kind: TranscriptKind,
+) -> Option<DiscoveredSession> {
+    #[cfg(test)]
+    counters::parse();
+    let lines = read_bounded_lines(path)?;
+    match kind {
+        TranscriptKind::Codex => {
+            parse_codex_lines(lines.iter().map(String::as_str), path, last_active_ms)
+        }
+        TranscriptKind::Claude => {
+            let fallback = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("")
+                .to_string();
+            parse_claude_lines(
+                lines.iter().map(String::as_str),
+                path,
+                last_active_ms,
+                &fallback,
+            )
         }
     }
+}
+
+fn session_id_hint(path: &Path, kind: TranscriptKind) -> Option<(ProviderId, String)> {
+    match kind {
+        TranscriptKind::Codex => codex_session_hint(path).map(|id| (ProviderId::Codex, id)),
+        TranscriptKind::Claude => claude_session_hint(path).map(|id| (ProviderId::Claude, id)),
+    }
+}
+
+fn scan_transcript_files(
+    files: Vec<(i64, PathBuf)>,
+    kind: TranscriptKind,
+    imported: &HashSet<(ProviderId, String)>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut seen = HashSet::new();
-    sessions
-        .into_iter()
-        .filter(|session| {
-            let key = format!("{}:{}", session.provider, session.native_session_id);
-            if seen.contains(&key) {
-                false
-            } else {
-                seen.insert(key);
-                true
+    let mut sessions = Vec::new();
+    for (last_active_ms, path) in files {
+        if !imported.is_empty() {
+            #[cfg(test)]
+            counters::hint();
+            if session_id_hint(&path, kind).is_some_and(|key| imported.contains(&key)) {
+                continue;
             }
-        })
-        .collect()
+        }
+        let Some(session) = parse_transcript_file(&path, last_active_ms, kind) else {
+            continue;
+        };
+        let key = (session.provider, session.native_session_id.clone());
+        if imported.contains(&key) || !seen.insert(key) {
+            continue;
+        }
+        sessions.push(session);
+        if sessions.len() >= limit {
+            break;
+        }
+    }
+    sessions
 }
 
 pub fn scan_claude_sessions(projects_dir: &Path, limit: usize) -> Vec<DiscoveredSession> {
-    let mut files = list_transcript_files(projects_dir, |_| true);
-    files.sort_by_key(|path| std::cmp::Reverse(mtime_ms(path)));
+    scan_claude_sessions_filtered(projects_dir, &HashSet::new(), limit)
+}
+
+fn scan_claude_sessions_filtered(
+    projects_dir: &Path,
+    imported: &HashSet<(ProviderId, String)>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut files = list_transcript_files(projects_dir, |path| !is_claude_subagent_path(path))
+        .into_iter()
+        .map(|path| (mtime_ms(&path), path))
+        .collect::<Vec<_>>();
+    files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     files.truncate(MAX_SCAN_FILES);
-    scan_sessions(files).into_iter().take(limit).collect()
+    scan_transcript_files(files, TranscriptKind::Claude, imported, limit)
 }
 
 pub fn scan_codex_sessions(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    scan_codex_sessions_filtered(sessions_dir, &HashSet::new(), limit)
+}
+
+fn scan_codex_sessions_filtered(
+    sessions_dir: &Path,
+    imported: &HashSet<(ProviderId, String)>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut files = list_transcript_files(sessions_dir, |path| {
         path.to_string_lossy().contains("rollout-")
-    });
+    })
+    .into_iter()
+    .map(|path| (mtime_ms(&path), path))
+    .collect::<Vec<_>>();
     // Newest first. On an mtime tie the later path wins: Codex rollout names
     // sort by start time, and a rewound rollout's `_<rollout id>` sorts after
     // its original's `.jsonl`, so the rewound transcript is the one imported.
-    files.sort_by(|left, right| {
-        mtime_ms(right)
-            .cmp(&mtime_ms(left))
-            .then_with(|| right.cmp(left))
-    });
+    files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
     files.truncate(MAX_SCAN_FILES);
-    scan_sessions(files).into_iter().take(limit).collect()
+    scan_transcript_files(files, TranscriptKind::Codex, imported, limit)
 }
 
 /// The OpenCode binary a scan or export uses. `BATON_OPENCODE_BIN` overrides
@@ -1253,33 +1536,51 @@ pub fn recent_sessions_with_imported(
     provider: Option<ProviderId>,
     limit: usize,
 ) -> anyhow::Result<Vec<DiscoveredSession>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let all = provider.is_none();
+    let per_provider_limit = limit.min(SESSION_SCAN_LIMIT);
     let mut sessions = Vec::new();
     if all || provider == Some(ProviderId::Claude) {
-        sessions.extend(scan_claude_sessions(
+        sessions.extend(scan_claude_sessions_filtered(
             sources.claude_projects,
-            SESSION_SCAN_LIMIT,
+            imported,
+            per_provider_limit,
         ));
     }
     if all || provider == Some(ProviderId::Codex) {
-        sessions.extend(scan_codex_sessions(
+        sessions.extend(scan_codex_sessions_filtered(
             sources.codex_sessions,
-            SESSION_SCAN_LIMIT,
+            imported,
+            per_provider_limit,
         ));
     }
     if all || provider == Some(ProviderId::Cursor) {
         if let Some(home) = sources.cursor_home {
-            sessions.extend(scan_cursor_sessions(home, SESSION_SCAN_LIMIT));
+            sessions.extend(scan_cursor_sessions_filtered(
+                home,
+                imported,
+                per_provider_limit,
+            ));
         }
     }
     if all || provider == Some(ProviderId::Grok) {
         if let Some(home) = sources.grok_home {
-            sessions.extend(scan_grok_sessions(home, SESSION_SCAN_LIMIT));
+            sessions.extend(scan_grok_sessions_filtered(
+                home,
+                imported,
+                per_provider_limit,
+            ));
         }
     }
     if all || provider == Some(ProviderId::Antigravity) {
         if let Some(home) = sources.gemini_home {
-            sessions.extend(scan_antigravity_sessions(home, SESSION_SCAN_LIMIT));
+            sessions.extend(scan_antigravity_sessions_filtered(
+                home,
+                imported,
+                per_provider_limit,
+            ));
         }
     }
     if all || provider == Some(ProviderId::OpenCode) {
@@ -1412,6 +1713,17 @@ pub fn recent_sessions(
 const ANTIGRAVITY_HISTORY_ROOTS: [&str; 3] = ["antigravity-cli", "antigravity-ide", "antigravity"];
 
 pub fn scan_antigravity_sessions(gemini_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    scan_antigravity_sessions_filtered(gemini_home, &HashSet::new(), limit)
+}
+
+fn scan_antigravity_sessions_filtered(
+    gemini_home: &Path,
+    imported: &HashSet<(ProviderId, String)>,
+    limit: usize,
+) -> Vec<DiscoveredSession> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut candidates: Vec<(i64, PathBuf, String, Option<String>)> = Vec::new();
     for origin in ANTIGRAVITY_HISTORY_ROOTS {
         let root = gemini_home.join(origin).join("brain");
@@ -1445,23 +1757,30 @@ pub fn scan_antigravity_sessions(gemini_home: &Path, limit: usize) -> Vec<Discov
     }
     candidates.sort_by_key(|(last_active_ms, _, _, _)| std::cmp::Reverse(*last_active_ms));
     candidates.truncate(MAX_SCAN_FILES);
+    let mut seen = HashSet::new();
     let mut sessions = Vec::new();
     for (last_active_ms, path, id, cwd) in candidates {
+        if imported.contains(&(ProviderId::Antigravity, id.clone())) {
+            continue;
+        }
+        #[cfg(test)]
+        counters::read();
         let Ok(contents) = std::fs::read_to_string(&path) else {
             continue;
         };
         if let Some(session) =
             parse_antigravity_transcript(&contents, &path, last_active_ms, &id, cwd)
         {
-            sessions.push(session);
+            let key = (session.provider, session.native_session_id.clone());
+            if !imported.contains(&key) && seen.insert(key) {
+                sessions.push(session);
+                if sessions.len() >= limit {
+                    break;
+                }
+            }
         }
     }
-    let mut seen = HashSet::new();
     sessions
-        .into_iter()
-        .filter(|session| seen.insert(session.native_session_id.clone()))
-        .take(limit)
-        .collect()
 }
 
 fn antigravity_transcript_path(session_dir: &Path) -> Option<PathBuf> {
@@ -1530,6 +1849,8 @@ fn parse_antigravity_transcript(
     session_id: &str,
     cwd: Option<String>,
 ) -> Option<DiscoveredSession> {
+    #[cfg(test)]
+    counters::parse();
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
@@ -2170,6 +2491,7 @@ fi
         store
             .import_discovered_session(&sessions[0], "/fallback", "fallback-model")
             .unwrap();
+        counters::reset();
         let remaining = recent_sessions_with_native(
             &store,
             SessionSources {
@@ -2185,6 +2507,9 @@ fi
         )
         .unwrap();
         assert!(remaining.is_empty(), "{remaining:?}");
+        let (parsed, _hints, reads) = counters::snapshot();
+        assert_eq!(parsed, 0, "an imported Cursor session is not parsed");
+        assert_eq!(reads, 0, "an imported Cursor transcript is not read");
     }
 
     #[test]
@@ -2589,11 +2914,15 @@ fi
             .import_discovered_session(&sessions[0], cwd.to_str().unwrap(), "fallback")
             .unwrap();
         assert_eq!(thread.current_provider, ProviderId::Antigravity);
+        counters::reset();
         assert!(
             recent_sessions_with_native(&store, sources(), Some(ProviderId::Antigravity), 10)
                 .unwrap()
                 .is_empty()
         );
+        let (parsed, _hints, reads) = counters::snapshot();
+        assert_eq!(parsed, 0, "an imported Antigravity session is not parsed");
+        assert_eq!(reads, 0, "an imported Antigravity transcript is not read");
     }
 
     #[test]
@@ -2634,6 +2963,7 @@ fi
         store
             .import_discovered_session(&sessions[0], "/fallback", "fallback-model")
             .unwrap();
+        counters::reset();
         let remaining = recent_sessions_with_native(
             &store,
             SessionSources {
@@ -2649,6 +2979,9 @@ fi
         )
         .unwrap();
         assert!(remaining.is_empty(), "{remaining:?}");
+        let (parsed, _hints, reads) = counters::snapshot();
+        assert_eq!(parsed, 0, "an imported Grok session is not parsed");
+        assert_eq!(reads, 0, "an imported Grok transcript is not read");
     }
 
     #[test]
@@ -2785,5 +3118,731 @@ fi
         let claude_only =
             recent_sessions(&store, &claude_dir, &codex_dir, Some(ProviderId::Codex), 10).unwrap();
         assert!(claude_only.is_empty(), "{claude_only:?}");
+    }
+
+    #[test]
+    fn transcript_reader_stops_at_the_record_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let exact = dir.path().join("exact.jsonl");
+        let over = dir.path().join("over.jsonl");
+        std::fs::write(&exact, "{}\n".repeat(MAX_RECORDS)).unwrap();
+        std::fs::write(&over, "{}\n".repeat(MAX_RECORDS + 1)).unwrap();
+        assert_eq!(read_bounded_lines(&exact).unwrap().len(), MAX_RECORDS);
+        assert!(read_bounded_lines(&over).is_none());
+    }
+
+    #[test]
+    fn an_oversized_transcript_does_not_hide_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let oversized = projects.join("oversized.jsonl");
+        let mut contents = vec![json!({
+            "type": "user",
+            "sessionId": "oversized-session",
+            "message": {"content": "too many records"}
+        })
+        .to_string()];
+        contents.extend(std::iter::repeat_n("{}".to_string(), MAX_RECORDS));
+        std::fs::write(&oversized, contents.join("\n")).unwrap();
+        let valid = projects.join("valid.jsonl");
+        std::fs::write(
+            &valid,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "valid-session",
+                "message": {"content": "still readable"}
+            })]),
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now();
+        for (path, age) in [(&oversized, 0), (&valid, 60)] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age))
+                .unwrap();
+        }
+        let sessions = scan_claude_sessions(&projects, 1);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "valid-session");
+    }
+
+    #[test]
+    fn imported_claude_sessions_are_skipped_with_limit_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let now = std::time::SystemTime::now();
+        for (index, id) in ["newest", "middle", "oldest"].iter().enumerate() {
+            let path = projects.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                claude_transcript(&[json!({
+                    "type": "user",
+                    "sessionId": id,
+                    "message": {"content": format!("prompt {id}")}
+                })]),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(index as u64 * 60))
+                .unwrap();
+        }
+        let store = BatonStore::memory().unwrap();
+        let newest = recent_sessions(&store, &projects, &codex, None, 1).unwrap();
+        assert_eq!(newest.len(), 1, "{newest:?}");
+        assert_eq!(newest[0].native_session_id, "newest");
+        store
+            .import_discovered_session(&newest[0], "/fallback", "fallback-model")
+            .unwrap();
+        let remaining = recent_sessions(&store, &projects, &codex, None, 1).unwrap();
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].native_session_id, "middle");
+    }
+
+    #[test]
+    fn imported_codex_sessions_are_skipped_with_limit_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let now = std::time::SystemTime::now();
+        for (index, id) in ["newest-codex", "older-codex"].iter().enumerate() {
+            let path = sessions_dir.join(format!("rollout-2026-12-01T00-00-00-{id}.jsonl"));
+            std::fs::write(
+                &path,
+                claude_transcript(&[
+                    json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work"}}),
+                    json!({
+                        "type": "event_msg",
+                        "payload": {"type": "user_message", "message": format!("prompt {id}")}
+                    }),
+                ]),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(index as u64 * 60))
+                .unwrap();
+        }
+        let store = BatonStore::memory().unwrap();
+        let newest =
+            recent_sessions(&store, &claude, &sessions_dir, Some(ProviderId::Codex), 1).unwrap();
+        assert_eq!(newest.len(), 1, "{newest:?}");
+        assert_eq!(newest[0].native_session_id, "newest-codex");
+        store
+            .import_discovered_session(&newest[0], "/fallback", "fallback-model")
+            .unwrap();
+        let remaining =
+            recent_sessions(&store, &claude, &sessions_dir, Some(ProviderId::Codex), 1).unwrap();
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].native_session_id, "older-codex");
+    }
+
+    #[test]
+    fn transcript_reader_stops_at_the_cap_without_reading_the_rest() {
+        struct CountingReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            lines_read: usize,
+        }
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::io::Read::read(&mut self.inner, buf)
+            }
+        }
+        impl std::io::BufRead for CountingReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                std::io::BufRead::fill_buf(&mut self.inner)
+            }
+            fn consume(&mut self, amount: usize) {
+                std::io::BufRead::consume(&mut self.inner, amount);
+            }
+            fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+                self.lines_read += 1;
+                std::io::BufRead::read_line(&mut self.inner, buf)
+            }
+        }
+        let mut exact = CountingReader {
+            inner: std::io::Cursor::new("{}\n".repeat(MAX_RECORDS).into_bytes()),
+            lines_read: 0,
+        };
+        assert_eq!(
+            read_bounded_lines_from(&mut exact).unwrap().len(),
+            MAX_RECORDS
+        );
+        let mut over = CountingReader {
+            inner: std::io::Cursor::new("{}\n".repeat(MAX_RECORDS + 500).into_bytes()),
+            lines_read: 0,
+        };
+        assert!(read_bounded_lines_from(&mut over).is_none());
+        assert_eq!(over.lines_read, MAX_RECORDS + 1);
+    }
+
+    #[test]
+    fn claude_session_hint_matches_the_parser_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let matching = dir.path().join("matching.jsonl");
+        std::fs::write(
+            &matching,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "matching",
+                "message": {"content": "hi"}
+            })]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&matching), Some("matching".to_string()));
+
+        let mismatch = dir.path().join("stem.jsonl");
+        std::fs::write(
+            &mismatch,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "other",
+                "message": {"content": "hi"}
+            })]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&mismatch), None);
+
+        let subagents = dir.path().join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let sidechain = subagents.join("agent-subagent.jsonl");
+        std::fs::write(
+            &sidechain,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "parent",
+                "agentId": "subagent",
+                "isSidechain": true,
+                "message": {"content": "hi"}
+            })]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&sidechain), None);
+
+        let stray = dir.path().join("agent-stray.jsonl");
+        std::fs::write(
+            &stray,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "parent",
+                "agentId": "subagent",
+                "isSidechain": true,
+                "message": {"content": "hi"}
+            })]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&stray), None);
+
+        let mixed = dir.path().join("mixed.jsonl");
+        std::fs::write(
+            &mixed,
+            claude_transcript(&[
+                json!({
+                    "type": "user",
+                    "sessionId": "parent",
+                    "agentId": "subagent",
+                    "isSidechain": true,
+                    "message": {"content": "side"}
+                }),
+                json!({
+                    "type": "user",
+                    "sessionId": "other",
+                    "message": {"content": "real"}
+                }),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&mixed), None);
+
+        let meta = dir.path().join("meta.jsonl");
+        std::fs::write(
+            &meta,
+            claude_transcript(&[
+                json!({
+                    "type": "user",
+                    "sessionId": "other",
+                    "isMeta": true,
+                    "message": {"content": "ignored"}
+                }),
+                json!({
+                    "type": "user",
+                    "sessionId": "other",
+                    "isSidechain": true,
+                    "message": {"content": "ignored"}
+                }),
+                json!({
+                    "type": "user",
+                    "sessionId": "meta",
+                    "message": {"content": "real"}
+                }),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&meta), Some("meta".to_string()));
+
+        let multiple = subagents.join("agent-two.jsonl");
+        std::fs::write(
+            &multiple,
+            claude_transcript(&[
+                json!({
+                    "type": "user",
+                    "sessionId": "ignored",
+                    "isSidechain": true,
+                    "message": {"content": "no agent"}
+                }),
+                json!({
+                    "type": "user",
+                    "sessionId": "parent-two",
+                    "agentId": "two",
+                    "isSidechain": true,
+                    "message": {"content": "with agent"}
+                }),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(claude_session_hint(&multiple), None);
+
+        let late = dir.path().join("late.jsonl");
+        let mut lines = vec!["{}".to_string(); MAX_HINT_LINES];
+        lines.push(
+            json!({"type": "user", "sessionId": "late", "message": {"content": "late"}})
+                .to_string(),
+        );
+        std::fs::write(&late, lines.join("\n")).unwrap();
+        assert_eq!(claude_session_hint(&late), None);
+    }
+
+    #[test]
+    fn claude_subagent_path_never_parses_to_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        let subagents = projects.join("parent").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let agent_file = subagents.join("agent-123.jsonl");
+        let mut lines = Vec::new();
+        for index in 0..MAX_HINT_LINES {
+            lines.push(
+                json!({
+                    "type": "user",
+                    "sessionId": "parent",
+                    "agentId": "123",
+                    "isSidechain": true,
+                    "message": {"content": format!("sidechain {index}")}
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            json!({
+                "type": "user",
+                "sessionId": "late-user",
+                "message": {"content": "real prompt after preview"}
+            })
+            .to_string(),
+        );
+        std::fs::write(&agent_file, lines.join("\n")).unwrap();
+        let contents = std::fs::read_to_string(&agent_file).unwrap();
+        assert!(
+            parse_claude_transcript(&contents, &agent_file, 0, "agent-123").is_none(),
+            "a subagent path is never a top-level session"
+        );
+        assert_eq!(claude_session_hint(&agent_file), None);
+
+        let valid = projects.join("valid.jsonl");
+        std::fs::write(
+            &valid,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "valid",
+                "message": {"content": "valid prompt"}
+            })]),
+        )
+        .unwrap();
+        let imported: HashSet<(ProviderId, String)> = [(ProviderId::Claude, "parent".to_string())]
+            .into_iter()
+            .collect();
+        let sessions = scan_claude_sessions_filtered(&projects, &imported, 1);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "valid");
+    }
+
+    #[test]
+    fn subagent_files_do_not_fill_the_claude_candidate_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let now = std::time::SystemTime::now();
+        let valid = projects.join("valid.jsonl");
+        std::fs::write(
+            &valid,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "valid",
+                "message": {"content": "valid prompt"}
+            })]),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&valid)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(3600))
+            .unwrap();
+        let subagents = projects.join("newer").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let sidechain = json!({
+            "type": "user",
+            "sessionId": "parent",
+            "agentId": "subagent",
+            "isSidechain": true,
+            "message": {"content": "sidechain"}
+        })
+        .to_string();
+        for index in 0..=MAX_SCAN_FILES {
+            let path = subagents.join(format!("agent-{index}.jsonl"));
+            std::fs::write(&path, &sidechain).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(index as u64))
+                .unwrap();
+        }
+        let sessions = scan_claude_sessions(&projects, 1);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "valid");
+    }
+
+    #[test]
+    fn claude_project_directory_containing_rollout_uses_the_claude_parser() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("rollout-project");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join("session.jsonl"),
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "session",
+                "message": {"content": "claude prompt"}
+            })]),
+        )
+        .unwrap();
+        let sessions = scan_claude_sessions(&projects, 1);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "session");
+    }
+
+    #[test]
+    fn codex_session_hint_reads_the_first_session_meta_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let by_id = dir.path().join("rollout-a.jsonl");
+        std::fs::write(
+            &by_id,
+            claude_transcript(&[json!({
+                "type": "session_meta",
+                "payload": {"id": "codex-id", "cwd": "/work"}
+            })]),
+        )
+        .unwrap();
+        assert_eq!(codex_session_hint(&by_id), Some("codex-id".to_string()));
+
+        let by_session_id = dir.path().join("rollout-b.jsonl");
+        std::fs::write(
+            &by_session_id,
+            claude_transcript(&[json!({
+                "type": "session_meta",
+                "payload": {"session_id": "codex-session"}
+            })]),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_session_hint(&by_session_id),
+            Some("codex-session".to_string())
+        );
+
+        let late = dir.path().join("rollout-c.jsonl");
+        let mut lines = vec!["{}".to_string(); MAX_HINT_LINES];
+        lines.push(json!({"type": "session_meta", "payload": {"id": "late-codex"}}).to_string());
+        std::fs::write(&late, lines.join("\n")).unwrap();
+        assert_eq!(codex_session_hint(&late), None);
+
+        let empty_id = dir.path().join("rollout-empty.jsonl");
+        std::fs::write(
+            &empty_id,
+            claude_transcript(&[
+                json!({"type": "session_meta", "payload": {"id": "  ", "session_id": "fallback-session"}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}}),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_session_hint(&empty_id),
+            Some("fallback-session".to_string())
+        );
+        let parsed =
+            parse_codex_transcript(&std::fs::read_to_string(&empty_id).unwrap(), &empty_id, 0)
+                .unwrap();
+        assert_eq!(parsed.native_session_id, "fallback-session");
+
+        let numeric_id = dir.path().join("rollout-number.jsonl");
+        std::fs::write(
+            &numeric_id,
+            claude_transcript(&[
+                json!({"type": "session_meta", "payload": {"id": 7, "session_id": "numeric-fallback"}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}}),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_session_hint(&numeric_id),
+            Some("numeric-fallback".to_string())
+        );
+
+        let later = dir.path().join("rollout-later.jsonl");
+        std::fs::write(
+            &later,
+            claude_transcript(&[
+                json!({"type": "session_meta", "payload": {"id": "", "session_id": ""}}),
+                json!({"type": "session_meta", "payload": {"id": "later-id"}}),
+                json!({"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}}),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(codex_session_hint(&later), Some("later-id".to_string()));
+    }
+
+    #[test]
+    fn claude_parser_uses_the_last_non_skipped_session_id() {
+        let contents = claude_transcript(&[
+            json!({
+                "type": "user",
+                "sessionId": "first",
+                "message": {"content": "one"}
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "second",
+                "message": {"content": "two"}
+            }),
+        ]);
+        let session =
+            parse_claude_transcript(&contents, Path::new("/tmp/file.jsonl"), 0, "stem").unwrap();
+        assert_eq!(session.native_session_id, "second");
+    }
+
+    #[test]
+    fn candidate_scan_stops_after_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let now = std::time::SystemTime::now();
+        for (index, id) in ["newest", "middle", "oldest"].iter().enumerate() {
+            let path = projects.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                claude_transcript(&[json!({
+                    "type": "user",
+                    "sessionId": id,
+                    "message": {"content": format!("prompt {id}")}
+                })]),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(index as u64 * 60))
+                .unwrap();
+        }
+        counters::reset();
+        let sessions = scan_claude_sessions_filtered(&projects, &HashSet::new(), 1);
+        let (parsed, hints, _reads) = counters::snapshot();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].native_session_id, "newest");
+        assert_eq!(parsed, 1);
+        assert_eq!(hints, 0);
+    }
+
+    #[test]
+    fn imported_hint_skips_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let now = std::time::SystemTime::now();
+        for (index, id) in ["newest", "middle", "oldest"].iter().enumerate() {
+            let path = projects.join(format!("{id}.jsonl"));
+            std::fs::write(
+                &path,
+                claude_transcript(&[json!({
+                    "type": "user",
+                    "sessionId": id,
+                    "message": {"content": format!("prompt {id}")}
+                })]),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(index as u64 * 60))
+                .unwrap();
+        }
+        let imported: HashSet<(ProviderId, String)> = [(ProviderId::Claude, "newest".to_string())]
+            .into_iter()
+            .collect();
+        counters::reset();
+        let sessions = scan_claude_sessions_filtered(&projects, &imported, 1);
+        let (parsed, hints, reads) = counters::snapshot();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].native_session_id, "middle");
+        assert_eq!(parsed, 1);
+        assert_eq!(hints, 2);
+        assert_eq!(reads, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limit_zero_skips_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opencode-ran");
+        let binary = dir.path().join("opencode-marker");
+        std::fs::write(
+            &binary,
+            format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let sessions = recent_sessions_with_imported(
+            &HashSet::new(),
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: None,
+                grok_home: None,
+                gemini_home: None,
+                opencode_bin: Some(binary.to_str().unwrap()),
+            },
+            Some(ProviderId::OpenCode),
+            0,
+        )
+        .unwrap();
+        assert!(sessions.is_empty());
+        assert!(
+            !marker.exists(),
+            "limit zero must not run the OpenCode scan"
+        );
+    }
+
+    #[test]
+    fn an_imported_stem_does_not_skip_a_claude_file_with_another_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let projects = dir.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let path = projects.join("stem-session.jsonl");
+        std::fs::write(
+            &path,
+            claude_transcript(&[json!({
+                "type": "user",
+                "sessionId": "actual-session",
+                "message": {"content": "real prompt"}
+            })]),
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let imported = DiscoveredSession {
+            provider: ProviderId::Claude,
+            native_session_id: "stem-session".to_string(),
+            title: "already".to_string(),
+            model: None,
+            cwd: None,
+            path: path.clone(),
+            last_active_ms: 0,
+            messages: vec![DiscoveredMessage {
+                role: "user".to_string(),
+                text: "already".to_string(),
+                created_at: String::new(),
+            }],
+            export: None,
+        };
+        store
+            .import_discovered_session(&imported, "/fallback", "fallback-model")
+            .unwrap();
+        let sessions =
+            scan_claude_sessions_filtered(&projects, &store.native_session_keys().unwrap(), 1);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "actual-session");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_sessions_with_opencode_post_filters_more_imported_rows_than_the_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("opencode");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+if [ "$1" = "db" ]; then
+cat <<'JSON'
+[{"id":"ses_new","title":"Newest","directory":"/work","model":"{\"id\":\"big-pickle\"}","time_updated":1700000002000},{"id":"ses_old","title":"Older","directory":"/work","model":"{\"id\":\"big-pickle\"}","time_updated":1700000001000}]
+JSON
+else
+cat <<'JSON'
+{"info":{"title":"Task","directory":"/work","model":{"id":"big-pickle"}},"messages":[{"info":{"role":"user","time":{"created":1700000000000}},"parts":[{"type":"text","text":"hello"}]}]}
+JSON
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let first = recent_sessions_with_opencode(
+            &store,
+            &claude,
+            &codex,
+            Some(binary.to_str().unwrap()),
+            Some(ProviderId::OpenCode),
+            1,
+        )
+        .unwrap();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].native_session_id, "ses_new");
+        let mut newest = first.into_iter().next().unwrap();
+        hydrate_session(&mut newest).unwrap();
+        store
+            .import_discovered_session(&newest, "/tmp", "model")
+            .unwrap();
+        let next = recent_sessions_with_opencode(
+            &store,
+            &claude,
+            &codex,
+            Some(binary.to_str().unwrap()),
+            Some(ProviderId::OpenCode),
+            1,
+        )
+        .unwrap();
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert_eq!(next[0].native_session_id, "ses_old");
     }
 }

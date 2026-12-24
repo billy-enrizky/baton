@@ -100,6 +100,9 @@ unpackedManifest.permissions = [
   ...(unpackedManifest.permissions ?? []),
   "tabGroups",
 ];
+unpackedManifest.optional_permissions = (
+  unpackedManifest.optional_permissions ?? []
+).filter((permission: string) => permission !== "tabGroups");
 writeFileSync(unpackedManifestPath, JSON.stringify(unpackedManifest, null, 2));
 
 const configuredBin = process.env.BATON_BIN;
@@ -519,6 +522,7 @@ const headful = process.env.BATON_HEADFUL === "1";
 const context = await chromium.launchPersistentContext(profile, {
   ...(executablePath ? { executablePath } : { channel: "chromium" }),
   headless: !headful,
+  viewport: { width: 1280, height: 900 },
   permissions: ["clipboard-read", "clipboard-write"],
   args: [
     `--disable-extensions-except=${unpacked}`,
@@ -1075,6 +1079,56 @@ try {
     .waitFor({ timeout: 30000 });
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
+  if (process.env.BATON_E2E_SCREENSHOT) {
+    const settingsDetails = workspace.locator("[data-session-settings]");
+    const settingsWasOpen = (await settingsDetails.getAttribute("open")) !== null;
+    if (settingsWasOpen) {
+      await settingsDetails.locator("summary").click();
+    }
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+    if (settingsWasOpen) {
+      await settingsDetails.locator("summary").click();
+      await workspace.waitForFunction(
+        () => document.querySelector("[data-session-settings]")?.hasAttribute("open") === true,
+        undefined,
+        { timeout: 5000 },
+      );
+    }
+  }
+  if (process.env.BATON_E2E_RICH_SCREENSHOT) {
+    await workspace.locator('textarea[name="prompt"]').fill("rich sample");
+    await workspace.locator('[data-action="send"]').click();
+    await workspace.locator(".transcript").getByText("Queue first").waitFor({ timeout: 30000 });
+    await workspace.waitForFunction(
+      () =>
+        document.querySelector('[data-action="send"]')?.textContent?.trim() ===
+        "Send prompt",
+      undefined,
+      { timeout: 30000 },
+    );
+    const settingsDetails = workspace.locator("[data-session-settings]");
+    const settingsWasOpen = (await settingsDetails.getAttribute("open")) !== null;
+    if (settingsWasOpen) {
+      await settingsDetails.locator("summary").click();
+    }
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_RICH_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+    if (settingsWasOpen) {
+      await settingsDetails.locator("summary").click();
+      await workspace.waitForFunction(
+        () => document.querySelector("[data-session-settings]")?.hasAttribute("open") === true,
+        undefined,
+        { timeout: 5000 },
+      );
+    }
+  }
 
   const threadFlow = await workspace.evaluate(() => {
     const transcript = document.querySelector(".transcript");
@@ -1648,6 +1702,26 @@ try {
   if (!approvalText?.includes("Run the demo command?")) {
     throw new Error(`approval summary missing: ${approvalText}`);
   }
+  if (process.env.BATON_E2E_APPROVAL_SCREENSHOT) {
+    const settingsDetails = workspace.locator("[data-session-settings]");
+    const settingsWasOpen = (await settingsDetails.getAttribute("open")) !== null;
+    if (settingsWasOpen) {
+      await settingsDetails.locator("summary").click();
+    }
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_APPROVAL_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+    if (settingsWasOpen) {
+      await settingsDetails.locator("summary").click();
+      await workspace.waitForFunction(
+        () => document.querySelector("[data-session-settings]")?.hasAttribute("open") === true,
+        undefined,
+        { timeout: 5000 },
+      );
+    }
+  }
   await approval.locator('[data-choice="accept"]').click();
   await workspace
     .locator("[data-approvals]")
@@ -1917,6 +1991,18 @@ try {
     .waitFor({ timeout: 15000 });
   await workspace.locator(".xterm").waitFor({ timeout: 15000 });
   await workspace.locator('.terminal-header [data-state="open"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="collapse-sidebar"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="toggle-sidebar"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === false,
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.keyboard.press("Control+b");
   await workspace.waitForFunction(
     () => document.querySelector("#thread-sidebar")?.hasAttribute("hidden") === true,
@@ -2441,7 +2527,6 @@ try {
     );
   }
   await workspace.bringToFront();
-  await workspace.locator('[data-action="read-tabs"]').click();
   const groupRowId = await workspace.evaluate(async (url) => {
     const tabs = await chrome.tabs.query({});
     return tabs.find((tab) => tab.url === url)?.id ?? null;
@@ -2453,11 +2538,19 @@ try {
     await chrome.tabs.update(tab.id, { pinned: true });
     return tab.id;
   }, `${tabUrl}?group=pinned`);
+  await workspace.locator('[data-action="read-tabs"]').click();
   const groupRow = workspace.locator(`[data-tab-id="${groupRowId}"]`);
+  await groupRow.waitFor({ timeout: 15000 });
   await groupRow.locator('[data-action="tab-more"]').selectOption("group");
-  await workspace
-    .locator(".undo-bar", { hasText: "Grouped 2 tabs" })
-    .waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(".undo-bar")?.textContent?.includes("Grouped 2 tabs") === true ||
+      (document.querySelector(".workspace__error")?.textContent?.length ?? 0) > 0,
+    undefined,
+    { timeout: 15000 },
+  );
+  const groupError = await workspace.locator(".workspace__error").textContent().catch(() => null);
+  if (groupError?.trim()) throw new Error(`tab grouping failed: ${groupError.trim()}`);
   await workspace.waitForFunction(
     async (urls) => {
       const tabs = await chrome.tabs.query({});

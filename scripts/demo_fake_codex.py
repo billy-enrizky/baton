@@ -214,6 +214,19 @@ for line in sys.stdin:
             },
         })
         final_text = "rewrote the file"
+        if "rich sample" in prompt_text:
+            final_text = (
+                "Offline edits now survive a reload and sync when the connection returns.\n\n"
+                "- **Queue first.** Every edit is written locally before it is sent, in `queue.ts`.\n"
+                "- **Replay in order.** On reconnect the queue drains oldest first and stops at the first failure.\n"
+                "- **Conflicts.** Last write wins per note. The server timestamp breaks ties.\n\n"
+                "| Check | Result |\n"
+                "| --- | --- |\n"
+                "| Unit tests | 14 passed |\n"
+                "| Typecheck | Clean |\n"
+                "| Bundle size | +1.2 kB |\n\n"
+                "I tested it by hand: typed with the network off, reloaded, went back online, and the note saved. Want me to open a pull request?"
+            )
         if "code sample" in prompt_text:
             final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
             final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"

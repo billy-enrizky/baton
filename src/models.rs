@@ -74,6 +74,65 @@ pub fn antigravity_model_level(model: &str) -> Option<&str> {
         .find(|level| model.ends_with(&format!("-{level}")))
 }
 
+const ANTIGRAVITY_FAMILY_LABELS: &[(&str, &str)] = &[
+    ("claude opus 5.5", "claude-opus-5-5"),
+    ("claude sonnet 5.5", "claude-sonnet-5-5"),
+    ("gemini 3.1 pro", "gemini-3.1-pro"),
+    ("gemini 3.7 flash", "gemini-3.7-flash"),
+    ("gemini 3.8 flash", "gemini-3.8-flash"),
+    ("gemini 4 argon", "gemini-4-argon"),
+    ("gemini 4 carbon", "gemini-4-carbon"),
+    ("gemini 4 hydrogen", "gemini-4-hydrogen"),
+    ("gemini 4 neon", "gemini-4-neon"),
+    ("gemini pro orchestrator", "gemini-pro-orchestrator"),
+    (
+        "gemini pro orchestrator argon",
+        "gemini-pro-orchestrator-argon",
+    ),
+    (
+        "gemini pro orchestrator neon",
+        "gemini-pro-orchestrator-neon",
+    ),
+];
+
+fn antigravity_level_from_label(label: &str) -> Option<&'static str> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "x-high" | "extra high" | "extra-high" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+fn antigravity_family_from_label(label: &str) -> Option<&'static str> {
+    let needle = label.trim().to_ascii_lowercase();
+    ANTIGRAVITY_FAMILY_LABELS
+        .iter()
+        .find(|(label, _)| *label == needle)
+        .map(|(_, id)| *id)
+}
+
+/// Maps a known Antigravity display label to its model id. Unknown labels and
+/// malformed levels return `None` rather than being sent as a family.
+pub fn antigravity_model_id(model: &str) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((family_label, level_part)) = trimmed.rsplit_once(" (") {
+        if let Some(level_label) = level_part.strip_suffix(')') {
+            let family = antigravity_family_from_label(family_label)?;
+            let level = antigravity_level_from_label(level_label)?;
+            return Some(format!("{family}-{level}"));
+        }
+    }
+    if trimmed.contains(char::is_whitespace) || trimmed.contains('(') {
+        return antigravity_family_from_label(trimmed).map(str::to_string);
+    }
+    Some(trimmed.to_string())
+}
+
 /// The configured level to inherit when an Antigravity model pick names the
 /// same family without a level or an explicit effort.
 pub fn antigravity_inherited_effort(
@@ -81,12 +140,13 @@ pub fn antigravity_inherited_effort(
     effort: Option<&str>,
     configured_model: Option<&str>,
 ) -> Option<String> {
-    if effort.is_some() || antigravity_model_level(model).is_some() {
+    let model = antigravity_model_id(model)?;
+    if effort.is_some() || antigravity_model_level(&model).is_some() {
         return None;
     }
-    let configured = configured_model?;
-    let level = antigravity_model_level(configured)?;
-    (antigravity_model_family(model) == antigravity_model_family(configured))
+    let configured = antigravity_model_id(configured_model?)?;
+    let level = antigravity_model_level(&configured)?;
+    (antigravity_model_family(&model) == antigravity_model_family(&configured))
         .then(|| level.to_string())
 }
 
@@ -420,6 +480,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn antigravity_display_labels_map_to_ids_and_levels() {
+        assert_eq!(
+            antigravity_model_id("Gemini 4 Carbon (High)").as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+        assert_eq!(
+            antigravity_model_id("Gemini 4 Neon (XHigh)").as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(
+            antigravity_model_id("Gemini 3.1 Pro").as_deref(),
+            Some("gemini-3.1-pro")
+        );
+        assert_eq!(
+            antigravity_model_id("Claude Opus 5.5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            antigravity_model_id("gemini-4-neon-high").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(antigravity_model_id("Gemini 9 Unknown (High)"), None);
+        assert_eq!(antigravity_model_id("Gemini 4 Carbon (Extreme)"), None);
+    }
+
+    #[test]
     fn antigravity_inherits_a_configured_level_only_for_the_same_family() {
         assert_eq!(
             antigravity_inherited_effort("gemini-4-neon", None, Some("gemini-4-neon-xhigh"))
@@ -443,7 +529,17 @@ mod tests {
             None
         );
         assert_eq!(
-            antigravity_inherited_effort("gemini-4-neon", None, Some("Gemini 4 Neon (High)")),
+            antigravity_inherited_effort("gemini-4-carbon", None, Some("Gemini 4 Carbon (High)"))
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            antigravity_inherited_effort("Gemini 4 Carbon", None, Some("Gemini 4 Carbon (High)"))
+                .as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-neon", None, Some("Gemini 9 Unknown (High)")),
             None
         );
     }

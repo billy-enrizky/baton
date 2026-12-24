@@ -725,9 +725,7 @@ pub fn read_antigravity_harness_config(gemini_home: &Path) -> HarnessProviderCon
             model: value
                 .get("model")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(str::to_string),
+                .and_then(crate::models::antigravity_model_id),
             auth_mode,
             permission_mode: antigravity_permission_mode(&value),
             ..HarnessProviderConfig::default()
@@ -1032,6 +1030,14 @@ default = "grok-4.6"
         let config = read_antigravity_harness_config(&config_dir);
         assert_eq!(config.model.as_deref(), Some("gemini-4"));
         assert_eq!(config.permission_mode, Some(PermissionMode::AcceptEdits));
+
+        write_settings(
+            &config_dir,
+            "antigravity-cli/settings.json",
+            r#"{"model":"Gemini 4 Carbon (High)"}"#,
+        );
+        let config = read_antigravity_harness_config(&config_dir);
+        assert_eq!(config.model.as_deref(), Some("gemini-4-carbon-high"));
 
         write_settings(
             &config_dir,

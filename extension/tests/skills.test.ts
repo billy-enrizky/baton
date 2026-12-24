@@ -10,6 +10,7 @@ import {
   filterHarnessConfigs,
   filterLocalSkills,
   filterMcpServers,
+  mcpRestoreSummary,
   localStateCounts,
   mcpAdoptionSource,
   mcpSyncHarnessLabel,
@@ -208,5 +209,31 @@ describe("skills and MCP surface", () => {
     ).toBe(
       "local-fixture is already published in Codex; existing copy left untouched (/home/.codex/skills/local-fixture)",
     );
+  });
+
+  test("summarizes a backup restore with harness labels and errors", () => {
+    const ok = mcpRestoreSummary({
+      harnesses: [
+        { harness: "claude", path: "/a", restored: true, error: null },
+        { harness: "codex", path: "/b", restored: true, error: null },
+        { harness: "opencode", path: "/c", restored: false, error: "no backup at /c.bak" },
+      ],
+    });
+    expect(ok.tone).toBe("error");
+    expect(ok.message).toContain("Restored harness configs from backup");
+    expect(ok.message).toContain("restored Claude Code, Codex");
+    expect(ok.message).toContain("OpenCode (no backup at /c.bak)");
+    const clean = mcpRestoreSummary({
+      harnesses: [{ harness: "codex", path: "/b", restored: true, error: null }],
+    });
+    expect(clean).toEqual({
+      tone: "ok",
+      message: "Restored harness configs from backup (restored Codex).",
+    });
+    const none = mcpRestoreSummary({
+      harnesses: [{ harness: "claude", path: "/a", restored: false, error: "no backup" }],
+    });
+    expect(none.tone).toBe("error");
+    expect(none.message).toContain("No harness config was restored");
   });
 });

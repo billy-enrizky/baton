@@ -455,6 +455,17 @@ export type McpSyncResult = {
   skipped: { name: string; reason: string; keep_existing: boolean }[];
 };
 
+export type McpRestoreHarnessResult = {
+  harness: string;
+  path: string;
+  restored: boolean;
+  error: string | null;
+};
+
+export type McpRestoreResult = {
+  harnesses: McpRestoreHarnessResult[];
+};
+
 export type SkillTarget = {
   id: string;
   root: string;

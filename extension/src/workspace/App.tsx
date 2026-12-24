@@ -57,6 +57,7 @@ import {
   PlayIcon,
   PlusIcon,
   ReaderIcon,
+  ReloadIcon,
   RocketIcon,
   SewingPinIcon,
   TrashIcon,
@@ -95,6 +96,7 @@ import {
   filterMcpServers,
   localStateCounts,
   mcpAdoptionSource,
+  mcpRestoreSummary,
   mcpSyncHarnessChoices,
   mcpSyncSummary,
   skillPublishSummary,
@@ -124,6 +126,7 @@ import {
   type LocalImportReport,
   type Message,
   type MessagesPage,
+  type McpRestoreResult,
   type McpSyncResult,
   type ModelCatalog,
   type OrchestrationRun,
@@ -594,6 +597,15 @@ export function App() {
     defaultMcpSyncHarnesses(),
   );
   const [mcpSyncBusy, setMcpSyncBusy] = useState(false);
+  const [mcpRestoreOpen, setMcpRestoreOpen] = useState(false);
+  const [mcpRestoreTargets, setMcpRestoreTargets] = useState<McpSyncHarnessId[]>(() =>
+    defaultMcpSyncHarnesses(),
+  );
+  const [mcpRestoreBusy, setMcpRestoreBusy] = useState(false);
+  const [mcpRestoreNotice, setMcpRestoreNotice] = useState<{
+    tone: "ok" | "error";
+    message: string;
+  } | null>(null);
   const [mcpSyncNotice, setMcpSyncNotice] = useState<{
     tone: "ok" | "error";
     message: string;
@@ -1362,6 +1374,44 @@ export function App() {
       setMcpSyncNotice({ tone: "error", message: String(caught) });
     } finally {
       setMcpSyncBusy(false);
+    }
+  }
+
+  function toggleMcpRestoreHarness(id: McpSyncHarnessId) {
+    setMcpRestoreNotice(null);
+    setMcpRestoreTargets((current) => {
+      const next = current.includes(id)
+        ? current.filter((entry) => entry !== id)
+        : [...current, id];
+      return mcpSyncHarnessChoices
+        .map((choice) => choice.id)
+        .filter((choice) => next.includes(choice));
+    });
+  }
+
+  async function restoreMcpBackups() {
+    if (mcpRestoreBusy) return;
+    if (mcpRestoreTargets.length === 0) {
+      setMcpRestoreNotice({
+        tone: "error",
+        message: "Choose at least one harness to restore.",
+      });
+      return;
+    }
+    setMcpRestoreBusy(true);
+    setError(null);
+    setMcpRestoreNotice(null);
+    try {
+      const result = await request<McpRestoreResult>("mcp-restore", {
+        harnesses: mcpRestoreTargets,
+      });
+      setMcpRestoreNotice(mcpRestoreSummary(result));
+      setMcpRestoreOpen(false);
+      await refreshLocalImport();
+    } catch (caught) {
+      setMcpRestoreNotice({ tone: "error", message: String(caught) });
+    } finally {
+      setMcpRestoreBusy(false);
     }
   }
 
@@ -5364,6 +5414,87 @@ export function App() {
                       data-mcp-sync-result
                     >
                       {mcpSyncNotice.message}
+                    </p>
+                  ) : null}
+                </div>
+                <div className="skills-mcp__sync" data-mcp-restore>
+                  {mcpRestoreOpen ? (
+                    <div
+                      className="skills-mcp__sync-confirm"
+                      role="group"
+                      aria-label="Confirm MCP restore"
+                    >
+                      <p className="skills-mcp__sync-title">
+                        Restore from backup for:
+                      </p>
+                      <div className="skills-mcp__sync-targets">
+                        {mcpSyncHarnessChoices.map((choice) => (
+                          <label key={choice.id}>
+                            <input
+                              type="checkbox"
+                              name="mcpRestoreHarness"
+                              value={choice.id}
+                              checked={mcpRestoreTargets.includes(choice.id)}
+                              onChange={() => toggleMcpRestoreHarness(choice.id)}
+                              disabled={mcpRestoreBusy}
+                            />
+                            {choice.label}
+                          </label>
+                        ))}
+                      </div>
+                      <p className="skills-mcp__sync-detail">
+                        Replaces each selected harness config with the .bak copy
+                        Baton kept before the last sync, then removes that
+                        backup. Records an audit row for the restore.
+                      </p>
+                      <div className="skills-mcp__sync-actions">
+                        <button
+                          type="button"
+                          data-action="confirm-mcp-restore"
+                          onClick={() => void restoreMcpBackups()}
+                          disabled={mcpRestoreBusy || mcpRestoreTargets.length === 0}
+                        >
+                          {mcpRestoreBusy ? "Restoring..." : "Confirm restore"}
+                        </button>
+                        <button
+                          type="button"
+                          data-action="cancel-mcp-restore"
+                          onClick={() => {
+                            setMcpRestoreOpen(false);
+                            setMcpRestoreNotice(null);
+                          }}
+                          disabled={mcpRestoreBusy}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-action="open-mcp-restore"
+                      onClick={() => {
+                        setMcpRestoreOpen(true);
+                        setMcpRestoreNotice(null);
+                      }}
+                      disabled={mcpRestoreBusy}
+                      title="Restore a harness config from the .bak copy Baton kept before the last sync."
+                    >
+                      <ReloadIcon aria-hidden width={13} height={13} />
+                      Restore from backup
+                    </button>
+                  )}
+                  {mcpRestoreNotice ? (
+                    <p
+                      className={
+                        mcpRestoreNotice.tone === "error"
+                          ? "workspace__error"
+                          : "skills-mcp__sync-result"
+                      }
+                      role={mcpRestoreNotice.tone === "error" ? "alert" : "status"}
+                      data-mcp-restore-result
+                    >
+                      {mcpRestoreNotice.message}
                     </p>
                   ) : null}
                 </div>

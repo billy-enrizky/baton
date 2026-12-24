@@ -99,6 +99,7 @@ pub enum AuditAction {
     SkillPublish,
     LocalImport,
     McpSync,
+    McpRestore,
     OpenBrowserInstall,
 }
 
@@ -172,6 +173,7 @@ impl AuditAction {
             AuditAction::SkillPublish => "skill.publish",
             AuditAction::LocalImport => "local.import",
             AuditAction::McpSync => "mcp.sync",
+            AuditAction::McpRestore => "mcp.restore",
             AuditAction::OpenBrowserInstall => "openbrowser.install",
         }
     }
@@ -245,6 +247,7 @@ impl AuditAction {
             | AuditAction::TabActionUndoComplete
             | AuditAction::LocalImport
             | AuditAction::McpSync
+            | AuditAction::McpRestore
             | AuditAction::SkillPublish
             | AuditAction::OpenBrowserInstall => OPERATE_SCOPE,
         }

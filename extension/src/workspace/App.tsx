@@ -365,6 +365,9 @@ export function App() {
   });
   const projects = Array.from(new Set(statusThreads.map((entry) => entry.cwd))).sort();
   const homeView = !workspaceOpen && !thread && messages.length === 0;
+  const workspaceTitle = homeView
+    ? "Baton"
+    : thread?.title?.trim() || "New thread";
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
   const configuredHarnessCount = localImport
     ? localImport.settings.filter((settings) => settings.configured).length
@@ -3311,7 +3314,7 @@ export function App() {
             <HamburgerMenuIcon aria-hidden width={16} height={16} />
             Threads
           </button>
-          <h1>Baton</h1>
+          <h1 title={workspaceTitle}>{workspaceTitle}</h1>
           {!homeView ? (
             <div className="workspace__actions">
               <span className="workspace__version">v{version}</span>

@@ -852,6 +852,10 @@ try {
     .locator(".transcript")
     .getByText("Codex local reply")
     .waitFor({ timeout: 15000 });
+  const codexHeading = await workspace.locator("h1").textContent();
+  if (codexHeading?.trim() !== "Codex local prompt") {
+    throw new Error(`workspace header did not show the thread title: ${codexHeading}`);
+  }
   const environment = await workspace
     .locator("[data-environment]")
     .textContent();
@@ -877,6 +881,10 @@ try {
     .locator(".transcript")
     .getByText("Imported local reply")
     .waitFor({ timeout: 15000 });
+  const importedHeading = await workspace.locator("h1").textContent();
+  if (importedHeading?.trim() !== "Imported local prompt") {
+    throw new Error(`workspace header did not follow the thread: ${importedHeading}`);
+  }
 
   // Sidebar history: Back returns to the imported Codex thread, Forward returns.
   await workspace.locator('[data-action="history-back"]').click();
@@ -969,6 +977,10 @@ try {
     throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
   }
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  const newThreadHeading = await workspace.locator("h1").textContent();
+  if (newThreadHeading?.trim() !== "New thread") {
+    throw new Error(`new thread header is wrong: ${newThreadHeading}`);
+  }
   const promptInput = workspace.locator('textarea[name="prompt"]');
   await promptInput.evaluate((element) => (element as HTMLTextAreaElement).blur());
   await workspace.waitForFunction(

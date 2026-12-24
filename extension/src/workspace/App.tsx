@@ -29,6 +29,8 @@ import {
   ActivityLogIcon,
   ArrowUpIcon,
   ChatBubbleIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -55,6 +57,7 @@ import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
 import { SurfaceLauncher } from "./SurfaceLauncher";
+import { filterProjects } from "./projects";
 import { formatRelativeTime } from "./relativeTime";
 import {
   composerSendState,
@@ -563,6 +566,10 @@ export function App() {
     "active",
   );
   const [projectScope, setProjectScope] = useState("");
+  const [projectPopoverOpen, setProjectPopoverOpen] = useState(false);
+  const [projectQuery, setProjectQuery] = useState("");
+  const projectPopoverRef = useRef<HTMLDivElement>(null);
+  const projectSearchRef = useRef<HTMLInputElement>(null);
   const [workspaceListOpen, setWorkspaceListOpen] = useState(false);
   const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightPanelTab, setRightPanelTab] = useState<RightTab>("files");
@@ -611,6 +618,17 @@ export function App() {
     return true;
   });
   const projects = Array.from(new Set(statusThreads.map((entry) => entry.cwd))).sort();
+  const projectLabelFor = (cwd: string) =>
+    projectSettings[cwd]?.name?.trim() || workspaceName(cwd);
+  const projectOptions = projects.map((cwd) => ({
+    cwd,
+    label: projectLabelFor(cwd),
+    count: statusThreads.filter((entry) => entry.cwd === cwd).length,
+  }));
+  const visibleProjects = filterProjects(projectOptions, projectQuery);
+  const projectScopeLabel = projectScope
+    ? projectLabelFor(projectScope)
+    : "All projects";
   const homeView = !workspaceOpen && !thread && messages.length === 0;
   const workspaceTitle = homeView
     ? "Baton"
@@ -1066,6 +1084,21 @@ export function App() {
     threads,
     scheduleForm.thread,
   ]);
+
+  useEffect(() => {
+    if (!projectPopoverOpen) return;
+    const onPointer = (event: globalThis.PointerEvent) => {
+      if (
+        projectPopoverRef.current &&
+        !projectPopoverRef.current.contains(event.target as Node)
+      ) {
+        setProjectPopoverOpen(false);
+        setProjectQuery("");
+      }
+    };
+    document.addEventListener("pointerdown", onPointer);
+    return () => document.removeEventListener("pointerdown", onPointer);
+  }, [projectPopoverOpen]);
 
   useEffect(() => {
     if (homeView || workspaceSection !== "skills") return;
@@ -1891,6 +1924,20 @@ export function App() {
   function toggleWorkspaceList() {
     setSidebarOpen(true);
     setWorkspaceListOpen((current) => !current);
+  }
+
+  function closeProjectPopover() {
+    setProjectPopoverOpen(false);
+    setProjectQuery("");
+    document
+      .querySelector<HTMLButtonElement>('[data-action="open-project-scope"]')
+      ?.focus();
+  }
+
+  function chooseProjectScope(cwd: string) {
+    setProjectScope(cwd);
+    setProjectPopoverOpen(false);
+    setProjectQuery("");
   }
 
   function resetThread() {
@@ -3882,24 +3929,97 @@ export function App() {
             }}
           />
         </label>
-        <div className="sidebar__scopes">
-          <label className="sidebar__scope">
-            <span className="sr-only">Project</span>
-            <select
-              name="projectScope"
-              aria-label="Project scope"
-              title="Project scope"
-              value={projectScope}
-              onChange={(event) => setProjectScope(event.target.value)}
+        <div className="sidebar__scopes" ref={projectPopoverRef}>
+          <div className="sidebar__scope sidebar__scope--project">
+            <button
+              type="button"
+              className="sidebar__scope-button"
+              data-action="open-project-scope"
+              data-scope={projectScope}
+              aria-haspopup="dialog"
+              aria-expanded={projectPopoverOpen}
+              aria-controls="project-popover"
+              title={`Project scope: ${projectScopeLabel}`}
+              onClick={() => {
+                setProjectPopoverOpen((open) => {
+                  const next = !open;
+                  setProjectQuery("");
+                  if (next) window.setTimeout(() => projectSearchRef.current?.focus(), 0);
+                  return next;
+                });
+              }}
             >
-              <option value="">All projects</option>
-              {projects.map((cwd) => (
-                <option key={cwd} value={cwd}>
-                  {cwd}
-                </option>
-              ))}
-            </select>
-          </label>
+              <span>{projectScopeLabel}</span>
+              <ChevronDownIcon aria-hidden width={12} height={12} />
+            </button>
+            {projectPopoverOpen ? (
+              <div
+                id="project-popover"
+                className="project-popover"
+                role="dialog"
+                aria-label="Projects"
+                data-project-popover
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    closeProjectPopover();
+                  }
+                }}
+              >
+                <label className="project-popover__search">
+                  <MagnifyingGlassIcon aria-hidden width={13} height={13} />
+                  <input
+                    ref={projectSearchRef}
+                    type="search"
+                    name="projectQuery"
+                    placeholder="Search projects..."
+                    aria-label="Search projects"
+                    value={projectQuery}
+                    onChange={(event) => setProjectQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      const first = visibleProjects[0];
+                      if (event.key === "Enter" && first) {
+                        event.preventDefault();
+                        chooseProjectScope(first.cwd);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="project-popover__row"
+                  data-project-option="all"
+                  aria-current={projectScope === "" ? "true" : undefined}
+                  onClick={() => chooseProjectScope("")}
+                >
+                  <span>All projects</span>
+                  {projectScope === "" ? (
+                    <CheckIcon aria-hidden width={12} height={12} />
+                  ) : null}
+                </button>
+                {visibleProjects.length === 0 ? (
+                  <p className="project-popover__empty">No projects match this search.</p>
+                ) : (
+                  visibleProjects.map((entry) => (
+                    <button
+                      key={entry.cwd}
+                      type="button"
+                      className="project-popover__row"
+                      data-project-option={entry.cwd}
+                      aria-current={projectScope === entry.cwd ? "true" : undefined}
+                      onClick={() => chooseProjectScope(entry.cwd)}
+                    >
+                      <span className="project-popover__label">{entry.label}</span>
+                      <span className="project-popover__count">{entry.count}</span>
+                      {projectScope === entry.cwd ? (
+                        <CheckIcon aria-hidden width={12} height={12} />
+                      ) : null}
+                    </button>
+                  ))
+                )}
+              </div>
+            ) : null}
+          </div>
           <label className="sidebar__scope">
             <span className="sr-only">Status</span>
             <select
@@ -3959,7 +4079,7 @@ export function App() {
                         setWorkspaceListOpen(false);
                       }}
                     >
-                      <span className="thread-row__title">{cwd}</span>
+                      <span className="thread-row__title">{projectLabelFor(cwd)}</span>
                       <span className="thread-row__provider">
                         {countLabel(
                           statusThreads.filter((entry) => entry.cwd === cwd).length,

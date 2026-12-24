@@ -644,6 +644,36 @@ async function waitForSendState(
   );
 }
 
+async function openProjectPopover(page: import("playwright").Page) {
+  const trigger = page.locator('[data-action="open-project-scope"]');
+  await trigger.waitFor({ timeout: 15000 });
+  if ((await trigger.getAttribute("aria-expanded")) !== "true") {
+    await trigger.click();
+  }
+  await page.locator("[data-project-popover]").waitFor({ timeout: 15000 });
+}
+
+async function selectProjectScope(page: import("playwright").Page, key: string) {
+  await openProjectPopover(page);
+  const option =
+    key === ""
+      ? page.locator('[data-project-option="all"]')
+      : page.locator(`[data-project-option="${key}"]`);
+  await option.waitFor({ timeout: 15000 });
+  await option.click();
+  await page
+    .locator("[data-project-popover]")
+    .waitFor({ state: "detached", timeout: 15000 });
+}
+
+async function currentProjectScope(page: import("playwright").Page) {
+  return (
+    (await page
+      .locator('[data-action="open-project-scope"]')
+      .getAttribute("data-scope")) ?? ""
+  );
+}
+
 function watch(page: import("playwright").Page) {
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
@@ -1948,9 +1978,26 @@ try {
   await workspace
     .locator('[data-thread-section="pinned"]')
     .waitFor({ state: "detached", timeout: 15000 });
-  await workspace.locator('select[name="projectScope"]').selectOption(projectDir);
+  await openProjectPopover(workspace);
+  if (process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_PROJECT_POPOVER_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('input[name="projectQuery"]').fill("no such project");
+  await workspace.locator(".project-popover__empty").waitFor({ timeout: 15000 });
+  await workspace.locator('input[name="projectQuery"]').fill("");
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-project-popover]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await selectProjectScope(workspace, projectDir);
   await workspace.locator(".thread-row-wrap").first().waitFor({ timeout: 15000 });
-  await workspace.locator('select[name="projectScope"]').selectOption("");
+  await selectProjectScope(workspace, "");
 
   // Workspaces rail item: open the list, filter by project, and toggle closed.
   await workspace.locator('[data-rail="workspaces"]').click();
@@ -1959,9 +2006,7 @@ try {
   await workspace
     .locator("[data-workspace-list]")
     .waitFor({ state: "detached", timeout: 15000 });
-  const workspaceScope = await workspace
-    .locator('select[name="projectScope"]')
-    .inputValue();
+  const workspaceScope = await currentProjectScope(workspace);
   if (workspaceScope !== projectDir) {
     throw new Error(`workspace list did not apply project scope: ${workspaceScope}`);
   }
@@ -1971,7 +2016,7 @@ try {
   await workspace
     .locator("[data-workspace-list]")
     .waitFor({ state: "detached", timeout: 15000 });
-  await workspace.locator('select[name="projectScope"]').selectOption("");
+  await selectProjectScope(workspace, "");
   await workspace.locator('[data-action="footer-settings"]').click();
   await workspace.waitForFunction(
     () => {

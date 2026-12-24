@@ -628,6 +628,12 @@ try {
   const heading = await workspace.locator("h1").textContent();
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const statusBox = await workspace.locator(".workspace__status").boundingBox();
+  if (!statusBox || statusBox.width > 2 || statusBox.height > 2) {
+    throw new Error(
+      `connected host status should be visually hidden: ${JSON.stringify(statusBox)}`,
+    );
+  }
   const openWorkspace = workspace.locator('[data-action="open-workspace"]');
   if ((await openWorkspace.count()) > 0) {
     if ((await workspace.locator('[data-home="true"]').count()) !== 1) {
@@ -697,12 +703,9 @@ try {
   const localImport = await workspace.locator("[data-local-import]").textContent();
   if (
     !localImport?.includes("6 sessions") ||
-    !localImport.includes("7 skills") ||
-    !localImport.includes("6 configured harnesses") ||
-    !localImport.includes("6 MCP servers") ||
-    !localImport.includes("2 local file issues")
+    !localImport.includes("2 file issues")
   ) {
-    throw new Error(`local import did not run automatically: ${localImport}`);
+    throw new Error(`local import summary did not update: ${localImport}`);
   }
   const localImportReply = await workspace.evaluate(async () => {
     const reply = await chrome.runtime.sendMessage({
@@ -827,6 +830,11 @@ try {
     "oc-fixture",
     "fixture-mcp",
     "antigravity-fixture",
+    "Imported sessions (6)",
+    "Skills (7)",
+    "Harness settings (6)",
+    "MCP servers (6)",
+    "File issues (2)",
   ]) {
     if (!localDetails?.includes(expected)) {
       throw new Error(`local details are missing ${expected}: ${localDetails}`);

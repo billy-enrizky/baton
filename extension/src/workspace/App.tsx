@@ -34,6 +34,7 @@ import {
   CodeIcon,
   ColumnsIcon,
   CubeIcon,
+  DownloadIcon,
   ExternalLinkIcon,
   FileIcon,
   GearIcon,
@@ -54,11 +55,15 @@ import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
 import {
+  defaultMcpSyncHarnesses,
   filterHarnessConfigs,
   filterLocalSkills,
   filterMcpServers,
   localStateCounts,
   mcpAdoptionSource,
+  mcpSyncHarnessChoices,
+  mcpSyncSummary,
+  type McpSyncHarnessId,
 } from "./skills";
 import {
   filterSchedules,
@@ -84,6 +89,7 @@ import {
   type LocalImportReport,
   type Message,
   type MessagesPage,
+  type McpSyncResult,
   type ModelCatalog,
   type OrchestrationRun,
   type OpenBrowserInstallResult,
@@ -488,6 +494,15 @@ export function App() {
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
   const [localImportBusy, setLocalImportBusy] = useState(false);
   const [skillsQuery, setSkillsQuery] = useState("");
+  const [mcpSyncOpen, setMcpSyncOpen] = useState(false);
+  const [mcpSyncTargets, setMcpSyncTargets] = useState<McpSyncHarnessId[]>(() =>
+    defaultMcpSyncHarnesses(),
+  );
+  const [mcpSyncBusy, setMcpSyncBusy] = useState(false);
+  const [mcpSyncNotice, setMcpSyncNotice] = useState<{
+    tone: "ok" | "error";
+    message: string;
+  } | null>(null);
   const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
   const [schedulesLoaded, setSchedulesLoaded] = useState(false);
   const [schedulesBusy, setSchedulesBusy] = useState(false);
@@ -1086,6 +1101,44 @@ export function App() {
       return null;
     } finally {
       setLocalImportBusy(false);
+    }
+  }
+
+  function toggleMcpSyncHarness(id: McpSyncHarnessId) {
+    setMcpSyncNotice(null);
+    setMcpSyncTargets((current) => {
+      const next = current.includes(id)
+        ? current.filter((entry) => entry !== id)
+        : [...current, id];
+      return mcpSyncHarnessChoices
+        .map((choice) => choice.id)
+        .filter((choice) => next.includes(choice));
+    });
+  }
+
+  async function syncMcpServers() {
+    if (mcpSyncBusy) return;
+    if (mcpSyncTargets.length === 0) {
+      setMcpSyncNotice({
+        tone: "error",
+        message: "Choose at least one harness to sync into.",
+      });
+      return;
+    }
+    setMcpSyncBusy(true);
+    setError(null);
+    setMcpSyncNotice(null);
+    try {
+      const result = await request<McpSyncResult>("mcp-sync", {
+        harnesses: mcpSyncTargets,
+      });
+      setMcpSyncNotice(mcpSyncSummary(result));
+      setMcpSyncOpen(false);
+      await refreshLocalImport();
+    } catch (caught) {
+      setMcpSyncNotice({ tone: "error", message: String(caught) });
+    } finally {
+      setMcpSyncBusy(false);
     }
   }
 
@@ -4326,6 +4379,91 @@ export function App() {
                     })}
                   </ul>
                 )}
+                <div className="skills-mcp__sync" data-mcp-sync>
+                  {mcpSyncOpen ? (
+                    <div
+                      className="skills-mcp__sync-confirm"
+                      role="group"
+                      aria-label="Confirm MCP sync"
+                    >
+                      <p className="skills-mcp__sync-title">
+                        Sync {countLabel(localCounts.mcpServers, "server")} into:
+                      </p>
+                      <div className="skills-mcp__sync-targets">
+                        {mcpSyncHarnessChoices.map((choice) => (
+                          <label key={choice.id}>
+                            <input
+                              type="checkbox"
+                              name="mcpSyncHarness"
+                              value={choice.id}
+                              checked={mcpSyncTargets.includes(choice.id)}
+                              onChange={() => toggleMcpSyncHarness(choice.id)}
+                              disabled={mcpSyncBusy}
+                            />
+                            {choice.label}
+                          </label>
+                        ))}
+                      </div>
+                      <p className="skills-mcp__sync-detail">
+                        Writes the registry servers into each selected harness
+                        config. Baton keeps one .bak copy beside a config before
+                        changing it and records an audit row for the sync.
+                      </p>
+                      <div className="skills-mcp__sync-actions">
+                        <button
+                          type="button"
+                          data-action="confirm-mcp-sync"
+                          onClick={() => void syncMcpServers()}
+                          disabled={mcpSyncBusy || mcpSyncTargets.length === 0}
+                        >
+                          {mcpSyncBusy ? "Syncing..." : "Confirm sync"}
+                        </button>
+                        <button
+                          type="button"
+                          data-action="cancel-mcp-sync"
+                          onClick={() => {
+                            setMcpSyncOpen(false);
+                            setMcpSyncNotice(null);
+                          }}
+                          disabled={mcpSyncBusy}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-action="open-mcp-sync"
+                      onClick={() => {
+                        setMcpSyncOpen(true);
+                        setMcpSyncNotice(null);
+                      }}
+                      disabled={localCounts.mcpServers === 0 || mcpSyncBusy}
+                      title={
+                        localCounts.mcpServers === 0
+                          ? "Import MCP servers from a local harness first."
+                          : "Write the Baton MCP registry into selected harness configs."
+                      }
+                    >
+                      <DownloadIcon aria-hidden width={13} height={13} />
+                      Sync to harnesses
+                    </button>
+                  )}
+                  {mcpSyncNotice ? (
+                    <p
+                      className={
+                        mcpSyncNotice.tone === "error"
+                          ? "workspace__error"
+                          : "skills-mcp__sync-result"
+                      }
+                      role={mcpSyncNotice.tone === "error" ? "alert" : "status"}
+                      data-mcp-sync-result
+                    >
+                      {mcpSyncNotice.message}
+                    </p>
+                  ) : null}
+                </div>
                 {localImport.mcp_skipped.length > 0 ? (
                   <details className="skills-mcp__more" data-mcp-skipped>
                     <summary>

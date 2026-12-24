@@ -59,7 +59,7 @@ pub struct BatonMcpRegistry {
     pub servers: BTreeMap<String, McpServerConfig>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkippedMcpServer {
     pub name: String,
     pub reason: String,
@@ -77,6 +77,28 @@ pub struct McpSyncPlan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpSyncReport {
     pub harnesses: Vec<(String, Vec<String>)>,
+    pub skipped: Vec<SkippedMcpServer>,
+}
+
+/// The harness configs an explicit MCP sync can write into.
+pub const MCP_SYNC_HARNESSES: [&str; 3] = ["claude", "codex", "opencode"];
+
+/// One harness config's result from an explicit MCP sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarnessMcpSync {
+    pub harness: String,
+    pub path: String,
+    pub servers: Vec<String>,
+    pub changed: bool,
+    pub backup: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The result of syncing the Baton registry into the requested harnesses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpSyncOutcome {
+    pub servers: Vec<String>,
+    pub harnesses: Vec<HarnessMcpSync>,
     pub skipped: Vec<SkippedMcpServer>,
 }
 
@@ -1474,6 +1496,95 @@ fn sync_mcp_to_opencode_at(
     }
     write_json_mode_0600(path, &config)?;
     Ok(names)
+}
+
+fn mcp_harness_config_path(harness: &str) -> Result<PathBuf> {
+    match harness {
+        "claude" => Ok(claude_global_state_path()),
+        "codex" => Ok(crate::paths::codex_global_home().join("config.toml")),
+        "opencode" => Ok(opencode_config_path()),
+        _ => bail!("unknown MCP sync harness {harness}"),
+    }
+}
+
+/// Runs an explicit MCP sync into the requested harness configs and reports
+/// which files changed and which backups were kept. Each harness is
+/// independent: a refused config is reported in its row instead of blocking
+/// the others.
+pub fn sync_mcp_harnesses(registry: &BatonMcpRegistry, harnesses: &[String]) -> McpSyncOutcome {
+    let targets: Vec<(&str, PathBuf)> = harnesses
+        .iter()
+        .filter_map(|harness| {
+            mcp_harness_config_path(harness)
+                .ok()
+                .map(|path| (harness.as_str(), path))
+        })
+        .collect();
+    sync_mcp_targets(registry, &targets)
+}
+
+fn sync_mcp_targets(registry: &BatonMcpRegistry, targets: &[(&str, PathBuf)]) -> McpSyncOutcome {
+    let plan = resolve_mcp_registry(registry);
+    let preserve: BTreeSet<String> = plan
+        .skipped
+        .iter()
+        .filter(|server| server.keep_existing)
+        .map(|server| server.name.clone())
+        .collect();
+    let disabled: BTreeSet<String> = plan
+        .skipped
+        .iter()
+        .filter(|server| !server.keep_existing)
+        .map(|server| server.name.clone())
+        .collect();
+    let servers: Vec<String> = plan.servers.keys().cloned().collect();
+    let resolved = BatonMcpRegistry {
+        servers: plan.servers,
+    };
+    let harnesses = targets
+        .iter()
+        .map(|(harness, path)| {
+            let before = std::fs::read(path).ok();
+            let result = match *harness {
+                "claude" => sync_mcp_to_claude_at(path, &resolved, &preserve),
+                "codex" => sync_mcp_to_codex_at(path, &resolved, &disabled),
+                "opencode" => sync_mcp_to_opencode_at(path, &resolved, &preserve),
+                other => Err(anyhow::anyhow!("unknown MCP sync harness {other}")),
+            };
+            match result {
+                Ok(names) => {
+                    let after = std::fs::read(path).ok();
+                    let changed = before != after;
+                    let backup = (changed
+                        && before
+                            .as_ref()
+                            .is_some_and(|bytes| !bytes.iter().all(u8::is_ascii_whitespace)))
+                    .then(|| backup_path(path).to_string_lossy().to_string());
+                    HarnessMcpSync {
+                        harness: (*harness).to_string(),
+                        path: path.to_string_lossy().to_string(),
+                        servers: names,
+                        changed,
+                        backup,
+                        error: None,
+                    }
+                }
+                Err(error) => HarnessMcpSync {
+                    harness: (*harness).to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    servers: Vec::new(),
+                    changed: false,
+                    backup: None,
+                    error: Some(error.to_string()),
+                },
+            }
+        })
+        .collect();
+    McpSyncOutcome {
+        servers,
+        harnesses,
+        skipped: plan.skipped,
+    }
 }
 
 pub fn sync_mcp_to_all(registry: &BatonMcpRegistry) -> Result<McpSyncReport> {
@@ -4287,5 +4398,74 @@ headers = { "X-Key" = "grok-header" }
                 .unwrap();
         assert!(report.adopted.is_empty());
         assert!(!mcp_registry_path(&baton).exists());
+    }
+
+    #[test]
+    fn explicit_mcp_sync_reports_changes_backups_and_per_harness_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join(".claude.json");
+        let codex = dir.path().join("config.toml");
+        let opencode = dir.path().join("opencode.json");
+        std::fs::write(
+            &claude,
+            "{\"mcpServers\":{\"old\":{\"command\":\"/bin/echo\"}}}\n",
+        )
+        .unwrap();
+        std::fs::write(&codex, "model = \"keep\"\n").unwrap();
+        std::fs::write(&opencode, "{\"model\":\"oc-keep\"}\n").unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("alpha".to_string(), server("/bin/echo"));
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer token".to_string());
+        registry.servers.insert("beta".to_string(), remote);
+        let targets = || {
+            vec![
+                ("claude", claude.clone()),
+                ("codex", codex.clone()),
+                ("opencode", opencode.clone()),
+            ]
+        };
+
+        let outcome = sync_mcp_targets(&registry, &targets());
+        assert_eq!(outcome.servers, ["alpha", "beta"]);
+        assert!(outcome.skipped.is_empty());
+        for row in &outcome.harnesses {
+            assert_eq!(row.error, None, "{}", row.harness);
+            assert!(row.changed, "{}", row.harness);
+            assert_eq!(row.servers, ["alpha", "beta"]);
+            let backup = row.backup.as_ref().expect("changed config keeps a backup");
+            assert!(Path::new(backup).is_file(), "{backup}");
+        }
+        assert!(std::fs::read_to_string(&claude)
+            .unwrap()
+            .contains("\"alpha\""));
+        assert!(std::fs::read_to_string(&codex)
+            .unwrap()
+            .contains("[mcp_servers.alpha]"));
+        assert!(std::fs::read_to_string(&codex)
+            .unwrap()
+            .contains("model = \"keep\""));
+        assert!(std::fs::read_to_string(&opencode)
+            .unwrap()
+            .contains("\"servers\""));
+
+        let again = sync_mcp_targets(&registry, &targets());
+        for row in &again.harnesses {
+            assert!(!row.changed, "{}", row.harness);
+            assert_eq!(row.backup, None, "{}", row.harness);
+        }
+
+        let not_a_file = dir.path().join("directory.toml");
+        std::fs::create_dir_all(&not_a_file).unwrap();
+        let mixed = sync_mcp_targets(
+            &registry,
+            &[("codex", not_a_file), ("claude", claude.clone())],
+        );
+        assert!(mixed.harnesses[0].error.is_some());
+        assert_eq!(mixed.harnesses[1].error, None);
     }
 }

@@ -404,3 +404,18 @@ export type OpenBrowserInstallResult = {
   already_configured?: boolean;
   status: OpenBrowserStatus;
 };
+
+export type McpSyncHarnessResult = {
+  harness: string;
+  path: string;
+  servers: string[];
+  changed: boolean;
+  backup: string | null;
+  error: string | null;
+};
+
+export type McpSyncResult = {
+  servers: string[];
+  harnesses: McpSyncHarnessResult[];
+  skipped: { name: string; reason: string; keep_existing: boolean }[];
+};

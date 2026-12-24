@@ -2021,6 +2021,7 @@ fn handle_socket_line_with_pty(
             | "pty-close"
             | "pty-resize"
             | "local-import"
+            | "mcp-sync"
             | "openbrowser-install"
             | "schedule-add"
             | "schedule-pause"
@@ -2195,6 +2196,120 @@ fn handle_socket_line_with_pty(
             }
             Err(error) => error_response(id, "internal", error.to_string()),
         };
+    }
+    if command == "mcp-sync" {
+        let grant = grant.expect("mcp-sync requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(requested) = args
+            .and_then(|args| args.get("harnesses"))
+            .and_then(Value::as_array)
+        else {
+            return error_response(
+                id,
+                "malformed_line",
+                "mcp-sync args.harnesses must be an array of harness names",
+            );
+        };
+        let mut harnesses: Vec<String> = Vec::new();
+        for item in requested {
+            let Some(name) = item.as_str() else {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "mcp-sync args.harnesses entries must be strings",
+                );
+            };
+            if !crate::sync::MCP_SYNC_HARNESSES.contains(&name) {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    format!("unsupported MCP sync harness {name}"),
+                );
+            }
+            if !harnesses.iter().any(|existing| existing == name) {
+                harnesses.push(name.to_string());
+            }
+        }
+        if harnesses.is_empty() {
+            return error_response(
+                id,
+                "malformed_line",
+                "mcp-sync args.harnesses needs at least one harness",
+            );
+        }
+        let registry = match crate::sync::load_mcp_registry(home) {
+            Ok(registry) => registry,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        if registry.servers.is_empty() {
+            return error_response(
+                id,
+                "conflict",
+                "the Baton MCP registry is empty; run a local import before syncing",
+            );
+        }
+        let outcome = crate::sync::sync_mcp_harnesses(&registry, &harnesses);
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let payload = json!({
+            "harnesses": harnesses,
+            "servers": outcome.servers,
+            "changed": outcome
+                .harnesses
+                .iter()
+                .filter(|entry| entry.changed)
+                .map(|entry| entry.harness.clone())
+                .collect::<Vec<_>>(),
+            "backups": outcome
+                .harnesses
+                .iter()
+                .filter_map(|entry| entry.backup.clone())
+                .collect::<Vec<_>>(),
+            "errors": outcome
+                .harnesses
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .error
+                        .as_ref()
+                        .map(|error| format!("{}: {error}", entry.harness))
+                })
+                .collect::<Vec<_>>(),
+            "skipped": outcome
+                .skipped
+                .iter()
+                .map(|server| format!("{}: {}", server.name, server.reason))
+                .collect::<Vec<_>>(),
+        });
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::McpSync,
+            &payload,
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        let failures: Vec<String> = outcome
+            .harnesses
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .error
+                    .as_ref()
+                    .map(|error| format!("{}: {error}", entry.harness))
+            })
+            .collect();
+        if !outcome.harnesses.is_empty() && failures.len() == outcome.harnesses.len() {
+            return error_response(
+                id,
+                "internal",
+                format!("MCP sync failed: {}", failures.join("; ")),
+            );
+        }
+        return response(id, json!(outcome));
     }
     if command == "schedule-list" {
         return match store.list_schedules() {
@@ -7710,6 +7825,58 @@ mod tests {
         .to_string();
         let denied = handle_socket_line_with_pty(&store, home.path(), &request, None, &pty);
         assert_eq!(denied["error"]["code"], "not_permitted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_sync_requires_operate_and_valid_harnesses() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "mcp-sync",
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, json!({"harnesses": ["claude"]}));
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let empty = request(&operate, 3, json!({"harnesses": []}));
+        assert_eq!(empty["error"]["code"], "malformed_line");
+        let unknown = request(&operate, 4, json!({"harnesses": ["claude", "nope"]}));
+        assert_eq!(unknown["error"]["code"], "malformed_line");
+        let not_string = request(&operate, 5, json!({"harnesses": [7]}));
+        assert_eq!(not_string["error"]["code"], "malformed_line");
+        // A valid request stops before any harness file write when the
+        // registry is empty.
+        let empty_registry = request(&operate, 6, json!({"harnesses": ["claude"]}));
+        assert_eq!(empty_registry["error"]["code"], "conflict");
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(!audit.iter().any(|event| event.action == "mcp.sync"));
     }
 
     #[cfg(unix)]

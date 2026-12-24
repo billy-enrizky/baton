@@ -1963,6 +1963,38 @@ fn schedule_socket_json(store: &BatonStore, row: &crate::store::ScheduleRow) -> 
     })
 }
 
+fn mcp_harness_list(
+    args: Option<&Map<String, Value>>,
+    command: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let Some(requested) = args
+        .and_then(|args| args.get("harnesses"))
+        .and_then(Value::as_array)
+    else {
+        return Err(format!(
+            "{command} args.harnesses must be an array of harness names"
+        ));
+    };
+    let mut harnesses: Vec<String> = Vec::new();
+    for item in requested {
+        let Some(name) = item.as_str() else {
+            return Err(format!("{command} args.harnesses entries must be strings"));
+        };
+        if !crate::sync::MCP_SYNC_HARNESSES.contains(&name) {
+            return Err(format!("unsupported MCP sync harness {name}"));
+        }
+        if !harnesses.iter().any(|existing| existing == name) {
+            harnesses.push(name.to_string());
+        }
+    }
+    if harnesses.is_empty() {
+        return Err(format!(
+            "{command} args.harnesses needs at least one harness"
+        ));
+    }
+    Ok(harnesses)
+}
+
 fn find_socket_schedule(store: &BatonStore, id: &str) -> Result<crate::store::ScheduleRow, String> {
     store
         .list_schedules()
@@ -2057,6 +2089,7 @@ fn handle_socket_line_with_pty(
             | "attach-stage"
             | "local-import"
             | "mcp-sync"
+            | "mcp-restore"
             | "skill-publish"
             | "openbrowser-install"
             | "schedule-add"
@@ -2322,43 +2355,10 @@ fn handle_socket_line_with_pty(
     if command == "mcp-sync" {
         let grant = grant.expect("mcp-sync requires a verified grant");
         let args = value.get("args").and_then(Value::as_object);
-        let Some(requested) = args
-            .and_then(|args| args.get("harnesses"))
-            .and_then(Value::as_array)
-        else {
-            return error_response(
-                id,
-                "malformed_line",
-                "mcp-sync args.harnesses must be an array of harness names",
-            );
+        let harnesses = match mcp_harness_list(args, "mcp-sync") {
+            Ok(harnesses) => harnesses,
+            Err(message) => return error_response(id, "malformed_line", message),
         };
-        let mut harnesses: Vec<String> = Vec::new();
-        for item in requested {
-            let Some(name) = item.as_str() else {
-                return error_response(
-                    id,
-                    "malformed_line",
-                    "mcp-sync args.harnesses entries must be strings",
-                );
-            };
-            if !crate::sync::MCP_SYNC_HARNESSES.contains(&name) {
-                return error_response(
-                    id,
-                    "malformed_line",
-                    format!("unsupported MCP sync harness {name}"),
-                );
-            }
-            if !harnesses.iter().any(|existing| existing == name) {
-                harnesses.push(name.to_string());
-            }
-        }
-        if harnesses.is_empty() {
-            return error_response(
-                id,
-                "malformed_line",
-                "mcp-sync args.harnesses needs at least one harness",
-            );
-        }
         let registry = match crate::sync::load_mcp_registry(home) {
             Ok(registry) => registry,
             Err(error) => return error_response(id, "internal", error.to_string()),
@@ -2429,6 +2429,65 @@ fn handle_socket_line_with_pty(
                 id,
                 "internal",
                 format!("MCP sync failed: {}", failures.join("; ")),
+            );
+        }
+        return response(id, json!(outcome));
+    }
+    if command == "mcp-restore" {
+        let grant = grant.expect("mcp-restore requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let harnesses = match mcp_harness_list(args, "mcp-restore") {
+            Ok(harnesses) => harnesses,
+            Err(message) => return error_response(id, "malformed_line", message),
+        };
+        let outcome = crate::sync::restore_mcp_backups(&harnesses);
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let payload = json!({
+            "harnesses": harnesses,
+            "restored": outcome
+                .harnesses
+                .iter()
+                .filter(|entry| entry.restored)
+                .map(|entry| entry.harness.clone())
+                .collect::<Vec<_>>(),
+            "errors": outcome
+                .harnesses
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .error
+                        .as_ref()
+                        .map(|error| format!("{}: {error}", entry.harness))
+                })
+                .collect::<Vec<_>>(),
+        });
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::McpRestore,
+            &payload,
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        let failures: Vec<String> = outcome
+            .harnesses
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .error
+                    .as_ref()
+                    .map(|error| format!("{}: {error}", entry.harness))
+            })
+            .collect();
+        if !outcome.harnesses.is_empty() && failures.len() == outcome.harnesses.len() {
+            return error_response(
+                id,
+                "internal",
+                format!("MCP restore failed: {}", failures.join("; ")),
             );
         }
         return response(id, json!(outcome));
@@ -10069,6 +10128,113 @@ exit 1
                 "missing {action}: {audit:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_restore_returns_the_backup_bytes_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous = [
+            ("CLAUDE_CONFIG_DIR", std::env::var_os("CLAUDE_CONFIG_DIR")),
+            ("CODEX_HOME", std::env::var_os("CODEX_HOME")),
+            ("XDG_CONFIG_HOME", std::env::var_os("XDG_CONFIG_HOME")),
+        ];
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let claude_dir = root.path().join("claude");
+        let codex_dir = root.path().join("codex");
+        let xdg_dir = root.path().join("xdg");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(xdg_dir.join("opencode")).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &claude_dir);
+        std::env::set_var("CODEX_HOME", &codex_dir);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+        let claude_config = claude_dir.join(".claude.json");
+        let codex_config = codex_dir.join("config.toml");
+        let opencode_config = xdg_dir.join("opencode").join("opencode.json");
+        let originals = [
+            (&claude_config, "{\"original\":true}"),
+            (&codex_config, "model = \"keep\"\n"),
+            (&opencode_config, "{\"original\":true}"),
+        ];
+        for (config, original) in &originals {
+            std::fs::write(config, "{\"synced\":true}").unwrap();
+            std::fs::write(format!("{}.bak", config.display()), original).unwrap();
+        }
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "mcp-restore",
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, json!({"harnesses": ["claude"]}));
+        let missing = request(&operate, 2, json!({}));
+        let unknown = request(&operate, 3, json!({"harnesses": ["nope"]}));
+        let empty = request(&operate, 4, json!({"harnesses": []}));
+        let restored = request(
+            &operate,
+            5,
+            json!({"harnesses": ["claude", "codex", "opencode"]}),
+        );
+        let again = request(&operate, 6, json!({"harnesses": ["claude"]}));
+        let after = originals
+            .iter()
+            .map(|(config, _)| {
+                (
+                    std::fs::read_to_string(config).unwrap(),
+                    std::path::Path::new(&format!("{}.bak", config.display())).exists(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        assert_eq!(unknown["error"]["code"], "malformed_line");
+        assert_eq!(empty["error"]["code"], "malformed_line");
+        assert_eq!(restored["ok"], true, "{restored}");
+        let rows = restored["result"]["harnesses"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row["restored"] == true), "{restored}");
+        assert_eq!(again["error"]["code"], "internal", "{again}");
+        for (index, (config, original)) in originals.iter().enumerate() {
+            assert_eq!(after[index].0, *original, "{}", config.display());
+            assert!(!after[index].1, "{} backup stayed", config.display());
+        }
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit
+            .iter()
+            .any(|event| event.action == "mcp.restore" && event.actor == operate.summary.grant_id));
     }
 
     #[cfg(unix)]

@@ -1,5 +1,6 @@
 import type {
   LocalImportReport,
+  McpRestoreResult,
   McpSyncResult,
   SkillPublishResult,
   SkillTarget,
@@ -109,6 +110,33 @@ export function mcpSyncSummary(result: McpSyncResult): {
     message += ` ${result.skipped.length} ${result.skipped.length === 1 ? "server" : "servers"} skipped.`;
   }
   return { tone: failed.length > 0 ? "error" : "ok", message };
+}
+
+export function mcpRestoreSummary(result: McpRestoreResult): {
+  tone: "ok" | "error";
+  message: string;
+} {
+  const restored = result.harnesses
+    .filter((entry) => entry.restored)
+    .map((entry) => mcpSyncHarnessLabel(entry.harness));
+  const failed = result.harnesses.filter((entry) => entry.error);
+  const details: string[] = [];
+  if (restored.length > 0) details.push(`restored ${restored.join(", ")}`);
+  if (failed.length > 0) {
+    details.push(
+      `failed: ${failed
+        .map((entry) => `${mcpSyncHarnessLabel(entry.harness)} (${entry.error})`)
+        .join(", ")}`,
+    );
+  }
+  const base =
+    restored.length > 0
+      ? "Restored harness configs from backup"
+      : "No harness config was restored";
+  return {
+    tone: failed.length > 0 ? "error" : "ok",
+    message: details.length > 0 ? `${base} (${details.join("; ")}).` : `${base}.`,
+  };
 }
 
 export function defaultSkillPublishTarget(source: string, targets: SkillTarget[]) {

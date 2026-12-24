@@ -1186,6 +1186,52 @@ try {
     throw new Error("a no-op MCP sync rewrote the backup");
   }
 
+  // MCP restore: the .bak copies go back into the configs and are removed.
+  const claudeBackup = readFileSync(join(claudeConfigDir, ".claude.json.bak"));
+  const codexBackup = readFileSync(join(codexHome, "config.toml.bak"));
+  const opencodeBackup = readFileSync(join(opencodeConfigDir, "opencode.json.bak"));
+  await workspace.locator('[data-action="open-mcp-restore"]').click();
+  await workspace
+    .locator('[data-action="confirm-mcp-restore"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="confirm-mcp-restore"]').click();
+  const restoreResult = workspace.locator("[data-mcp-restore-result]");
+  await restoreResult.waitFor({ timeout: 30000 });
+  const restoreText = (await restoreResult.textContent()) ?? "";
+  for (const expected of [
+    "Restored harness configs from backup",
+    "restored Claude Code, Codex, OpenCode",
+  ]) {
+    if (!restoreText.includes(expected)) {
+      throw new Error(`MCP restore result is wrong: ${restoreText}`);
+    }
+  }
+  if (!readFileSync(join(claudeConfigDir, ".claude.json")).equals(claudeBackup)) {
+    throw new Error("MCP restore did not put the Claude config back");
+  }
+  if (!readFileSync(join(codexHome, "config.toml")).equals(codexBackup)) {
+    throw new Error("MCP restore did not put the Codex config back");
+  }
+  if (
+    !readFileSync(join(opencodeConfigDir, "opencode.json")).equals(opencodeBackup)
+  ) {
+    throw new Error("MCP restore did not put the OpenCode config back");
+  }
+  for (const backup of [
+    join(claudeConfigDir, ".claude.json.bak"),
+    join(codexHome, "config.toml.bak"),
+    join(opencodeConfigDir, "opencode.json.bak"),
+  ]) {
+    if (existsSync(backup)) throw new Error(`MCP restore left the backup at ${backup}`);
+  }
+  if (process.env.BATON_E2E_MCP_RESTORE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_MCP_RESTORE_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
   // Skill publish: default target is the other primary harness, the copy lands
   // in the target global skills root, a repeat publish leaves it untouched,
   // an explicit target writes that harness root, and every result is audited.
@@ -4140,6 +4186,9 @@ try {
   const mcpSyncs = db
     .query("select action from audit_events where action = 'mcp.sync'")
     .all() as { action: string }[];
+  const mcpRestores = db
+    .query("select action from audit_events where action = 'mcp.restore'")
+    .all() as { action: string }[];
   const skillPublishes = db
     .query("select action from audit_events where action = 'skill.publish'")
     .all() as { action: string }[];
@@ -4169,6 +4218,9 @@ try {
   }
   if (mcpSyncs.length < 2) {
     throw new Error(`missing mcp.sync audit rows: ${mcpSyncs.length}`);
+  }
+  if (mcpRestores.length < 1) {
+    throw new Error("missing mcp.restore audit row");
   }
   if (skillPublishes.length < 3) {
     throw new Error(`missing skill.publish audit rows: ${skillPublishes.length}`);

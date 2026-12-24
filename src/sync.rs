@@ -1034,6 +1034,99 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// What one harness restore did.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HarnessMcpRestore {
+    pub harness: String,
+    pub path: String,
+    pub restored: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct McpRestoreOutcome {
+    pub harnesses: Vec<HarnessMcpRestore>,
+}
+
+/// Restores each harness config from the `<config>.bak` copy a previous sync
+/// kept, then removes that backup once the bytes are back in place. A missing
+/// backup, a symlinked config or backup, or a non-text backup is reported in
+/// that harness row without blocking the others.
+pub fn restore_mcp_backups(harnesses: &[String]) -> McpRestoreOutcome {
+    let targets: Vec<(&str, PathBuf)> = harnesses
+        .iter()
+        .filter_map(|harness| {
+            mcp_harness_config_path(harness)
+                .ok()
+                .map(|path| (harness.as_str(), path))
+        })
+        .collect();
+    restore_mcp_backups_at(&targets)
+}
+
+fn restore_mcp_backups_at(targets: &[(&str, PathBuf)]) -> McpRestoreOutcome {
+    let harnesses = targets
+        .iter()
+        .map(
+            |(harness, path)| match restore_agent_config_from_backup(path) {
+                Ok(()) => HarnessMcpRestore {
+                    harness: (*harness).to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    restored: true,
+                    error: None,
+                },
+                Err(error) => HarnessMcpRestore {
+                    harness: (*harness).to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    restored: false,
+                    error: Some(error.to_string()),
+                },
+            },
+        )
+        .collect();
+    McpRestoreOutcome { harnesses }
+}
+
+fn restore_agent_config_from_backup(path: &Path) -> Result<()> {
+    let backup = backup_path(path);
+    let backup_metadata = match std::fs::symlink_metadata(&backup) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            bail!("no backup at {}", backup.display())
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", backup.display()))
+        }
+    };
+    if backup_metadata.file_type().is_symlink() {
+        bail!("refusing to restore symlinked backup {}", backup.display());
+    }
+    if !backup_metadata.is_file() {
+        bail!(
+            "refusing to restore {}: it is not a regular file",
+            backup.display()
+        );
+    }
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            bail!("refusing to edit {}: it is a symlink", path.display());
+        }
+        if !metadata.is_file() {
+            bail!(
+                "refusing to edit {}: it is not a regular file",
+                path.display()
+            );
+        }
+    }
+    let bytes =
+        std::fs::read(&backup).with_context(|| format!("cannot read {}", backup.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("backup {} is not UTF-8 text", backup.display()))?;
+    write_text_atomic(path, text)?;
+    std::fs::remove_file(&backup).with_context(|| format!("cannot remove {}", backup.display()))?;
+    Ok(())
+}
+
 fn write_text_atomic(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -2861,6 +2954,51 @@ mod tests {
             .insert("second".to_string(), server("/bin/echo"));
         sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new()).unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
+    }
+
+    #[test]
+    fn a_restore_puts_the_backup_bytes_back_and_removes_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "model = \"keep\"\n";
+        let synced = "model = \"new\"\n[mcp_servers.demo]\ncommand = \"/bin/echo\"\n";
+        std::fs::write(&path, synced).unwrap();
+        std::fs::write(dir.path().join("config.toml.bak"), original).unwrap();
+        let outcome = restore_mcp_backups_at(&[("codex", path.clone())]);
+        assert!(outcome.harnesses[0].restored, "{outcome:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(
+            !dir.path().join("config.toml.bak").exists(),
+            "the backup is consumed"
+        );
+        let again = restore_mcp_backups_at(&[("codex", path)]);
+        assert!(!again.harnesses[0].restored);
+        assert!(again.harnesses[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("no backup"));
+    }
+
+    #[test]
+    fn a_restore_refuses_a_symlinked_config_or_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, "{\"keep\":true}").unwrap();
+        std::fs::write(dir.path().join("opencode.json.bak"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let outcome = restore_mcp_backups_at(&[("opencode", path.clone())]);
+        assert!(!outcome.harnesses[0].restored);
+        assert!(outcome.harnesses[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("symlink"));
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "{\"keep\":true}"
+        );
     }
 
     #[test]

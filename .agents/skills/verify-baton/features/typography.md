@@ -36,6 +36,14 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::markdown::tests::renders_tables_with_alignment_and_removes_markdown_pipes`
 - `tui::markdown::tests::impossible_tables_fall_back_to_labeled_records`
 - `tui::markdown::tests::table_cells_keep_inline_markup_and_unicode_width`
+- `tui::markdown::tests::bidi_copy_keeps_logical_text_and_maps_visual_columns`
+- `tui::markdown::tests::a_wrapped_paragraph_keeps_its_rtl_base_direction_on_ltr_rows`
+- `tui::markdown::tests::a_wrapped_url_fragment_keeps_its_identity_and_paragraph_direction`
+- `tui::markdown::tests::url_mask_tracks_balanced_parentheses_and_trailing_punctuation`
+- `tui::markdown::tests::an_arabic_letter_mark_refuses_the_pass`
+- `tui::markdown::tests::an_sgr_colored_paragraph_is_reordered_and_keeps_its_color`
+- `tui::markdown::tests::table_cell_copy_keeps_logical_order`
+- `tui::tests::transcript_selection_maps_bidi_visual_columns_to_logical_text`
 - `tui::tests::user_messages_use_a_prompt_gutter_instead_of_a_filled_block`
 - `tui::tests::repeated_assistant_identity_renders_once_per_response`
 - `tui::tests::a_persisted_final_reply_is_not_rendered_twice`
@@ -49,6 +57,7 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the two-column assistant body gutter, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
 - PTY: `scripts/table_records_probe.py --binary target/debug/baton`. At 36 columns it renders a six-column table as `Owner: alice` and five more labeled records, keeps the following prose, rejects raw pipes, `| ---`, and the grid separator, and checks exactly one stored assistant message.
 - PTY: the transcript probe also renders a wide table with `**alpha**`, `` `1` ``, `浙江`, and a local link. It requires the grid to remain aligned, the bold marker and backticks to disappear, the link label to appear once, and the full-width characters to reach one screen row.
+- PTY: `scripts/bidi_transcript_probe.py --binary target/debug/baton`. It sets `BATON_BIDI=1`, seeds Hebrew prose and a balanced-parenthesis URL, checks the visible screen is reordered, copies with F7, and requires the clipboard to hold the logical text with no visual-order text. The fixed binary passes 8/8; the previous main binary fails the visual URL and three clipboard checks.
 
 ### Formal
 ```sh
@@ -72,6 +81,8 @@ bash local_docs/verification/vs16-repair-state-machine/run.sh
 - The dedupe compares the live buffer with the stored text exactly. A provider that rewrites the final text after the stored row lands can still show a second copy.
 - The typography probe is zero-cost: it uses a fake harness, not a model turn.
 - The highlighter is intentionally small and line-based. A multiline string, a nested block comment, or template interpolation can keep the default code color; the block and its width remain correct.
+- Bidi is a display transform, not a copy transform. Keep logical text and a visual-to-logical index map with every transcript row; rendered spans are the drawing source, not a safe copy source.
+- A wrapped row shares the paragraph's resolved direction; resolving per row flips later rows and breaks URL fragments. Carry URL identity from the full paragraph, keep balanced parentheses, and refuse the pass when an invisible bidi control appears.
 
 The palette does not change typing latency: `palette_typing_probe.py` measures key-to-echo p50 and p95 in a dark and a light session against a 50 ms p95 budget.
 The terminal cursor stays hidden but parks on the composer caret after each draw, so an IME candidate window appears at the text instead of at the last painted cell; an open overlay suspends the anchor.

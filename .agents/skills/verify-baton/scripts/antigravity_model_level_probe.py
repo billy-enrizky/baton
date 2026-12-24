@@ -105,6 +105,83 @@ def wait_for_screen(master, needle, timeout, transcript, width, height):
     return False
 
 
+def read_frames(path: Path) -> list[dict]:
+    frames: list[dict] = []
+    if path.exists():
+        for line in path.read_text().splitlines():
+            try:
+                frames.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return frames
+
+
+def run_configured_turn(
+    binary: Path,
+    env: dict[str, str],
+    workdir: Path,
+    width: int,
+    height: int,
+    frames_path: Path,
+    model_arg: str | None,
+) -> tuple[list[tuple[str, bool]], bytearray, list[dict]]:
+    frames_path.unlink(missing_ok=True)
+    argv = [str(binary)]
+    if model_arg:
+        argv.extend(["-p", "antigravity", "-m", model_arg])
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(workdir)
+        os.execvpe(argv[0], argv, env)
+    set_size(master, width, height)
+    transcript = bytearray()
+    checks: list[tuple[str, bool]] = []
+    try:
+        checks.append(
+            (
+                "configured composer",
+                wait_for_screen(master, "Ask anything", 20, transcript, width, height),
+            )
+        )
+        os.write(master, b"hi\r")
+        checks.append(
+            (
+                "configured turn done",
+                wait_for_screen(master, "LEVEL_DONE", 20, transcript, width, height),
+            )
+        )
+        frames = read_frames(frames_path)
+        checks.append(
+            (
+                "configured model family frame",
+                any(
+                    frame.get("configId") == "model"
+                    and frame.get("value") == "gemini-4-neon"
+                    for frame in frames
+                ),
+            )
+        )
+        checks.append(
+            (
+                "configured thinking level frame",
+                any(
+                    frame.get("configId") == "thinking_level"
+                    and frame.get("value") == "xhigh"
+                    for frame in frames
+                ),
+            )
+        )
+    finally:
+        try:
+            os.write(master, b"\x03")
+            pump(master, 0.3, transcript)
+            os.write(master, b"\x03")
+        except OSError:
+            pass
+        reap(pid, 5)
+    return checks, transcript, read_frames(frames_path)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/debug/baton")
@@ -117,7 +194,8 @@ def main() -> int:
     home = root / "home"
     workdir = root / "work"
     bin_dir = root / "bin"
-    for path in (home, workdir, bin_dir):
+    gemini_empty = root / "gemini-empty"
+    for path in (home, workdir, bin_dir, gemini_empty):
         path.mkdir()
     agy = bin_dir / "agy"
     agy.write_text(FAKE_AGY)
@@ -129,6 +207,8 @@ def main() -> int:
     env = os.environ.copy()
     env.update(
         BATON_HOME=str(home),
+        BATON_TEST_NO_AUTO_IMPORT="1",
+        GEMINI_HOME=str(gemini_empty),
         PATH=f"{bin_dir}:{env.get('PATH', '')}",
         TERM="xterm-256color",
         NO_COLOR="1",
@@ -199,7 +279,7 @@ def main() -> int:
         os.write(master, b"\r")
         picked = wait_for_screen(
             master,
-            "single | antigravity/gemini-4-neon-xhigh",
+            "single thread, antigravity/gemini-4-neon-xhigh",
             6,
             transcript,
             args.width,
@@ -209,7 +289,7 @@ def main() -> int:
             os.write(master, b"\r")
             picked = wait_for_screen(
                 master,
-                "single | antigravity/gemini-4-neon-xhigh",
+                "single thread, antigravity/gemini-4-neon-xhigh",
                 6,
                 transcript,
                 args.width,
@@ -223,13 +303,7 @@ def main() -> int:
                 wait_for_screen(master, "LEVEL_DONE", 20, transcript, args.width, args.height),
             )
         )
-        frames = []
-        if frames_path.exists():
-            for line in frames_path.read_text().splitlines():
-                try:
-                    frames.append(json.loads(line))
-                except json.JSONDecodeError:
-                    continue
+        frames = read_frames(frames_path)
         checks.append(
             (
                 "model family frame",
@@ -258,9 +332,64 @@ def main() -> int:
         except OSError:
             pass
         reap(pid, 5)
+    gemini_configured = root / "gemini-configured"
+    (gemini_configured / "antigravity-cli").mkdir(parents=True)
+    (gemini_configured / "antigravity-cli" / "settings.json").write_text(
+        json.dumps({"model": "gemini-4-neon-xhigh"}) + "\n"
+    )
+    configured_env = env.copy()
+    configured_env["GEMINI_HOME"] = str(gemini_configured)
+    picked_home = root / "home-picked"
+    picked_workdir = root / "work-picked"
+    for path in (picked_home, picked_workdir):
+        path.mkdir()
+    (picked_home / "config.json").write_text(
+        json.dumps({"defaultProvider": "antigravity", "defaultMode": "single"}) + "\n"
+    )
+    configured_env["BATON_HOME"] = str(picked_home)
+    picked_checks, picked_transcript, picked_frames = run_configured_turn(
+        binary,
+        configured_env,
+        picked_workdir,
+        args.width,
+        args.height,
+        frames_path,
+        "gemini-4-neon",
+    )
+    checks.extend((f"picked-family {name}", ok) for name, ok in picked_checks)
+    unpicked_home = root / "home-unpicked"
+    unpicked_workdir = root / "work-unpicked"
+    for path in (unpicked_home, unpicked_workdir):
+        path.mkdir()
+    (unpicked_home / "config.json").write_text(
+        json.dumps({"defaultProvider": "antigravity", "defaultMode": "single"}) + "\n"
+    )
+    configured_env["BATON_HOME"] = str(unpicked_home)
+    unpicked_checks, unpicked_transcript, unpicked_frames = run_configured_turn(
+        binary,
+        configured_env,
+        unpicked_workdir,
+        args.width,
+        args.height,
+        frames_path,
+        None,
+    )
+    checks.extend((f"configured-model {name}", ok) for name, ok in unpicked_checks)
     evidence = Path(args.evidence_dir) / f"antigravity-model-level-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "screen.txt").write_text(screen_text(transcript, args.width, args.height) + "\n")
+    (evidence / "screen-picked-family.txt").write_text(
+        screen_text(picked_transcript, args.width, args.height) + "\n"
+    )
+    (evidence / "screen-configured-model.txt").write_text(
+        screen_text(unpicked_transcript, args.width, args.height) + "\n"
+    )
+    (evidence / "frames-picked-family.jsonl").write_text(
+        "".join(json.dumps(frame) + "\n" for frame in picked_frames)
+    )
+    (evidence / "frames-configured-model.jsonl").write_text(
+        "".join(json.dumps(frame) + "\n" for frame in unpicked_frames)
+    )
     summary = {
         "passed": all(ok for _, ok in checks),
         "binary": binary_identity(binary),

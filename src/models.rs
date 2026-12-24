@@ -56,6 +56,40 @@ pub fn default_model(provider: ProviderId) -> &'static str {
     catalog(provider).first().copied().unwrap_or("default")
 }
 
+/// Antigravity exposes model families as config values and encodes the
+/// thinking level in the variant id.
+pub fn antigravity_model_family(model: &str) -> &str {
+    for suffix in ["-xhigh", "-high", "-medium", "-low"] {
+        if let Some(family) = model.strip_suffix(suffix) {
+            return family;
+        }
+    }
+    model
+}
+
+/// The thinking level encoded in an advertised Antigravity model id.
+pub fn antigravity_model_level(model: &str) -> Option<&str> {
+    ["xhigh", "high", "medium", "low"]
+        .into_iter()
+        .find(|level| model.ends_with(&format!("-{level}")))
+}
+
+/// The configured level to inherit when an Antigravity model pick names the
+/// same family without a level or an explicit effort.
+pub fn antigravity_inherited_effort(
+    model: &str,
+    effort: Option<&str>,
+    configured_model: Option<&str>,
+) -> Option<String> {
+    if effort.is_some() || antigravity_model_level(model).is_some() {
+        return None;
+    }
+    let configured = configured_model?;
+    let level = antigravity_model_level(configured)?;
+    (antigravity_model_family(model) == antigravity_model_family(configured))
+        .then(|| level.to_string())
+}
+
 /// Keep the adapter's live order, then append known models the live probe
 /// omitted. A short or degraded listing must not hide a model the picker
 /// already knew.
@@ -384,6 +418,35 @@ pub fn api_key_env(provider: ProviderId) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_inherits_a_configured_level_only_for_the_same_family() {
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-neon", None, Some("gemini-4-neon-xhigh"))
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-neon", Some("low"), Some("gemini-4-neon-xhigh")),
+            None
+        );
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-neon-low", None, Some("gemini-4-neon-xhigh")),
+            None
+        );
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-carbon", None, Some("gemini-4-neon-xhigh")),
+            None
+        );
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-neon", None, Some("gemini-4-neon")),
+            None
+        );
+        assert_eq!(
+            antigravity_inherited_effort("gemini-4-neon", None, Some("Gemini 4 Neon (High)")),
+            None
+        );
+    }
 
     #[test]
     fn only_harnesses_with_a_custom_endpoint_mode_advertise_one() {

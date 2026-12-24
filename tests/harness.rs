@@ -426,6 +426,7 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
         api_source: None,
         api_env: Default::default(),
         model: "gemini-3.7-flash".into(),
+        model_source: baton::config::ModelSource::Fallback,
         permission_mode: baton::types::PermissionMode::Default,
     };
     assert_eq!(

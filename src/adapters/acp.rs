@@ -16,6 +16,7 @@ use crate::adapters::{
     TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
+use crate::models::{antigravity_model_family, antigravity_model_level};
 use crate::types::{
     ApprovalChoice, ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
     QuestionOption, QuestionPrompt, RateLimitInfo, RateLimitWindow, TurnUsage,
@@ -1754,24 +1755,6 @@ fn acp_mode_id(builtin: Option<ProviderId>, mode: PermissionMode) -> &'static st
         };
     }
     mode.as_str()
-}
-
-/// Antigravity exposes model families as config values and encodes the
-/// thinking level in the variant id. The ACP config option accepts the family.
-fn antigravity_model_family(model: &str) -> &str {
-    for suffix in ["-xhigh", "-high", "-medium", "-low"] {
-        if let Some(family) = model.strip_suffix(suffix) {
-            return family;
-        }
-    }
-    model
-}
-
-/// The thinking level encoded in an advertised Antigravity model id.
-fn antigravity_model_level(model: &str) -> Option<&str> {
-    ["xhigh", "high", "medium", "low"]
-        .into_iter()
-        .find(|level| model.ends_with(&format!("-{level}")))
 }
 
 /// Antigravity advertises its thinking level as a select config option in the

@@ -2307,6 +2307,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             let model = thread_model
                 .clone()
                 .unwrap_or_else(|| provider_config.model.clone());
+            let model = if provider == ProviderId::Antigravity {
+                crate::models::antigravity_model_id(&model).unwrap_or(model)
+            } else {
+                model
+            };
             reasoning_effort = effective_reasoning_effort(
                 provider,
                 &model,
@@ -3073,6 +3078,17 @@ mod tests {
                 &source
             ),
             None
+        );
+        let label_source = crate::config::ModelSource::Harness("gemini-4-carbon-high".to_string());
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Antigravity,
+                "Gemini 4 Carbon",
+                None,
+                &label_source
+            )
+            .as_deref(),
+            Some("high")
         );
         assert_eq!(
             super::effective_reasoning_effort(ProviderId::Codex, "gpt-6.3-astra", None, &source),

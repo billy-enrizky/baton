@@ -124,6 +124,8 @@ def run_configured_turn(
     height: int,
     frames_path: Path,
     model_arg: str | None,
+    expected_family: str,
+    expected_level: str,
 ) -> tuple[list[tuple[str, bool]], bytearray, list[dict]]:
     frames_path.unlink(missing_ok=True)
     argv = [str(binary)]
@@ -156,7 +158,7 @@ def run_configured_turn(
                 "configured model family frame",
                 any(
                     frame.get("configId") == "model"
-                    and frame.get("value") == "gemini-4-neon"
+                    and frame.get("value") == expected_family
                     for frame in frames
                 ),
             )
@@ -166,7 +168,7 @@ def run_configured_turn(
                 "configured thinking level frame",
                 any(
                     frame.get("configId") == "thinking_level"
-                    and frame.get("value") == "xhigh"
+                    and frame.get("value") == expected_level
                     for frame in frames
                 ),
             )
@@ -355,6 +357,8 @@ def main() -> int:
         args.height,
         frames_path,
         "gemini-4-neon",
+        "gemini-4-neon",
+        "xhigh",
     )
     checks.extend((f"picked-family {name}", ok) for name, ok in picked_checks)
     unpicked_home = root / "home-unpicked"
@@ -373,8 +377,57 @@ def main() -> int:
         args.height,
         frames_path,
         None,
+        "gemini-4-neon",
+        "xhigh",
     )
     checks.extend((f"configured-model {name}", ok) for name, ok in unpicked_checks)
+    gemini_label = root / "gemini-label"
+    (gemini_label / "antigravity-cli").mkdir(parents=True)
+    (gemini_label / "antigravity-cli" / "settings.json").write_text(
+        json.dumps({"model": "Gemini 4 Carbon (High)"}) + "\n"
+    )
+    label_env = env.copy()
+    label_env["GEMINI_HOME"] = str(gemini_label)
+    label_picked_home = root / "home-label-picked"
+    label_picked_workdir = root / "work-label-picked"
+    for path in (label_picked_home, label_picked_workdir):
+        path.mkdir()
+    (label_picked_home / "config.json").write_text(
+        json.dumps({"defaultProvider": "antigravity", "defaultMode": "single"}) + "\n"
+    )
+    label_env["BATON_HOME"] = str(label_picked_home)
+    label_picked_checks, label_picked_transcript, label_picked_frames = run_configured_turn(
+        binary,
+        label_env,
+        label_picked_workdir,
+        args.width,
+        args.height,
+        frames_path,
+        "gemini-4-carbon",
+        "gemini-4-carbon",
+        "high",
+    )
+    checks.extend((f"label-picked-family {name}", ok) for name, ok in label_picked_checks)
+    label_unpicked_home = root / "home-label-unpicked"
+    label_unpicked_workdir = root / "work-label-unpicked"
+    for path in (label_unpicked_home, label_unpicked_workdir):
+        path.mkdir()
+    (label_unpicked_home / "config.json").write_text(
+        json.dumps({"defaultProvider": "antigravity", "defaultMode": "single"}) + "\n"
+    )
+    label_env["BATON_HOME"] = str(label_unpicked_home)
+    label_unpicked_checks, label_unpicked_transcript, label_unpicked_frames = run_configured_turn(
+        binary,
+        label_env,
+        label_unpicked_workdir,
+        args.width,
+        args.height,
+        frames_path,
+        None,
+        "gemini-4-carbon",
+        "high",
+    )
+    checks.extend((f"label-configured-model {name}", ok) for name, ok in label_unpicked_checks)
     evidence = Path(args.evidence_dir) / f"antigravity-model-level-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
     (evidence / "screen.txt").write_text(screen_text(transcript, args.width, args.height) + "\n")
@@ -389,6 +442,18 @@ def main() -> int:
     )
     (evidence / "frames-configured-model.jsonl").write_text(
         "".join(json.dumps(frame) + "\n" for frame in unpicked_frames)
+    )
+    (evidence / "screen-label-picked-family.txt").write_text(
+        screen_text(label_picked_transcript, args.width, args.height) + "\n"
+    )
+    (evidence / "screen-label-configured-model.txt").write_text(
+        screen_text(label_unpicked_transcript, args.width, args.height) + "\n"
+    )
+    (evidence / "frames-label-picked-family.jsonl").write_text(
+        "".join(json.dumps(frame) + "\n" for frame in label_picked_frames)
+    )
+    (evidence / "frames-label-configured-model.jsonl").write_text(
+        "".join(json.dumps(frame) + "\n" for frame in label_unpicked_frames)
     )
     summary = {
         "passed": all(ok for _, ok in checks),

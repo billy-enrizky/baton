@@ -1316,6 +1316,16 @@ try {
   if (importedHeading?.trim() !== "Imported local prompt") {
     throw new Error(`workspace header did not follow the thread: ${importedHeading}`);
   }
+  // Opening a thread selects its harness and that harness's model catalog.
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector('select[name="harness"]') as HTMLSelectElement | null)
+        ?.value === "claude" &&
+      (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
+        ?.value === "claude-fixture",
+    undefined,
+    { timeout: 15000 },
+  );
 
   // Sidebar history: Back returns to the imported Codex thread, Forward returns.
   await workspace.locator('[data-action="history-back"]').click();
@@ -1344,7 +1354,82 @@ try {
     .locator('select[name="harness"] option')
     .count();
   if (harnessCount < 6) throw new Error(`expected 6 harnesses, got ${harnessCount}`);
+  // Switching harness switches the model catalog, keeps the configured
+  // current model selectable, persists to the open thread, and remembers the
+  // last model per harness.
   await selectHarness(workspace, "codex");
+  await workspace.waitForFunction(
+    () => {
+      const model = document.querySelector(
+        'select[name="model"]',
+      ) as HTMLSelectElement | null;
+      if (!model) return false;
+      const values = Array.from(model.options).map((option) => option.value);
+      return model.value === "gpt-fixture" && values.includes("gpt-6.3-astra");
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const readThreadRow = async () => {
+    const db = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+    try {
+      return db
+        .query("select current_provider, current_model from threads where title = ?")
+        .get("Imported local prompt") as {
+        current_provider: string;
+        current_model: string | null;
+      } | null;
+    } finally {
+      db.close();
+    }
+  };
+  let switchedRow = await readThreadRow();
+  const switchDeadline = Date.now() + 15000;
+  while (
+    Date.now() < switchDeadline &&
+    (switchedRow?.current_provider !== "codex" ||
+      switchedRow.current_model !== "gpt-fixture")
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    switchedRow = await readThreadRow();
+  }
+  if (
+    switchedRow?.current_provider !== "codex" ||
+    switchedRow.current_model !== "gpt-fixture"
+  ) {
+    throw new Error(
+      `harness switch did not persist to the thread: ${JSON.stringify(switchedRow)}`,
+    );
+  }
+  await workspace.locator('select[name="model"]').selectOption("gpt-6.3-astra");
+  let persistedModel: string | null = null;
+  const modelDeadline = Date.now() + 15000;
+  while (Date.now() < modelDeadline) {
+    persistedModel = (await readThreadRow())?.current_model ?? null;
+    if (persistedModel === "gpt-6.3-astra") break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  if (persistedModel !== "gpt-6.3-astra") {
+    throw new Error(`model change did not persist to the thread: ${persistedModel}`);
+  }
+  await selectHarness(workspace, "claude");
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector('select[name="harness"]') as HTMLSelectElement | null)
+        ?.value === "claude" &&
+      (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
+        ?.value === "claude-fixture",
+    undefined,
+    { timeout: 15000 },
+  );
+  await selectHarness(workspace, "codex");
+  await workspace.waitForFunction(
+    () =>
+      (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
+        ?.value === "gpt-6.3-astra",
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator('select[name="model"]').waitFor({ timeout: 15000 });
   const modelCount = await workspace.locator('select[name="model"] option').count();
   if (modelCount < 1) throw new Error("no models loaded for codex");
@@ -3260,10 +3345,22 @@ try {
   await selectHarness(workspace, "claude");
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(
-    () =>
-      (document.querySelector('select[name="harness"]') as HTMLSelectElement)
-        ?.value === "codex",
-    undefined,
+    (expected) => {
+      const harness = document.querySelector(
+        'select[name="harness"]',
+      ) as HTMLSelectElement | null;
+      const model = document.querySelector(
+        'select[name="model"]',
+      ) as HTMLSelectElement | null;
+      if (!harness || !model) return false;
+      const values = Array.from(model.options).map((option) => option.value);
+      return (
+        harness.value === "codex" &&
+        model.value === expected &&
+        values.includes("gpt-6.3-astra")
+      );
+    },
+    savedProjectModel,
     { timeout: 15000 },
   );
   const modelOptions = await workspace
@@ -3272,6 +3369,13 @@ try {
   const otherModel = modelOptions.find((value) => value !== savedProjectModel);
   if (otherModel) {
     await workspace.locator('select[name="model"]').selectOption(otherModel);
+    await workspace.waitForFunction(
+      (expected) =>
+        (document.querySelector('select[name="model"]') as HTMLSelectElement | null)
+          ?.value === expected,
+      otherModel,
+      { timeout: 15000 },
+    );
   }
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
   await workspace.waitForFunction(

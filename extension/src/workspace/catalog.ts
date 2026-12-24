@@ -71,6 +71,8 @@ export type ThreadSummary = {
   title: string;
   cwd: string;
   provider: string;
+  model?: string | null;
+  effort?: string | null;
   running_turns: number;
   archived: boolean;
 };

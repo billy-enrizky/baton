@@ -1143,6 +1143,76 @@ try {
     undefined,
     { timeout: 5000 },
   );
+  const messageCopy = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last()
+    .locator('[data-action="copy-message"]');
+  await messageCopy.click();
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      return (
+        articles[articles.length - 1]?.querySelector(
+          '[data-action="copy-message"]',
+        )?.textContent === "Copied"
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  const messageClipboard = await workspace.evaluate(() => navigator.clipboard.readText());
+  if (
+    !messageClipboard.includes("rewrote the file") ||
+    !messageClipboard.includes("fn main")
+  ) {
+    throw new Error(`message copy did not write the assistant text: ${messageClipboard}`);
+  }
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      return (
+        articles[articles.length - 1]?.querySelector(
+          '[data-action="copy-message"]',
+        )?.textContent === "Copy"
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  await messageCopy.focus();
+  await messageCopy.press("Enter");
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      return (
+        articles[articles.length - 1]?.querySelector(
+          '[data-action="copy-message"]',
+        )?.textContent === "Copied"
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      return (
+        articles[articles.length - 1]?.querySelector(
+          '[data-action="copy-message"]',
+        )?.textContent === "Copy"
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
   await workspace.evaluate(() => {
     Object.defineProperty(navigator.clipboard, "writeText", {
       configurable: true,
@@ -1154,6 +1224,21 @@ try {
     () =>
       document.querySelectorAll(".transcript [data-copy-code]")[0]?.textContent ===
       "Copy failed",
+    undefined,
+    { timeout: 5000 },
+  );
+  await messageCopy.click();
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      return (
+        articles[articles.length - 1]?.querySelector(
+          '[data-action="copy-message"]',
+        )?.textContent === "Copy failed"
+      );
+    },
     undefined,
     { timeout: 5000 },
   );

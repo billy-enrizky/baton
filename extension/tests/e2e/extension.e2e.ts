@@ -2350,6 +2350,10 @@ try {
   await workspace.locator('[data-action="send"]').click();
   const approval = workspace.locator("[data-approval-id]").first();
   await approval.waitFor({ timeout: 30000 });
+  await workspace
+    .locator(".sidebar [data-thread-approval]", { hasText: "Approval" })
+    .first()
+    .waitFor({ timeout: 15000 });
   const approvalText = await approval.textContent();
   if (!approvalText?.includes("Run the demo command?")) {
     throw new Error(`approval summary missing: ${approvalText}`);
@@ -2378,6 +2382,9 @@ try {
   await workspace
     .locator("[data-approvals]")
     .waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator(".sidebar [data-thread-approval]")
+    .waitFor({ state: "detached", timeout: 15000 });
   await workspace.waitForFunction(
     () =>
       document.querySelector('[data-action="send"]')?.textContent?.trim() ===
@@ -2390,10 +2397,17 @@ try {
   await workspace.locator('[data-action="send"]').click();
   const question = workspace.locator("[data-question-id]").first();
   await question.waitFor({ timeout: 30000 });
+  await workspace
+    .locator(".sidebar [data-thread-approval]", { hasText: "Question" })
+    .first()
+    .waitFor({ timeout: 15000 });
   await question.locator('[data-action="question-option"]', { hasText: "Alpha" }).click();
   await question.locator('[data-action="answer-question"]').click();
   await workspace
     .locator("[data-questions]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace
+    .locator(".sidebar [data-thread-approval]")
     .waitFor({ state: "detached", timeout: 15000 });
   await workspace.waitForFunction(
     () =>

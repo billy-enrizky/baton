@@ -3359,7 +3359,7 @@ fn handle_socket_line_with_pty(
     }
     if command == "threads" {
         let grant = grant.as_ref().expect("a read command verified its grant");
-        return match threads(store, grant, value.get("args")) {
+        return match threads(store, grant, value.get("args"), engine) {
             Ok(mut response) => {
                 response["id"] = id;
                 response
@@ -6442,6 +6442,7 @@ fn threads(
     store: &BatonStore,
     grant: &crate::store::GrantSummary,
     args: Option<&Value>,
+    engine: Option<&EnginePool>,
 ) -> Result<Value> {
     let include_archived = args
         .and_then(|args| args.get("include_archived"))
@@ -6458,6 +6459,23 @@ fn threads(
             crate::grants::allows_project(&grant.project_allowlist, std::path::Path::new(&row.cwd))
         })
         .collect();
+    let approvals = engine
+        .map(|pool| pool.list_approvals(&grant.project_allowlist, None))
+        .unwrap_or_default();
+    let questions = engine
+        .map(|pool| pool.list_questions(&grant.project_allowlist, None))
+        .unwrap_or_default();
+    let count_by_thread = |rows: &[Value]| {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for row in rows {
+            if let Some(thread_id) = row.get("thread_id").and_then(Value::as_str) {
+                *counts.entry(thread_id.to_string()).or_insert(0) += 1;
+            }
+        }
+        counts
+    };
+    let approvals_by_thread = count_by_thread(&approvals);
+    let questions_by_thread = count_by_thread(&questions);
     let mut listed = Vec::with_capacity(rows.len());
     for row in rows {
         listed.push(json!({
@@ -6470,6 +6488,8 @@ fn threads(
             "running_turns": store.count_open_turns(Some(&row.id))?,
             "archived": row.archived_at.is_some(),
             "updated_at": row.updated_at,
+            "pending_approvals": approvals_by_thread.get(&row.id).copied().unwrap_or(0),
+            "pending_questions": questions_by_thread.get(&row.id).copied().unwrap_or(0),
         }));
     }
     Ok(response(Value::Null, json!({ "threads": listed })))
@@ -7848,6 +7868,72 @@ mod tests {
             .find(|row| row["id"] != archived.id)
             .expect("active thread");
         assert_eq!(active_row["archived"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn threads_report_pending_approvals_and_questions() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let other = store
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (pool, link, _receiver) = fake_pool_with_link(home.path(), work.path());
+        let (approval_tx, _approval_rx) = tokio::sync::oneshot::channel();
+        link.approvals.lock().unwrap().insert(
+            thread.id.clone(),
+            "req-1".into(),
+            "command".into(),
+            "run tests".into(),
+            Vec::new(),
+            approval_tx,
+        );
+        let (question_tx, _question_rx) = tokio::sync::oneshot::channel();
+        link.questions.lock().unwrap().insert(
+            thread.id.clone(),
+            "q-1".into(),
+            Vec::new(),
+            question_tx,
+        );
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let listed = handle_socket_line(
+            &store,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 1,
+                "command": "threads",
+                "grant_id": &grant.summary.grant_id,
+                "secret": &grant.secret,
+                "args": {"include_archived": true},
+            })
+            .to_string(),
+            Some(&pool),
+        );
+        let rows = listed["result"]["threads"].as_array().unwrap();
+        let target = rows
+            .iter()
+            .find(|row| row["id"].as_str() == Some(thread.id.as_str()))
+            .expect("pending thread");
+        assert_eq!(target["pending_approvals"], 1, "{listed}");
+        assert_eq!(target["pending_questions"], 1, "{listed}");
+        let other_row = rows
+            .iter()
+            .find(|row| row["id"].as_str() == Some(other.id.as_str()))
+            .expect("other thread");
+        assert_eq!(other_row["pending_approvals"], 0);
+        assert_eq!(other_row["pending_questions"], 0);
     }
 
     #[cfg(unix)]

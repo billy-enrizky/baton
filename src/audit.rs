@@ -65,6 +65,7 @@ pub enum AuditAction {
     ThreadPermission,
     ThreadArchive,
     ThreadUnarchive,
+    TaskStart,
     PtyOpen,
     PtyWrite,
     PtyClose,
@@ -134,6 +135,7 @@ impl AuditAction {
             AuditAction::ThreadPermission => "thread.permission",
             AuditAction::ThreadArchive => "thread.archive",
             AuditAction::ThreadUnarchive => "thread.unarchive",
+            AuditAction::TaskStart => "task.start",
             AuditAction::PtyOpen => "pty.open",
             AuditAction::PtyWrite => "pty.write",
             AuditAction::PtyClose => "pty.close",
@@ -221,6 +223,7 @@ impl AuditAction {
             | AuditAction::ThreadPermission
             | AuditAction::ThreadArchive
             | AuditAction::ThreadUnarchive
+            | AuditAction::TaskStart
             | AuditAction::PtyOpen
             | AuditAction::PtyWrite
             | AuditAction::PtyClose

@@ -142,8 +142,8 @@ def main() -> int:
     def all_thread_rows(text: str) -> bool:
         for index, (case, provider, model, _source) in enumerate(CASES, 1):
             pattern = (
-                rf"{index} \[[^\]]+\] {re.escape(case)} worker \| "
-                rf"{re.escape(provider)}/{re.escape(model)} \| thread [0-9a-f]{{8}}"
+                rf"{index} \[[^\]]+\] {re.escape(case)} worker  "
+                rf"{re.escape(provider)}/{re.escape(model)}  thread [0-9a-f]{{8}}"
             )
             if not re.search(pattern, text):
                 return False

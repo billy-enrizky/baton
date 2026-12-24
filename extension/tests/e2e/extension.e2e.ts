@@ -958,6 +958,100 @@ try {
   if (rescannedSkills !== skillCount) {
     throw new Error(`rescan changed skill count: ${rescannedSkills} != ${skillCount}`);
   }
+
+  // Automations page: create, list, search, pause, resume, remove, and audit.
+  await workspace.locator('[data-rail="automations"]').click();
+  await workspace.locator("[data-automations]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelectorAll('select[name="automationThread"] option').length > 0 &&
+      Boolean(
+        (document.querySelector('select[name="automationThread"]') as HTMLSelectElement)
+          .value,
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('input[name="automationCron"]').fill("*/15 * * * *");
+  await workspace
+    .locator('textarea[name="automationPrompt"]')
+    .fill("check the scheduled tests");
+  await workspace.locator('[data-action="add-schedule"]').click();
+  const scheduleRow = workspace.locator("[data-schedule-id]", {
+    hasText: "check the scheduled tests",
+  });
+  await scheduleRow.waitFor({ timeout: 15000 });
+  if (
+    (await scheduleRow.getAttribute("data-schedule-enabled")) !== "true" ||
+    !(await scheduleRow.textContent())?.includes("*/15 * * * *") ||
+    !(await scheduleRow.textContent())?.includes("Active")
+  ) {
+    throw new Error(`schedule row is incomplete: ${await scheduleRow.textContent()}`);
+  }
+  const scheduleSummary = workspace.locator("[data-schedule-summary]");
+  if (
+    (await scheduleSummary.getAttribute("data-total-count")) !== "1" ||
+    (await scheduleSummary.getAttribute("data-active-count")) !== "1"
+  ) {
+    throw new Error("schedule summary did not record the new automation");
+  }
+  if (process.env.BATON_E2E_AUTOMATIONS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_AUTOMATIONS_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('input[name="automationQuery"]').fill("no-match");
+  await workspace
+    .locator(".automations__empty", { hasText: "No automations match" })
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="clear-automation-query"]').click();
+  await scheduleRow.waitFor({ timeout: 15000 });
+  await scheduleRow.locator('[data-action="pause-schedule"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-schedule-id]")
+        ?.getAttribute("data-schedule-enabled") === "false",
+    undefined,
+    { timeout: 15000 },
+  );
+  await scheduleRow.locator('[data-action="resume-schedule"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-schedule-id]")
+        ?.getAttribute("data-schedule-enabled") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await scheduleRow.locator('[data-action="remove-schedule"]').click();
+  await scheduleRow.locator('[data-action="confirm-remove-schedule"]').click();
+  await scheduleRow.waitFor({ state: "detached", timeout: 15000 });
+  const scheduleAudit = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9911,
+        command: "audit",
+        args: { limit: 100 },
+      },
+    });
+    return (reply?.response?.result?.events ?? []) as { action: string }[];
+  });
+  for (const action of [
+    "schedule.add",
+    "schedule.pause",
+    "schedule.resume",
+    "schedule.remove",
+  ]) {
+    if (!scheduleAudit.some((event) => event.action === action)) {
+      throw new Error(`missing ${action} audit row: ${JSON.stringify(scheduleAudit)}`);
+    }
+  }
   await workspace.locator('[data-rail="threads"]').click();
   await workspace.locator("[data-local-details]").waitFor({ timeout: 15000 });
   if (!(await workspace.locator("[data-local-details]").evaluate((el) => (el as HTMLDetailsElement).open))) {

@@ -2980,6 +2980,29 @@ impl BatonStore {
         Ok(changed == 1)
     }
 
+    /// Resumes one schedule and records the grant audit row in the same
+    /// transaction, so a socket client cannot leave an unexplained resume.
+    pub fn resume_schedule_with_audit(
+        &self,
+        id: &str,
+        next_run_at: &str,
+        event: &NewAuditEvent,
+    ) -> Result<bool> {
+        let created_at = now_iso();
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET enabled = 1, next_run_at = ?1, claimed_at = NULL WHERE id = ?2 AND enabled = 0",
+            params![next_run_at, id],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Moves a due row forward without recording a run. The invalid-expression
     /// path uses this: the tick was consumed so the row cannot spin, but no
     /// turn ran and `last_run_at` must stay empty.
@@ -3083,6 +3106,20 @@ impl BatonStore {
         let changed = tx.execute("DELETE FROM schedules WHERE id = ?", params![id])?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Removes one schedule and records the grant audit row atomically.
+    pub fn remove_schedule_with_audit(&self, id: &str, event: &NewAuditEvent) -> Result<bool> {
+        let created_at = now_iso();
+        let tx = self.write()?;
+        let changed = tx.execute("DELETE FROM schedules WHERE id = ?", params![id])?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Registers a project root. Re-adding one keeps its original added time

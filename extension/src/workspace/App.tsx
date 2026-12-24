@@ -16,6 +16,7 @@ type WorkspaceSection =
   | "changes"
   | "files"
   | "skills"
+  | "automations"
   | "usage"
   | "settings"
   | "openbrowser"
@@ -29,6 +30,7 @@ import {
   ChatBubbleIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  ClockIcon,
   CodeIcon,
   ColumnsIcon,
   CubeIcon,
@@ -40,10 +42,13 @@ import {
   LayersIcon,
   MagnifyingGlassIcon,
   PaperPlaneIcon,
+  PauseIcon,
+  PlayIcon,
   PlusIcon,
   ReaderIcon,
   RocketIcon,
   SewingPinIcon,
+  TrashIcon,
 } from "@radix-ui/react-icons";
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
@@ -55,6 +60,14 @@ import {
   localStateCounts,
   mcpAdoptionSource,
 } from "./skills";
+import {
+  filterSchedules,
+  formatScheduleTimestamp,
+  scheduleCounts,
+  scheduleThreadLabel,
+  validateScheduleForm,
+  type ScheduleForm,
+} from "./automations";
 import {
   request,
   type Approval,
@@ -84,6 +97,8 @@ import {
   type QueuePage,
   type QuestionRequest,
   type RetryableTurn,
+  type ScheduleRow,
+  type SchedulesPage,
   type SessionSummary,
   type SteerResult,
   type SteerStatus,
@@ -473,6 +488,17 @@ export function App() {
   const [localImport, setLocalImport] = useState<LocalImportReport | null>(null);
   const [localImportBusy, setLocalImportBusy] = useState(false);
   const [skillsQuery, setSkillsQuery] = useState("");
+  const [schedules, setSchedules] = useState<ScheduleRow[]>([]);
+  const [schedulesLoaded, setSchedulesLoaded] = useState(false);
+  const [schedulesBusy, setSchedulesBusy] = useState(false);
+  const [scheduleQuery, setScheduleQuery] = useState("");
+  const [scheduleForm, setScheduleForm] = useState<ScheduleForm>({
+    thread: "",
+    cron: "",
+    prompt: "",
+  });
+  const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
+  const [pendingScheduleDelete, setPendingScheduleDelete] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
@@ -574,6 +600,9 @@ export function App() {
     localImport?.settings ?? [],
     skillsQuery,
   );
+  const scheduleStats = scheduleCounts(schedules);
+  const visibleSchedules = filterSchedules(schedules, scheduleQuery);
+  const scheduleFormError = validateScheduleForm(scheduleForm);
   const visibleThreads = statusThreads.filter((entry) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
@@ -940,6 +969,26 @@ export function App() {
     };
   }, [polling, thread]);
 
+  useEffect(() => {
+    if (homeView || workspaceSection !== "automations") return;
+    if (!schedulesLoaded && !schedulesBusy) {
+      void refreshSchedules();
+    }
+    const defaultThread =
+      thread?.id ?? threads.find((entry) => !entry.archived)?.id ?? "";
+    if (!scheduleForm.thread && defaultThread) {
+      setScheduleForm((current) => ({ ...current, thread: defaultThread }));
+    }
+  }, [
+    homeView,
+    workspaceSection,
+    schedulesLoaded,
+    schedulesBusy,
+    thread?.id,
+    threads,
+    scheduleForm.thread,
+  ]);
+
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
     setProfileForms(
@@ -1037,6 +1086,92 @@ export function App() {
       return null;
     } finally {
       setLocalImportBusy(false);
+    }
+  }
+
+  async function refreshSchedules() {
+    if (schedulesBusy) return;
+    setSchedulesBusy(true);
+    setError(null);
+    try {
+      const page = await request<SchedulesPage>("schedule-list", {});
+      setSchedules(page.schedules);
+      setSchedulesLoaded(true);
+    } catch (caught) {
+      setError(String(caught));
+      setSchedulesLoaded(true);
+    } finally {
+      setSchedulesBusy(false);
+    }
+  }
+
+  async function createSchedule() {
+    const problem = validateScheduleForm(scheduleForm);
+    if (problem) {
+      setScheduleNotice(problem);
+      return;
+    }
+    setSchedulesBusy(true);
+    setError(null);
+    setScheduleNotice(null);
+    try {
+      const result = await request<{ schedule: ScheduleRow }>("schedule-add", {
+        thread: scheduleForm.thread.trim(),
+        cron: scheduleForm.cron.trim(),
+        prompt: scheduleForm.prompt.trim(),
+      });
+      setSchedules((current) =>
+        [...current.filter((row) => row.id !== result.schedule.id), result.schedule].sort(
+          (left, right) =>
+            left.next_run_at.localeCompare(right.next_run_at) ||
+            left.id.localeCompare(right.id),
+        ),
+      );
+      setScheduleForm((current) => ({ ...current, cron: "", prompt: "" }));
+      setScheduleNotice("Automation created.");
+      setSchedulesLoaded(true);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSchedulesBusy(false);
+    }
+  }
+
+  async function setScheduleEnabled(row: ScheduleRow, enabled: boolean) {
+    setSchedulesBusy(true);
+    setError(null);
+    setScheduleNotice(null);
+    try {
+      const result = await request<{ schedule: ScheduleRow }>(
+        enabled ? "schedule-resume" : "schedule-pause",
+        { id: row.id },
+      );
+      setSchedules((current) =>
+        current.map((entry) =>
+          entry.id === result.schedule.id ? result.schedule : entry,
+        ),
+      );
+      setScheduleNotice(enabled ? "Automation resumed." : "Automation paused.");
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSchedulesBusy(false);
+    }
+  }
+
+  async function removeSchedule(row: ScheduleRow) {
+    setSchedulesBusy(true);
+    setError(null);
+    setScheduleNotice(null);
+    try {
+      await request<{ removed: boolean }>("schedule-remove", { id: row.id });
+      setSchedules((current) => current.filter((entry) => entry.id !== row.id));
+      setPendingScheduleDelete(null);
+      setScheduleNotice("Automation removed.");
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setSchedulesBusy(false);
     }
   }
 
@@ -2500,6 +2635,10 @@ export function App() {
         event.preventDefault();
         revealWorkspace("skills", "skills-mcp-heading");
       }
+      if (event.altKey && event.code === "KeyO") {
+        event.preventDefault();
+        revealWorkspace("automations", "automations-heading");
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -2541,6 +2680,11 @@ export function App() {
       id: "skills",
       label: "/skills",
       action: () => revealWorkspace("skills", "skills-mcp-heading"),
+    },
+    {
+      id: "automations",
+      label: "/automations",
+      action: () => revealWorkspace("automations", "automations-heading"),
     },
     {
       id: "settings",
@@ -2671,6 +2815,11 @@ export function App() {
       id: "open-skills",
       label: "Open Skills and MCP",
       action: () => revealWorkspace("skills", "skills-mcp-heading"),
+    },
+    {
+      id: "open-automations",
+      label: "Open automations",
+      action: () => revealWorkspace("automations", "automations-heading"),
     },
     {
       id: "switch-account",
@@ -3246,6 +3395,17 @@ export function App() {
           >
             <CubeIcon aria-hidden width={16} height={16} />
             <span className="rail-label">Skills and MCP</span>
+          </button>
+          <button
+            type="button"
+            data-rail="automations"
+            aria-current={workspaceSection === "automations" ? "page" : undefined}
+            aria-label="Automations"
+            title="Automations"
+            onClick={() => revealWorkspace("automations")}
+          >
+            <ClockIcon aria-hidden width={16} height={16} />
+            <span className="rail-label">Automations</span>
           </button>
           <button
             type="button"
@@ -4269,6 +4429,244 @@ export function App() {
         )}
       </section>
       ) : null}
+      {!homeView && workspaceSection === "automations" ? (
+      <section className="automations" aria-labelledby="automations-heading" data-automations>
+        <div className="section-header">
+          <h2 id="automations-heading">Automations</h2>
+          <div className="section-header__actions">
+            <button
+              type="button"
+              data-action="refresh-automations"
+              onClick={() => void refreshSchedules()}
+              disabled={schedulesBusy}
+            >
+              {schedulesBusy ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
+        </div>
+        <p className="workspace__detail">
+          Run a prompt on a five-field cron schedule in the host's local time.
+          The Baton host owns scheduling and records every change in the audit
+          log.
+        </p>
+        <div
+          className="automations__summary"
+          data-schedule-summary
+          data-total-count={scheduleStats.total}
+          data-active-count={scheduleStats.active}
+          data-paused-count={scheduleStats.paused}
+        >
+          <div><strong>{scheduleStats.active}</strong><span>Active</span></div>
+          <div><strong>{scheduleStats.paused}</strong><span>Paused</span></div>
+          <div><strong>{scheduleStats.total}</strong><span>Total</span></div>
+        </div>
+        <div className="automations__grid">
+          <section
+            className="automations__panel"
+            aria-labelledby="automation-create-heading"
+            data-automation-form
+          >
+            <div className="automations__panel-head">
+              <h3 id="automation-create-heading">New automation</h3>
+              <span>Host schedule</span>
+            </div>
+            <label>
+              Thread
+              <select
+                name="automationThread"
+                value={scheduleForm.thread}
+                disabled={threads.length === 0}
+                onChange={(event) => {
+                  setScheduleNotice(null);
+                  setScheduleForm((current) => ({
+                    ...current,
+                    thread: event.target.value,
+                  }));
+                }}
+              >
+                {threads.length === 0 ? (
+                  <option value="">No threads available</option>
+                ) : null}
+                {threads.map((entry) => (
+                  <option key={entry.id} value={entry.id}>
+                    {entry.title || entry.provider}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Cron
+              <input
+                name="automationCron"
+                type="text"
+                value={scheduleForm.cron}
+                placeholder="*/15 * * * *"
+                onChange={(event) => {
+                  setScheduleNotice(null);
+                  setScheduleForm((current) => ({
+                    ...current,
+                    cron: event.target.value,
+                  }));
+                }}
+              />
+            </label>
+            <label>
+              Prompt
+              <textarea
+                name="automationPrompt"
+                rows={3}
+                value={scheduleForm.prompt}
+                placeholder="Run the checks and summarize failures"
+                onChange={(event) => {
+                  setScheduleNotice(null);
+                  setScheduleForm((current) => ({
+                    ...current,
+                    prompt: event.target.value,
+                  }));
+                }}
+              />
+            </label>
+            {scheduleFormError && (scheduleForm.cron || scheduleForm.prompt) ? (
+              <p className="automations__hint" data-automation-form-error>
+                {scheduleFormError}
+              </p>
+            ) : null}
+            <div className="automations__form-actions">
+              <span>Local time, five fields: minute hour day month weekday</span>
+              <button
+                type="button"
+                data-action="add-schedule"
+                onClick={() => void createSchedule()}
+                disabled={schedulesBusy || Boolean(scheduleFormError)}
+              >
+                Add automation
+              </button>
+            </div>
+          </section>
+          <section
+            className="automations__panel automations__panel--list"
+            aria-labelledby="automation-list-heading"
+          >
+            <div className="automations__panel-head">
+              <h3 id="automation-list-heading">Scheduled runs</h3>
+              <span>
+                {visibleSchedules.length === scheduleStats.total
+                  ? countLabel(scheduleStats.total, "automation")
+                  : `${visibleSchedules.length} of ${scheduleStats.total}`}
+              </span>
+            </div>
+            <label className="automations__search">
+              <MagnifyingGlassIcon aria-hidden width={15} height={15} />
+              <input
+                name="automationQuery"
+                type="search"
+                value={scheduleQuery}
+                onChange={(event) => setScheduleQuery(event.target.value)}
+                placeholder="Search automations"
+                aria-label="Search automations"
+              />
+              {scheduleQuery ? (
+                <button
+                  type="button"
+                  data-action="clear-automation-query"
+                  onClick={() => setScheduleQuery("")}
+                >
+                  Clear
+                </button>
+              ) : null}
+            </label>
+            {!schedulesLoaded || (schedulesBusy && schedules.length === 0) ? (
+              <p className="automations__empty">Loading automations...</p>
+            ) : visibleSchedules.length === 0 ? (
+              <p className="automations__empty">
+                {scheduleStats.total === 0
+                  ? "No automations yet. Create one to post a prompt into a thread on a cron schedule."
+                  : "No automations match this search."}
+              </p>
+            ) : (
+              <ul className="automations__list">
+                {visibleSchedules.map((row) => (
+                  <li
+                    key={row.id}
+                    data-schedule-id={row.id}
+                    data-schedule-enabled={row.enabled ? "true" : "false"}
+                  >
+                    <div className="automations__item-head">
+                      <strong title={row.prompt}>{row.prompt}</strong>
+                      <span className="automations__pill" data-schedule-status>
+                        {row.enabled ? "Active" : "Paused"}
+                      </span>
+                    </div>
+                    <div className="automations__meta">
+                      <code>{row.expression}</code>
+                      <span>Thread: {scheduleThreadLabel(row, threads)}</span>
+                    </div>
+                    <div className="automations__meta">
+                      <span>Next: {formatScheduleTimestamp(row.next_run_at)}</span>
+                      <span>Last: {formatScheduleTimestamp(row.last_run_at)}</span>
+                    </div>
+                    <div className="automations__actions">
+                      <button
+                        type="button"
+                        data-action={row.enabled ? "pause-schedule" : "resume-schedule"}
+                        onClick={() => void setScheduleEnabled(row, !row.enabled)}
+                        disabled={schedulesBusy}
+                      >
+                        {row.enabled ? (
+                          <PauseIcon aria-hidden width={13} height={13} />
+                        ) : (
+                          <PlayIcon aria-hidden width={13} height={13} />
+                        )}
+                        {row.enabled ? "Pause" : "Resume"}
+                      </button>
+                      {pendingScheduleDelete === row.id ? (
+                        <>
+                          <button
+                            type="button"
+                            data-action="confirm-remove-schedule"
+                            onClick={() => void removeSchedule(row)}
+                            disabled={schedulesBusy}
+                          >
+                            <TrashIcon aria-hidden width={13} height={13} />
+                            Confirm remove
+                          </button>
+                          <button
+                            type="button"
+                            data-action="cancel-remove-schedule"
+                            onClick={() => setPendingScheduleDelete(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          data-action="remove-schedule"
+                          onClick={() => setPendingScheduleDelete(row.id)}
+                        >
+                          <TrashIcon aria-hidden width={13} height={13} />
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+        {scheduleNotice ? (
+          <p className="workspace__detail" role="status" data-schedule-notice>
+            {scheduleNotice}
+          </p>
+        ) : null}
+        <p className="automations__footnote">
+          Schedules fire while baton serve is running. Pausing stops due ticks;
+          resuming recomputes the next run so a long pause does not replay
+          missed ticks.
+        </p>
+      </section>
+      ) : null}
       {!homeView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
         <div className="section-header">
@@ -4727,6 +5125,7 @@ export function App() {
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
           <li><span>Toggle terminal</span><span className="tab-origin">Alt+T</span></li>
           <li><span>Open Skills and MCP</span><span className="tab-origin">Alt+I</span></li>
+          <li><span>Open automations</span><span className="tab-origin">Alt+O</span></li>
           <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
         </ul>
       </section>

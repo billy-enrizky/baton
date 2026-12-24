@@ -112,6 +112,23 @@ export type QueueDrainResult = {
   queue_id?: number;
   text?: string;
 };
+
+export type ScheduleRow = {
+  id: string;
+  thread_id: string;
+  thread_title: string | null;
+  prompt: string;
+  expression: string;
+  next_run_at: string;
+  last_run_at: string | null;
+  created_at: string;
+  enabled: boolean;
+  claimed_at: string | null;
+};
+
+export type SchedulesPage = {
+  schedules: ScheduleRow[];
+};
 export type SteerResult = {
   thread_id: string;
   accepted: boolean;

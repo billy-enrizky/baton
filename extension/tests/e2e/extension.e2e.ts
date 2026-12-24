@@ -1441,6 +1441,44 @@ try {
     .getByText("Imported local prompt")
     .waitFor({ timeout: 15000 });
 
+  // Settled footer: archiving a thread moves it out of the list, the Settled
+  // count grows, the toggle lists it, and unarchive restores it.
+  const settledToggle = workspace.locator('[data-action="toggle-settled"]');
+  await settledToggle.waitFor({ timeout: 15000 });
+  const settledBefore = Number(
+    (await workspace.locator("[data-settled-count]").textContent())?.trim() ?? "0",
+  );
+  const archiveRow = workspace.locator(
+    '.sidebar .thread-row-wrap:has(.thread-row:has-text("OpenCode local prompt"))',
+  );
+  await archiveRow.locator('[data-action="archive-thread"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      Number(document.querySelector("[data-settled-count]")?.textContent?.trim()) ===
+      expected,
+    settledBefore + 1,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-settled-section]").waitFor({ timeout: 15000 });
+  const settledRow = workspace.locator(
+    '.sidebar [data-settled-section] .thread-row-wrap:has(.thread-row:has-text("OpenCode local prompt"))',
+  );
+  await settledRow.waitFor({ timeout: 15000 });
+  await settledRow.locator('[data-action="unarchive-thread"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      Number(document.querySelector("[data-settled-count]")?.textContent?.trim()) ===
+      expected,
+    settledBefore,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator(
+      '.sidebar .thread-row-wrap:has(.thread-row:has-text("OpenCode local prompt")) [data-action="archive-thread"]',
+    )
+    .waitFor({ timeout: 15000 });
+  await settledToggle.click();
+
   // Brand/home returns the workspace to the top without changing the thread.
   await workspace.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await workspace.locator('[data-action="home"]').click();

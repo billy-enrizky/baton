@@ -27,6 +27,7 @@ const TerminalPane = lazy(() =>
 );
 import {
   ActivityLogIcon,
+  ArchiveIcon,
   ArrowUpIcon,
   ChatBubbleIcon,
   CheckIcon,
@@ -564,6 +565,7 @@ export function App() {
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
   const [threadQuery, setThreadQuery] = useState("");
+  const [settledOpen, setSettledOpen] = useState(false);
   const [threadStatus, setThreadStatus] = useState<"active" | "archived" | "all">(
     "active",
   );
@@ -686,14 +688,21 @@ export function App() {
   const scheduleStats = scheduleCounts(schedules);
   const visibleSchedules = filterSchedules(schedules, scheduleQuery);
   const scheduleFormError = validateScheduleForm(scheduleForm);
-  const visibleThreads = statusThreads.filter((entry) => {
+  const matchesSidebarFilter = (entry: ThreadSummary) => {
     if (projectScope && entry.cwd !== projectScope) return false;
     const query = threadQuery.trim().toLowerCase();
     if (!query) return true;
     return [entry.title, entry.provider, entry.cwd].some((value) =>
       value.toLowerCase().includes(query),
     );
-  });
+  };
+  const visibleThreads = statusThreads.filter(matchesSidebarFilter);
+  const archivedThreads = threads.filter(
+    (entry) =>
+      entry.archived &&
+      matchesSidebarFilter(entry) &&
+      !visibleThreads.includes(entry),
+  );
   const pinned = visibleThreads.filter((entry) => pinnedThreads.includes(entry.id));
   const unpinned = visibleThreads.filter((entry) => !pinnedThreads.includes(entry.id));
   const running = unpinned.filter((entry) => entry.running_turns > 0);
@@ -775,6 +784,17 @@ export function App() {
           onClick={() => togglePin(entry.id)}
         >
           <SewingPinIcon aria-hidden width={13} height={13} />
+        </button>
+        <button
+          type="button"
+          className="thread-archive"
+          data-action={entry.archived ? "unarchive-thread" : "archive-thread"}
+          data-thread-id={entry.id}
+          aria-label={`${entry.archived ? "Unsettle" : "Settle"} ${entry.title}`}
+          title={entry.archived ? "Move out of Settled" : "Settle thread"}
+          onClick={() => void setThreadArchived(entry, !entry.archived)}
+        >
+          <ArchiveIcon aria-hidden width={13} height={13} />
         </button>
       </li>
     );
@@ -1962,6 +1982,20 @@ export function App() {
     setProjectScope(cwd);
     setProjectPopoverOpen(false);
     setProjectQuery("");
+  }
+
+  async function setThreadArchived(entry: ThreadSummary, archived: boolean) {
+    setError(null);
+    try {
+      await request(archived ? "thread-archive" : "thread-unarchive", {
+        thread: entry.id,
+      });
+      if (archived && thread?.id === entry.id) resetThread();
+      if (archived) setSettledOpen(true);
+      await refreshThreads();
+    } catch (caught) {
+      setError(String(caught));
+    }
   }
 
   function resetThread() {
@@ -4191,6 +4225,37 @@ export function App() {
             </ul>
           </section>
         ) : null}
+        {settledOpen && archivedThreads.length > 0 ? (
+          <section
+            className="sidebar__settled-list"
+            aria-label="Settled threads"
+            data-settled-section
+          >
+            <ul className="thread-list">
+              {archivedThreads.map((entry, index) =>
+                renderThreadRow(entry, visibleThreads.length + index),
+              )}
+            </ul>
+          </section>
+        ) : null}
+        <button
+          type="button"
+          className="sidebar__settled-toggle"
+          data-action="toggle-settled"
+          aria-expanded={settledOpen}
+          onClick={() => setSettledOpen((open) => !open)}
+        >
+          <span className="sidebar__settled-label">Settled</span>
+          <span className="sidebar__settled-count" data-settled-count>
+            {archivedThreads.length}
+          </span>
+          <ChevronRightIcon
+            aria-hidden
+            width={13}
+            height={13}
+            className="sidebar__settled-chevron"
+          />
+        </button>
         <div
           className="sidebar__resize"
           role="separator"

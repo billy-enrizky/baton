@@ -209,6 +209,20 @@ describe("skills and MCP surface", () => {
     ).toBe(
       "local-fixture is already published in Codex; existing copy left untouched (/home/.codex/skills/local-fixture)",
     );
+    expect(
+      skillPublishSummary(
+        {
+          skill: "local-fixture",
+          from: "claude",
+          to: "codex",
+          destination: "/home/.codex/skills/local-fixture",
+          published: false,
+          already_published: false,
+          updated: true,
+        },
+        label,
+      ),
+    ).toBe("Updated local-fixture in Codex: /home/.codex/skills/local-fixture");
   });
 
   test("summarizes a backup restore with harness labels and errors", () => {

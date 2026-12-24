@@ -343,6 +343,7 @@ pub struct SkillPublishReport {
     pub destination: String,
     pub published: bool,
     pub already_published: bool,
+    pub updated: bool,
 }
 
 /// Every global skill root Baton can publish into. The host resolves these,
@@ -390,31 +391,37 @@ pub fn publish_skill_to_root(
     from: &str,
     to: &str,
     root: &Path,
+    replace: bool,
 ) -> anyhow::Result<SkillPublishReport> {
-    use crate::skills::{publish_skill, SkillPublishOutcome};
+    use crate::skills::{publish_skill, publish_skill_replacing, SkillPublishOutcome};
 
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_string();
-    match publish_skill(path, root)? {
-        SkillPublishOutcome::Published(destination) => Ok(SkillPublishReport {
-            skill: name,
+    let outcome = if replace {
+        publish_skill_replacing(path, root)?
+    } else {
+        publish_skill(path, root)?
+    };
+    let report = |destination: PathBuf, published: bool, already_published: bool, updated: bool| {
+        SkillPublishReport {
+            skill: name.clone(),
             from: from.to_string(),
             to: to.to_string(),
             destination: destination.to_string_lossy().to_string(),
-            published: true,
-            already_published: false,
-        }),
-        SkillPublishOutcome::AlreadyPublished(destination) => Ok(SkillPublishReport {
-            skill: name,
-            from: from.to_string(),
-            to: to.to_string(),
-            destination: destination.to_string_lossy().to_string(),
-            published: false,
-            already_published: true,
-        }),
+            published,
+            already_published,
+            updated,
+        }
+    };
+    match outcome {
+        SkillPublishOutcome::Published(destination) => Ok(report(destination, true, false, false)),
+        SkillPublishOutcome::Updated(destination) => Ok(report(destination, false, false, true)),
+        SkillPublishOutcome::AlreadyPublished(destination) => {
+            Ok(report(destination, false, true, false))
+        }
     }
 }
 
@@ -424,9 +431,10 @@ pub fn publish_local_skill(
     path: &Path,
     from: &str,
     to: &str,
+    replace: bool,
 ) -> anyhow::Result<SkillPublishReport> {
     let root = sync::global_skill_root(to)?;
-    publish_skill_to_root(path, from, to, &root)
+    publish_skill_to_root(path, from, to, &root, replace)
 }
 
 #[cfg(test)]
@@ -753,7 +761,8 @@ mod tests {
         write(&source_root.join("reference/note.md"), "keep\n");
         let target_root = temp.path().join("claude/skills");
 
-        let first = publish_skill_to_root(&source_root, "codex", "claude", &target_root).unwrap();
+        let first =
+            publish_skill_to_root(&source_root, "codex", "claude", &target_root, false).unwrap();
         assert!(first.published);
         assert!(!first.already_published);
         assert_eq!(first.skill, "publish-fixture");
@@ -770,14 +779,38 @@ mod tests {
             &source_root.join("SKILL.md"),
             "---\nname: publish-fixture\ndescription: Changed source\n---\n",
         );
-        let second = publish_skill_to_root(&source_root, "codex", "claude", &target_root).unwrap();
+        let second =
+            publish_skill_to_root(&source_root, "codex", "claude", &target_root, false).unwrap();
         assert!(!second.published);
         assert!(second.already_published);
         assert!(std::fs::read_to_string(destination.join("SKILL.md"))
             .unwrap()
             .contains("First copy"));
 
-        let unknown = publish_local_skill(&source_root, "codex", "nope").unwrap_err();
+        let replaced =
+            publish_skill_to_root(&source_root, "codex", "claude", &target_root, true).unwrap();
+        assert!(!replaced.published);
+        assert!(!replaced.already_published);
+        assert!(replaced.updated);
+        assert!(std::fs::read_to_string(destination.join("SKILL.md"))
+            .unwrap()
+            .contains("Changed source"));
+        assert_eq!(
+            std::fs::read_to_string(destination.join("reference/note.md")).unwrap(),
+            "keep\n"
+        );
+        let leftovers = std::fs::read_dir(&target_root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".baton-"))
+            .collect::<Vec<_>>();
+        assert!(
+            leftovers.is_empty(),
+            "replace left temp dirs: {leftovers:?}"
+        );
+
+        let unknown = publish_local_skill(&source_root, "codex", "nope", false).unwrap_err();
         assert!(
             unknown.to_string().contains("unknown skill harness"),
             "{unknown}"

@@ -28,6 +28,7 @@ pub enum SkillInstallOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillPublishOutcome {
     Published(PathBuf),
+    Updated(PathBuf),
     AlreadyPublished(PathBuf),
 }
 
@@ -237,13 +238,21 @@ fn install_skill_with_limits(
 /// Copies a project skill into the user's global skill root. A skill that is
 /// already there is left untouched; this is not an overwrite path.
 pub fn publish_skill(source: &Path, root: &Path) -> Result<SkillPublishOutcome> {
-    publish_skill_with_limits(source, root, CopyLimits::default())
+    publish_skill_with_limits(source, root, CopyLimits::default(), false)
+}
+
+/// Publishes a skill and replaces an existing global copy in one swap: the
+/// old copy moves to a backup, the staged copy takes its place, and the
+/// backup is removed once the new copy is in place.
+pub fn publish_skill_replacing(source: &Path, root: &Path) -> Result<SkillPublishOutcome> {
+    publish_skill_with_limits(source, root, CopyLimits::default(), true)
 }
 
 fn publish_skill_with_limits(
     source: &Path,
     root: &Path,
     limits: CopyLimits,
+    replace: bool,
 ) -> Result<SkillPublishOutcome> {
     let name = source
         .file_name()
@@ -269,18 +278,23 @@ fn publish_skill_with_limits(
     fs::create_dir_all(root)
         .with_context(|| format!("cannot create skill root {}", root.display()))?;
     reject_symlinked_destination(root)?;
+    let mut reconciled = SkillReconcile::default();
+    reconcile_skill_root(root, &mut reconciled)?;
     let destination = root.join(name);
-    match fs::symlink_metadata(&destination) {
+    let existing = match fs::symlink_metadata(&destination) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 bail!("global skill destination is not a regular directory");
             }
-            return Ok(SkillPublishOutcome::AlreadyPublished(destination));
+            true
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             return Err(error).with_context(|| format!("cannot inspect {}", destination.display()))
         }
+    };
+    if existing && !replace {
+        return Ok(SkillPublishOutcome::AlreadyPublished(destination));
     }
 
     let staging = transient_path(root, STAGING_PREFIX, name);
@@ -289,8 +303,36 @@ fn publish_skill_with_limits(
         remove_owned_tree(&staging);
         return Err(error);
     }
+    if !existing {
+        if let Err(error) = fs::rename(&staging, &destination) {
+            remove_owned_tree(&staging);
+            return Err(error).with_context(|| {
+                format!(
+                    "cannot move staged skill {} into {}",
+                    staging.display(),
+                    destination.display()
+                )
+            });
+        }
+        return Ok(SkillPublishOutcome::Published(destination));
+    }
+
+    let backup = transient_path(root, BACKUP_PREFIX, name);
+    fs::rename(&destination, &backup).with_context(|| {
+        format!(
+            "cannot move the existing skill {} out of the way",
+            destination.display()
+        )
+    })?;
     if let Err(error) = fs::rename(&staging, &destination) {
         remove_owned_tree(&staging);
+        let restore = fs::rename(&backup, &destination);
+        if let Err(restore_error) = restore {
+            bail!(
+                "cannot publish the updated skill and cannot restore the previous copy; the previous copy is at {}: {error}; restore error: {restore_error}",
+                backup.display()
+            );
+        }
         return Err(error).with_context(|| {
             format!(
                 "cannot move staged skill {} into {}",
@@ -299,7 +341,8 @@ fn publish_skill_with_limits(
             )
         });
     }
-    Ok(SkillPublishOutcome::Published(destination))
+    remove_owned_tree(&backup);
+    Ok(SkillPublishOutcome::Updated(destination))
 }
 
 pub fn remove_skill(cwd: &Path, harness: &str, name: &str) -> Result<SkillRemoveOutcome> {

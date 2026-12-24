@@ -34172,7 +34172,9 @@ fn publish_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
         return false;
     };
     match crate::skills::publish_skill(&skill.path, root) {
-        Ok(SkillPublishOutcome::Published(destination)) => {
+        Ok(
+            SkillPublishOutcome::Published(destination) | SkillPublishOutcome::Updated(destination),
+        ) => {
             state.overlay = Overlay::None;
             state.notice = Some(format!(
                 "published ${} to {}",
@@ -34209,7 +34211,9 @@ fn publish_selected_skill_to(state: &mut TuiState, skill: &SkillChoice, harness:
         }
     };
     match crate::skills::publish_skill(&skill.path, &root) {
-        Ok(SkillPublishOutcome::Published(destination)) => {
+        Ok(
+            SkillPublishOutcome::Published(destination) | SkillPublishOutcome::Updated(destination),
+        ) => {
             state.overlay = Overlay::None;
             state.notice = Some(format!(
                 "published ${} to {}",

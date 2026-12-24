@@ -616,6 +616,7 @@ export function App() {
     source: string;
   } | null>(null);
   const [skillPublishTarget, setSkillPublishTarget] = useState("");
+  const [skillPublishReplace, setSkillPublishReplace] = useState(false);
   const [skillPublishBusy, setSkillPublishBusy] = useState(false);
   const [skillPublishNotice, setSkillPublishNotice] = useState<{
     key: string;
@@ -1432,6 +1433,7 @@ export function App() {
   function openSkillPublish(skill: { name: string; source: string }) {
     setSkillPublish({ name: skill.name, source: skill.source });
     setSkillPublishTarget(defaultSkillPublishTarget(skill.source, skillTargets ?? []));
+    setSkillPublishReplace(false);
     setSkillPublishNotice(null);
   }
 
@@ -1453,6 +1455,7 @@ export function App() {
         skill: skillPublish.name,
         from: skillPublish.source,
         to: skillPublishTarget,
+        replace: skillPublishReplace,
         cwd: thread?.cwd || cwd || undefined,
       });
       setSkillPublishNotice({
@@ -5235,6 +5238,18 @@ export function App() {
                                       </option>
                                     ))}
                                   </select>
+                                </label>
+                                <label className="skills-mcp__publish-replace">
+                                  <input
+                                    type="checkbox"
+                                    name="skillPublishReplace"
+                                    checked={skillPublishReplace}
+                                    onChange={(event) =>
+                                      setSkillPublishReplace(event.target.checked)
+                                    }
+                                    disabled={skillPublishBusy}
+                                  />
+                                  <span>Replace an existing copy in the target</span>
                                 </label>
                                 <button
                                   type="button"

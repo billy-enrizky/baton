@@ -2315,6 +2315,17 @@ fn handle_socket_line_with_pty(
             .and_then(Value::as_str)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.to_path_buf());
+        let replace = match args.and_then(|args| args.get("replace")) {
+            Some(Value::Bool(replace)) => *replace,
+            Some(Value::Null) | None => false,
+            Some(_) => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "skill-publish args.replace must be a boolean",
+                )
+            }
+        };
         let sources = crate::local_import::LocalSources::from_environment();
         let Some(path) = crate::local_import::resolve_local_skill(&cwd, &sources, skill, from)
         else {
@@ -2324,7 +2335,7 @@ fn handle_socket_line_with_pty(
                 format!("skill {skill} from {from} was not found"),
             );
         };
-        return match crate::local_import::publish_local_skill(&path, from, to) {
+        return match crate::local_import::publish_local_skill(&path, from, to, replace) {
             Ok(report) => {
                 let environment = engine
                     .map(EnginePool::environment)
@@ -2336,6 +2347,7 @@ fn handle_socket_line_with_pty(
                     "destination": &report.destination,
                     "published": report.published,
                     "already_published": report.already_published,
+                    "updated": report.updated,
                 });
                 if let Ok(event) = crate::audit::grant_event(
                     &grant.grant_id,
@@ -9460,6 +9472,119 @@ mod tests {
         assert_eq!(unknown_target["error"]["code"], "malformed_line");
         let audit = store.list_audit_events(20).unwrap();
         assert!(!audit.iter().any(|event| event.action == "skill.publish"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_publish_updates_an_existing_copy_when_replace_is_set() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous = [
+            ("CLAUDE_CONFIG_DIR", std::env::var_os("CLAUDE_CONFIG_DIR")),
+            ("CODEX_HOME", std::env::var_os("CODEX_HOME")),
+        ];
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let claude_dir = root.path().join("claude");
+        let codex_dir = root.path().join("codex");
+        let source = claude_dir.join("skills").join("publish-fixture");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: publish-fixture\ndescription: one\n---\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &claude_dir);
+        std::env::set_var("CODEX_HOME", &codex_dir);
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |id: u64, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "skill-publish",
+                    "grant_id": &operate.summary.grant_id,
+                    "secret": &operate.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let first = request(
+            1,
+            json!({"skill": "publish-fixture", "from": "claude", "to": "codex"}),
+        );
+        let again = request(
+            2,
+            json!({"skill": "publish-fixture", "from": "claude", "to": "codex"}),
+        );
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: publish-fixture\ndescription: two\n---\n",
+        )
+        .unwrap();
+        let bad_replace = request(
+            3,
+            json!({"skill": "publish-fixture", "from": "claude", "to": "codex", "replace": "yes"}),
+        );
+        let replaced = request(
+            4,
+            json!({"skill": "publish-fixture", "from": "claude", "to": "codex", "replace": true}),
+        );
+        let installed = std::fs::read_to_string(
+            codex_dir
+                .join("skills")
+                .join("publish-fixture")
+                .join("SKILL.md"),
+        )
+        .unwrap();
+        let leftovers = std::fs::read_dir(codex_dir.join("skills"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".baton-"))
+            .collect::<Vec<_>>();
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        assert_eq!(first["result"]["published"], true, "{first}");
+        assert_eq!(again["result"]["already_published"], true, "{again}");
+        assert_eq!(bad_replace["error"]["code"], "malformed_line");
+        assert_eq!(replaced["ok"], true, "{replaced}");
+        assert_eq!(replaced["result"]["updated"], true);
+        assert_eq!(replaced["result"]["published"], false);
+        assert!(installed.contains("two"), "{installed}");
+        assert!(
+            leftovers.is_empty(),
+            "replace left temp dirs: {leftovers:?}"
+        );
+        let audit = store.list_audit_events(20).unwrap();
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|event| event.action == "skill.publish")
+                .count(),
+            3
+        );
     }
 
     #[cfg(unix)]

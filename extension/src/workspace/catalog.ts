@@ -482,4 +482,5 @@ export type SkillPublishResult = {
   destination: string;
   published: boolean;
   already_published: boolean;
+  updated?: boolean;
 };

@@ -1304,6 +1304,31 @@ try {
   if (readFileSync(publishedSkill, "utf8") !== sourceSkill) {
     throw new Error("an existing published skill was overwritten");
   }
+  // Replace: the explicit checkbox swaps the existing copy for the new source.
+  await publishRow.locator('[data-action="open-skill-publish"]').click();
+  await publishConfirm.waitFor({ timeout: 15000 });
+  await publishConfirm.locator('input[name="skillPublishReplace"]').check();
+  await publishConfirm.locator('[data-action="confirm-skill-publish"]').click();
+  await workspace.waitForFunction(
+    () =>
+      (
+        document.querySelector(
+          '[data-skill-name="local-fixture"] [data-skill-publish-result]',
+        )?.textContent ?? ""
+      ).includes("Updated local-fixture in Codex"),
+    undefined,
+    { timeout: 30000 },
+  );
+  if (!readFileSync(publishedSkill, "utf8").includes("changed-after-publish")) {
+    throw new Error("skill replace did not write the changed source");
+  }
+  if (process.env.BATON_E2E_SKILL_UPDATE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({ path: process.env.BATON_E2E_SKILL_UPDATE_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   writeFileSync(sourceSkillPath, sourceSkill);
   // Publish to an explicit secondary target: the Antigravity global root.
   await publishRow.locator('[data-action="open-skill-publish"]').click();

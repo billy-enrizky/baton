@@ -530,6 +530,34 @@ const context = await chromium.launchPersistentContext(profile, {
   ignoreDefaultArgs: ["--disable-extensions"],
 });
 
+async function assertComposerContained(page: import("playwright").Page) {
+  const result = await page.evaluate(() => {
+    const main = document.querySelector("main")?.getBoundingClientRect();
+    if (!main) return null;
+    const overflowing = Array.from(document.querySelectorAll(".composer *"))
+      .map((element) => ({ element, rect: element.getBoundingClientRect() }))
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0)
+      .filter(({ rect }) => rect.left < main.left - 1 || rect.right > main.right + 1)
+      .map(({ element, rect }) => ({
+        tag: element.tagName.toLowerCase(),
+        className: element.getAttribute("class") ?? "",
+        left: Math.round(rect.left),
+        right: Math.round(rect.right),
+      }));
+    return {
+      mainLeft: Math.round(main.left),
+      mainRight: Math.round(main.right),
+      overflowing: overflowing.slice(0, 5),
+    };
+  });
+  if (!result) throw new Error("main is missing for the composer containment check");
+  if (result.overflowing.length > 0) {
+    throw new Error(
+      `composer descendants overflow the main column: ${JSON.stringify(result)}`,
+    );
+  }
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   const select = page.locator('select[name="harness"]');
   await select.waitFor({ timeout: 15000 });
@@ -1855,11 +1883,29 @@ try {
   const dockLayout = await workspace.evaluate(() => {
     const main = document.querySelector("main")?.getBoundingClientRect();
     const panel = document.querySelector("[data-right-panel]")?.getBoundingClientRect();
-    return main && panel ? { mainRight: main.right, panelLeft: panel.left } : null;
+    const composer = document.querySelector(".composer")?.getBoundingClientRect();
+    const field = document.querySelector(".composer__field")?.getBoundingClientRect();
+    const controls = document.querySelector(".composer__controls")?.getBoundingClientRect();
+    return main && panel && composer && field && controls
+      ? {
+          mainLeft: main.left,
+          mainRight: main.right,
+          panelLeft: panel.left,
+          composerLeft: Math.min(composer.left, field.left, controls.left),
+          composerRight: Math.max(composer.right, field.right, controls.right),
+        }
+      : null;
   });
   if (!dockLayout || dockLayout.mainRight > dockLayout.panelLeft + 1) {
     throw new Error(`docked right panel overlaps the workspace: ${JSON.stringify(dockLayout)}`);
   }
+  if (
+    dockLayout.composerLeft < dockLayout.mainLeft - 1 ||
+    dockLayout.composerRight > dockLayout.mainRight + 1
+  ) {
+    throw new Error(`composer overflows the main column: ${JSON.stringify(dockLayout)}`);
+  }
+  await assertComposerContained(workspace);
   await workspace.keyboard.press("Alt+t");
   await workspace
     .locator("[data-right-panel]")
@@ -1913,6 +1959,7 @@ try {
   await workspace.locator("[cmdk-empty]").waitFor({ timeout: 15000 });
   await workspace.keyboard.press("Escape");
   await workspace.locator(".command-palette").waitFor({ state: "detached", timeout: 15000 });
+  await assertComposerContained(workspace);
   await workspace.locator(".xterm").click();
   await workspace.keyboard.type("echo baton-pty-$((6*7))");
   await workspace.keyboard.press("Enter");

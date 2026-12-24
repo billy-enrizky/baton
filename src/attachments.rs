@@ -8,6 +8,7 @@
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub const MARKER_PREFIX: &str = "[image: ";
 pub const FILE_MARKER_PREFIX: &str = "[file: ";
@@ -249,6 +250,126 @@ pub fn split_image_markers(prompt: &str) -> (String, Vec<PathBuf>) {
     (lines.join("\n").trim_end().to_string(), images)
 }
 
+/// Where browser uploads land under the Baton home. The attachment marker
+/// keeps the path, so an upload stays readable for any later turn.
+pub const UPLOAD_DIR: &str = "attachments";
+const UPLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const UPLOAD_MAX_NAME: usize = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpload {
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: &'static str,
+    pub bytes: usize,
+}
+
+/// A plain file name for a browser upload: no path separators, a non-empty
+/// stem, a simple extension, and any other character turned into `-`.
+pub fn upload_file_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > UPLOAD_MAX_NAME {
+        bail!("attachment name must be 1 to {UPLOAD_MAX_NAME} characters");
+    }
+    if trimmed.contains(['/', '\\']) || trimmed.starts_with('.') {
+        bail!("attachment name must be a plain file name");
+    }
+    let path = Path::new(trimmed);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .trim();
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        bail!("attachment name needs a file name before its extension");
+    }
+    if extension.is_empty()
+        || extension.len() > 12
+        || !extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        bail!("attachment needs a simple file extension");
+    }
+    let safe_stem: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(80)
+        .collect();
+    Ok(format!("{safe_stem}.{extension}"))
+}
+
+/// Writes a browser upload under `<home>/attachments/upload-<id>-<name>`.
+/// The bytes are decoded and size-checked before anything touches disk, and
+/// old uploads are pruned by age; other files in the directory stay.
+pub fn stage_upload(home: &Path, name: &str, data: &str) -> Result<StagedUpload> {
+    let file_name = upload_file_name(name)?;
+    let image = is_image_path(Path::new(&file_name));
+    let max_encoded = (MAX_FILE_BYTES as usize).div_ceil(3) * 4 + 4;
+    let payload = data.trim();
+    if payload.len() > max_encoded {
+        bail!("attachment is larger than 20 MiB");
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .context("attachment data is not base64")?;
+    if bytes.is_empty() {
+        bail!("attachment is empty");
+    }
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        bail!("attachment is larger than 20 MiB");
+    }
+    let dir = home.join(UPLOAD_DIR);
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    prune_old_uploads(&dir);
+    let id = uuid::Uuid::new_v4().simple();
+    let target = dir.join(format!("upload-{id}-{file_name}"));
+    std::fs::write(&target, &bytes)
+        .with_context(|| format!("cannot write {}", target.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(StagedUpload {
+        path: target,
+        name: file_name,
+        kind: if image { "image" } else { "file" },
+        bytes: bytes.len(),
+    })
+}
+
+fn prune_old_uploads(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("upload-") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > UPLOAD_RETENTION);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +503,39 @@ mod tests {
         let mut file = std::fs::File::create(&image).unwrap();
         file.write_all(b"RIFF").unwrap();
         assert!(validate_image_path(&image).is_ok());
+    }
+
+    #[test]
+    fn upload_names_keep_a_plain_safe_file_name() {
+        assert_eq!(upload_file_name("Notes 2026.md").unwrap(), "Notes-2026.md");
+        assert_eq!(upload_file_name("shot.PNG").unwrap(), "shot.png");
+        assert!(upload_file_name("../secret.txt").is_err());
+        assert!(upload_file_name(".env").is_err());
+        assert!(upload_file_name("noextension").is_err());
+        assert!(upload_file_name("").is_err());
+        assert!(upload_file_name("a/b.txt").is_err());
+        assert!(upload_file_name("x.weird name").is_err());
+    }
+
+    #[test]
+    fn stage_upload_writes_bytes_under_the_home_and_marks_the_kind() {
+        let home = tempfile::tempdir().unwrap();
+        let staged = stage_upload(home.path(), "shot.png", "cG5n").unwrap();
+        assert_eq!(staged.kind, "image");
+        assert_eq!(staged.bytes, 3);
+        assert_eq!(staged.name, "shot.png");
+        assert_eq!(
+            staged.path.parent().unwrap(),
+            home.path().join(UPLOAD_DIR).as_path()
+        );
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"png");
+
+        let doc = stage_upload(home.path(), "report.pdf", "aGVsbG8=").unwrap();
+        assert_eq!(doc.kind, "file");
+        assert_eq!(std::fs::read(&doc.path).unwrap(), b"hello");
+
+        assert!(stage_upload(home.path(), "empty.txt", "").is_err());
+        assert!(stage_upload(home.path(), "bad.txt", "not base64!!").is_err());
+        assert!(stage_upload(home.path(), "../escape.txt", "aGVsbG8=").is_err());
     }
 }

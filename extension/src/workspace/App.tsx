@@ -37,14 +37,17 @@ import {
   ClockIcon,
   CodeIcon,
   ColumnsIcon,
+  Cross2Icon,
   CubeIcon,
   DownloadIcon,
   ExclamationTriangleIcon,
   ExternalLinkIcon,
   FileIcon,
+  FileTextIcon,
   GearIcon,
   GlobeIcon,
   HamburgerMenuIcon,
+  ImageIcon,
   InputIcon,
   LayersIcon,
   MagnifyingGlassIcon,
@@ -60,6 +63,15 @@ import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
 import { PermissionChip } from "./PermissionChip";
+import {
+  attachmentKindForName,
+  attachmentSupport,
+  attachmentSupportMessage,
+  readFileBase64,
+  splitAttachmentMarkers,
+  withAttachmentMarkers,
+  type PendingAttachment,
+} from "./attachments";
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
 import { filterProjects } from "./projects";
@@ -290,6 +302,10 @@ function TranscriptMessage({
           : "Copy";
   const copyAccessibleLabel = copyState === "idle" ? "Copy assistant message" : copyLabel;
   const isConversational = message.role === "user" || message.role === "assistant";
+  const body =
+    message.role === "user"
+      ? splitAttachmentMarkers(message.text)
+      : { text: message.text, attachments: [] as PendingAttachment[] };
   return (
     <article
       className={`transcript__message transcript__message--${message.role}`}
@@ -325,7 +341,26 @@ function TranscriptMessage({
           <h3>{roleLabel(message.role)}</h3>
         </div>
       )}
-      <MessageBody text={message.text} role={message.role} />
+      <MessageBody text={body.text} role={message.role} />
+      {body.attachments.length > 0 ? (
+        <ul className="transcript__attachments" data-transcript-attachments>
+          {body.attachments.map((attachment) => (
+            <li
+              key={attachment.path}
+              className="transcript__attachment"
+              data-transcript-attachment={attachment.kind}
+              title={attachment.path}
+            >
+              {attachment.kind === "image" ? (
+                <ImageIcon aria-hidden width={12} height={12} />
+              ) : (
+                <FileTextIcon aria-hidden width={12} height={12} />
+              )}
+              <span>{attachment.name}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
     </article>
   );
 }
@@ -411,6 +446,9 @@ export function App() {
   const [apiKey, setApiKey] = useState("");
   const [cwd, setCwd] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attachBusy, setAttachBusy] = useState(false);
+  const attachInputRef = useRef<HTMLInputElement>(null);
   const [draftPermission, setDraftPermission] = useState("default");
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
@@ -2012,6 +2050,7 @@ export function App() {
   function resetThread() {
     setThread(null);
     setDraftPermission("default");
+    setAttachments([]);
     setMessages([]);
     setLive("");
     setPrompt(drafts.new ?? "");
@@ -2475,6 +2514,40 @@ export function App() {
     }
   }
 
+  async function stageAttachments(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    setAttachBusy(true);
+    setError(null);
+    try {
+      for (const file of Array.from(files)) {
+        const kind = attachmentKindForName(file.name);
+        if (!attachmentSupport(selectedHarness, kind)) {
+          setError(attachmentSupportMessage(kind));
+          continue;
+        }
+        const data = await readFileBase64(file);
+        const staged = await request<PendingAttachment>("attach-stage", {
+          name: file.name,
+          data,
+        });
+        setAttachments((current) =>
+          current.length >= 4 || current.some((entry) => entry.path === staged.path)
+            ? current
+            : [...current, { ...staged, kind }],
+        );
+      }
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setAttachBusy(false);
+      if (attachInputRef.current) attachInputRef.current.value = "";
+    }
+  }
+
+  function removeAttachment(path: string) {
+    setAttachments((current) => current.filter((entry) => entry.path !== path));
+  }
+
   async function changePermission(mode: PermissionMode) {
     if (!thread) {
       setDraftPermission(mode);
@@ -2779,6 +2852,7 @@ export function App() {
       clearDraft("new");
     }
     clearDraft(target.id);
+    setAttachments([]);
     setTurnNotice(null);
     setRetryable([]);
     if (turnRunning || polling || queue.length > 0) {
@@ -2828,19 +2902,20 @@ export function App() {
     setSending(true);
     setError(null);
     try {
+      const outbound = withAttachmentMarkers(prompt, attachments);
       const direct = !(turnRunning || polling || queue.length > 0);
       if (thread && messages.length > 0 && direct) {
         setHandoffBusy(true);
         try {
           const preview = await request<HandoffPreview>("handoff-preview", {
             thread: thread.id,
-            prompt,
+            prompt: outbound,
           });
           if (preview.needed) {
             setHandoff({
               payload: preview.payload ?? "",
               unseen: preview.unseen,
-              prompt,
+              prompt: outbound,
             });
             return;
           }
@@ -2848,7 +2923,7 @@ export function App() {
           setHandoffBusy(false);
         }
       }
-      await deliver(prompt, false);
+      await deliver(outbound, false);
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -6394,6 +6469,35 @@ export function App() {
         aria-labelledby="composer-heading"
       >
         <h2 id="composer-heading">New turn</h2>
+        {attachments.length > 0 ? (
+          <ul className="composer__attachments" data-attachments aria-label="Attachments">
+            {attachments.map((attachment) => (
+              <li
+                key={attachment.path}
+                className="composer__attachment"
+                data-attachment={attachment.kind}
+                title={attachment.path}
+              >
+                {attachment.kind === "image" ? (
+                  <ImageIcon aria-hidden width={12} height={12} />
+                ) : (
+                  <FileTextIcon aria-hidden width={12} height={12} />
+                )}
+                <span className="composer__attachment-name">{attachment.name}</span>
+                <button
+                  type="button"
+                  className="composer__attachment-remove"
+                  data-action="remove-attachment"
+                  aria-label={`Remove ${attachment.name}`}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => removeAttachment(attachment.path)}
+                >
+                  <Cross2Icon aria-hidden width={10} height={10} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <label className="composer__prompt">
           <span className="sr-only">Prompt</span>
           <div
@@ -6408,7 +6512,7 @@ export function App() {
               placeholder="Ask anything, @ files, $ skills, / commands"
               onFocus={() => setComposerExpanded(true)}
               onBlur={() => {
-                if (!prompt.trim()) setComposerExpanded(false);
+                if (!prompt.trim() && attachments.length === 0) setComposerExpanded(false);
               }}
               onChange={(event) => {
                 const text = event.target.value;
@@ -6458,37 +6562,59 @@ export function App() {
           </ul>
         ) : null}
         <div className="composer__footer">
-          <div className="composer__controls">
-            <ComposerPicker
-              harnesses={harnesses}
-              harness={selected}
-              model={model}
-              models={models}
-              effort={effort}
-              efforts={efforts}
-              effortSupported={selectedHarness?.effort.supported ?? true}
-              onHarness={(harness) => void switchHarness(harness)}
-              onModel={changeModel}
-              onEffort={changeEffort}
-            />
-          </div>
           <button
             type="button"
-            className="composer__send"
-            data-action="send"
-            data-send-state={sendControl.state}
-            aria-label={sendControl.label}
-            title={sendControl.label}
-            onClick={() => void send()}
-            disabled={sendControl.disabled}
+            className="composer__attach"
+            data-action="attach-file"
+            aria-label="Attach a file"
+            title="Attach a file"
+            onClick={() => attachInputRef.current?.click()}
+            disabled={attachBusy}
           >
-            {sendControl.state === "sending" || sendControl.state === "handoff" ? (
-              <span className="composer__send-spinner" aria-hidden="true" />
-            ) : (
-              <ArrowUpIcon aria-hidden width={16} height={16} />
-            )}
-            <span className="sr-only">{sendControl.label}</span>
+            <PlusIcon aria-hidden width={16} height={16} />
           </button>
+          <input
+            ref={attachInputRef}
+            type="file"
+            multiple
+            hidden
+            data-attachment-input
+            aria-label="Choose files to attach"
+            onChange={(event) => void stageAttachments(event.target.files)}
+          />
+          <div className="composer__end">
+            <div className="composer__controls">
+              <ComposerPicker
+                harnesses={harnesses}
+                harness={selected}
+                model={model}
+                models={models}
+                effort={effort}
+                efforts={efforts}
+                effortSupported={selectedHarness?.effort.supported ?? true}
+                onHarness={(harness) => void switchHarness(harness)}
+                onModel={changeModel}
+                onEffort={changeEffort}
+              />
+            </div>
+            <button
+              type="button"
+              className="composer__send"
+              data-action="send"
+              data-send-state={sendControl.state}
+              aria-label={sendControl.label}
+              title={sendControl.label}
+              onClick={() => void send()}
+              disabled={sendControl.disabled}
+            >
+              {sendControl.state === "sending" || sendControl.state === "handoff" ? (
+                <span className="composer__send-spinner" aria-hidden="true" />
+              ) : (
+                <ArrowUpIcon aria-hidden width={16} height={16} />
+              )}
+              <span className="sr-only">{sendControl.label}</span>
+            </button>
+          </div>
         </div>
         <div className="composer__meta">
           <PermissionChip

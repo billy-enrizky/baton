@@ -1753,6 +1753,24 @@ try {
   if (expandedRows !== "8") {
     throw new Error(`composer should expand to eight rows, got ${expandedRows}`);
   }
+  // Composer attachments: a picked file stages through the host, shows a
+  // chip that can be removed, and its marker becomes a transcript chip.
+  const attachmentFile = join(projectDir, "attach-note.txt");
+  writeFileSync(attachmentFile, "attachment fixture\n");
+  const attachmentInput = workspace.locator("[data-attachment-input]");
+  const attachmentChip = workspace.locator('[data-attachments] [data-attachment="file"]');
+  await attachmentInput.setInputFiles(attachmentFile);
+  await attachmentChip.waitFor({ timeout: 15000 });
+  if (!(await attachmentChip.textContent())?.includes("attach-note.txt")) {
+    throw new Error(`attachment chip did not show the file name: ${await attachmentChip.textContent()}`);
+  }
+  await attachmentChip.locator('[data-action="remove-attachment"]').click();
+  await attachmentChip.waitFor({ state: "detached", timeout: 15000 });
+  await attachmentInput.setInputFiles(attachmentFile);
+  await attachmentChip.waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_ATTACH_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_ATTACH_SCREENSHOT });
+  }
   await promptInput.fill("Write the demo file");
   await workspace.locator("h1").click();
   await workspace.waitForFunction(
@@ -1791,6 +1809,15 @@ try {
     .waitFor({ timeout: 30000 });
   const demoLines = readFileSync(demoFile, "utf8").trim().split("\n").length;
   if (demoLines !== 60) throw new Error(`expected 60 demo lines, got ${demoLines}`);
+  const transcriptAttachment = workspace.locator(
+    '.transcript [data-transcript-attachment="file"]',
+  );
+  await transcriptAttachment.first().waitFor({ timeout: 15000 });
+  if (!(await transcriptAttachment.first().textContent())?.includes("attach-note.txt")) {
+    throw new Error(
+      `transcript attachment chip did not name the upload: ${await transcriptAttachment.first().textContent()}`,
+    );
+  }
   if (process.env.BATON_E2E_SCREENSHOT) {
     const settingsDetails = workspace.locator("[data-session-settings]");
     const settingsWasOpen = (await settingsDetails.getAttribute("open")) !== null;
@@ -3946,7 +3973,13 @@ try {
   const skillPublishes = db
     .query("select action from audit_events where action = 'skill.publish'")
     .all() as { action: string }[];
+  const attachmentStages = db
+    .query("select action from audit_events where action = 'attachment.stage'")
+    .all() as { action: string }[];
   db.close();
+  if (attachmentStages.length < 2) {
+    throw new Error(`missing attachment.stage audit rows: ${attachmentStages.length}`);
+  }
   if (localImports.length === 0) {
     throw new Error("missing local.import audit row");
   }

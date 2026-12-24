@@ -1924,12 +1924,30 @@ fn handle_socket_line(
     )
 }
 
+fn schedule_run_json(row: &crate::store::ScheduleRunRow) -> Value {
+    json!({
+        "id": row.id,
+        "schedule_id": row.schedule_id,
+        "thread_id": row.thread_id,
+        "trigger": row.trigger,
+        "status": row.status,
+        "fired_for": row.fired_for,
+        "error": row.error,
+        "created_at": row.created_at,
+    })
+}
+
 fn schedule_socket_json(store: &BatonStore, row: &crate::store::ScheduleRow) -> Value {
     let thread_title = store
         .get_thread(&row.thread_id)
         .ok()
         .flatten()
         .map(|thread| thread.title);
+    let last_run = store
+        .list_schedule_runs(Some(&row.id), 1)
+        .ok()
+        .and_then(|runs| runs.into_iter().next())
+        .map(|run| schedule_run_json(&run));
     json!({
         "id": row.id,
         "thread_id": row.thread_id,
@@ -1938,6 +1956,7 @@ fn schedule_socket_json(store: &BatonStore, row: &crate::store::ScheduleRow) -> 
         "expression": row.expression,
         "next_run_at": row.next_run_at,
         "last_run_at": row.last_run_at,
+        "last_run": last_run,
         "created_at": row.created_at,
         "enabled": row.enabled,
         "claimed_at": row.claimed_at,
@@ -2038,6 +2057,7 @@ fn handle_socket_line_with_pty(
             | "skill-publish"
             | "openbrowser-install"
             | "schedule-add"
+            | "schedule-trigger"
             | "schedule-pause"
             | "schedule-resume"
             | "schedule-remove" => "operate",
@@ -2422,6 +2442,121 @@ fn handle_socket_line_with_pty(
                 }),
             ),
             Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "schedule-runs" {
+        let args = value.get("args").and_then(Value::as_object);
+        let schedule_id = args
+            .and_then(|args| args.get("schedule"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let limit = args
+            .and_then(|args| args.get("limit"))
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, 50) as usize;
+        return match store.list_schedule_runs(schedule_id, limit) {
+            Ok(runs) => response(
+                id,
+                json!({
+                    "runs": runs.iter().map(schedule_run_json).collect::<Vec<_>>(),
+                }),
+            ),
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "schedule-trigger" {
+        let grant = grant.expect("schedule-trigger requires a verified grant");
+        let Some(engine) = engine else {
+            return error_response(
+                id,
+                "not_implemented",
+                "this host has no engine; start baton serve without --stdio",
+            );
+        };
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(schedule_id) = args
+            .and_then(|args| args.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "schedule-trigger args.id is required");
+        };
+        let row = match find_socket_schedule(store, schedule_id) {
+            Ok(row) => row,
+            Err(error) => return error_response(id, "not_found", error),
+        };
+        let thread = match store.get_thread(&row.thread_id) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("no thread matches {}", row.thread_id),
+                )
+            }
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        if thread.archived_at.is_some() {
+            return error_response(id, "conflict", "the schedule thread is archived");
+        }
+        let link = match engine.engine_for(Path::new(&thread.cwd)) {
+            Ok(link) => link,
+            Err(error) => {
+                return error_response(
+                    id,
+                    "wrong_project",
+                    format!("cannot use project {}: {error}", thread.cwd),
+                )
+            }
+        };
+        let text = match (&thread.goal, thread.goal_paused) {
+            (Some(goal), false) => format!("[goal: {goal}]\n{}", row.prompt),
+            _ => row.prompt.clone(),
+        };
+        let accepted = link.submit(&thread.id, &text, thread.permission_mode);
+        let _ = store.clear_live_reply(&thread.id);
+        if !accepted {
+            return error_response(id, "conflict", "the engine refused the turn");
+        }
+        let run =
+            match store.add_schedule_run(&row.id, &thread.id, "manual", "submitted", None, None) {
+                Ok(run) => run,
+                Err(error) => return error_response(id, "internal", error.to_string()),
+            };
+        let environment = engine.environment();
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&row.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::ScheduleTrigger,
+            &json!({
+                "thread_id": &thread.id,
+                "expression": &row.expression,
+                "trigger": "manual",
+                "run_id": &run.id,
+            }),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        let _ = store.add_notification(
+            &thread.id,
+            "schedule",
+            &format!("manual run: {}", row.expression),
+        );
+        return match find_socket_schedule(store, &row.id) {
+            Ok(updated) => response(
+                id,
+                json!({
+                    "run": schedule_run_json(&run),
+                    "accepted": true,
+                    "schedule": schedule_socket_json(store, &updated),
+                }),
+            ),
+            Err(error) => error_response(id, "internal", error),
         };
     }
     if command == "schedule-add" {
@@ -7397,6 +7532,14 @@ fn fire_due_schedules_at(
             )? {
                 continue;
             }
+            let _ = store.lock().unwrap().add_schedule_run(
+                &row.id,
+                &row.thread_id,
+                "cron",
+                "skipped",
+                Some(&row.next_run_at),
+                Some("missed tick skipped by policy"),
+            );
             eprintln!("baton: schedule {short} skipped a missed run");
             continue;
         }
@@ -7469,12 +7612,28 @@ fn fire_due_schedules_at(
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !accepted {
             release_schedule_claim(store, &row, &next);
+            let _ = store.lock().unwrap().add_schedule_run(
+                &row.id,
+                &thread.id,
+                "cron",
+                "refused",
+                Some(&row.next_run_at),
+                Some("the engine refused the turn"),
+            );
             eprintln!(
                 "baton: schedule {short} could not start a turn for {}; the tick is restored",
                 &thread.id[..8.min(thread.id.len())]
             );
         } else {
             let _ = store.lock().unwrap().accept_schedule_claim(&row.id, &next);
+            let _ = store.lock().unwrap().add_schedule_run(
+                &row.id,
+                &thread.id,
+                "cron",
+                "submitted",
+                Some(&row.next_run_at),
+                None,
+            );
             if let Err(error) = store.lock().unwrap().add_notification(
                 &thread.id,
                 "schedule",
@@ -7631,6 +7790,15 @@ mod tests {
         assert_eq!(rows[0].last_run_at.as_deref(), Some(due.as_str()));
         assert_ne!(rows[0].next_run_at, due);
         assert_eq!(rows[0].claimed_at, None, "an accepted claim is cleared");
+        let runs = store
+            .lock()
+            .unwrap()
+            .list_schedule_runs(Some(&row.id), 10)
+            .unwrap();
+        assert_eq!(runs.len(), 1, "an accepted tick records one run");
+        assert_eq!(runs[0].trigger, "cron");
+        assert_eq!(runs[0].status, "submitted");
+        assert_eq!(runs[0].fired_for.as_deref(), Some(due.as_str()));
         let audit = store.lock().unwrap().list_audit_events(10).unwrap();
         assert!(audit
             .iter()
@@ -7657,7 +7825,14 @@ mod tests {
         fire_due_schedules(&store, home.path(), &pool).unwrap();
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].next_run_at, due, "the refused tick is due again");
-        assert_eq!(rows[0].last_run_at, None, "no run is recorded");
+        assert_eq!(rows[0].last_run_at, None, "the schedule does not advance");
+        let runs = store.lock().unwrap().list_schedule_runs(None, 10).unwrap();
+        assert_eq!(runs.len(), 1, "the refused tick is recorded");
+        assert_eq!(runs[0].status, "refused");
+        assert_eq!(
+            runs[0].error.as_deref(),
+            Some("the engine refused the turn")
+        );
         assert_eq!(
             rows[0].claimed_at, None,
             "the refused claim clears its lease"
@@ -9308,6 +9483,96 @@ exit 1
         let audit = store.list_audit_events(20).unwrap();
         assert!(audit.iter().any(|event| event.action == "task.start"
             && event.thread_id.as_deref() == Some(thread_id.as_str())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schedule_trigger_runs_now_and_records_a_run() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let schedule = store
+            .add_schedule(
+                &thread.id,
+                "check the tests",
+                "*/15 * * * *",
+                &due_expression(),
+            )
+            .unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                Some(&pool),
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, "schedule-trigger", json!({"id": &schedule.id}));
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, "schedule-trigger", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let unknown = request(&operate, 3, "schedule-trigger", json!({"id": "missing"}));
+        assert_eq!(unknown["error"]["code"], "not_found");
+
+        let triggered = request(&operate, 4, "schedule-trigger", json!({"id": &schedule.id}));
+        assert_eq!(triggered["ok"], true, "{triggered}");
+        assert_eq!(triggered["result"]["accepted"], true);
+        assert_eq!(triggered["result"]["run"]["trigger"], "manual");
+        assert_eq!(triggered["result"]["run"]["status"], "submitted");
+        assert_eq!(
+            triggered["result"]["schedule"]["last_run"]["id"],
+            triggered["result"]["run"]["id"]
+        );
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit {
+                thread_id, text, ..
+            }) => {
+                assert_eq!(thread_id, thread.id);
+                assert_eq!(text, "check the tests");
+            }
+            other => panic!("expected a manual schedule submit, got {:?}", other.is_ok()),
+        }
+        let runs = request(&read, 5, "schedule-runs", json!({"schedule": &schedule.id}));
+        assert_eq!(runs["ok"], true, "{runs}");
+        assert_eq!(runs["result"]["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(runs["result"]["runs"][0]["trigger"], "manual");
+        let listed = request(&read, 6, "schedule-list", json!({}));
+        assert_eq!(
+            listed["result"]["schedules"][0]["last_run"]["status"],
+            "submitted"
+        );
+        let audit = store.list_audit_events(20).unwrap();
+        assert!(audit.iter().any(|event| event.action == "schedule.trigger"
+            && event.actor == operate.summary.grant_id
+            && event.target.as_deref() == Some(schedule.id.as_str())
+            && event.thread_id.as_deref() == Some(thread.id.as_str())));
+
+        store.archive_thread(&thread.id).unwrap();
+        let archived = request(&operate, 7, "schedule-trigger", json!({"id": &schedule.id}));
+        assert_eq!(archived["error"]["code"], "conflict");
     }
 
     #[cfg(unix)]

@@ -138,6 +138,7 @@ import {
   type QuestionRequest,
   type RetryableTurn,
   type ScheduleRow,
+  type ScheduleRun,
   type SchedulesPage,
   type SkillPublishResult,
   type SkillTargetsPage,
@@ -614,6 +615,9 @@ export function App() {
   });
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
   const [pendingScheduleDelete, setPendingScheduleDelete] = useState<string | null>(null);
+  const [scheduleRuns, setScheduleRuns] = useState<Record<string, ScheduleRun[]>>({});
+  const [scheduleRunOpen, setScheduleRunOpen] = useState<string | null>(null);
+  const [scheduleRunning, setScheduleRunning] = useState<string | null>(null);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
@@ -1479,6 +1483,54 @@ export function App() {
       setSchedulesLoaded(true);
     } finally {
       setSchedulesBusy(false);
+    }
+  }
+
+  async function toggleScheduleRuns(row: ScheduleRow) {
+    if (scheduleRunOpen === row.id) {
+      setScheduleRunOpen(null);
+      return;
+    }
+    setScheduleRunOpen(row.id);
+    try {
+      const page = await request<{ runs: ScheduleRun[] }>("schedule-runs", {
+        schedule: row.id,
+        limit: 10,
+      });
+      setScheduleRuns((current) => ({ ...current, [row.id]: page.runs }));
+    } catch (caught) {
+      setError(String(caught));
+    }
+  }
+
+  async function triggerSchedule(row: ScheduleRow) {
+    if (scheduleRunning) return;
+    setScheduleRunning(row.id);
+    setError(null);
+    setScheduleNotice(null);
+    try {
+      const result = await request<{
+        run: ScheduleRun;
+        accepted: boolean;
+        schedule: ScheduleRow;
+      }>("schedule-trigger", { id: row.id });
+      setSchedules((current) =>
+        current.map((entry) =>
+          entry.id === result.schedule.id ? result.schedule : entry,
+        ),
+      );
+      setScheduleRuns((current) => ({
+        ...current,
+        [row.id]: [result.run, ...(current[row.id] ?? [])].slice(0, 10),
+      }));
+      setScheduleNotice(
+        `Running ${row.expression} now on ${scheduleThreadLabel(row, threads)}.`,
+      );
+      void refreshThreads();
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setScheduleRunning(null);
     }
   }
 
@@ -5496,7 +5548,39 @@ export function App() {
                       <span>Next: {formatScheduleTimestamp(row.next_run_at)}</span>
                       <span>Last: {formatScheduleTimestamp(row.last_run_at)}</span>
                     </div>
+                    {row.last_run ? (
+                      <div className="automations__meta" data-schedule-last-run>
+                        <span
+                          className="automations__run-status"
+                          data-run-status={row.last_run.status}
+                        >
+                          {row.last_run.status}
+                        </span>
+                        <span>
+                          {row.last_run.trigger} run at{" "}
+                          {formatScheduleTimestamp(row.last_run.created_at)}
+                        </span>
+                      </div>
+                    ) : null}
                     <div className="automations__actions">
+                      <button
+                        type="button"
+                        data-action="run-schedule"
+                        onClick={() => void triggerSchedule(row)}
+                        disabled={scheduleRunning !== null || schedulesBusy}
+                      >
+                        <PlayIcon aria-hidden width={13} height={13} />
+                        {scheduleRunning === row.id ? "Running..." : "Run now"}
+                      </button>
+                      <button
+                        type="button"
+                        data-action="toggle-schedule-runs"
+                        aria-expanded={scheduleRunOpen === row.id}
+                        onClick={() => void toggleScheduleRuns(row)}
+                      >
+                        <ClockIcon aria-hidden width={13} height={13} />
+                        {scheduleRunOpen === row.id ? "Hide runs" : "Runs"}
+                      </button>
                       <button
                         type="button"
                         data-action={row.enabled ? "pause-schedule" : "resume-schedule"}
@@ -5540,6 +5624,31 @@ export function App() {
                         </button>
                       )}
                     </div>
+                    {scheduleRunOpen === row.id ? (
+                      <ul
+                        className="automations__runs"
+                        data-schedule-runs={row.id}
+                        aria-label="Recent runs"
+                      >
+                        {(scheduleRuns[row.id] ?? []).length === 0 ? (
+                          <li className="automations__run-empty">No runs recorded yet.</li>
+                        ) : (
+                          (scheduleRuns[row.id] ?? []).map((run) => (
+                            <li key={run.id} data-run-id={run.id} data-run-trigger={run.trigger}>
+                              <span
+                                className="automations__run-status"
+                                data-run-status={run.status}
+                              >
+                                {run.status}
+                              </span>
+                              <span>{run.trigger}</span>
+                              <span>{formatScheduleTimestamp(run.created_at)}</span>
+                              {run.error ? <span>{run.error}</span> : null}
+                            </li>
+                          ))
+                        )}
+                      </ul>
+                    ) : null}
                   </li>
                 ))}
               </ul>

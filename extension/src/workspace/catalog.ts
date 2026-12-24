@@ -120,6 +120,17 @@ export type QueueDrainResult = {
   text?: string;
 };
 
+export type ScheduleRun = {
+  id: string;
+  schedule_id: string;
+  thread_id: string;
+  trigger: string;
+  status: string;
+  fired_for: string | null;
+  error: string | null;
+  created_at: string;
+};
+
 export type ScheduleRow = {
   id: string;
   thread_id: string;
@@ -128,6 +139,7 @@ export type ScheduleRow = {
   expression: string;
   next_run_at: string;
   last_run_at: string | null;
+  last_run?: ScheduleRun | null;
   created_at: string;
   enabled: boolean;
   claimed_at: string | null;

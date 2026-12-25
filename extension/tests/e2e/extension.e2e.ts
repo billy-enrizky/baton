@@ -2221,6 +2221,39 @@ try {
   }
   await attachmentChip.locator('[data-action="remove-attachment"]').click();
   await attachmentChip.waitFor({ state: "detached", timeout: 15000 });
+  // Drag-and-drop onto the composer activates the drop highlight and stages
+  // through the same host attach-stage path.
+  await workspace.evaluate(() => {
+    const composer = document.querySelector(".composer");
+    if (!composer) throw new Error("composer missing for drag-drop check");
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File(["dropped fixture\n"], "drop-note.txt", { type: "text/plain" }),
+    );
+    composer.dispatchEvent(
+      new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    );
+  });
+  await workspace.locator('.composer[data-drag-active="true"] [data-drop-hint]').waitFor({
+    timeout: 5000,
+  });
+  await workspace.evaluate(() => {
+    const composer = document.querySelector(".composer");
+    if (!composer) throw new Error("composer missing for drop check");
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File(["dropped fixture\n"], "drop-note.txt", { type: "text/plain" }),
+    );
+    composer.dispatchEvent(
+      new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }),
+    );
+  });
+  await attachmentChip.waitFor({ timeout: 15000 });
+  if (!(await attachmentChip.textContent())?.includes("drop-note.txt")) {
+    throw new Error(`dropped attachment chip missing name: ${await attachmentChip.textContent()}`);
+  }
+  await attachmentChip.locator('[data-action="remove-attachment"]').click();
+  await attachmentChip.waitFor({ state: "detached", timeout: 15000 });
   await attachmentInput.setInputFiles(attachmentFile);
   await attachmentChip.waitFor({ timeout: 15000 });
   if (process.env.BATON_E2E_ATTACH_SCREENSHOT) {
@@ -3221,6 +3254,46 @@ try {
     .locator("[data-grep-results]")
     .getByText("demo.txt:2")
     .waitFor({ timeout: 15000 });
+
+  // Composer @ file mention picker queries host files and inserts @path on Enter.
+  await workspace.locator('[data-rail="threads"]').click();
+  const mentionInput = workspace.locator('textarea[name="prompt"]');
+  await mentionInput.click();
+  await mentionInput.fill("Inspect @demo");
+  await workspace.locator("[data-mention-suggestions]").waitFor({ timeout: 15000 });
+  await workspace
+    .locator('[data-mention-file="demo.txt"]')
+    .waitFor({ timeout: 15000 });
+  await mentionInput.press("Enter");
+  await workspace
+    .locator("[data-mention-suggestions]")
+    .waitFor({ state: "detached", timeout: 5000 });
+  const mentionedPrompt = await mentionInput.inputValue();
+  if (mentionedPrompt !== "Inspect @demo.txt ") {
+    throw new Error(`unexpected mention insertion: ${JSON.stringify(mentionedPrompt)}`);
+  }
+  await mentionInput.fill("");
+
+  // Orca/T3 keyboard shortcuts: Ctrl+Shift+E (Files), Ctrl+Shift+G (Changes), Alt+L (right panel).
+  await workspace.locator("h1").click();
+  await workspace.keyboard.press("Control+Shift+KeyE");
+  await workspace.locator('[data-surface="files"], [data-files]').first().waitFor({ timeout: 10000 });
+  await workspace.keyboard.press("Control+Shift+KeyG");
+  await workspace.locator('[data-surface="changes"], [data-changes]').first().waitFor({ timeout: 10000 });
+  await workspace.locator('[data-rail="threads"]').click();
+  const rightPanelWasOpen = (await workspace.locator("[data-right-panel]").count()) > 0;
+  await workspace.keyboard.press("Alt+KeyL");
+  if (rightPanelWasOpen) {
+    await workspace.locator("[data-right-panel]").waitFor({ state: "detached", timeout: 10000 });
+  } else {
+    await workspace.locator("[data-right-panel]").waitFor({ timeout: 10000 });
+  }
+  await workspace.keyboard.press("Alt+KeyL");
+  if (rightPanelWasOpen) {
+    await workspace.locator("[data-right-panel]").waitFor({ timeout: 10000 });
+  } else {
+    await workspace.locator("[data-right-panel]").waitFor({ state: "detached", timeout: 10000 });
+  }
 
   // Usage: the fake harness reports token usage for the turn.
   await workspace.locator('[data-rail="usage"]').click();

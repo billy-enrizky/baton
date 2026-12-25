@@ -84,7 +84,6 @@ cat > "$WRAPPER" <<WRAPPER_EOF
 BATON_HOME=$(quote "$BATON_HOME_DIR")
 PATH=$(quote "${PATH:-/usr/bin:/bin}")
 export BATON_HOME PATH
-exec $(quote "$BATON_BIN") native-host
 WRAPPER_EOF
 for name in CLAUDE_CONFIG_DIR CODEX_HOME CURSOR_HOME GROK_HOME GEMINI_HOME XDG_CONFIG_HOME OPENCODE_BIN BATON_OPENCODE_BIN; do
   eval "value=\${$name-}"
@@ -92,6 +91,7 @@ for name in CLAUDE_CONFIG_DIR CODEX_HOME CURSOR_HOME GROK_HOME GEMINI_HOME XDG_C
     printf '%s=%s\nexport %s\n' "$name" "$(quote "$value")" "$name" >> "$WRAPPER"
   fi
 done
+printf 'exec %s native-host\n' "$(quote "$BATON_BIN")" >> "$WRAPPER"
 chmod 755 "$WRAPPER"
 
 if [ -z "$BROWSER_DIRS" ]; then

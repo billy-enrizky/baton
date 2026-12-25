@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type DragEvent,
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
@@ -92,6 +93,8 @@ import { filterProjects } from "./projects";
 import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
+  activeFileMention,
+  applyFileMention,
   composerFieldRows,
   composerSendState,
   resolveComposerSelection,
@@ -523,6 +526,14 @@ export function App() {
   const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
   const [filesBusy, setFilesBusy] = useState(false);
+  const [promptCursor, setPromptCursor] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionBusy, setMentionBusy] = useState(false);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [composerDragActive, setComposerDragActive] = useState(false);
+  const composerDragDepth = useRef(0);
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const [usage, setUsage] = useState<UsageReport | null>(null);
   const [usageBusy, setUsageBusy] = useState(false);
   const [hostUsage, setHostUsage] = useState<HostUsage | null>(null);
@@ -3642,6 +3653,18 @@ export function App() {
         event.preventDefault();
         toggleTerminalPanel();
       }
+      if (event.altKey && event.code === "KeyL") {
+        event.preventDefault();
+        toggleRightPanel();
+      }
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.code === "KeyE") {
+        event.preventDefault();
+        revealWorkspace("files", "files-heading");
+      }
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.code === "KeyG") {
+        event.preventDefault();
+        revealWorkspace("changes", "changes-heading");
+      }
       if (event.altKey && event.code === "KeyN") {
         event.preventDefault();
         startNewThread();
@@ -3757,6 +3780,101 @@ export function App() {
   const slashMatches = slashQuery
     ? slashCommands.filter((command) => command.label.startsWith(slashQuery))
     : [];
+  const rawMention =
+    slashMatches.length === 0 ? activeFileMention(prompt, promptCursor) : null;
+  const activeMention =
+    rawMention && mentionDismissedAt !== rawMention.start ? rawMention : null;
+  const mentionOpen = Boolean(activeMention && thread?.id);
+
+  useEffect(() => {
+    if (!rawMention && mentionDismissedAt !== null) {
+      setMentionDismissedAt(null);
+    }
+  }, [rawMention, mentionDismissedAt]);
+
+  useEffect(() => {
+    const threadId = thread?.id;
+    if (!activeMention || !threadId) {
+      setMentionFiles((current) => (current.length === 0 ? current : []));
+      setMentionBusy(false);
+      setMentionIndex(0);
+      return;
+    }
+    let active = true;
+    setMentionBusy(true);
+    const query = activeMention.query;
+    const timer = window.setTimeout(() => {
+      void request<FileListing>("files", {
+        thread: threadId,
+        query,
+        limit: 8,
+      })
+        .then((result) => {
+          if (!active) return;
+          setMentionFiles(result.files);
+          setMentionIndex(0);
+        })
+        .catch(() => {
+          if (!active) return;
+          setMentionFiles([]);
+        })
+        .finally(() => {
+          if (active) setMentionBusy(false);
+        });
+    }, 60);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [thread?.id, activeMention?.start, activeMention?.query]);
+
+  function insertMention(path: string) {
+    if (!activeMention) return;
+    const next = applyFileMention(prompt, activeMention, path);
+    setPrompt(next.prompt);
+    setPromptCursor(next.cursor);
+    setMentionFiles([]);
+    setMentionIndex(0);
+    saveDraft(thread?.id ?? "new", next.prompt);
+    window.requestAnimationFrame(() => {
+      const textarea = promptRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(next.cursor, next.cursor);
+    });
+  }
+
+  function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {
+    return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+  }
+
+  function handleComposerDragEnter(event: DragEvent<HTMLElement>) {
+    if (!composerHasDraggedFiles(event)) return;
+    event.preventDefault();
+    composerDragDepth.current += 1;
+    setComposerDragActive(true);
+  }
+
+  function handleComposerDragOver(event: DragEvent<HTMLElement>) {
+    if (!composerHasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function handleComposerDragLeave(event: DragEvent<HTMLElement>) {
+    if (!composerHasDraggedFiles(event)) return;
+    composerDragDepth.current = Math.max(0, composerDragDepth.current - 1);
+    if (composerDragDepth.current === 0) setComposerDragActive(false);
+  }
+
+  function handleComposerDrop(event: DragEvent<HTMLElement>) {
+    if (!composerHasDraggedFiles(event)) return;
+    event.preventDefault();
+    composerDragDepth.current = 0;
+    setComposerDragActive(false);
+    setComposerExpanded(true);
+    void stageAttachments(event.dataTransfer.files);
+  }
   const sendControl = composerSendState({
     prompt,
     sending,
@@ -6977,7 +7095,9 @@ export function App() {
           <li><span>Toggle sidebar</span><span className="tab-origin">Ctrl+B or Cmd+B</span></li>
           <li><span>Command palette</span><span className="tab-origin">Ctrl+K or Cmd+K</span></li>
           <li><span>History back/forward</span><span className="tab-origin">Ctrl+[ / Ctrl+] or Cmd+[ / Cmd+]</span></li>
-          <li><span>Toggle right panel</span><span className="tab-origin">Ctrl+Alt+B or Cmd+Alt+B</span></li>
+          <li><span>Toggle right panel</span><span className="tab-origin">Ctrl+Alt+B, Cmd+Alt+B, or Alt+L</span></li>
+          <li><span>Open files</span><span className="tab-origin">Ctrl+Shift+E or Cmd+Shift+E</span></li>
+          <li><span>Open changes</span><span className="tab-origin">Ctrl+Shift+G, Cmd+Shift+G, or Alt+C</span></li>
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
@@ -7553,8 +7673,18 @@ export function App() {
       <section
         className={homeView ? "composer composer--home" : "composer"}
         aria-labelledby="composer-heading"
+        data-drag-active={composerDragActive ? "true" : undefined}
+        onDragEnter={handleComposerDragEnter}
+        onDragOver={handleComposerDragOver}
+        onDragLeave={handleComposerDragLeave}
+        onDrop={handleComposerDrop}
       >
         <h2 id="composer-heading">New turn</h2>
+        {composerDragActive ? (
+          <p className="composer__drop-hint" data-drop-hint role="status">
+            Drop files to attach
+          </p>
+        ) : null}
         {authNotice ? (
           <div
             className="composer__auth-banner"
@@ -7619,21 +7749,63 @@ export function App() {
             data-expanded={composerExpanded ? "true" : "false"}
           >
             <textarea
+              ref={promptRef}
               name="prompt"
               rows={composerFieldRows(composerExpanded, prompt)}
               value={prompt}
               placeholder="Ask anything, @ files, $ skills, / commands"
               onFocus={() => setComposerExpanded(true)}
-              onClick={() => setComposerExpanded(true)}
+              onClick={(event) => {
+                setComposerExpanded(true);
+                setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
+              }}
+              onSelect={(event) => {
+                setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
+              }}
+              onKeyUp={(event) => {
+                setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
+              }}
               onBlur={() => {
                 if (!prompt.trim() && attachments.length === 0) setComposerExpanded(false);
               }}
               onChange={(event) => {
                 const text = event.target.value;
                 setPrompt(text);
+                setPromptCursor(event.target.selectionStart ?? text.length);
                 saveDraft(thread?.id ?? "new", text);
               }}
               onKeyDown={(event) => {
+                if (mentionOpen && mentionFiles.length > 0) {
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    setMentionIndex((index) => (index + 1) % mentionFiles.length);
+                    return;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setMentionIndex(
+                      (index) => (index - 1 + mentionFiles.length) % mentionFiles.length,
+                    );
+                    return;
+                  }
+                  if (event.key === "Enter" || event.key === "Tab") {
+                    const target = mentionFiles[mentionIndex];
+                    if (target) {
+                      event.preventDefault();
+                      insertMention(target);
+                      return;
+                    }
+                  }
+                  if (event.key === "Escape" && activeMention) {
+                    event.preventDefault();
+                    setMentionDismissedAt(activeMention.start);
+                    return;
+                  }
+                } else if (mentionOpen && event.key === "Escape" && activeMention) {
+                  event.preventDefault();
+                  setMentionDismissedAt(activeMention.start);
+                  return;
+                }
                 if (event.key === "ArrowDown" && slashMatches.length > 0) {
                   event.preventDefault();
                   focusSlashSuggestion(0);
@@ -7646,11 +7818,53 @@ export function App() {
                   setComposerExpanded(false);
                 }
               }}
-              aria-expanded={slashMatches.length > 0}
-              aria-controls={slashMatches.length > 0 ? "slash-suggestions" : undefined}
+              aria-expanded={slashMatches.length > 0 || mentionOpen}
+              aria-controls={
+                slashMatches.length > 0
+                  ? "slash-suggestions"
+                  : mentionOpen
+                    ? "mention-suggestions"
+                    : undefined
+              }
             />
           </div>
         </label>
+        {mentionOpen ? (
+          <ul
+            id="mention-suggestions"
+            className="suggestions suggestions--mentions"
+            role="listbox"
+            aria-label="File mentions"
+            data-mention-suggestions
+          >
+            {mentionBusy && mentionFiles.length === 0 ? (
+              <li className="suggestions__empty">Searching files...</li>
+            ) : mentionFiles.length === 0 ? (
+              <li className="suggestions__empty">No matching files</li>
+            ) : (
+              mentionFiles.map((filePath, index) => (
+                <li
+                  key={filePath}
+                  role="option"
+                  aria-selected={index === mentionIndex}
+                >
+                  <button
+                    type="button"
+                    className="suggestions__mention"
+                    data-action="mention-file"
+                    data-mention-file={filePath}
+                    data-active={index === mentionIndex ? "true" : undefined}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => insertMention(filePath)}
+                  >
+                    <FileTextIcon aria-hidden width={12} height={12} />
+                    <span>{filePath}</span>
+                  </button>
+                </li>
+              ))
+            )}
+          </ul>
+        ) : null}
         {slashMatches.length > 0 ? (
           <ul
             id="slash-suggestions"

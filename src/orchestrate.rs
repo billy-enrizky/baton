@@ -1727,7 +1727,7 @@ pub fn plan_task_dependencies(plan: &Plan, index: usize) -> Vec<usize> {
         .collect()
 }
 
-const WORKER_PREAMBLE: &str = "You are a worker in an isolated git worktree. Treat the current working directory as the repository root. Do not read or write the source checkout outside this worktree. If you cannot finish without a user decision or information only the user can provide, stop and end your reply with exactly one line formatted as `BATON_QUESTION: <question>`. Do not guess. Otherwise finish the task.";
+const WORKER_PREAMBLE: &str = "You are a worker in an isolated git worktree. Treat the current working directory as the repository root. Do not read or write the source checkout outside this worktree. Every worktree of this repository shares one `git stash`: set work aside with a WIP commit instead. Never run a bare `git stash pop`, `drop`, or `clear`; restore your own entry with `git stash apply <sha>`. If you cannot finish without a user decision or information only the user can provide, stop and end your reply with exactly one line formatted as `BATON_QUESTION: <question>`. Do not guess. Otherwise finish the task.";
 
 const MAX_TASK_PROMPT_BYTES: usize = 12 * 1024;
 pub const MAX_ORCHESTRATION_GOAL_BYTES: usize = 6 * 1024;
@@ -10046,6 +10046,14 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         let task = prompt.find("task body").unwrap();
         assert!(preamble < role && role < task, "{prompt}");
         assert!(prompt.starts_with(WORKER_PREAMBLE), "{prompt}");
+    }
+
+    #[test]
+    fn worker_prompt_names_the_shared_git_stash_hazard() {
+        let prompt = worker_prompt("implementor role", "task body");
+        assert!(prompt.contains("Every worktree of this repository shares one `git stash`"));
+        assert!(prompt.contains("Never run a bare `git stash pop`, `drop`, or `clear`"));
+        assert!(prompt.contains("restore your own entry with `git stash apply <sha>`"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ import {
   pullRequestReviewersLabel,
   taskCounts,
   taskKey,
+  taskPullRequestListingAvailable,
   taskStartLabel,
   type TaskReport,
 } from "../src/workspace/tasks";
@@ -68,11 +69,12 @@ describe("task page helpers", () => {
   });
 
   test("filters pull requests by title, number, and reviewer", () => {
-    expect(filterTaskPullRequests(report.pull_requests, "").length).toBe(2);
-    expect(filterTaskPullRequests(report.pull_requests, "parser").map((pr) => pr.number)).toEqual([33]);
-    expect(filterTaskPullRequests(report.pull_requests, "#34").map((pr) => pr.number)).toEqual([34]);
-    expect(filterTaskPullRequests(report.pull_requests, "RIN").map((pr) => pr.number)).toEqual([33]);
-    expect(filterTaskPullRequests(report.pull_requests, "nothing").length).toBe(0);
+    const pullRequests = report.pull_requests ?? [];
+    expect(filterTaskPullRequests(pullRequests, "").length).toBe(2);
+    expect(filterTaskPullRequests(pullRequests, "parser").map((pr) => pr.number)).toEqual([33]);
+    expect(filterTaskPullRequests(pullRequests, "#34").map((pr) => pr.number)).toEqual([34]);
+    expect(filterTaskPullRequests(pullRequests, "RIN").map((pr) => pr.number)).toEqual([33]);
+    expect(filterTaskPullRequests(pullRequests, "nothing").length).toBe(0);
   });
 
   test("counts every source and handles a missing report", () => {
@@ -81,12 +83,33 @@ describe("task page helpers", () => {
     expect(filterTaskIssues(report.gitlab, "uploader").map((issue) => issue.number)).toEqual([21]);
   });
 
+  test("distinguishes an old host without a pull request listing", () => {
+    const {
+      forge: _forge,
+      pull_requests: _pullRequests,
+      pull_requests_error: _pullRequestsError,
+      ...legacy
+    } = report;
+    expect(taskPullRequestListingAvailable(report)).toBe(true);
+    expect(taskPullRequestListingAvailable(legacy)).toBe(false);
+    expect(taskPullRequestListingAvailable(null)).toBe(false);
+    expect(
+      taskPullRequestListingAvailable({
+        ...report,
+        pull_requests: [],
+        pull_requests_error: "gh failed",
+      }),
+    ).toBe(true);
+  });
+
   test("renders review, checks, and merge labels without inventing a state", () => {
     expect(pullRequestReviewLabel("approved")).toBe("Approved");
     expect(pullRequestReviewLabel("changes_requested")).toBe("Changes requested");
     expect(pullRequestReviewLabel("review_required")).toBe("Approval required");
     expect(pullRequestReviewLabel("none")).toBe("No reviewers");
+    expect(pullRequestReviewLabel("none", 1)).toBe("No review decision");
     expect(pullRequestReviewLabel("unexpected")).toBe("No reviewers");
+    expect(pullRequestReviewLabel("unexpected", 1)).toBe("No review decision");
     expect(pullRequestReviewersLabel([])).toBe("");
     expect(pullRequestReviewersLabel(["maya", "lee"])).toBe("maya, lee");
     expect(pullRequestReviewersLabel(["maya", "lee", "rin"])).toBe("maya, lee +1");
@@ -94,7 +117,8 @@ describe("task page helpers", () => {
     expect(pullRequestChecksLabel("failing")).toBe("Failing");
     expect(pullRequestChecksLabel("pending")).toBe("Pending");
     expect(pullRequestChecksLabel("cancelled")).toBe("Cancelled");
-    expect(pullRequestChecksLabel("neutral")).toBe("Unresolved");
+    expect(pullRequestChecksLabel("neutral")).toBe("Neutral");
+    expect(pullRequestChecksLabel("required")).toBe("Required");
     expect(pullRequestChecksLabel("none")).toBe("No checks");
     expect(pullRequestMergeLabel("ready")).toBe("Able to merge");
     expect(pullRequestMergeLabel("blocked")).toBe("Blocked");
@@ -103,6 +127,8 @@ describe("task page helpers", () => {
     expect(pullRequestMergeLabel("checks_failing")).toBe("Checks failed");
     expect(pullRequestMergeLabel("checks_pending")).toBe("Checks pending");
     expect(pullRequestMergeLabel("checks_cancelled")).toBe("Cancelled");
+    expect(pullRequestMergeLabel("checks_required")).toBe("Checks must pass");
+    expect(pullRequestMergeLabel("checking")).toBe("Checking");
     expect(pullRequestMergeLabel("review_required")).toBe("Approval required");
     expect(pullRequestMergeLabel("changes_requested")).toBe("Changes requested");
     expect(pullRequestMergeLabel("draft")).toBe("Draft");

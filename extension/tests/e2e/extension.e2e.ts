@@ -85,18 +85,21 @@ writeFileSync(
   join(fakeBin, "gh"),
   `#!/bin/sh
 if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
-  printf '%s\\n' '{"nameWithOwner":"billy-enrizky/baton-task-fixture"}'
+  printf '%s\\n' '{"nameWithOwner":"billy-enrizky/baton-task-fixture","url":"https://github.com/billy-enrizky/baton-task-fixture"}'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
   printf '%s\\n' '[{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]},{"number":7,"title":"Add the task page","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/7","body":"","state":"OPEN","labels":[]}]'
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
   printf '%s\\n' '[{"number":34,"title":"Wire the PR tab","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/34","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","reviewRequests":[],"latestReviews":[{"author":{"login":"maya"},"state":"APPROVED"}],"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}],"updatedAt":"2026-12-25T00:00:00Z"},{"number":33,"title":"Draft parser","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/33","state":"OPEN","isDraft":true,"reviewDecision":"CHANGES_REQUESTED","reviewRequests":[{"login":"lee"}],"mergeStateStatus":"DIRTY","mergeable":"CONFLICTING","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}],"updatedAt":"2026-12-24T23:00:00Z"}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
   case "$3" in
     12) printf '%s\\n' '{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]}' ;;
     *) exit 1 ;;
@@ -120,7 +123,7 @@ if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   exit 0
 fi
 if [ "$1" = "mr" ] && [ "$2" = "list" ]; then
-  printf '%s\\n' '[{"iid":41,"title":"GitLab fixture merge request","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/merge_requests/41","state":"opened","draft":false,"reviewers":[{"name":"Maya"}],"detailed_merge_status":"ci_must_pass","merge_status":"can_be_merged","head_pipeline":{"status":"failed"},"updated_at":"2026-12-25T00:00:00Z"}]'
+  printf '%s\\n' '[{"iid":41,"title":"GitLab fixture merge request","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/merge_requests/41","state":"opened","draft":false,"reviewers":[{"name":"Maya"}],"detailed_merge_status":"ci_must_pass","merge_status":"can_be_merged","head_pipeline":{"status":"failed"},"updated_at":"2026-12-25T00:00:00Z"},{"iid":42,"title":"GitLab list-only merge request","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/merge_requests/42","state":"opened","draft":false,"reviewers":[{"name":"Maya"}],"detailed_merge_status":"ci_must_pass","merge_status":"can_be_merged","updated_at":"2026-12-24T23:00:00Z"}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
@@ -4789,6 +4792,101 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_TASKS_PR_SCREENSHOT });
     if (previous) await workspace.setViewportSize(previous);
   }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (
+      window as unknown as { __batonOriginalSendMessage?: typeof original }
+    ).__batonOriginalSendMessage = original;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as { request?: { command?: string; args?: { cwd?: string } } }
+      ).request;
+      if (request?.command === "tasks-list") {
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: {
+              cwd: request.args?.cwd ?? "",
+              repo: "billy-enrizky/baton-task-fixture",
+              issues: [],
+              gitlab: [],
+              linear: [],
+              github_error: null,
+              gitlab_error: "the origin remote is not a GitLab repository",
+              linear_error:
+                "Linear API key missing; set LINEAR_API_KEY or linear.apiKeyCommand",
+            },
+          },
+        };
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace
+    .locator('[data-tasks-unsupported="pull-requests"]')
+    .waitFor({ timeout: 15000 });
+  const unsupportedText = await workspace
+    .locator('[data-tasks-unsupported="pull-requests"]')
+    .textContent();
+  if (!unsupportedText?.includes("Restart or update the host")) {
+    throw new Error(`old-host notice is wrong: ${unsupportedText}`);
+  }
+  const unsupportedCount = await workspace
+    .locator("[data-tasks-summary]")
+    .getAttribute("data-pull-request-count");
+  if (unsupportedCount !== "unsupported") {
+    throw new Error(`old-host summary count is wrong: ${unsupportedCount}`);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const saved = (
+      window as unknown as { __batonOriginalSendMessage?: unknown }
+    ).__batonOriginalSendMessage;
+    if (saved) runtime.sendMessage = saved;
+  });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 30000 });
+
+  await workspace
+    .locator('[data-action="tasks-tab"][data-tab="pull-requests"]')
+    .focus();
+  await workspace.keyboard.press("ArrowRight");
+  await workspace.locator('[data-task-panel="issues"]').waitFor({ timeout: 15000 });
+  const focusedAfterRight = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-tab") ?? null,
+  );
+  const tabIndexesAfterRight = await workspace.evaluate(() => ({
+    pullRequests: document
+      .querySelector('[data-action="tasks-tab"][data-tab="pull-requests"]')
+      ?.getAttribute("tabindex"),
+    issues: document
+      .querySelector('[data-action="tasks-tab"][data-tab="issues"]')
+      ?.getAttribute("tabindex"),
+  }));
+  if (
+    focusedAfterRight !== "issues" ||
+    tabIndexesAfterRight.pullRequests !== "-1" ||
+    tabIndexesAfterRight.issues !== "0"
+  ) {
+    throw new Error(
+      `tablist ArrowRight state is wrong: ${JSON.stringify({ focusedAfterRight, tabIndexesAfterRight })}`,
+    );
+  }
+  await workspace.keyboard.press("ArrowLeft");
+  await workspace
+    .locator('[data-task-panel="pull-requests"]')
+    .waitFor({ timeout: 15000 });
+  const focusedAfterLeft = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-tab") ?? null,
+  );
+  if (focusedAfterLeft !== "pull-requests") {
+    throw new Error(`tablist ArrowLeft focus is wrong: ${focusedAfterLeft}`);
+  }
   await workspace.locator('input[name="taskQuery"]').fill("draft parser");
   await workspace.waitForFunction(
     () => document.querySelectorAll("[data-task-pr]").length === 1,
@@ -4869,6 +4967,23 @@ try {
       throw new Error(`GitLab MR row missing ${expected}: ${gitlabPrText}`);
     }
   }
+  const gitlabListOnly = gitlabPrPanel.locator('[data-task-pr="42"]');
+  await gitlabListOnly.waitFor({ timeout: 30000 });
+  const gitlabListOnlyText = await gitlabListOnly.textContent();
+  for (const expected of [
+    "#42",
+    "GitLab list-only merge request",
+    "No review decision",
+    "Maya",
+    "Required",
+    "Checks must pass",
+  ]) {
+    if (!gitlabListOnlyText?.includes(expected)) {
+      throw new Error(
+        `GitLab list-only MR row missing ${expected}: ${gitlabListOnlyText}`,
+      );
+    }
+  }
   const gitlabSummary = await workspace
     .locator("[data-tasks-summary]")
     .evaluate((element) => ({
@@ -4879,7 +4994,7 @@ try {
     }));
   if (
     gitlabSummary.repo !== "billy-enrizky/baton-task-fixture" ||
-    gitlabSummary.prs !== "1" ||
+    gitlabSummary.prs !== "2" ||
     gitlabSummary.github !== "0" ||
     gitlabSummary.gitlab !== "1"
   ) {

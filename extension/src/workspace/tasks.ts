@@ -32,11 +32,11 @@ export type LinearTaskIssue = {
 export type TaskReport = {
   cwd: string;
   repo: string;
-  forge: TaskForge;
+  forge?: TaskForge;
   issues: TaskIssue[];
   gitlab: TaskIssue[];
-  pull_requests: TaskPullRequest[];
-  pull_requests_error: string | null;
+  pull_requests?: TaskPullRequest[];
+  pull_requests_error?: string | null;
   linear: LinearTaskIssue[];
   github_error: string | null;
   gitlab_error: string | null;
@@ -75,7 +75,15 @@ export function taskCounts(report: TaskReport | null) {
   };
 }
 
-export function pullRequestReviewLabel(review: string | null | undefined) {
+export function taskPullRequestListingAvailable(report: TaskReport | null | undefined) {
+  if (!report) return false;
+  return Array.isArray(report.pull_requests) || report.pull_requests_error !== undefined;
+}
+
+export function pullRequestReviewLabel(
+  review: string | null | undefined,
+  reviewerCount = 0,
+) {
   switch (review) {
     case "approved":
       return "Approved";
@@ -84,7 +92,7 @@ export function pullRequestReviewLabel(review: string | null | undefined) {
     case "review_required":
       return "Approval required";
     default:
-      return "No reviewers";
+      return reviewerCount === 0 ? "No reviewers" : "No review decision";
   }
 }
 
@@ -106,7 +114,9 @@ export function pullRequestChecksLabel(checks: string | null | undefined) {
     case "cancelled":
       return "Cancelled";
     case "neutral":
-      return "Unresolved";
+      return "Neutral";
+    case "required":
+      return "Required";
     default:
       return "No checks";
   }
@@ -128,6 +138,10 @@ export function pullRequestMergeLabel(merge: string | null | undefined) {
       return "Checks pending";
     case "checks_cancelled":
       return "Cancelled";
+    case "checks_required":
+      return "Checks must pass";
+    case "checking":
+      return "Checking";
     case "review_required":
       return "Approval required";
     case "changes_requested":

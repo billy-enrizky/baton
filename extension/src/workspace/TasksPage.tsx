@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 import {
   ExternalLinkIcon,
   GitHubLogoIcon,
@@ -16,6 +16,7 @@ import {
   pullRequestReviewersLabel,
   taskCounts,
   taskKey,
+  taskPullRequestListingAvailable,
   type TaskIssue,
   type TaskPullRequest,
   type TaskReport,
@@ -36,6 +37,8 @@ type TasksPageProps = {
 type IssueSource = "github" | "gitlab";
 type TaskTab = "pull-requests" | "issues";
 
+const TASK_TABS: TaskTab[] = ["pull-requests", "issues"];
+
 export function TasksPage({
   report,
   busy,
@@ -48,6 +51,11 @@ export function TasksPage({
 }: TasksPageProps) {
   const [tab, setTab] = useState<TaskTab>("pull-requests");
   const counts = taskCounts(report);
+  const pullRequestListingAvailable = taskPullRequestListingAvailable(report);
+  const pullRequestCount =
+    report && !pullRequestListingAvailable
+      ? "unsupported"
+      : String(counts.pullRequests);
   const forge = report?.forge === "gitlab" ? "gitlab" : "github";
   const pullRequestNoun = forge === "gitlab" ? "merge request" : "pull request";
   const linear = filterTaskIssues(report?.linear ?? [], query);
@@ -183,7 +191,10 @@ export function TasksPage({
         </td>
         <td className="tasks__pr-review">
           <span data-state={pullRequest.review}>
-            {pullRequestReviewLabel(pullRequest.review)}
+            {pullRequestReviewLabel(
+              pullRequest.review,
+              pullRequest.reviewers.length,
+            )}
           </span>
           {reviewers ? <small>{reviewers}</small> : null}
         </td>
@@ -204,6 +215,26 @@ export function TasksPage({
         </td>
       </tr>
     );
+  }
+
+  function onTabKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const current = TASK_TABS.indexOf(tab);
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (current + 1) % TASK_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (current - 1 + TASK_TABS.length) % TASK_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = TASK_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    const nextTab = TASK_TABS[nextIndex];
+    if (!nextTab) return;
+    event.preventDefault();
+    setTab(nextTab);
+    document.getElementById(`tasks-tab-${nextTab}`)?.focus();
   }
 
   return (
@@ -230,7 +261,7 @@ export function TasksPage({
         className="tasks__summary"
         data-tasks-summary
         data-repo={report?.repo ?? ""}
-        data-pull-request-count={counts.pullRequests}
+        data-pull-request-count={pullRequestCount}
         data-github-count={counts.github}
         data-gitlab-count={counts.gitlab}
         data-linear-count={counts.linear}
@@ -240,7 +271,7 @@ export function TasksPage({
           <span>Repository</span>
         </div>
         <div>
-          <strong>{counts.pullRequests}</strong>
+          <strong>{pullRequestCount === "unsupported" ? "-" : counts.pullRequests}</strong>
           <span>{forge === "gitlab" ? "Open MRs" : "Open PRs"}</span>
         </div>
         <div>
@@ -256,13 +287,19 @@ export function TasksPage({
           <span>Linear assigned</span>
         </div>
       </div>
-      <div className="tasks__tabs" role="tablist" aria-label="Tasks views">
+      <div
+        className="tasks__tabs"
+        role="tablist"
+        aria-label="Tasks views"
+        onKeyDown={onTabKeyDown}
+      >
         <button
           type="button"
           role="tab"
           id="tasks-tab-pull-requests"
           aria-selected={tab === "pull-requests"}
           aria-controls="tasks-panel-pull-requests"
+          tabIndex={tab === "pull-requests" ? 0 : -1}
           data-action="tasks-tab"
           data-tab="pull-requests"
           onClick={() => setTab("pull-requests")}
@@ -275,6 +312,7 @@ export function TasksPage({
           id="tasks-tab-issues"
           aria-selected={tab === "issues"}
           aria-controls="tasks-panel-issues"
+          tabIndex={tab === "issues" ? 0 : -1}
           data-action="tasks-tab"
           data-tab="issues"
           onClick={() => setTab("issues")}
@@ -311,7 +349,12 @@ export function TasksPage({
           data-task-panel="pull-requests"
           data-forge={forge}
         >
-          {busy && !report ? (
+          {report && !pullRequestListingAvailable ? (
+            <p className="tasks__empty" data-tasks-unsupported="pull-requests">
+              The running Baton host does not provide this listing yet. Restart
+              or update the host.
+            </p>
+          ) : busy && !report ? (
             <p className="tasks__empty">Loading pull requests...</p>
           ) : report?.pull_requests_error ? (
             <p className="tasks__empty" data-tasks-error="pull-requests">

@@ -1151,8 +1151,12 @@ pub trait BatonAdapter: Send {
     }
     /// Live model discovery. The default empty list tells the caller to keep
     /// the static catalog; only adapters with a reliable catalog endpoint
-    /// override this.
-    async fn list_models(&mut self, _input: ModelListInput) -> Result<Vec<String>> {
+    /// override this. A listing carries the harness-reported reasoning efforts
+    /// for the model when the catalog exposes them.
+    async fn list_models(
+        &mut self,
+        _input: ModelListInput,
+    ) -> Result<Vec<crate::models::ModelListing>> {
         Ok(Vec::new())
     }
     /// Reads an account-level rate-limit snapshot without starting a turn.

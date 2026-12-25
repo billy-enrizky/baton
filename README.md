@@ -12,10 +12,10 @@ Site: https://baton.openbrowser.me
 Docs: https://baton.openbrowser.me/docs
 
 <p align="center">
-  <img src="site/media/switch.gif" alt="Baton terminal demo: /switch lists every harness, then opens each harness model list" width="820">
+  <img src="site/media/switch.gif" alt="Baton terminal demo: /switch lists every harness, then opens its profile and model list" width="820">
 </p>
 
-<p align="center"><em>Every harness and its models in <code>/switch</code>.</em></p>
+<p align="center"><em>Every harness, profile, and model in <code>/switch</code>.</em></p>
 
 ## What it can do
 
@@ -193,7 +193,7 @@ Baton starts the harness, sends the prompt, reads its structured events, and rec
 
 ### 2.1 One conversation, many harnesses
 
-Use `/switch` to change harness, then pick a model. The thread stays the same. The first turn on a new harness gets a bounded handoff built from the conversation and the working tree; after that, the harness resumes its own native session.
+Use `/switch` to change harness, profile, model, and effort. The thread stays the same. The first turn on a new harness gets a bounded handoff built from the conversation and the working tree; after that, the harness resumes its own native session.
 
 ### 2.2 Parallel work with a reviewer gate
 
@@ -280,7 +280,7 @@ The workspace opens in the configured default session mode. Orchestrate is the d
 baton --mode single
 ```
 
-One harness handles every turn. Use `/switch` to change it and `/model` to change the model.
+One harness handles every turn. Use `/switch` to change the harness, profile, model, and effort, or `/model` to change only the model.
 
 ### 4.3 Orchestrate mode
 
@@ -433,7 +433,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | Command | What it does |
 |---|---|
 | `/help` | Show common paths; `/help all` opens the full command list |
-| `/switch` | Pick a harness, then a model, for this thread; `a` adds a configured ACP agent, `s` searches the ACP Registry, Enter imports an npx or uvx entry or installs a verified binary entry after SHA-256, and a new agent is marked `restart to load`. `BATON_ACP_REGISTRY_URL` selects the index and `BATON_ACP_REGISTRY_TOKEN` sends a bearer token to a private HTTPS or loopback registry; redirects stay disabled |
+| `/switch` | Pick a harness, then its profile, model, and effort for this thread; `/switch <provider>` opens that profile step and `/switch <provider> <model>` switches directly. `a` adds a configured ACP agent, `s` searches the ACP Registry, Enter imports an npx or uvx entry or installs a verified binary entry after SHA-256, and a new agent is marked `restart to load`. `BATON_ACP_REGISTRY_URL` selects the index and `BATON_ACP_REGISTRY_TOKEN` sends a bearer token to a private HTTPS or loopback registry; redirects stay disabled |
 | `/model` | Pick a harness, then its model; the list covers that harness's whole catalog, and `/model <id>` sets the current harness directly. An ACP agent that advertises a model list receives the pick through its model option, and a pick the agent declines is reported and replaced on the thread by the model the agent kept |
 | `/image` | Attach a local image to the next prompt on Codex, Claude, Grok, Cursor, OpenCode, Antigravity, or a configured ACP agent: bare `/image` opens a project image picker, `/image <path>` stages one directly, `/image paste` stages the clipboard image, and `/image clear` empties the list; Ctrl+V also stages a clipboard image when the terminal forwards it, and pasting one or more copied image files as paths stages each one up to the same four-image limit while a mixed paste stays text; the transcript draws a small half-block preview under each attached image; png, jpg, jpeg, gif, or webp, at most four and 20 MiB each; after a space, completion offers the project's image paths |
 | `/file` | Attach a local non-image file to the next prompt on an OpenCode 2 single-harness thread: bare `/file` opens the project file picker in attach mode, `/file <path>` stages one directly, and `/file clear` empties the list; after a space, completion offers project file paths without whitespace; at most four, 20 MiB each |

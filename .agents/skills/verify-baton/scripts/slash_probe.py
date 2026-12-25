@@ -25,7 +25,15 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import Screen, binary_identity, pump, reap, set_size, unique_suffix
+from tui_probe import (
+    Screen,
+    binary_identity,
+    pump,
+    reap,
+    set_size,
+    unique_suffix,
+    walk_switch_flow,
+)
 
 
 def screen_text(transcript: bytearray, width: int, height: int) -> str:
@@ -85,6 +93,8 @@ def main() -> int:
         return 2
 
     home = tempfile.mkdtemp(prefix="baton-slash-home-")
+    user_home = Path(home) / "user-home"
+    user_home.mkdir()
     workdir = tempfile.mkdtemp(prefix="baton-slash-cwd-")
     (Path(workdir) / "src" / "parser").mkdir(parents=True)
     (Path(workdir) / "src" / "parser" / "mod.rs").write_text("pub fn parse() {}\n")
@@ -263,6 +273,7 @@ def main() -> int:
         os.chdir(workdir)
         env = os.environ.copy()
         env["BATON_HOME"] = home
+        env["HOME"] = str(user_home)
         env["TERM"] = "xterm-256color"
         env["BATON_EDITOR_CAPTURE"] = str(editor_capture)
         env["BATON_EDITOR_FAIL"] = str(editor_fail)
@@ -373,7 +384,7 @@ def main() -> int:
         for value in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]:
             if value not in model_picker:
                 missing.append(f"model picker known catalog: {value}")
-        model_header = re.search(r"Model: [a-z-]+ (\d+)/(\d+)", model_picker)
+        model_header = re.search(r"Model: [^\n]*?(\d+)/(\d+)", model_picker)
         if model_header is None or int(model_header.group(2)) < 2:
             missing.append("model picker count is at least 2")
         # Count option rows by the model names they show, not by the cursor
@@ -781,8 +792,7 @@ def main() -> int:
             missing.append("profile switch persisted activeProfiles.codex")
         (evidence / "profile-set-screen.txt").write_text(profile_set + "\n")
 
-        os.write(master, b"/switch codex\r")
-        pump(master, 0.8, transcript)
+        walk_switch_flow(master, "codex", transcript, effort=True, settle=0.5)
         profile_switched = screen_text(transcript, args.width, args.height)
         if "single harness: codex" not in profile_switched:
             missing.append("switch to codex after the profile change")
@@ -901,8 +911,7 @@ def main() -> int:
         os.write(master, b"\x1b")
         pump(master, 0.3, transcript)
 
-        os.write(master, b"/switch claude\r")
-        pump(master, 0.8, transcript)
+        walk_switch_flow(master, "claude", transcript, effort=True, settle=0.5)
         if "single harness: claude" not in screen_text(
             transcript, args.width, args.height
         ):

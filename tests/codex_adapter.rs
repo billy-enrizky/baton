@@ -1053,7 +1053,15 @@ async fn fake_server_models(read: tokio::io::DuplexStream, mut write: tokio::io:
                 let result = if cursor.is_none() {
                     json!({
                         "data": [
-                            { "id": "alpha-id", "model": "alpha-model", "hidden": false },
+                            {
+                                "id": "alpha-id",
+                                "model": "alpha-model",
+                                "hidden": false,
+                                "supportedReasoningEfforts": [
+                                    { "reasoningEffort": "low", "description": "fast" },
+                                    { "reasoningEffort": "ultra", "description": "deep" }
+                                ]
+                            },
                             { "id": "hidden-id", "model": "hidden-model", "hidden": true }
                         ],
                         "nextCursor": "page-2"
@@ -1216,7 +1224,17 @@ async fn codex_adapter_lists_visible_models_across_pages() {
     .await
     .expect("model list completes")
     .expect("model list succeeds");
-    assert_eq!(models, vec!["alpha-model", "beta-model"]);
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, vec!["alpha-model", "beta-model"]);
+    assert_eq!(
+        models[0].efforts,
+        vec!["low".to_string(), "ultra".to_string()],
+        "the live model list carries the efforts each model advertises"
+    );
+    assert!(
+        models[1].efforts.is_empty(),
+        "a model with no levels reports none"
+    );
     adapter.dispose().await.unwrap();
 }
 

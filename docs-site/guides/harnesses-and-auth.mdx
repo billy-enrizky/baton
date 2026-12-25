@@ -12,9 +12,9 @@ Baton runs the harness you already installed. This guide covers the harness pick
 /switch
 ```
 
-The picker lists installed harnesses, then the models that harness reports. Choosing a harness does not reset the conversation. The new harness receives a handoff built from the turns it has not seen.
+The picker lists installed harnesses, then that harness's profiles, the live models the chosen profile reports, and the effort levels the chosen model advertises. Choosing a harness does not reset the conversation. The new harness receives a handoff built from the turns it has not seen. `/switch <provider>` opens the profile step for one harness, and a cooling or signed-out profile is labeled before you choose it.
 
-To change only the model, run `/model`. To change the reasoning effort on Codex, Claude, Cursor, Grok, or a configured ACP agent, run `/effort`; `/effort default` clears the override. An ACP agent applies only a level it advertises and names the levels it offers when a different value is refused.
+To change only the model, run `/model`; to manage a profile directly, run `/profile`. To change the reasoning effort on Codex, Claude, Cursor, Grok, or a configured ACP agent, run `/effort`; `/effort default` clears the override. An ACP agent applies only a level it advertises and names the levels it offers when a different value is refused.
 
 ## Choose a billing mode
 

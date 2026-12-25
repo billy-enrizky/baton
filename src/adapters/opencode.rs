@@ -1693,13 +1693,19 @@ impl BatonAdapter for OpenCodeAdapter {
         usage.read(auth_env).await
     }
 
-    async fn list_models(&mut self, input: ModelListInput) -> Result<Vec<String>> {
+    async fn list_models(
+        &mut self,
+        input: ModelListInput,
+    ) -> Result<Vec<crate::models::ModelListing>> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("model-list");
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         let models = provider_catalog(&runtime, &input.cwd).await;
         if !models.is_empty() {
-            return Ok(models);
+            return Ok(models
+                .into_iter()
+                .map(crate::models::ModelListing::id_only)
+                .collect());
         }
         if runtime.version != OpenCodeVersion::V2 {
             return Ok(Vec::new());
@@ -1737,7 +1743,10 @@ impl BatonAdapter for OpenCodeAdapter {
                 }
             }
         }
-        Ok(models)
+        Ok(models
+            .into_iter()
+            .map(crate::models::ModelListing::id_only)
+            .collect())
     }
 
     async fn warm(&mut self, input: crate::adapters::WarmInput) -> Result<()> {
@@ -1865,7 +1874,8 @@ impl BatonAdapter for OpenCodeAdapter {
                     .post(&runtime, &format!("/api/session/{session_id}/model"), body)
                     .await;
                 // opencode >= 2 wraps the prompt text and accepts file parts.
-                let prompt_body = match prompt_body(&input.prompt, std::path::Path::new(&input.cwd)) {
+                let prompt_body = match prompt_body(&input.prompt, std::path::Path::new(&input.cwd))
+                {
                     Ok(body) => body,
                     Err(error) => return fail_start_turn(&runtime, error).await,
                 };

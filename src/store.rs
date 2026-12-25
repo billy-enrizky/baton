@@ -5800,6 +5800,19 @@ impl BatonStore {
         Ok(count.max(0) as usize)
     }
 
+    /// The start stamp a live view clocks for the thread's open turn: a
+    /// running or settling turn first, then the oldest queued one.
+    pub fn open_turn_started_at(&self, thread_id: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT started_at FROM turns WHERE thread_id = ? AND phase IN ('queued', 'running', 'settling') ORDER BY CASE WHEN phase = 'queued' THEN 1 ELSE 0 END, started_at, turn LIMIT 1",
+                params![thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn get_turn_record(&self, thread_id: &str, turn: i64) -> Result<Option<TurnRow>> {
         self.db
             .query_row(
@@ -14705,5 +14718,62 @@ CREATE TABLE audit_events (
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn open_turn_started_at_prefers_the_running_turn_and_clears_when_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "clocked".into(),
+                cwd: dir.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        assert_eq!(store.open_turn_started_at(&thread.id).unwrap(), None);
+        store
+            .submit_turn(&thread.id, ProviderId::Codex, None, "first", false)
+            .unwrap();
+        let first = store.get_turn_record(&thread.id, 1).unwrap().unwrap();
+        assert_eq!(
+            store.open_turn_started_at(&thread.id).unwrap(),
+            Some(first.started_at.clone())
+        );
+        store
+            .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        assert_eq!(store.open_turn_started_at(&thread.id).unwrap(), None);
+
+        store
+            .submit_turn(&thread.id, ProviderId::Codex, None, "second", false)
+            .unwrap();
+        store
+            .set_turn_phase(&thread.id, 2, TurnPhase::Queued)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .start_turn_record_with_profile(&thread.id, 3, ProviderId::Codex, None, None)
+            .unwrap();
+        let queued = store.get_turn_record(&thread.id, 2).unwrap().unwrap();
+        let running = store.get_turn_record(&thread.id, 3).unwrap().unwrap();
+        assert_ne!(queued.started_at, running.started_at);
+        assert_eq!(
+            store.open_turn_started_at(&thread.id).unwrap(),
+            Some(running.started_at.clone())
+        );
+        store
+            .finish_turn_record(&thread.id, 3, TurnPhase::Completed, None)
+            .unwrap();
+        assert_eq!(
+            store.open_turn_started_at(&thread.id).unwrap(),
+            Some(queued.started_at.clone())
+        );
+        store
+            .finish_turn_record(&thread.id, 2, TurnPhase::Interrupted, None)
+            .unwrap();
+        assert_eq!(store.open_turn_started_at(&thread.id).unwrap(), None);
     }
 }

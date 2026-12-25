@@ -494,7 +494,7 @@ const forwardedEnv = {
   BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
-  BATON_DEMO_SLOW_SECONDS: "10",
+  BATON_DEMO_SLOW_SECONDS: "14",
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
   BATON_NATIVE_HOST_NO_AUTOSTART: autoStart ? "0" : "1",
   PATH: `${fakeBin}:/usr/bin:/bin`,
@@ -2057,6 +2057,12 @@ try {
     .locator('.transcript [data-live="true"]')
     .waitFor({ timeout: 30000 });
   budgets.firstTokenMs = Date.now() - turnStarted;
+  const liveWorking = (
+    await workspace.locator('.transcript [data-live="true"] .transcript__worked').textContent()
+  )?.trim();
+  if (!/^Working for \d+s$/.test(liveWorking ?? "")) {
+    throw new Error(`live assistant head did not show the turn clock: ${liveWorking}`);
+  }
   await workspace
     .locator(".transcript")
     .getByText("rewrote the file")
@@ -3858,6 +3864,36 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  // The running turn shows the host's open turn start: "Working for Ns"
+  // appears while the slow turn waits and advances as the clock ticks.
+  await workspace.waitForFunction(
+    () =>
+      /^Working for \d+s$/.test(
+        document.querySelector("[data-working]")?.textContent?.trim() ?? "",
+      ),
+    undefined,
+    { timeout: 5000 },
+  );
+  const firstWorkingLabel = (
+    await workspace.locator("[data-working]").textContent()
+  )?.trim();
+  await workspace.waitForFunction(
+    (previous) => {
+      const label = document.querySelector("[data-working]")?.textContent?.trim() ?? "";
+      return label !== previous && /^Working for \d+s$/.test(label);
+    },
+    firstWorkingLabel,
+    { timeout: 5000 },
+  );
+  if (process.env.BATON_E2E_WORKING_CLOCK_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-working]").scrollIntoViewIfNeeded();
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_WORKING_CLOCK_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   await workspace.bringToFront();
   await workspace.locator(".xterm").scrollIntoViewIfNeeded();
   const ptyBeforeCrash = await workspace.evaluate(async () => {
@@ -3915,6 +3951,16 @@ try {
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.bringToFront();
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  // The clock resumes from the host's turn start after a service worker crash
+  // and reload instead of restarting at zero.
+  await workspace.waitForFunction(
+    () =>
+      /^Working for \d+s$/.test(
+        document.querySelector("[data-working]")?.textContent?.trim() ?? "",
+      ),
+    undefined,
+    { timeout: 5000 },
+  );
   await workspace
     .locator(".transcript")
     .getByText("rewrote the file")

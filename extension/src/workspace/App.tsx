@@ -109,6 +109,7 @@ import {
   skillPublishSummary,
   type McpSyncHarnessId,
 } from "./skills";
+import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
   AUTOMATION_TEMPLATES,
   applyAutomationTemplate,
@@ -413,31 +414,6 @@ function projectInitials(name: string) {
   return `${first}${second}`.toUpperCase();
 }
 
-function formatWorkDuration(milliseconds: number) {
-  const seconds = Math.max(1, Math.round(milliseconds / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  const remainder = seconds % 60;
-  return remainder === 0 ? `${minutes}m` : `${minutes}m ${remainder}s`;
-}
-
-function workedForTurn(messages: Message[], message: Message) {
-  if (message.role !== "assistant") return null;
-  const sameTurn = messages.filter(
-    (entry) => entry.turn === message.turn && entry.id <= message.id,
-  );
-  if (sameTurn[0]?.role === "assistant" && sameTurn[0]?.id !== message.id) return null;
-  const firstAssistant = sameTurn.find((entry) => entry.role === "assistant");
-  if (firstAssistant?.id !== message.id) return null;
-  const times = messages
-    .filter((entry) => entry.turn === message.turn)
-    .map((entry) => Date.parse(entry.created_at))
-    .filter(Number.isFinite);
-  if (times.length < 2) return null;
-  const elapsed = Math.max(...times) - Math.min(...times);
-  return elapsed >= 500 ? formatWorkDuration(elapsed) : null;
-}
-
 function diffStats(diff: string | null) {
   if (!diff) return { files: 0, additions: 0, deletions: 0 };
   let files = 0;
@@ -487,6 +463,8 @@ export function App() {
   const [live, setLive] = useState("");
   const [polling, setPolling] = useState(false);
   const [turnRunning, setTurnRunning] = useState(false);
+  const [turnStartedAt, setTurnStartedAt] = useState<string | null>(null);
+  const [turnClock, setTurnClock] = useState(() => Date.now());
   const [sending, setSending] = useState(false);
   const [steerBusy, setSteerBusy] = useState(false);
   const [turnNotice, setTurnNotice] = useState<string | null>(null);
@@ -1169,6 +1147,7 @@ export function App() {
         void refreshInteractions(thread.id);
         const running = page.running_turns > 0 || Boolean(page.live);
         setTurnRunning(running);
+        setTurnStartedAt(running ? (page.turn_started_at ?? null) : null);
         if (running) sawActivity = true;
         setLive(page.live?.text ?? "");
         const inDrainGrace = Date.now() < drainGraceUntil.current;
@@ -1226,6 +1205,13 @@ export function App() {
       window.clearTimeout(timer);
     };
   }, [polling, thread]);
+
+  useEffect(() => {
+    if (!turnRunning) return;
+    setTurnClock(Date.now());
+    const timer = window.setInterval(() => setTurnClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [turnRunning, turnStartedAt]);
 
   useEffect(() => {
     if (homeView || workspaceSection !== "automations") return;
@@ -2381,6 +2367,7 @@ export function App() {
     setRetryable([]);
     setHandoff(null);
     setTurnRunning(false);
+    setTurnStartedAt(null);
     setTurnNotice(null);
     setPolling(false);
     const settings = projectSettings[projectKey];
@@ -2715,6 +2702,7 @@ export function App() {
     setHandoff(null);
     setPrompt(drafts[summary.id] ?? "");
     setTurnRunning(summary.running_turns > 0);
+    setTurnStartedAt(null);
     setTurnNotice(null);
     setThread(next);
     setPolling(true);
@@ -4307,6 +4295,10 @@ export function App() {
       onClick: () => revealWorkspace("openbrowser"),
     },
   ];
+
+  const workingDuration = turnRunning
+    ? workingForLabel(turnStartedAt, turnClock)
+    : null;
 
   return (
     <div
@@ -7068,7 +7060,7 @@ export function App() {
             <div className="transcript__assistant-head">
               <span className="transcript__worked transcript__worked--live">
                 <span className="live-spinner" aria-hidden="true" />
-                Working
+                {workingDuration ? `Working for ${workingDuration}` : "Working"}
               </span>
             </div>
             <h3 className="sr-only">Assistant</h3>
@@ -7077,7 +7069,7 @@ export function App() {
         ) : turnRunning ? (
           <div className="transcript__working" data-working>
             <span className="live-dot" aria-hidden="true" />
-            Working...
+            {workingDuration ? `Working for ${workingDuration}` : "Working..."}
           </div>
         ) : null}
         {changeStats.files > 0 ? (

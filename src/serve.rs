@@ -7602,6 +7602,7 @@ fn messages(
     }
     let rows = store.list_messages_after(thread, after, limit)?;
     let cursor = rows.last().map(|message| message.id).unwrap_or(after);
+    let turn_started_at = store.open_turn_started_at(thread)?;
     let live = engine
         .and_then(|pool| pool.live_text(grant, thread))
         .map(|text| {
@@ -7624,6 +7625,7 @@ fn messages(
             "thread_id": thread,
             "cursor": cursor,
             "running_turns": store.count_open_turns(Some(thread))?,
+            "turn_started_at": turn_started_at,
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
             "live": live,
         }),
@@ -9530,6 +9532,11 @@ mod tests {
         assert_eq!(page["id"], 14);
         assert_eq!(page["result"]["thread_id"], thread);
         assert_eq!(page["result"]["running_turns"], 1);
+        let open_turn = store
+            .get_turn_record(&thread, 1)
+            .unwrap()
+            .expect("open turn record");
+        assert_eq!(page["result"]["turn_started_at"], open_turn.started_at);
         assert_eq!(page["result"]["messages"].as_array().unwrap().len(), 2);
         assert_eq!(page["result"]["messages"][0]["id"], open_id);
         assert_eq!(page["result"]["messages"][1]["id"], first);
@@ -9600,6 +9607,7 @@ mod tests {
         assert_eq!(page["result"]["live"]["streaming"], true);
         assert_eq!(page["result"]["live"]["provider"], "codex");
         assert_eq!(page["result"]["live"]["turn"], 1);
+        assert!(page["result"]["turn_started_at"].is_null());
         link.live.lock().unwrap().clear(&thread.id);
         let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert!(page["result"]["live"].is_null());

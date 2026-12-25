@@ -4117,6 +4117,7 @@ button:active:not(:disabled) {
   padding: 16px 0;
   color: var(--muted);
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 .transcript__message .message-copy {

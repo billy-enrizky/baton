@@ -47,6 +47,15 @@ export function resolveComposerSelection(
   };
 }
 
+/// Rows the prompt textarea shows. A clicked composer is a long rectangle even
+/// when the draft is short; a compact composer follows its draft lines up to
+/// the same height, so an Escape collapse never hides a line the user typed.
+export function composerFieldRows(expanded: boolean, prompt: string): number {
+  if (expanded) return 8;
+  const lines = prompt.split("\n").length;
+  return Math.min(8, Math.max(1, lines));
+}
+
 export function filterModelOptions(models: string[], query: string) {
   const needle = query.trim().toLowerCase();
   if (!needle) return models;

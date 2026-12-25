@@ -4344,10 +4344,16 @@ button:active:not(:disabled) {
 }
 
 .workspace-shell[data-home="false"][data-section="threads"] .composer__field {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--canvas);
+  padding: 8px 10px;
+  transition: border-color var(--motion-fast) var(--ease-standard);
+}
+
+.workspace-shell[data-home="false"][data-section="threads"] .composer__field:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 
 .workspace-shell[data-home="false"][data-section="threads"] .composer__field textarea {
@@ -4355,7 +4361,7 @@ button:active:not(:disabled) {
   border: 0;
   background: transparent;
   color: var(--canvas-text);
-  padding: 2px 2px 4px;
+  padding: 0;
   font-size: 14px;
   line-height: 1.5;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  composerFieldRows,
   composerSendState,
   composerTriggerLabel,
   filterModelOptions,
@@ -122,5 +123,19 @@ describe("composer selection", () => {
       label: "Send prompt",
       disabled: true,
     });
+  });
+});
+
+describe("composer field rows", () => {
+  test("a clicked box is the long rectangle even with an empty draft", () => {
+    expect(composerFieldRows(true, "")).toBe(8);
+    expect(composerFieldRows(true, "one line")).toBe(8);
+  });
+
+  test("a compact box follows its draft lines up to the expanded height", () => {
+    expect(composerFieldRows(false, "")).toBe(1);
+    expect(composerFieldRows(false, "one line")).toBe(1);
+    expect(composerFieldRows(false, "one\ntwo\nthree")).toBe(3);
+    expect(composerFieldRows(false, Array(12).fill("line").join("\n"))).toBe(8);
   });
 });

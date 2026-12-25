@@ -1,7 +1,8 @@
 const WORKSPACE_PATH = "workspace.html";
 const DEFAULT_TIMEOUT_MS = 15000;
 const LONG_TIMEOUT_MS = 120000;
-const LONG_COMMANDS = new Set(["local-import", "openbrowser-install", "tasks-list", "task-start"]);
+const TASKS_TIMEOUT_MS = 180000;
+const LONG_COMMANDS = new Set(["local-import", "openbrowser-install"]);
 
 type Pending = {
   resolve: (value: unknown) => void;
@@ -54,9 +55,12 @@ function request(request: Record<string, unknown>) {
   const command = typeof request.command === "string" ? request.command : "";
   const message = { ...request, id };
   return new Promise((resolve, reject) => {
-    const timeout = LONG_COMMANDS.has(command)
-      ? LONG_TIMEOUT_MS
-      : DEFAULT_TIMEOUT_MS;
+    const timeout =
+      command === "tasks-list" || command === "task-start"
+        ? TASKS_TIMEOUT_MS
+        : LONG_COMMANDS.has(command)
+          ? LONG_TIMEOUT_MS
+          : DEFAULT_TIMEOUT_MS;
     const timer = setTimeout(() => {
       if (!pending.delete(id)) return;
       reject(new Error("native host timed out"));

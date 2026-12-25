@@ -85,14 +85,21 @@ writeFileSync(
   join(fakeBin, "gh"),
   `#!/bin/sh
 if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
-  printf '%s\\n' '{"nameWithOwner":"billy-enrizky/baton-task-fixture"}'
+  printf '%s\\n' '{"nameWithOwner":"billy-enrizky/baton-task-fixture","url":"https://github.com/billy-enrizky/baton-task-fixture"}'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
   printf '%s\\n' '[{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]},{"number":7,"title":"Add the task page","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/7","body":"","state":"OPEN","labels":[]}]'
   exit 0
 fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
+  printf '%s\\n' '[{"number":34,"title":"Wire the PR tab","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/34","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","reviewRequests":[],"latestReviews":[{"author":{"login":"maya"},"state":"APPROVED"}],"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}],"updatedAt":"2026-12-25T00:00:00Z"},{"number":33,"title":"Draft parser","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/33","state":"OPEN","isDraft":true,"reviewDecision":"CHANGES_REQUESTED","reviewRequests":[{"login":"lee"}],"mergeStateStatus":"DIRTY","mergeable":"CONFLICTING","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}],"updatedAt":"2026-12-24T23:00:00Z"}]'
+  exit 0
+fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  case " $* " in *" --repo github.com/billy-enrizky/baton-task-fixture "*) ;; *) exit 1 ;; esac
   case "$3" in
     12) printf '%s\\n' '{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]}' ;;
     *) exit 1 ;;
@@ -113,6 +120,10 @@ if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
 fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
   printf '%s\\n' '[{"iid":21,"title":"GitLab fixture issue","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/issues/21","description":"The GitLab uploader drops bytes.","state":"opened","labels":["backend"]}]'
+  exit 0
+fi
+if [ "$1" = "mr" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '[{"iid":41,"title":"GitLab fixture merge request","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/merge_requests/41","state":"opened","draft":false,"reviewers":[{"name":"Maya"}],"detailed_merge_status":"ci_must_pass","merge_status":"can_be_merged","head_pipeline":{"status":"failed"},"updated_at":"2026-12-25T00:00:00Z"},{"iid":42,"title":"GitLab list-only merge request","web_url":"https://gitlab.com/billy-enrizky/baton-task-fixture/-/merge_requests/42","state":"opened","draft":false,"reviewers":[{"name":"Maya"}],"detailed_merge_status":"ci_must_pass","merge_status":"can_be_merged","updated_at":"2026-12-24T23:00:00Z"}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
@@ -609,6 +620,87 @@ async function assertComposerContained(page: import("playwright").Page) {
     throw new Error(
       `composer descendants overflow the main column: ${JSON.stringify(result)}`,
     );
+  }
+}
+
+async function settleTransitions(page: import("playwright").Page) {
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((animation) => {
+          const timing = animation.effect?.getComputedTiming();
+          return timing !== undefined && timing.endTime !== Infinity;
+        })
+        .map((animation) => animation.finished.catch(() => undefined)),
+    ),
+  );
+}
+
+async function assertPullRequestTableLayout(
+  page: import("playwright").Page,
+  label: string,
+) {
+  const result = await page.evaluate(() => {
+    const wrap = document.querySelector(".tasks__table-wrap");
+    const table = document.querySelector(".tasks__table");
+    if (!wrap || !table) return null;
+    const panel = table.closest(".tasks__panel")?.getBoundingClientRect();
+    const row = table.querySelector("tbody tr")?.getBoundingClientRect();
+    const headers = Array.from(table.querySelectorAll("thead th")).map((th) => {
+      const rect = th.getBoundingClientRect();
+      return {
+        text: th.textContent?.trim() ?? "",
+        visible: getComputedStyle(th).display !== "none" && rect.width > 0,
+        left: Math.round(rect.left),
+        right: Math.round(rect.right),
+      };
+    });
+    const overflowingCells = Array.from(table.querySelectorAll("tbody td"))
+      .filter((td) => td.scrollWidth > td.clientWidth + 1)
+      .map((td) => td.getAttribute("class") ?? "");
+    return {
+      clientWidth: wrap.clientWidth,
+      scrollWidth: wrap.scrollWidth,
+      panelLeft: panel ? Math.round(panel.left) : null,
+      panelRight: panel ? Math.round(panel.right) : null,
+      rowLeft: row ? Math.round(row.left) : null,
+      rowRight: row ? Math.round(row.right) : null,
+      headers,
+      overflowingCells,
+    };
+  });
+  if (!result) throw new Error(`PR table is missing at ${label}`);
+  const hidden = result.headers.filter((header) => !header.visible);
+  if (hidden.length > 0) {
+    throw new Error(
+      `PR table hides columns at ${label}: ${hidden.map((header) => header.text).join(", ")}`,
+    );
+  }
+  if (result.headers.length !== 6) {
+    throw new Error(
+      `PR table has ${result.headers.length} columns at ${label}: ${JSON.stringify(result.headers)}`,
+    );
+  }
+  if (result.scrollWidth > result.clientWidth + 1) {
+    throw new Error(
+      `PR table scrolls horizontally at ${label}: ${result.scrollWidth} > ${result.clientWidth}`,
+    );
+  }
+  if (result.overflowingCells.length > 0) {
+    throw new Error(
+      `PR cells overflow at ${label}: ${result.overflowingCells.join(", ")}`,
+    );
+  }
+  if (
+    result.panelLeft === null ||
+    result.panelRight === null ||
+    result.rowLeft === null ||
+    result.rowRight === null ||
+    result.rowLeft < result.panelLeft - 1 ||
+    result.rowRight > result.panelRight + 1
+  ) {
+    throw new Error(`PR row leaves its panel at ${label}: ${JSON.stringify(result)}`);
   }
 }
 
@@ -4600,29 +4692,220 @@ try {
   await workspace.locator('[data-auth-banner]').waitFor({ state: "detached", timeout: 15000 });
   await workspace.locator('[data-rail="threads"]').click();
 
-  // Tasks: GitHub issues through the host gh reader, Linear reported as
-  // unconfigured, search, and starting a task creates a worktree thread.
+  // Tasks: pull requests and issues through the host gh reader, Linear
+  // reported as unconfigured, search, and starting an issue creates a
+  // worktree thread.
   await workspace.locator('[data-rail="tasks"]').click();
   await workspace.locator("[data-tasks]").waitFor({ timeout: 15000 });
   await workspace.locator('[data-action="refresh-tasks"]').click();
-  await workspace.locator('[data-task-issue="12"]').waitFor({ timeout: 30000 });
+  await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 30000 });
+  const readyPrText = await workspace.locator('[data-task-pr="34"]').textContent();
+  for (const expected of [
+    "#34",
+    "Wire the PR tab",
+    "Approved",
+    "maya",
+    "Passing",
+    "Able to merge",
+  ]) {
+    if (!readyPrText?.includes(expected)) {
+      throw new Error(`ready PR row missing ${expected}: ${readyPrText}`);
+    }
+  }
+  const draftPr = workspace.locator('[data-task-pr="33"]');
+  if ((await draftPr.getAttribute("data-draft")) !== "true") {
+    throw new Error("draft PR row is not marked draft");
+  }
+  const draftPrText = await draftPr.textContent();
+  for (const expected of [
+    "#33",
+    "Draft parser",
+    "Draft",
+    "Changes requested",
+    "lee",
+    "Failing",
+    "Conflicts",
+  ]) {
+    if (!draftPrText?.includes(expected)) {
+      throw new Error(`draft PR row missing ${expected}: ${draftPrText}`);
+    }
+  }
+  const readyPrHref = await workspace
+    .locator('[data-task-pr="34"] a')
+    .getAttribute("href");
+  if (
+    readyPrHref !==
+    "https://github.com/billy-enrizky/baton-task-fixture/pull/34"
+  ) {
+    throw new Error(`ready PR link is wrong: ${readyPrHref}`);
+  }
+  await workspace.evaluate(() => {
+    const state = window as unknown as {
+      openedUrl?: string;
+      originalOpen?: typeof window.open;
+    };
+    state.openedUrl = "";
+    state.originalOpen = window.open;
+    window.open = ((url?: string | URL) => {
+      state.openedUrl = String(url);
+      return null;
+    }) as typeof window.open;
+  });
+  await workspace.locator('[data-task-pr="34"] .tasks__pr-id').click();
+  const openedPrUrl = await workspace.evaluate(() => {
+    const state = window as unknown as {
+      openedUrl?: string;
+      originalOpen?: typeof window.open;
+    };
+    if (state.originalOpen) window.open = state.originalOpen;
+    return state.openedUrl;
+  });
+  if (
+    openedPrUrl !==
+    "https://github.com/billy-enrizky/baton-task-fixture/pull/34"
+  ) {
+    throw new Error(`PR row did not open its URL: ${openedPrUrl}`);
+  }
   const taskSummary = await workspace
     .locator("[data-tasks-summary]")
     .evaluate((element) => ({
       repo: element.getAttribute("data-repo"),
+      prs: element.getAttribute("data-pull-request-count"),
       github: element.getAttribute("data-github-count"),
       linear: element.getAttribute("data-linear-count"),
     }));
   if (
     taskSummary.repo !== "billy-enrizky/baton-task-fixture" ||
+    taskSummary.prs !== "2" ||
     taskSummary.github !== "2" ||
     taskSummary.linear !== "0"
   ) {
     throw new Error(`unexpected task summary: ${JSON.stringify(taskSummary)}`);
   }
+  await assertPullRequestTableLayout(workspace, "tasks pr 1280x900");
+  if (process.env.BATON_E2E_TASKS_PR_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
+    await assertPullRequestTableLayout(workspace, "tasks pr 1448x1018");
+    await workspace.screenshot({ path: process.env.BATON_E2E_TASKS_PR_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (
+      window as unknown as { __batonOriginalSendMessage?: typeof original }
+    ).__batonOriginalSendMessage = original;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as { request?: { command?: string; args?: { cwd?: string } } }
+      ).request;
+      if (request?.command === "tasks-list") {
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: {
+              cwd: request.args?.cwd ?? "",
+              repo: "billy-enrizky/baton-task-fixture",
+              issues: [],
+              gitlab: [],
+              linear: [],
+              github_error: null,
+              gitlab_error: "the origin remote is not a GitLab repository",
+              linear_error:
+                "Linear API key missing; set LINEAR_API_KEY or linear.apiKeyCommand",
+            },
+          },
+        };
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace
+    .locator('[data-tasks-unsupported="pull-requests"]')
+    .waitFor({ timeout: 15000 });
+  const unsupportedText = await workspace
+    .locator('[data-tasks-unsupported="pull-requests"]')
+    .textContent();
+  if (!unsupportedText?.includes("Restart or update the host")) {
+    throw new Error(`old-host notice is wrong: ${unsupportedText}`);
+  }
+  const unsupportedCount = await workspace
+    .locator("[data-tasks-summary]")
+    .getAttribute("data-pull-request-count");
+  if (unsupportedCount !== "unsupported") {
+    throw new Error(`old-host summary count is wrong: ${unsupportedCount}`);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const saved = (
+      window as unknown as { __batonOriginalSendMessage?: unknown }
+    ).__batonOriginalSendMessage;
+    if (saved) runtime.sendMessage = saved;
+  });
+  await workspace.locator('[data-action="refresh-tasks"]').click();
+  await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 30000 });
+
+  await workspace
+    .locator('[data-action="tasks-tab"][data-tab="pull-requests"]')
+    .focus();
+  await workspace.keyboard.press("ArrowRight");
+  await workspace.locator('[data-task-panel="issues"]').waitFor({ timeout: 15000 });
+  const focusedAfterRight = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-tab") ?? null,
+  );
+  const tabIndexesAfterRight = await workspace.evaluate(() => ({
+    pullRequests: document
+      .querySelector('[data-action="tasks-tab"][data-tab="pull-requests"]')
+      ?.getAttribute("tabindex"),
+    issues: document
+      .querySelector('[data-action="tasks-tab"][data-tab="issues"]')
+      ?.getAttribute("tabindex"),
+  }));
+  if (
+    focusedAfterRight !== "issues" ||
+    tabIndexesAfterRight.pullRequests !== "-1" ||
+    tabIndexesAfterRight.issues !== "0"
+  ) {
+    throw new Error(
+      `tablist ArrowRight state is wrong: ${JSON.stringify({ focusedAfterRight, tabIndexesAfterRight })}`,
+    );
+  }
+  await workspace.keyboard.press("ArrowLeft");
+  await workspace
+    .locator('[data-task-panel="pull-requests"]')
+    .waitFor({ timeout: 15000 });
+  const focusedAfterLeft = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-tab") ?? null,
+  );
+  if (focusedAfterLeft !== "pull-requests") {
+    throw new Error(`tablist ArrowLeft focus is wrong: ${focusedAfterLeft}`);
+  }
+  await workspace.locator('input[name="taskQuery"]').fill("draft parser");
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-task-pr]").length === 1,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-task-pr="33"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="clear-task-query"]').click();
+  await workspace.locator('[data-action="tasks-tab"][data-tab="issues"]').click();
+  await workspace.locator('[data-task-panel="issues"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-task-issue="12"]').waitFor({ timeout: 30000 });
   await workspace.locator('[data-tasks-error="linear"]').waitFor({ timeout: 15000 });
   if (process.env.BATON_E2E_TASKS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
     await workspace.screenshot({ path: process.env.BATON_E2E_TASKS_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
   }
   await workspace.locator('input[name="taskQuery"]').fill("task page");
   await workspace.waitForFunction(
@@ -4651,10 +4934,10 @@ try {
   if (!issueWorktrees.includes("issue-12")) {
     throw new Error(`task worktree missing: ${issueWorktrees.join(", ")}`);
   }
-  // GitLab: a GitLab origin swaps the provider and starts a GitLab issue.
+  // GitLab: a GitLab origin swaps both readers and starts a GitLab issue.
   await workspace.locator('[data-rail="tasks"]').click();
   await workspace.locator("[data-tasks]").waitFor({ timeout: 15000 });
-  await workspace.locator('[data-task-issue="12"]').waitFor({ timeout: 30000 });
+  await workspace.locator('[data-task-pr="34"]').waitFor({ timeout: 30000 });
   Bun.spawnSync(
     [
       "git",
@@ -4666,21 +4949,70 @@ try {
     { cwd: projectDir },
   );
   await workspace.locator('[data-action="refresh-tasks"]').click();
-  await workspace.locator('[data-task-gitlab="21"]').waitFor({ timeout: 30000 });
+  const gitlabPrPanel = workspace.locator(
+    '[data-task-panel="pull-requests"][data-forge="gitlab"]',
+  );
+  await gitlabPrPanel.waitFor({ timeout: 30000 });
+  const gitlabPr = gitlabPrPanel.locator('[data-task-pr="41"]');
+  await gitlabPr.waitFor({ timeout: 30000 });
+  const gitlabPrText = await gitlabPr.textContent();
+  for (const expected of [
+    "#41",
+    "GitLab fixture merge request",
+    "Maya",
+    "Failing",
+    "Checks failed",
+  ]) {
+    if (!gitlabPrText?.includes(expected)) {
+      throw new Error(`GitLab MR row missing ${expected}: ${gitlabPrText}`);
+    }
+  }
+  const gitlabListOnly = gitlabPrPanel.locator('[data-task-pr="42"]');
+  await gitlabListOnly.waitFor({ timeout: 30000 });
+  const gitlabListOnlyText = await gitlabListOnly.textContent();
+  for (const expected of [
+    "#42",
+    "GitLab list-only merge request",
+    "No review decision",
+    "Maya",
+    "Required",
+    "Checks must pass",
+  ]) {
+    if (!gitlabListOnlyText?.includes(expected)) {
+      throw new Error(
+        `GitLab list-only MR row missing ${expected}: ${gitlabListOnlyText}`,
+      );
+    }
+  }
   const gitlabSummary = await workspace
     .locator("[data-tasks-summary]")
     .evaluate((element) => ({
       repo: element.getAttribute("data-repo"),
+      prs: element.getAttribute("data-pull-request-count"),
       github: element.getAttribute("data-github-count"),
       gitlab: element.getAttribute("data-gitlab-count"),
     }));
   if (
     gitlabSummary.repo !== "billy-enrizky/baton-task-fixture" ||
+    gitlabSummary.prs !== "2" ||
     gitlabSummary.github !== "0" ||
     gitlabSummary.gitlab !== "1"
   ) {
     throw new Error(`unexpected gitlab task summary: ${JSON.stringify(gitlabSummary)}`);
   }
+  await assertPullRequestTableLayout(workspace, "tasks gitlab mr 1280x900");
+  if (process.env.BATON_E2E_TASKS_GITLAB_PR_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await settleTransitions(workspace);
+    await assertPullRequestTableLayout(workspace, "tasks gitlab mr 1448x1018");
+    await workspace.screenshot({ path: process.env.BATON_E2E_TASKS_GITLAB_PR_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-action="tasks-tab"][data-tab="issues"]').click();
+  await workspace.locator('[data-task-panel="issues"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-task-gitlab="21"]').waitFor({ timeout: 30000 });
   await workspace.locator('[data-tasks-error="github"]').waitFor({ timeout: 15000 });
   await workspace.locator('[data-task-gitlab="21"] [data-action="start-task"]').click();
   await workspace.waitForFunction(

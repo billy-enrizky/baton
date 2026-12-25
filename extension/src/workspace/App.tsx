@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -450,7 +451,12 @@ export function App() {
   const [attachBusy, setAttachBusy] = useState(false);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const [draftPermission, setDraftPermission] = useState("default");
-  const [taskReport, setTaskReport] = useState<TaskReport | null>(null);
+  const [taskReport, setTaskReport] = useState<{
+    cwd: string;
+    report: TaskReport;
+  } | null>(null);
+  const taskRequestSeq = useRef(0);
+  const taskCwdRef = useRef("");
   const [tasksBusy, setTasksBusy] = useState(false);
   const [taskQuery, setTaskQuery] = useState("");
   const [taskStarting, setTaskStarting] = useState<string | null>(null);
@@ -729,6 +735,11 @@ export function App() {
     threads.find((entry) => !entry.archived)?.cwd ||
     ""
   ).trim();
+  const currentTaskReport =
+    taskReport && taskReport.cwd === taskCwd ? taskReport.report : null;
+  useLayoutEffect(() => {
+    taskCwdRef.current = taskCwd;
+  }, [taskCwd]);
   const activeProjectSettings = projectSettings[activeCwd];
   const projectLabel =
     activeProjectSettings?.name?.trim() || workspaceName(activeCwd);
@@ -1511,16 +1522,23 @@ export function App() {
   async function refreshTasks() {
     const cwdForTasks = taskCwd;
     if (!cwdForTasks) return;
+    const seq = ++taskRequestSeq.current;
     setTasksBusy(true);
     setError(null);
     try {
       const report = await request<TaskReport>("tasks-list", { cwd: cwdForTasks });
-      setTaskReport(report);
+      if (seq !== taskRequestSeq.current || cwdForTasks !== taskCwdRef.current) {
+        return;
+      }
+      setTaskReport({ cwd: cwdForTasks, report });
       setTasksLoadedCwd(cwdForTasks);
     } catch (caught) {
+      if (seq !== taskRequestSeq.current || cwdForTasks !== taskCwdRef.current) {
+        return;
+      }
       setError(String(caught));
     } finally {
-      setTasksBusy(false);
+      if (seq === taskRequestSeq.current) setTasksBusy(false);
     }
   }
 
@@ -6272,7 +6290,7 @@ export function App() {
       ) : null}
       {!homeView && workspaceSection === "tasks" ? (
         <TasksPage
-          report={taskReport}
+          report={currentTaskReport}
           busy={tasksBusy}
           query={taskQuery}
           starting={taskStarting}

@@ -772,6 +772,26 @@ async function waitForUndoClear(page: import("playwright").Page) {
   );
 }
 
+// Playwright's page.waitForFunction does not await Promises returned from an
+// async callback; it treats the Promise object itself as truthy and resolves
+// immediately. Poll via page.evaluate so async chrome.* checks truly wait.
+async function waitForAsyncCondition<Arg>(
+  page: import("playwright").Page,
+  predicate: (arg: Arg) => Promise<boolean>,
+  arg: Arg,
+  label: string,
+  timeoutMs = 15000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await page.evaluate(predicate as (value: unknown) => Promise<boolean>, arg)) {
+      return;
+    }
+    await Bun.sleep(50);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
 async function waitForSendState(
   page: import("playwright").Page,
   state: "ready" | "queue" | "running" | "handoff" | "sending",
@@ -3081,10 +3101,11 @@ try {
         await chrome.windows.update(current.id, { state: "minimized" });
       }
     });
-    await workspace.waitForFunction(
+    await waitForAsyncCondition(
+      workspace,
       async () => (await chrome.windows.getCurrent()).state === "minimized",
       undefined,
-      { timeout: 15000 },
+      "workspace window to minimize",
     );
     await workspace.evaluate(() => {
       document.querySelector<HTMLButtonElement>('[data-action="send"]')?.click();
@@ -3692,7 +3713,8 @@ try {
   if (openedTabId === null) throw new Error("open URL did not create a tab");
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (id) => {
       try {
         await chrome.tabs.get(id);
@@ -3702,7 +3724,7 @@ try {
       }
     },
     openedTabId,
-    { timeout: 15000 },
+    "opened tab undo to close tab",
   );
 
   const closeTarget = await context.newPage();
@@ -3719,7 +3741,8 @@ try {
   await closeRow.locator('[data-action="close-tab"]').click();
   await closeRow.locator('[data-action="confirm-close"]').click();
   await workspace.locator(".undo-bar").waitFor({ timeout: 15000 });
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (id) => {
       try {
         await chrome.tabs.get(id);
@@ -3729,17 +3752,18 @@ try {
       }
     },
     closeTabId,
-    { timeout: 15000 },
+    "confirmed tab close",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (url) => {
       const tabs = await chrome.tabs.query({});
       return tabs.some((tab) => tab.url === url);
     },
     closeUrl,
-    { timeout: 15000 },
+    "closed tab undo restore",
   );
 
   const goneTarget = await context.newPage();
@@ -3779,51 +3803,57 @@ try {
   const organizeRow = workspace.locator(`[data-tab-id="${organizeId}"]`);
 
   await organizeRow.locator('[data-action="tab-more"]').selectOption("pin");
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (id) => (await chrome.tabs.get(id)).pinned,
     organizeId,
-    { timeout: 15000 },
+    "tab pin",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (id) => !(await chrome.tabs.get(id)).pinned,
     organizeId,
-    { timeout: 15000 },
+    "tab unpin undo",
   );
 
   await organizeRow.locator('[data-action="tab-more"]').selectOption("mute");
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (id) => (await chrome.tabs.get(id)).mutedInfo?.muted === true,
     organizeId,
-    { timeout: 15000 },
+    "tab mute",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (id) => (await chrome.tabs.get(id)).mutedInfo?.muted === false,
     organizeId,
-    { timeout: 15000 },
+    "tab unmute undo",
   );
 
   await organizeRow.locator('[data-action="tab-more"]').selectOption("duplicate");
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (url) => {
       const tabs = await chrome.tabs.query({});
       return tabs.filter((tab) => tab.url === url).length === 2;
     },
     organizeUrl,
-    { timeout: 15000 },
+    "tab duplicate",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (url) => {
       const tabs = await chrome.tabs.query({});
       return tabs.filter((tab) => tab.url === url).length === 1;
     },
     organizeUrl,
-    { timeout: 15000 },
+    "tab duplicate undo",
   );
 
   const originalWindowId = await workspace.evaluate(
@@ -3831,17 +3861,19 @@ try {
     organizeId,
   );
   await organizeRow.locator('[data-action="tab-more"]').selectOption("move");
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async ({ id, original }) => (await chrome.tabs.get(id)).windowId !== original,
     { id: organizeId, original: originalWindowId },
-    { timeout: 15000 },
+    "tab move to new window",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async ({ id, original }) => (await chrome.tabs.get(id)).windowId === original,
     { id: organizeId, original: originalWindowId },
-    { timeout: 15000 },
+    "tab move undo",
   );
 
   const discardTarget = await context.newPage();
@@ -3863,23 +3895,25 @@ try {
   if (discardId === null) throw new Error("discard fixture was not listed");
   const discardRow = workspace.locator(`[data-tab-id="${discardId}"]`);
   await discardRow.locator('[data-action="tab-more"]').selectOption("discard");
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (url) => {
       const tabs = await chrome.tabs.query({});
       return tabs.find((tab) => tab.url === url)?.discarded === true;
     },
     discardUrl,
-    { timeout: 15000 },
+    "tab discard",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (url) => {
       const tabs = await chrome.tabs.query({});
       return tabs.find((tab) => tab.url === url)?.discarded === false;
     },
     discardUrl,
-    { timeout: 15000 },
+    "tab discard undo",
   );
 
   const matchOne = await context.newPage();
@@ -3898,23 +3932,25 @@ try {
   const matchRow = workspace.locator(`[data-tab-id="${matchRowId}"]`);
   await matchRow.locator('[data-action="tab-more"]').selectOption("close-origin");
   await workspace.locator('[data-action="confirm-close-origin"]').click();
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (urls) => {
       const tabs = await chrome.tabs.query({});
       return !tabs.some((tab) => tab.url && urls.includes(tab.url));
     },
     [matchUrlOne, matchUrlTwo],
-    { timeout: 15000 },
+    "close-origin tabs removal",
   );
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (urls) => {
       const tabs = await chrome.tabs.query({});
       return urls.every((url) => tabs.some((tab) => tab.url === url));
     },
     [matchUrlOne, matchUrlTwo],
-    { timeout: 15000 },
+    "close-origin undo restore",
   );
 
   await workspace.evaluate(async () => {
@@ -3939,13 +3975,14 @@ try {
     { urls: groupUrls, windowId: groupWindowId },
   );
   for (const url of groupUrls) {
-    await workspace.waitForFunction(
+    await waitForAsyncCondition(
+      workspace,
       async (expected) => {
         const tabs = await chrome.tabs.query({});
         return tabs.some((tab) => tab.url === expected);
       },
       url,
-      { timeout: 15000 },
+      `group fixture ${url}`,
     );
   }
   await workspace.bringToFront();
@@ -3973,7 +4010,8 @@ try {
   );
   const groupError = await workspace.locator(".workspace__error").textContent().catch(() => null);
   if (groupError?.trim()) throw new Error(`tab grouping failed: ${groupError.trim()}`);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (urls) => {
       const tabs = await chrome.tabs.query({});
       const grouped = tabs.filter((tab) => tab.url && urls.includes(tab.url));
@@ -3991,7 +4029,7 @@ try {
       return group.title === "127.0.0.1";
     },
     groupUrls,
-    { timeout: 15000 },
+    "tabs to join group 127.0.0.1",
   );
   const groupTitle = await workspace.evaluate(async (urls) => {
     const tabs = await chrome.tabs.query({});
@@ -4010,7 +4048,8 @@ try {
   if (pinnedGroupId !== -1) throw new Error("grouping moved a pinned tab");
   await workspace.locator('[data-action="undo-tab-action"]').click();
   await waitForUndoClear(workspace);
-  await workspace.waitForFunction(
+  await waitForAsyncCondition(
+    workspace,
     async (urls) => {
       const tabs = await chrome.tabs.query({});
       return tabs
@@ -4018,7 +4057,7 @@ try {
         .every((tab) => tab.groupId === -1);
     },
     groupUrls,
-    { timeout: 15000 },
+    "group undo to ungroup tabs",
   );
   await workspace.evaluate(async (id) => chrome.tabs.remove(id), pinnedId);
 
@@ -4717,17 +4756,41 @@ try {
   await workspace.locator('[data-rail="threads"]').click();
   await selectHarness(workspace, "claude");
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
-  await workspace.waitForFunction(
-    (expected) => {
+  try {
+    await workspace.waitForFunction(
+      (expected) => {
+        const trigger = document.querySelector('[data-action="open-composer-picker"]');
+        return (
+          trigger?.getAttribute("data-harness") === "codex" &&
+          trigger?.getAttribute("data-model") === expected
+        );
+      },
+      savedProjectModel,
+      { timeout: 15000 },
+    );
+  } catch (caught) {
+    const diag = await workspace.evaluate(async () => {
       const trigger = document.querySelector('[data-action="open-composer-picker"]');
-      return (
-        trigger?.getAttribute("data-harness") === "codex" &&
-        trigger?.getAttribute("data-model") === expected
-      );
-    },
-    savedProjectModel,
-    { timeout: 15000 },
-  );
+      const err = document.querySelector(".workspace__error")?.textContent ?? null;
+      const stored = await chrome.storage.local.get([
+        "launchDefaults",
+        "projectSettings",
+        "harnessSelections",
+        "thread",
+      ]);
+      return {
+        harness: trigger?.getAttribute("data-harness"),
+        model: trigger?.getAttribute("data-model"),
+        effort: trigger?.getAttribute("data-effort"),
+        err,
+        stored,
+      };
+    });
+    throw new Error(
+      `new-thread defaults mismatch (expected codex/${savedProjectModel}): ${JSON.stringify(diag)}`,
+      { cause: caught },
+    );
+  }
   await openComposerPicker(workspace);
   await workspace
     .locator('[data-picker-model="gpt-6.3-astra"]')

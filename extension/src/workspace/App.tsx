@@ -95,6 +95,7 @@ import {
   composerFieldRows,
   composerSendState,
   resolveComposerSelection,
+  shouldQueueSubmit,
   type ComposerCatalog,
 } from "./composer";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
@@ -3323,7 +3324,13 @@ export function App() {
     setAttachments([]);
     setTurnNotice(null);
     setRetryable([]);
-    if (turnRunning || polling || queue.length > 0) {
+    if (
+      shouldQueueSubmit({
+        turnRunning,
+        pendingSubmit: pendingSubmit.current?.threadId === target.id,
+        queueLength: queue.length,
+      })
+    ) {
       await request("queue-add", {
         thread: target.id,
         text,
@@ -3372,7 +3379,11 @@ export function App() {
     setError(null);
     try {
       const outbound = withAttachmentMarkers(prompt, attachments);
-      const direct = !(turnRunning || polling || queue.length > 0);
+      const direct = !shouldQueueSubmit({
+        turnRunning,
+        pendingSubmit: Boolean(thread && pendingSubmit.current?.threadId === thread.id),
+        queueLength: queue.length,
+      });
       if (thread && messages.length > 0 && direct) {
         setHandoffBusy(true);
         try {

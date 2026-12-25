@@ -6,6 +6,7 @@ import {
   filterModelOptions,
   pickComposerValue,
   resolveComposerSelection,
+  shouldQueueSubmit,
 } from "../src/workspace/composer";
 
 describe("composer selection", () => {
@@ -137,5 +138,20 @@ describe("composer field rows", () => {
     expect(composerFieldRows(false, "one line")).toBe(1);
     expect(composerFieldRows(false, "one\ntwo\nthree")).toBe(3);
     expect(composerFieldRows(false, Array(12).fill("line").join("\n"))).toBe(8);
+  });
+
+  test("queues only when a turn is active, pending submit, or queued", () => {
+    expect(
+      shouldQueueSubmit({ turnRunning: false, pendingSubmit: false, queueLength: 0 }),
+    ).toBe(false);
+    expect(
+      shouldQueueSubmit({ turnRunning: true, pendingSubmit: false, queueLength: 0 }),
+    ).toBe(true);
+    expect(
+      shouldQueueSubmit({ turnRunning: false, pendingSubmit: true, queueLength: 0 }),
+    ).toBe(true);
+    expect(
+      shouldQueueSubmit({ turnRunning: false, pendingSubmit: false, queueLength: 1 }),
+    ).toBe(true);
   });
 });

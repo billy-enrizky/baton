@@ -450,15 +450,23 @@ export async function discardTab(
     reason,
     true,
   );
+  let discarded: chrome.tabs.Tab | undefined;
   try {
-    await chrome.tabs.discard(tab.id);
+    discarded = await chrome.tabs.discard(tab.id);
   } catch (error) {
     await completeTabAction(actionId, { discarded: false, error: String(error) }, {}).catch(
       () => undefined,
     );
     throw error;
   }
-  await completeTabAction(actionId, { discarded: true }, { tabId: tab.id, url: tab.url });
+  // Chrome replaces the tab id when discarding a tab; record the new id so
+  // undo reloads the discarded tab instead of targeting the dead id.
+  const discardedId = discarded?.id ?? tab.id;
+  await completeTabAction(
+    actionId,
+    { discarded: true, tabId: discardedId },
+    { tabId: discardedId, url: tab.url },
+  );
   return { actionId };
 }
 
@@ -638,8 +646,21 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
   } else if (record.kind === "reload_tab" || record.kind === "discard_tab") {
     const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
     const url = typeof record.undo.url === "string" ? record.undo.url : null;
-    if (tabId !== null && url !== null) {
-      await chrome.tabs.update(tabId, { url }).catch(() => undefined);
+    let targetId = tabId;
+    if (record.kind === "discard_tab" && url !== null) {
+      const existing =
+        targetId !== null ? await chrome.tabs.get(targetId).catch(() => null) : null;
+      if (!existing) {
+        const tabs = await chrome.tabs.query({});
+        targetId = tabs.find((entry) => entry.url === url && entry.discarded)?.id ?? null;
+      }
+    }
+    if (targetId !== null) {
+      if (record.kind === "discard_tab") {
+        await chrome.tabs.reload(targetId).catch(() => undefined);
+      } else if (url !== null) {
+        await chrome.tabs.update(targetId, { url }).catch(() => undefined);
+      }
       result = { reloaded: true };
     }
   } else if (record.kind === "group_tabs") {

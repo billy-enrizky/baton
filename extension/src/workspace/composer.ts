@@ -108,3 +108,15 @@ export function composerSendState(input: {
   }
   return { state: "ready" as const, label: "Send prompt", disabled };
 }
+
+/// Whether a submit should enter the queue instead of starting directly (and
+/// checking handoff preview). Only an active turn, an in-flight submit for the
+/// same thread, or an existing queue forces queueing; an initial message read
+/// poll on an idle opened thread must never skip handoff preview.
+export function shouldQueueSubmit(input: {
+  turnRunning: boolean;
+  pendingSubmit: boolean;
+  queueLength: number;
+}): boolean {
+  return input.turnRunning || input.pendingSubmit || input.queueLength > 0;
+}

@@ -27701,16 +27701,13 @@ fn handle_command(
                     .history
                     .iter()
                     .rev()
-                    .find(|message| message.role == "assistant");
+                    .find(|message| message.role == "assistant" && !message.text.trim().is_empty());
                 match reply {
-                    Some(reply) if !reply.text.trim().is_empty() => {
+                    Some(reply) => {
                         state.overlay = Overlay::CopyPicker {
                             selected: 0,
                             choices: copy_choices_for_reply(&reply.text),
                         };
-                    }
-                    Some(_) => {
-                        state.notice = Some("the latest assistant response is empty".into());
                     }
                     None => {
                         state.notice = Some("no assistant replies to copy yet".into());
@@ -56488,6 +56485,43 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("copied whole response"));
+    }
+
+    #[test]
+    fn copy_without_an_argument_skips_a_blank_latest_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![
+            MessageRow {
+                id: 1,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "older answer\n".into(),
+                created_at: String::new(),
+            },
+            MessageRow {
+                id: 2,
+                thread_id,
+                turn: 2,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: " \n ".into(),
+                created_at: String::new(),
+            },
+        ];
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/copy");
+        let Overlay::CopyPicker { choices, .. } = &state.overlay else {
+            panic!("expected the copy picker for the older non-empty reply");
+        };
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].text, "older answer\n");
     }
 
     #[test]

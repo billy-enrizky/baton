@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import pty
+import shlex
 import shutil
 import subprocess
 import sys
@@ -210,7 +211,7 @@ def main() -> int:
     agent.chmod(0o755)
     codex = bin_dir / "codex"
     codex.write_text(
-        "#!/bin/sh\nexec " + str(sys.executable) + " " + str(agent) + ' "$@"\n'
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(agent))} \"$@\"\n"
     )
     codex.chmod(0o755)
 

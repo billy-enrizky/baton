@@ -2123,8 +2123,18 @@ fn quote_line_body(line: &str) -> Option<&str> {
         .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
 }
 
-fn fence_open(line: &str) -> Option<(u8, usize, Option<String>)> {
-    let trimmed = line.trim_start();
+fn leading_spaces(line: &str) -> Option<usize> {
+    let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 || line.as_bytes().get(spaces) == Some(&b'\t') {
+        None
+    } else {
+        Some(spaces)
+    }
+}
+
+fn fence_open(line: &str) -> Option<(u8, usize, usize, Option<String>)> {
+    let indent = leading_spaces(line)?;
+    let trimmed = &line[indent..];
     let fence = *trimmed.as_bytes().first()?;
     if fence != b'`' && fence != b'~' {
         return None;
@@ -2143,11 +2153,14 @@ fn fence_open(line: &str) -> Option<(u8, usize, Option<String>)> {
         .next()
         .filter(|language| !language.is_empty())
         .map(str::to_owned);
-    Some((fence, count, language))
+    Some((fence, count, indent, language))
 }
 
 fn fence_closes(line: &str, fence: u8, minimum: usize) -> bool {
-    let trimmed = line.trim_start();
+    let Some(indent) = leading_spaces(line) else {
+        return false;
+    };
+    let trimmed = &line[indent..];
     let count = trimmed.bytes().take_while(|byte| *byte == fence).count();
     count >= minimum
         && trimmed
@@ -2155,7 +2168,19 @@ fn fence_closes(line: &str, fence: u8, minimum: usize) -> bool {
             .is_some_and(|rest| rest.trim().is_empty())
 }
 
+fn strip_fence_indent(line: &str, indent: usize) -> &str {
+    let strip = line
+        .bytes()
+        .take_while(|byte| *byte == b' ')
+        .count()
+        .min(indent);
+    &line[strip..]
+}
+
 fn quote_line_has_prose(line: &str) -> bool {
+    if leading_spaces(line).is_none() {
+        return false;
+    }
     let trimmed = line.trim();
     !trimmed.is_empty()
         && !trimmed.chars().all(|character| {
@@ -2172,6 +2197,7 @@ fn collect_code_body(
     mut index: usize,
     fence: u8,
     minimum: usize,
+    indent: usize,
 ) -> (String, usize) {
     let mut content = String::new();
     while index < lines.len() {
@@ -2180,7 +2206,7 @@ fn collect_code_body(
         if fence_closes(body, fence, minimum) {
             break;
         }
-        content.push_str(body);
+        content.push_str(strip_fence_indent(body, indent));
         content.push_str(eol);
     }
     (content, index)
@@ -2202,7 +2228,7 @@ fn collect_quote_targets(lines: &[&str], targets: &mut Vec<CopyTarget>) {
     let mut index = 0usize;
     while index < inner.len() {
         let body = inner[index].0;
-        if let Some((fence, minimum, language)) = fence_open(body) {
+        if let Some((fence, minimum, indent, language)) = fence_open(body) {
             let mut content = String::new();
             index += 1;
             while index < inner.len() {
@@ -2211,7 +2237,7 @@ fn collect_quote_targets(lines: &[&str], targets: &mut Vec<CopyTarget>) {
                 if fence_closes(body, fence, minimum) {
                     break;
                 }
-                content.push_str(body);
+                content.push_str(strip_fence_indent(body, indent));
                 content.push_str(eol);
             }
             inner_targets.push(CopyTarget::Code { language, content });
@@ -2252,8 +2278,8 @@ pub(crate) fn extract_copy_targets(source: &str) -> Vec<CopyTarget> {
             collect_quote_targets(&lines[start..index], &mut targets);
             continue;
         }
-        if let Some((fence, minimum, language)) = fence_open(body) {
-            let (content, next) = collect_code_body(&lines, index + 1, fence, minimum);
+        if let Some((fence, minimum, indent, language)) = fence_open(body) {
+            let (content, next) = collect_code_body(&lines, index + 1, fence, minimum, indent);
             targets.push(CopyTarget::Code { language, content });
             index = next;
             continue;
@@ -2537,6 +2563,28 @@ mod tests {
     }
 
     #[test]
+    fn copy_targets_respect_fence_indentation_and_strip_it_from_content() {
+        assert!(
+            extract_copy_targets("    ```sh\n    x\n    ```\n").is_empty(),
+            "a four-space fence is indented code"
+        );
+        assert_eq!(
+            extract_copy_targets("```sh\na\n    ```\nb\n```\n"),
+            vec![CopyTarget::Code {
+                language: Some("sh".to_string()),
+                content: "a\n    ```\nb\n".to_string(),
+            }]
+        );
+        assert_eq!(
+            extract_copy_targets("  ```py\n  print('hi')\n    more()\n  ```\n"),
+            vec![CopyTarget::Code {
+                language: Some("py".to_string()),
+                content: "print('hi')\n  more()\n".to_string(),
+            }]
+        );
+    }
+
+    #[test]
     fn copy_targets_preserve_nested_quote_markdown_and_source_order() {
         let markdown = "> outer **bold**\n> > inner *quote*\n> ```sh\n> nested()\n> ```\n";
         assert_eq!(
@@ -2558,6 +2606,8 @@ mod tests {
         let markdown = concat!(
             "> >\n\n",
             "> ```sh\n> code()\n> ```\n\n",
+            ">     code()\n\n",
+            "> prose with code\n>     code()\n\n",
             "> quoted prose\n"
         );
         assert_eq!(
@@ -2567,6 +2617,7 @@ mod tests {
                     language: Some("sh".to_string()),
                     content: "code()\n".to_string(),
                 },
+                CopyTarget::Quote("prose with code\n    code()\n".to_string()),
                 CopyTarget::Quote("quoted prose\n".to_string()),
             ]
         );

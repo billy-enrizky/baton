@@ -1,0 +1,43 @@
+# Transcript file links
+
+## Sub-features
+- `/links [query]` opens a picker of the file references a transcript already printed. The rows show `path[:line[:column]]` and the source line context, newest reference first, repeats collapsed, up to 50 rows; the heading shows `links | enter open | N/M | esc close`.
+- The scan reads `path:line[:column]`, `path#Lline`, `path(line[, column])`, `path @ line N`, and quoted `"path", line N[, column N]` / `"path", line N, column N` shapes.
+- An unquoted path whose first folder contains a space is grown left from its second word: `My Docs/a.txt:1:hello`, `rg: My Docs/a.txt:12:needle`, `modified:   My Docs/a.txt:2`, and `ok  My Docs/a.txt:8` all link the whole path. Growth stops at a sibling file (`src/a.ts src/b.ts:2`), a flag (`--flag src/b.ts:4`), a word with a path separator, a file name, or a path name longer than 255 bytes.
+- `ls` shell-quoted names link: `"it's.md"`, `'a!b.md'`, `'a&b.md'`, and the GNU ls escaped apostrophe shape `'it'\''s & co.md'`. A quoted glob (`"src/**/*.ts"`), markup (`"</div>"`), a URL, or a bare word is not a link. A name continued by a `$'...'` chunk is not shortened.
+- `git diff` and `git show` binary lines link the unprefixed repo paths of `Binary files a/old and b/new differ`, including a `/dev/null` side.
+- A remote target (`scp`, `rsync`, `ssh` `user@host:path`, an `IPv6` bracketed host, a quoted remote path, or `host:"/tmp/a b"`) is not a link, while a local path beside it still is. An email sentence (`"bob@x.com: see src/a.rs:4"`), a local `@` file name (`system/foo@bar.service:ExecStart=src/a.rs:5`), and a local package scheme (`pkg@workspace:src/a.rs:12`) keep their local link.
+- A candidate must resolve to an existing regular file under the thread cwd. The picker is the terminal form of a clickable link, and Enter opens the selected file at its line in the configured `VISUAL`/`EDITOR`.
+- The empty state names the picker and says a path:line a turn printed appears here.
+
+## How to get to it (user POV)
+Have a turn print a file reference (for example `My Docs/a.txt:1:hello`), then type `/links` in the TUI. Type `/links <query>` to filter, Up/Down to select, Enter to open the file at its line, Esc to close.
+
+```sh
+baton
+> ask the agent to run rg or git diff
+/links
+/links src
+```
+
+## Driving it with the verification harness
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/links_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence
+```
+
+The probe runs a fake Codex app server on an isolated `BATON_HOME` (default provider `codex`) whose turn prints the spaced folder, the GNU ls escaped name, a remote `scp` target, the git binary line, and the email sentence. It opens `/links`, requires all five rows and no remote row, filters with `/links src`, opens `/links my docs` and presses Enter after the one second view-transition guard, then requires the `opened My Docs/a.txt:2` notice and a stub `vim` receiving `+2` and the resolved spaced path. It spends no model tokens.
+
+The focused parser checks:
+```sh
+cargo test --locked --lib file_links::tests
+```
+
+`slash_sweep.py --only /links --fresh` keeps the empty-state picker on the whole slash surface.
+
+## Gotchas
+- The open Enter is ignored inside the one second view-transition guard after the picker opens, with `enter ignored while the view changes; release it and press again`. A probe that confirms a row must wait past that window.
+- The screen also shows the transcript above the picker, so a probe must scope row checks to the picker box or the raw printed text will match.
+- `/links` scans stored messages as well as live tool rows; a long thread keeps its older pages searchable.
+- A path with a space inside the second folder is not grown: growth only reaches the words before the file name, and every candidate costs one host file check.

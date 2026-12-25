@@ -22800,7 +22800,7 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
 }
 
 fn open_issue_picker(state: &mut TuiState) {
-    if state.running {
+    if turn_in_flight(state) {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
@@ -22897,7 +22897,7 @@ fn apply_issue_picker_event(state: &mut TuiState, event: IssuePickerEvent) {
 }
 
 fn open_linear_issue_picker(state: &mut TuiState) {
-    if state.running {
+    if turn_in_flight(state) {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
@@ -23519,7 +23519,7 @@ fn start_issue_task_with(
     number: u64,
     gh: &std::path::Path,
 ) {
-    if state.running {
+    if turn_in_flight(state) {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
@@ -23563,7 +23563,7 @@ fn begin_issue_task(
 }
 
 fn start_linear_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, identifier: &str) {
-    if state.running {
+    if turn_in_flight(state) {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
@@ -23586,7 +23586,7 @@ fn begin_linear_task(
     store: &Arc<Mutex<BatonStore>>,
     issue: crate::linear::LinearIssue,
 ) {
-    if state.running {
+    if turn_in_flight(state) {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
@@ -23626,7 +23626,7 @@ fn begin_linear_task(
 }
 
 fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSeed) {
-    if state.running {
+    if turn_in_flight(state) {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
@@ -29608,6 +29608,10 @@ fn handle_command(
             state.notice = Some("new thread, unsaved until you send a message".into());
         }
         "/move" => {
+            if turn_in_flight(state) {
+                state.notice = Some("wait for the current turn to finish before moving".into());
+                return;
+            }
             if args.is_empty() {
                 state.notice = Some("use /move <path>".into());
                 return;
@@ -29679,6 +29683,11 @@ fn handle_command(
             state.notice = Some(format!("renamed to {title}"));
         }
         "/worktrees" => {
+            if turn_in_flight(state) {
+                state.notice =
+                    Some("wait for the current turn to finish before managing worktrees".into());
+                return;
+            }
             if !args.is_empty() {
                 state.notice = Some("use /worktrees with no arguments".into());
                 return;
@@ -29877,23 +29886,29 @@ fn handle_command(
                 Err(error) => state.notice = Some(format!("cannot merge back: {error}")),
             }
         }
-        "/task" => match args.first().map(String::as_str) {
-            None => open_issue_picker(state),
-            Some("linear") => match args.get(1) {
-                Some(identifier) => start_linear_task(state, store, identifier),
-                None => open_linear_issue_picker(state),
-            },
-            Some(argument) => match argument.parse::<u64>() {
-                Ok(number) => start_issue_task(state, store, number),
-                Err(_) => {
-                    state.notice = Some(format!(
-                        "usage: /task [issue number] | /task linear <identifier>; {argument:?} is not an issue number"
-                    ));
-                }
-            },
-        },
+        "/task" => {
+            if turn_in_flight(state) {
+                state.notice = Some("wait for the current turn to finish before starting a task".into());
+                return;
+            }
+            match args.first().map(String::as_str) {
+                None => open_issue_picker(state),
+                Some("linear") => match args.get(1) {
+                    Some(identifier) => start_linear_task(state, store, identifier),
+                    None => open_linear_issue_picker(state),
+                },
+                Some(argument) => match argument.parse::<u64>() {
+                    Ok(number) => start_issue_task(state, store, number),
+                    Err(_) => {
+                        state.notice = Some(format!(
+                            "usage: /task [issue number] | /task linear <identifier>; {argument:?} is not an issue number"
+                        ));
+                    }
+                },
+            }
+        }
         "/worktree" => {
-            if state.running {
+            if turn_in_flight(state) {
                 state.notice =
                     Some("wait for the current turn to finish before creating a worktree".into());
                 return;
@@ -30119,6 +30134,10 @@ fn handle_command(
             }
         }
         "/import" => {
+            if turn_in_flight(state) {
+                state.notice = Some("wait for the current turn to finish before importing".into());
+                return;
+            }
             if !args.is_empty() {
                 state.notice = Some("use /import".into());
                 return;
@@ -30140,6 +30159,11 @@ fn handle_command(
             });
         }
         "/sessions" | "/resume" => {
+            if turn_in_flight(state) {
+                state.notice =
+                    Some(format!("wait for the current turn to finish before using {command}"));
+                return;
+            }
             let provider = match (args.first().map(String::as_str), args.len()) {
                 (None, _) => None,
                 (Some("claude"), 1) => Some(ProviderId::Claude),
@@ -64249,6 +64273,120 @@ mod tests {
     }
 
     #[test]
+    fn during_task_disabled_commands_wait_for_the_turn_to_finish() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+
+        handle_command(&mut state, &store, &sender, "/import");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the current turn to finish before importing")
+        );
+        assert!(
+            !state.local_import_pending,
+            "no import starts during a turn"
+        );
+
+        handle_command(&mut state, &store, &sender, "/resume");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the current turn to finish before using /resume")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        handle_command(&mut state, &store, &sender, "/sessions");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the current turn to finish before using /sessions")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        handle_command(&mut state, &store, &sender, "/worktree title");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the current turn to finish before creating a worktree")
+        );
+
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the current turn to finish before managing worktrees")
+        );
+
+        handle_command(&mut state, &store, &sender, "/move /tmp");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the current turn to finish before moving")
+        );
+
+        for command in ["/task 7", "/task bogus", "/task linear ENG-1"] {
+            handle_command(&mut state, &store, &sender, command);
+            assert_eq!(
+                state.notice.as_deref(),
+                Some("wait for the current turn to finish before starting a task"),
+                "{command}"
+            );
+        }
+        for command in ["/import extra", "/sessions bogus", "/resume bogus"] {
+            handle_command(&mut state, &store, &sender, command);
+            assert!(
+                state
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("wait for the current turn")),
+                "{command}: {:?}",
+                state.notice
+            );
+        }
+        assert!(!state.local_import_pending);
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn a_pending_submit_disables_the_during_task_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.submit_pending = true;
+
+        for (command, notice) in [
+            (
+                "/import",
+                "wait for the current turn to finish before importing",
+            ),
+            (
+                "/resume",
+                "wait for the current turn to finish before using /resume",
+            ),
+            (
+                "/worktree title",
+                "wait for the current turn to finish before creating a worktree",
+            ),
+            (
+                "/worktrees",
+                "wait for the current turn to finish before managing worktrees",
+            ),
+            (
+                "/move /tmp",
+                "wait for the current turn to finish before moving",
+            ),
+            (
+                "/task 7",
+                "wait for the current turn to finish before starting a task",
+            ),
+        ] {
+            handle_command(&mut state, &store, &sender, command);
+            assert_eq!(state.notice.as_deref(), Some(notice), "{command}");
+        }
+        assert!(!state.local_import_pending);
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
     fn a_local_import_event_names_sessions_mcp_skills_and_settings() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -83151,7 +83289,7 @@ exit 1
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("wait for the current work"));
+            .contains("wait for the current turn to finish before moving"));
         state.running = false;
         state.notice = None;
         handle_command(&mut state, &store, &sender, "/move /definitely/not/here");

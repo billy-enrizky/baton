@@ -941,6 +941,209 @@ body {
   white-space: pre-wrap;
 }
 
+.queue-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.queue-edit-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.queue-edit-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--canvas-text);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.commit-box {
+  margin-top: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 10px 12px;
+}
+
+.commit-box summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--canvas-text);
+}
+
+.commit-box__body {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.commit-box__body label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.commit-box__body input,
+.commit-box__body select {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.commit-box__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.commit-box__actions button {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.commit-box__actions button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.commit-box__confirm {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.checks__pr {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.checks__pr-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.checks__pr-number {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.checks__pr-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checks__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.checks__summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.checks__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.checks__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.checks__name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checks__name a {
+  color: var(--canvas-text);
+  text-decoration: none;
+}
+
+.checks__name a:hover {
+  text-decoration: underline;
+}
+
+.checks__pill {
+  flex-shrink: 0;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.checks__pill--pass {
+  border-color: color-mix(in srgb, #2ea043 45%, var(--border));
+  color: #3fb950;
+}
+
+.checks__pill--fail {
+  border-color: color-mix(in srgb, #f85149 45%, var(--border));
+  color: #f85149;
+}
+
+.checks__pill--pending {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent);
+}
+
 .terminal-section {
   padding-top: 24px;
 }
@@ -1627,6 +1830,7 @@ textarea:focus-visible {
 
 .right-panel[data-active="files"] .right-panel__body > [data-surface="files"],
 .right-panel[data-active="changes"] .right-panel__body > [data-surface="changes"],
+.right-panel[data-active="checks"] .right-panel__body > [data-surface="checks"],
 .right-panel[data-active="worktrees"] .right-panel__body > [data-surface="worktrees"],
 .right-panel[data-active="usage"] .right-panel__body > [data-surface="usage"],
 .right-panel[data-active="activity"] .right-panel__body > [data-surface="activity"],
@@ -3781,6 +3985,7 @@ button:active:not(:disabled) {
 .workspace-shell[data-home="false"] .workspace .workspace-surfaces,
 .workspace-shell[data-home="false"] .workspace .files,
 .workspace-shell[data-home="false"] .workspace .changes,
+.workspace-shell[data-home="false"] .workspace .checks,
 .workspace-shell[data-home="false"] .workspace .usage,
 .workspace-shell[data-home="false"] .workspace .activity,
 .workspace-shell[data-home="false"] .workspace .worktrees,
@@ -5004,6 +5209,7 @@ button:active:not(:disabled) {
 /* Details and lists inside panels share the same quiet surfaces. */
 .right-panel__body .files,
 .right-panel__body .changes,
+.right-panel__body .checks,
 .right-panel__body .worktrees,
 .right-panel__body .usage,
 .right-panel__body .activity,

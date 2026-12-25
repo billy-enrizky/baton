@@ -2151,7 +2151,9 @@ fn handle_socket_line_with_pty(
             | "queue-add"
             | "queue-clear"
             | "queue-delete"
+            | "queue-edit"
             | "queue-drain"
+            | "git-commit"
             | "steer"
             | "interrupt"
             | "session-import"
@@ -3509,6 +3511,14 @@ fn handle_socket_line_with_pty(
     if command == "git-settings" {
         return crate::host_commands::git_settings(id, &value);
     }
+    if command == "git-checks" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return crate::host_commands::git_checks(store, grant, id, &value);
+    }
+    if command == "git-commit" {
+        let grant = grant.expect("git-commit requires a verified grant");
+        return crate::host_commands::git_commit(store, engine, &grant, id, &value);
+    }
     if command == "git-settings-set" {
         let grant = grant.expect("git-settings-set requires a verified grant");
         return crate::host_commands::set_git_settings(store, engine, &grant.grant_id, id, &value);
@@ -3726,6 +3736,10 @@ fn handle_socket_line_with_pty(
         let grant = grant.expect("queue-delete requires a verified grant");
         return queue_delete_request(store, engine, &grant, id, &value);
     }
+    if command == "queue-edit" {
+        let grant = grant.expect("queue-edit requires a verified grant");
+        return queue_edit_request(store, engine, &grant, id, &value);
+    }
     if command == "queue-drain" {
         let grant = grant.expect("queue-drain requires a verified grant");
         return queue_drain_request(store, engine, &grant, id, &value);
@@ -3861,6 +3875,7 @@ const ANSWER_OPERATION: &str = "answer";
 const QUEUE_ADD_OPERATION: &str = "queue-add";
 const QUEUE_CLEAR_OPERATION: &str = "queue-clear";
 const QUEUE_DELETE_OPERATION: &str = "queue-delete";
+const QUEUE_EDIT_OPERATION: &str = "queue-edit";
 const QUEUE_DRAIN_OPERATION: &str = "queue-drain";
 const STEER_OPERATION: &str = "steer";
 const INTERRUPT_OPERATION: &str = "interrupt";
@@ -5991,6 +6006,98 @@ fn queue_delete_request(
             format!("no queued message {queue_id} matches thread {}", thread.id),
         ),
         Ok(crate::store::QueueDeleteOutcome::Conflict(error)) => {
+            error_response(id, "idempotency_conflict", error)
+        }
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
+}
+
+fn queue_edit_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let (thread, args) = match queue_target(store, grant, id.clone(), value) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let queue_id = match args.get("id") {
+        Some(value) => match value.as_i64().filter(|id| *id > 0) {
+            Some(id) => id,
+            None => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "queue-edit args.id must be a positive integer",
+                )
+            }
+        },
+        None => return error_response(id, "malformed_line", "queue-edit args.id is required"),
+    };
+    let text = match args.get("text").and_then(Value::as_str) {
+        Some(text) if text.len() > 65536 => {
+            return error_response(
+                id,
+                "malformed_line",
+                "queue-edit args.text is too long (max 65536 bytes)",
+            )
+        }
+        Some(text) if !text.trim().is_empty() => text.to_string(),
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "queue-edit args.text must be a non-empty string",
+            )
+        }
+    };
+    let key = match request_key(&args, &id) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let body = json!({
+        "thread_id": thread.id,
+        "queue_id": queue_id,
+        "text": text,
+        "edited": true,
+        "replayed": false,
+    });
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&thread.id),
+        Some(&thread.id),
+        crate::audit::AuditAction::QueueEdit,
+        &json!({ "queue_id": queue_id }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let body_text = body.to_string();
+    match store.edit_queued_message_with_audit(
+        &crate::store::QueueEditParams {
+            thread_id: &thread.id,
+            id: queue_id,
+            new_text: &text,
+            key,
+            operation: QUEUE_EDIT_OPERATION,
+            response: &body_text,
+        },
+        &event,
+    ) {
+        Ok(crate::store::QueueEditOutcome::Edited { .. }) => response(id, body),
+        Ok(crate::store::QueueEditOutcome::Replayed(stored)) => replay_response(id, &stored),
+        Ok(crate::store::QueueEditOutcome::Missing) => error_response(
+            id,
+            "not_found",
+            format!("no queued message {queue_id} matches thread {}", thread.id),
+        ),
+        Ok(crate::store::QueueEditOutcome::Conflict(error)) => {
             error_response(id, "idempotency_conflict", error)
         }
         Err(error) => error_response(id, "internal", error.to_string()),
@@ -12532,6 +12639,151 @@ exit 1
             vec!["first", "third"],
             "a reused key cannot delete another queue row"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_edit_updates_one_row_in_place_replays_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "queue edit".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.enqueue_message(&thread.id, "first").unwrap();
+        store.enqueue_message(&thread.id, "second").unwrap();
+        store.enqueue_message(&thread.id, "third").unwrap();
+        let entries = store.list_queued_message_entries(&thread.id).unwrap();
+
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let engine = EnginePool::from_link(link);
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let denied = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                1,
+                "queue-edit",
+                &format!(
+                    r#"{{"thread":"{}","id":{},"text":"edited","idempotency_key":"qe-read"}}"#,
+                    thread.id, entries[1].id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+
+        let blank = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                2,
+                "queue-edit",
+                &format!(
+                    r#"{{"thread":"{}","id":{},"text":"   ","idempotency_key":"qe-blank"}}"#,
+                    thread.id, entries[1].id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(blank["error"]["code"], "malformed_line");
+
+        let edited = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                3,
+                "queue-edit",
+                &format!(
+                    r#"{{"thread":"{}","id":{},"text":"second revised","idempotency_key":"qe-1"}}"#,
+                    thread.id, entries[1].id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+        assert_eq!(edited["result"]["edited"], true);
+        assert_eq!(edited["result"]["queue_id"], entries[1].id);
+        assert_eq!(edited["result"]["text"], "second revised");
+        assert_eq!(edited["result"]["replayed"], false);
+
+        let replayed = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                4,
+                "queue-edit",
+                &format!(
+                    r#"{{"thread":"{}","id":{},"text":"should not overwrite","idempotency_key":"qe-1"}}"#,
+                    thread.id, entries[1].id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(replayed["ok"], true, "{replayed}");
+        assert_eq!(replayed["result"]["replayed"], true);
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["first", "second revised", "third"]
+        );
+
+        let missing = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                5,
+                "queue-edit",
+                &format!(
+                    r#"{{"thread":"{}","id":99999,"text":"missing","idempotency_key":"qe-missing"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(missing["error"]["code"], "not_found");
+
+        let audit: Vec<_> = store
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.action == "queue.edit")
+            .collect();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].actor, operate.summary.grant_id);
+        assert_eq!(audit[0].scope, crate::audit::OPERATE_SCOPE);
     }
 
     #[cfg(unix)]

@@ -401,18 +401,54 @@ export type InterruptResult = {
   replayed?: boolean;
 };
 
+import { isTransportError, type TransportHealthEvent } from "./hostHealth";
+
 let nextId = 1;
+const transportListeners = new Set<(event: TransportHealthEvent) => void>();
+
+export function subscribeTransportHealth(
+  listener: (event: TransportHealthEvent) => void,
+) {
+  transportListeners.add(listener);
+  return () => {
+    transportListeners.delete(listener);
+  };
+}
+
+function emitTransportHealth(event: TransportHealthEvent) {
+  for (const listener of transportListeners) {
+    listener(event);
+  }
+}
 
 export async function request<T>(
   command: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
   const id = nextId++;
-  const reply = await chrome.runtime.sendMessage({
-    type: "baton-request",
-    request: { v: 1, kind: "request", id, command, args },
-  });
-  if (!reply?.ok) throw new Error(reply?.error ?? "bridge error");
+  let reply: {
+    ok?: boolean;
+    error?: string;
+    response?: { ok?: boolean; result?: unknown; error?: { message?: string } };
+  };
+  try {
+    reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: { v: 1, kind: "request", id, command, args },
+    });
+  } catch (caught) {
+    const detail = String(caught);
+    emitTransportHealth({ ok: false, detail });
+    throw new Error(detail);
+  }
+  if (!reply?.ok) {
+    const detail = reply?.error ?? "bridge error";
+    if (isTransportError(detail)) {
+      emitTransportHealth({ ok: false, detail });
+    }
+    throw new Error(detail);
+  }
+  emitTransportHealth({ ok: true });
   if (!reply.response?.ok) {
     throw new Error(reply.response?.error?.message ?? "host error");
   }

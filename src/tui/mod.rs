@@ -1288,6 +1288,14 @@ enum CompactEvent {
     },
 }
 
+/// The compaction a user picked during a running turn. It runs when that
+/// thread's turn finishes so the live stream is never compacted underneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingCompact {
+    Native,
+    Stored,
+}
+
 enum NativeRewindEvent {
     Done {
         request: u64,
@@ -3115,6 +3123,9 @@ pub struct TuiState {
     compact_receiver: std::sync::mpsc::Receiver<CompactEvent>,
     compact_request: u64,
     compact_running: bool,
+    /// A compaction chosen during a running turn, by thread, to run when that
+    /// thread's turn finishes.
+    pending_compacts: std::collections::HashMap<String, PendingCompact>,
     native_rewind_request: u64,
     native_rewind_deadline: Option<Instant>,
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
@@ -3621,6 +3632,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         compact_receiver,
         compact_request: 0,
         compact_running: false,
+        pending_compacts: std::collections::HashMap::new(),
         native_rewind_request: 0,
         native_rewind_deadline: None,
         files_picker_sender,
@@ -5801,6 +5813,7 @@ fn apply_engine_event(
                     .iter()
                     .find(|tab| tab.id() == thread_id)
                     .map(|tab| tab.title().to_string());
+                let queued_compact = state.pending_compacts.remove(&thread_id);
                 if let Some(title) = title {
                     let run = state.background_runs.entry(thread_id.clone()).or_default();
                     run.running = false;
@@ -5818,7 +5831,31 @@ fn apply_engine_event(
                             .list_recent_messages(&thread_id, HISTORY_PAGE)
                             .unwrap_or_default();
                     }
-                    if ok {
+                    if !ok {
+                        let detail = error.unwrap_or_else(|| "unknown error".into());
+                        state.notice = Some(format!("background turn in {title} failed: {detail}"));
+                    }
+                    if queued_compact.is_some() {
+                        clear_queued_compact_notice(state);
+                    }
+                    if let Some(choice) = queued_compact {
+                        run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
+                        let waiting = store
+                            .lock()
+                            .unwrap()
+                            .list_queued_messages(&thread_id)
+                            .unwrap_or_default()
+                            .len();
+                        if waiting > 0 {
+                            let prefix = state.notice.take();
+                            state.notice = Some(join_notices(
+                                prefix,
+                                format!(
+                                    "{waiting} queued message(s) kept for {title}; switch to that tab to send"
+                                ),
+                            ));
+                        }
+                    } else if ok {
                         background_queue_advance(
                             state,
                             store,
@@ -5826,9 +5863,6 @@ fn apply_engine_event(
                             &thread_id,
                             &title,
                         );
-                    } else {
-                        let detail = error.unwrap_or_else(|| "unknown error".into());
-                        state.notice = Some(format!("background turn in {title} failed: {detail}"));
                     }
                 }
                 return;
@@ -5884,9 +5918,17 @@ fn apply_engine_event(
             if !ok && phase == TurnPhase::Failed {
                 queue_limit_resume(state, store);
             }
-            // Only advance the queue after a clean turn. A failure or an
-            // interrupt should not automatically fire the next prompt.
-            if ok {
+            let queued_compact = state.pending_compacts.remove(&state.thread.id);
+            if queued_compact.is_some() {
+                clear_queued_compact_notice(state);
+            }
+            if let Some(choice) = queued_compact {
+                run_queued_compact(state, store, choice);
+            }
+            // Only advance the queue after a clean turn. A failure, an
+            // interrupt, or a queued compaction holds the next prompt so the
+            // compacted context is what the next turn starts from.
+            if ok && queued_compact.is_none() {
                 let next = store
                     .lock()
                     .unwrap()
@@ -5907,14 +5949,13 @@ fn apply_engine_event(
                 }
             } else if !state.queued_messages.is_empty() {
                 let waiting = state.queued_messages.len();
-                let prefix = state.notice.take().unwrap_or_default();
-                state.notice = Some(if prefix.is_empty() {
-                    format!("{waiting} queued message(s) kept; press enter to send")
-                } else {
-                    format!("{prefix}. {waiting} queued message(s) kept; press enter to send")
-                });
+                let prefix = state.notice.take();
+                state.notice = Some(join_notices(
+                    prefix,
+                    format!("{waiting} queued message(s) kept; press enter to send"),
+                ));
             }
-            if ok && state.queued_messages.is_empty() {
+            if ok && queued_compact.is_none() && state.queued_messages.is_empty() {
                 let latest = state
                     .history
                     .iter()
@@ -6176,15 +6217,25 @@ fn apply_engine_event(
                     state.pre_tool_blocks.clear();
                     state.tool_lines.clear();
                 }
-                if retry {
-                    state.notice = Some(format!("{reason}; retry not queued"));
+                let queued_compact = state.pending_compacts.remove(&state.thread.id);
+                if queued_compact.is_some() {
+                    clear_queued_compact_notice(state);
+                }
+                if let Some(choice) = queued_compact {
+                    run_queued_compact(state, store, choice);
+                }
+                let after = if retry {
+                    format!("{reason}; retry not queued")
                 } else {
                     enqueue_message(state, store, text);
-                    state.notice = Some(format!(
-                        "{reason}; queued ({} waiting)",
-                        state.queued_messages.len()
-                    ));
-                }
+                    format!("{reason}; queued ({} waiting)", state.queued_messages.len())
+                };
+                state.notice = if queued_compact.is_some() {
+                    let prior = state.notice.take();
+                    Some(join_notices(prior, after))
+                } else {
+                    Some(after)
+                };
             } else {
                 if let Some(run) = state.background_runs.get_mut(&thread_id) {
                     run.running = false;
@@ -6195,18 +6246,29 @@ fn apply_engine_event(
                     run.pre_tool_blocks.clear();
                     run.tool_lines.clear();
                 }
-                if !retry {
-                    let _ = store.lock().unwrap().enqueue_message(&thread_id, &text);
-                }
                 let title = state
                     .open_tabs
                     .iter()
                     .find(|tab| tab.id() == thread_id)
                     .map(|tab| tab.title().to_string())
                     .unwrap_or_else(|| thread_id[..8.min(thread_id.len())].to_string());
-                state.notice = Some(format!(
-                    "background turn in {title} rejected: {reason}; queued again"
-                ));
+                let queued_compact = state.pending_compacts.remove(&thread_id);
+                if queued_compact.is_some() {
+                    clear_queued_compact_notice(state);
+                }
+                if let Some(choice) = queued_compact {
+                    run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
+                }
+                if !retry {
+                    let _ = store.lock().unwrap().enqueue_message(&thread_id, &text);
+                }
+                let after = format!("background turn in {title} rejected: {reason}; queued again");
+                state.notice = if queued_compact.is_some() {
+                    let prior = state.notice.take();
+                    Some(join_notices(prior, after))
+                } else {
+                    Some(after)
+                };
             }
         }
         EngineEvent::SteerDelivered { thread_id, text } => {
@@ -8948,6 +9010,7 @@ fn order_worker_tabs(state: &mut TuiState) {
 
 fn forget_tab_layout(state: &mut TuiState, thread_id: &str) {
     forget_view_visits(state, thread_id);
+    state.pending_compacts.remove(thread_id);
     let closes_pair =
         state.thread.id == thread_id || state.secondary_tab.as_deref() == Some(thread_id);
     state.open_tabs.retain(|tab| tab.id() != thread_id);
@@ -15069,12 +15132,20 @@ fn handle_key(
                         }
                         None => {
                             state.overlay = Overlay::None;
-                            start_native_compact(state);
+                            if turn_in_flight(state) {
+                                queue_compact(state, PendingCompact::Native);
+                            } else {
+                                start_native_compact(state);
+                            }
                         }
                     }
                 } else {
                     state.overlay = Overlay::None;
-                    compact_stored_history(state, store);
+                    if turn_in_flight(state) {
+                        queue_compact(state, PendingCompact::Stored);
+                    } else {
+                        compact_stored_history(state, store);
+                    }
                 }
             }
             _ => state.overlay = Overlay::CompactPicker { selected },
@@ -21490,23 +21561,30 @@ fn compact_provider_name(provider: ProviderId) -> String {
     }
 }
 
-fn compact_harness_name(state: &TuiState) -> String {
-    if state.thread.provider_key.builtin().is_none() {
-        state.thread.provider_key.to_string()
+fn compact_harness_name_for(thread: &ThreadRow) -> String {
+    if thread.provider_key.builtin().is_none() {
+        thread.provider_key.to_string()
     } else {
-        compact_provider_name(state.thread.current_provider)
+        compact_provider_name(thread.current_provider)
     }
 }
 
-fn compact_native_reason(state: &TuiState) -> Option<String> {
-    let provider = state.thread.current_provider;
-    if crate::provider_runtime::is_configured_droid_agent(&state.home, &state.thread.provider_key) {
-        let name = compact_harness_name(state);
-        return match state
-            .store
+fn compact_harness_name(state: &TuiState) -> String {
+    compact_harness_name_for(&state.thread)
+}
+
+fn compact_native_reason_for(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &std::path::Path,
+    thread: &ThreadRow,
+) -> Option<String> {
+    let provider = thread.current_provider;
+    if crate::provider_runtime::is_configured_droid_agent(home, &thread.provider_key) {
+        let name = compact_harness_name_for(thread);
+        return match store
             .lock()
             .unwrap()
-            .get_provider_session(&state.thread.id, state.thread.provider_key.clone())
+            .get_provider_session(&thread.id, thread.provider_key.clone())
         {
             Ok(Some(_)) => None,
             Ok(None) => Some(format!("no {name} session yet; send a turn first")),
@@ -21518,16 +21596,31 @@ fn compact_native_reason(state: &TuiState) -> Option<String> {
             "{provider} has no native compaction; use the stored summary"
         ));
     }
-    match crate::provider_runtime::current_session(
-        &state.store.lock().unwrap(),
-        &state.home,
-        &state.thread,
-        provider,
-    ) {
+    match crate::provider_runtime::current_session(&store.lock().unwrap(), home, thread, provider) {
         Ok(Some(_)) => None,
         Ok(None) => Some(format!("no {provider} session yet; send a turn first")),
         Err(error) => Some(format!("cannot read the {provider} session: {error}")),
     }
+}
+
+fn compact_native_reason(state: &TuiState) -> Option<String> {
+    compact_native_reason_for(&state.store, &state.home, &state.thread)
+}
+
+fn compact_stored_messages(
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+    messages: &[(String, String)],
+) -> Result<i64, String> {
+    if messages.len() < 4 {
+        return Err("not enough conversation to compact".into());
+    }
+    let summary = crate::memory::build_compact_summary(messages, 8000);
+    store
+        .lock()
+        .unwrap()
+        .compact_thread(thread_id, &summary)
+        .map_err(|error| format!("cannot compact: {error}"))
 }
 
 fn compact_stored_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
@@ -21540,42 +21633,153 @@ fn compact_stored_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) 
         .iter()
         .map(|message| (message.role.clone(), message.text.clone()))
         .collect();
-    if messages.len() < 4 {
-        state.notice = Some("not enough conversation to compact".into());
-        return;
-    }
-    let summary = crate::memory::build_compact_summary(&messages, 8000);
-    let thread_id = state.thread.id.clone();
-    let result = store.lock().unwrap().compact_thread(&thread_id, &summary);
-    match result {
+    match compact_stored_messages(store, &state.thread.id, &messages) {
         Ok(turn) => {
             reload_history_window(state, store);
+            state.queued_messages = store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&state.thread.id)
+                .unwrap_or_default();
             state.scroll_offset = 0;
             state.notice = Some(format!(
                 "compacted {} messages into turn {turn}; usage history is kept",
                 messages.len()
             ));
         }
-        Err(error) => state.notice = Some(format!("cannot compact: {error}")),
+        Err(notice) => state.notice = Some(notice),
+    }
+}
+
+const COMPACT_QUEUED_NOTICE: &str = "compaction queued; it runs when this turn finishes";
+
+fn turn_in_flight(state: &TuiState) -> bool {
+    state.running || state.submit_pending
+}
+
+fn queue_compact(state: &mut TuiState, choice: PendingCompact) {
+    state
+        .pending_compacts
+        .insert(state.thread.id.clone(), choice);
+    state.notice = Some(COMPACT_QUEUED_NOTICE.into());
+}
+
+fn clear_queued_compact_notice(state: &mut TuiState) {
+    if state.notice.as_deref() == Some(COMPACT_QUEUED_NOTICE) {
+        state.notice = None;
+    }
+}
+
+/// Joins a turn-end notice with the notice the queued compaction produced so
+/// neither outcome hides the other.
+fn join_notices(prior: Option<String>, after: String) -> String {
+    match prior {
+        Some(prior) if !prior.trim().is_empty() => {
+            format!("{}. {after}", prior.trim_end_matches('.').trim_end())
+        }
+        _ => after,
+    }
+}
+
+fn run_queued_compact(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    choice: PendingCompact,
+) {
+    let prior = state.notice.take();
+    match choice {
+        PendingCompact::Stored => compact_stored_history(state, store),
+        PendingCompact::Native => match compact_native_reason(state) {
+            Some(reason) => state.notice = Some(reason),
+            None => start_native_compact(state),
+        },
+    }
+    if let Some(after) = state.notice.take() {
+        state.notice = Some(join_notices(prior, after));
+    } else {
+        state.notice = prior;
+    }
+}
+
+fn run_queued_compact_for_thread(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+    title: &str,
+    choice: PendingCompact,
+) {
+    let prior = state.notice.take();
+    let thread = store.lock().unwrap().get_thread(thread_id).ok().flatten();
+    match choice {
+        PendingCompact::Stored => {
+            let messages: Vec<(String, String)> = store
+                .lock()
+                .unwrap()
+                .list_messages(thread_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|message| (message.role, message.text))
+                .collect();
+            let after = match compact_stored_messages(store, thread_id, &messages) {
+                Ok(turn) => {
+                    if state.secondary_tab.as_deref() == Some(thread_id) {
+                        state.secondary_history = store
+                            .lock()
+                            .unwrap()
+                            .list_recent_messages(thread_id, HISTORY_PAGE)
+                            .unwrap_or_default();
+                    }
+                    format!(
+                        "compacted {} messages in {title} into turn {turn}; usage history is kept",
+                        messages.len()
+                    )
+                }
+                Err(notice) => notice,
+            };
+            state.notice = Some(join_notices(prior, after));
+        }
+        PendingCompact::Native => {
+            let Some(thread) = thread else {
+                state.notice = Some(join_notices(
+                    prior,
+                    format!("cannot compact {title}: the thread is gone"),
+                ));
+                return;
+            };
+            match compact_native_reason_for(store, &state.home, &thread) {
+                Some(reason) => state.notice = Some(join_notices(prior, reason)),
+                None => {
+                    spawn_native_compact(state, thread);
+                    state.notice = match state.notice.take() {
+                        Some(after) => Some(join_notices(prior, after)),
+                        None => prior,
+                    };
+                }
+            }
+        }
     }
 }
 
 fn start_native_compact(state: &mut TuiState) {
-    if state.compact_running {
-        state.notice = Some("a native compaction is already running".into());
-        return;
-    }
     if state.running {
         state.notice = Some("interrupt the current turn before compacting natively".into());
+        return;
+    }
+    let source = state.thread.clone();
+    spawn_native_compact(state, source);
+}
+
+fn spawn_native_compact(state: &mut TuiState, source: ThreadRow) {
+    if state.compact_running {
+        state.notice = Some("a native compaction is already running".into());
         return;
     }
     state.compact_running = true;
     state.compact_request = state.compact_request.wrapping_add(1);
     let request = state.compact_request;
-    let name = compact_harness_name(state);
+    let name = compact_harness_name_for(&source);
     state.notice = Some(format!("compacting {name} natively..."));
     let home = state.home.clone();
-    let source = state.thread.clone();
     let sender = state.compact_sender.clone();
     std::thread::spawn(move || {
         let result = (|| -> anyhow::Result<crate::adapters::CompactOutcome> {
@@ -49671,6 +49875,7 @@ mod tests {
             compact_receiver: std::sync::mpsc::channel().1,
             compact_request: 0,
             compact_running: false,
+            pending_compacts: std::collections::HashMap::new(),
             native_rewind_request: 0,
             native_rewind_deadline: None,
             files_picker_sender,
@@ -85851,6 +86056,350 @@ exit 1
         assert_eq!(compact_native_reason(&state), None);
     }
 
+    fn add_compact_fixture_messages(store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
+        for turn in 1..=2 {
+            store
+                .lock()
+                .unwrap()
+                .add_message(thread_id, turn, "user", Some("codex"), None, "hello")
+                .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .add_message(
+                    thread_id,
+                    turn,
+                    "assistant",
+                    Some("codex"),
+                    None,
+                    "hi there",
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stored_compact_queued_during_a_running_turn_runs_when_the_turn_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        add_compact_fixture_messages(&store, &thread_id);
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/compact");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state.pending_compacts.get(&thread_id),
+            Some(&PendingCompact::Stored)
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("compaction queued"));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_messages(&thread_id)
+                .unwrap()
+                .len(),
+            4,
+            "nothing is compacted while the turn runs"
+        );
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(!state.pending_compacts.contains_key(&thread_id));
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(messages.len(), 2, "the summary replaced the transcript");
+        assert_eq!(messages[0].text, "compact");
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("compacted 4 messages"), "{notice}");
+        assert!(
+            !notice.contains("compaction queued"),
+            "the stale queue notice is replaced, not joined: {notice}"
+        );
+    }
+
+    #[test]
+    fn a_stored_compact_queued_during_a_running_turn_clears_the_kept_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        add_compact_fixture_messages(&store, &thread_id);
+        store
+            .lock()
+            .unwrap()
+            .enqueue_message(&thread_id, "follow up")
+            .unwrap();
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        state.queued_messages = store
+            .lock()
+            .unwrap()
+            .list_queued_messages(&thread_id)
+            .unwrap();
+        state.running = true;
+        state
+            .pending_compacts
+            .insert(thread_id.clone(), PendingCompact::Stored);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(
+            !state.running,
+            "the queued message did not start a new turn"
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_queued_messages(&thread_id)
+            .unwrap()
+            .is_empty());
+        assert!(state.queued_messages.is_empty());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("compacted 4 messages"));
+    }
+
+    #[test]
+    fn a_native_compact_queued_during_a_running_turn_waits_for_the_turn_end() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(&thread_id, ProviderId::Claude, "native-c1", None, None)
+            .unwrap();
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/compact");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(
+            !state.compact_running,
+            "native compaction waits for the turn"
+        );
+        assert_eq!(
+            state.pending_compacts.get(&thread_id),
+            Some(&PendingCompact::Native)
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("compaction queued"));
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert!(
+            state.compact_running,
+            "the queued native compaction starts when the turn finishes"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("compacting Claude natively"));
+    }
+
+    #[test]
+    fn a_queued_native_compact_holds_the_next_queued_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(&thread_id, ProviderId::Claude, "native-c1", None, None)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .enqueue_message(&thread_id, "follow up")
+            .unwrap();
+        state.queued_messages = store
+            .lock()
+            .unwrap()
+            .list_queued_messages(&thread_id)
+            .unwrap();
+        state.running = true;
+        state
+            .pending_compacts
+            .insert(thread_id.clone(), PendingCompact::Native);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(
+            !state.running,
+            "the queued message did not start a new turn"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread_id)
+                .unwrap(),
+            vec!["follow up".to_string()],
+            "the message stays queued for the next enter"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("compacting"), "{notice}");
+        assert!(notice.contains("1 queued message(s) kept"), "{notice}");
+    }
+
+    #[test]
+    fn a_compact_queued_before_switching_tabs_runs_when_the_background_turn_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        add_compact_fixture_messages(&store, &second);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.history = store.lock().unwrap().list_messages(&second).unwrap();
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/compact");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(
+            state.pending_compacts.get(&second),
+            Some(&PendingCompact::Stored)
+        );
+
+        open_thread_by_id(&mut state, &store, &first);
+        assert_eq!(state.thread.id, first);
+        state.secondary_tab = Some(second.clone());
+        state.secondary_history = store.lock().unwrap().list_messages(&second).unwrap();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(!state.pending_compacts.contains_key(&second));
+        let messages = store.lock().unwrap().list_messages(&second).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, "compact");
+        assert_eq!(
+            state.secondary_history.len(),
+            2,
+            "the secondary pane reloads the compacted transcript"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("compacted 4 messages in second"),
+            "{notice}"
+        );
+        assert_eq!(state.thread.id, first, "the active tab is untouched");
+    }
+
+    #[test]
+    fn a_compact_queued_during_a_pending_submit_runs_when_the_submit_is_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        add_compact_fixture_messages(&store, &thread_id);
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        state.running = true;
+        state.submit_pending = true;
+        state
+            .pending_compacts
+            .insert(thread_id.clone(), PendingCompact::Stored);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id: thread_id.clone(),
+                text: "first prompt".into(),
+                reason: "provider refused the prompt".into(),
+                retry: false,
+            },
+            &sender,
+        );
+
+        assert!(!state.pending_compacts.contains_key(&thread_id));
+        assert!(!state.running);
+        assert!(!state.submit_pending);
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(messages.len(), 2, "the queued compaction runs on rejection");
+        assert_eq!(messages[0].text, "compact");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread_id)
+                .unwrap(),
+            vec!["first prompt".to_string()],
+            "the rejected prompt stays queued for the next enter"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("provider refused the prompt"), "{notice}");
+        assert!(notice.contains("compacted 4 messages"), "{notice}");
+    }
+
     #[test]
     fn a_configured_droid_agent_gets_native_compaction() {
         let home = tempfile::tempdir().unwrap();
@@ -90147,12 +90696,19 @@ exit 1
         let second = state.thread.id.clone();
         handle_command(&mut state, &store, &sender, "/new third");
         let third = state.thread.id.clone();
+        state
+            .pending_compacts
+            .insert(third.clone(), PendingCompact::Stored);
         handle_command(&mut state, &store, &sender, "/tab close");
         assert_eq!(state.thread.id, second);
         assert!(
             !state.view_history.iter().any(|visit| visit == &third),
             "closing a tab drops its visits: {:?}",
             state.view_history
+        );
+        assert!(
+            !state.pending_compacts.contains_key(&third),
+            "closing a tab drops its queued compaction"
         );
         handle_key(
             &mut state,

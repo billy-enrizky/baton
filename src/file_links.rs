@@ -383,6 +383,80 @@ fn shell_quoted_spans(line: &str) -> Vec<ShellQuotedSpan> {
     spans
 }
 
+/// Curly quotes (`\u{201C}\u{2026}\u{201D}`, `\u{2018}\u{2026}\u{2019}`) name their opening side,
+/// so each pair has its own pass. A straight- or curly-single-quoted path
+/// inside curly prose (`\u{201C}Can't open 'my dir/a.txt'\u{201D}`) stays
+/// readable because the outer span never swallows the inner one.
+fn curly_quoted_spans(line: &str) -> Vec<ShellQuotedSpan> {
+    let mut spans = Vec::new();
+    if line.contains('\u{201C}') {
+        let mut open: Option<usize> = None;
+        for (index, ch) in line.char_indices() {
+            match ch {
+                '\u{201C}' => open = Some(index),
+                '\u{201D}' => {
+                    if let Some(start) = open.take() {
+                        let inner_start = start + '\u{201C}'.len_utf8();
+                        spans.push(ShellQuotedSpan {
+                            inner_start,
+                            inner_end: index,
+                            text: line[inner_start..index].to_string(),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !line.contains('\u{2018}') {
+        return spans;
+    }
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut position = 0;
+    while position < chars.len() {
+        if chars[position].1 != '\u{2018}' {
+            position += 1;
+            continue;
+        }
+        let inner_start = chars[position].0 + chars[position].1.len_utf8();
+        let mut cursor = position + 1;
+        let mut found = None;
+        while cursor < chars.len() {
+            let (close_index, close_char) = chars[cursor];
+            if close_char == '\u{2018}' {
+                break;
+            }
+            if close_char == '\u{2019}'
+                && !chars
+                    .get(cursor + 1)
+                    .is_some_and(|(_, next)| next.is_alphanumeric())
+            {
+                found = Some((close_index, cursor));
+                break;
+            }
+            cursor += 1;
+        }
+        match found {
+            Some((close_index, close_position)) => {
+                spans.push(ShellQuotedSpan {
+                    inner_start,
+                    inner_end: close_index,
+                    text: line[inner_start..close_index].to_string(),
+                });
+                position = close_position + 1;
+            }
+            None => {
+                position = if cursor < chars.len() && chars[cursor].1 == '\u{2018}' {
+                    cursor
+                } else {
+                    chars.len()
+                };
+            }
+        }
+    }
+    spans
+}
+
 /// GNU ls writes an apostrophe as `'it'\''s & co.md'`: after a closing quote,
 /// `\'` reopens another single-quoted chunk. A `$'` chunk after the token
 /// continues the name past what this reads, so no shortened name is offered.
@@ -485,6 +559,62 @@ fn grow_left_spaced_path(line: &str, start: usize) -> Option<usize> {
         start_index = word_start;
     }
     None
+}
+
+fn is_route_path_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '~' | '@' | '+' | '-' | '/')
+}
+
+/// Route folders (`app/(shop)/[id]/page.tsx`, SvelteKit `[id=int]`, TanStack
+/// `{-$locale}`) put `()`, `[]`, `{}`, `=` and `$` inside a printed path where
+/// the suffix regexes stop. Walk left over balanced folder groups and plain path
+/// characters, without joining wrapper punctuation or an assignment (`KEY=...`).
+fn grow_left_route_folder(line: &str, start: usize) -> Option<usize> {
+    let mut cursor = start;
+    while let Some(previous) = line[..cursor].chars().next_back() {
+        if is_route_path_char(previous) {
+            let mut from = cursor;
+            while let Some(ch) = line[..from].chars().next_back() {
+                if !is_route_path_char(ch) {
+                    break;
+                }
+                from -= ch.len_utf8();
+            }
+            cursor = from;
+            continue;
+        }
+        let open = match previous {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            _ => break,
+        };
+        let mut scan = cursor - previous.len_utf8();
+        let mut depth = 1usize;
+        let mut opener = None;
+        while scan > 0 {
+            let Some(ch) = line[..scan].chars().next_back() else {
+                break;
+            };
+            if ch == previous {
+                depth += 1;
+            } else if ch == open {
+                depth -= 1;
+                if depth == 0 {
+                    opener = Some(scan - ch.len_utf8());
+                    break;
+                }
+            } else if ch.is_whitespace() || ch == '/' {
+                break;
+            }
+            scan -= ch.len_utf8();
+        }
+        let Some(opener) = opener else {
+            break;
+        };
+        cursor = opener;
+    }
+    (cursor < start).then_some(cursor)
 }
 
 /// A shell-quoted name is worth a file check only when it can name a file: a
@@ -590,6 +720,9 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
                 candidates.push((start, format!("{}{path}", &line[start..path_match.start()])));
             }
         }
+        if let Some(start) = grow_left_route_folder(line, path_match.start()) {
+            candidates.push((start, format!("{}{path}", &line[start..path_match.start()])));
+        }
         candidates.push((path_match.start(), path.to_string()));
         for (offset, candidate) in candidates {
             if blocked(offset) {
@@ -605,7 +738,8 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let Some(matched) = caps.get(0) else {
             continue;
         };
-        if blocked(matched.start()) {
+        let path_start = matched.start();
+        if blocked(path_start) {
             continue;
         }
         let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
@@ -615,8 +749,19 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let column = caps
             .name("column")
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        if let Some(link) = resolved(path, line_number, column, cwd, line) {
-            links.push(link);
+        let mut candidates: Vec<(usize, String)> = Vec::new();
+        if let Some(start) = grow_left_route_folder(line, path_start) {
+            candidates.push((start, format!("{}{path}", &line[start..path_start])));
+        }
+        candidates.push((path_start, path.to_string()));
+        for (offset, candidate) in candidates {
+            if blocked(offset) {
+                continue;
+            }
+            if let Some(link) = resolved(&candidate, line_number, column, cwd, line) {
+                links.push(link);
+                break;
+            }
         }
     }
     if let Some((path, line_number, column)) = verbatim_candidate(line) {
@@ -643,7 +788,10 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             links.push(link);
         }
     }
-    for span in shell_quoted_spans(line) {
+    for span in shell_quoted_spans(line)
+        .into_iter()
+        .chain(curly_quoted_spans(line))
+    {
         if remote
             .iter()
             .any(|(from, to)| span.inner_start < *to && span.inner_end > *from)
@@ -1018,5 +1166,127 @@ mod tests {
         assert_eq!(links.len(), 2, "{links:?}");
         assert_eq!(links[0].line, Some(2));
         assert_eq!(links[1].line, Some(1));
+    }
+
+    #[test]
+    fn curly_quoted_paths_and_paths_inside_curly_prose_are_links() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("src/my dir")).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(root.path().join("src/my dir").join(name), "x\n").unwrap();
+        }
+        let cases = [
+            (
+                "open \u{201C}src/my dir/a.txt\u{201D} now",
+                "src/my dir/a.txt",
+            ),
+            (
+                "open \u{2018}src/my dir/b.txt\u{2019} now",
+                "src/my dir/b.txt",
+            ),
+            (
+                "open \u{201C}Can't open 'src/my dir/c.txt'\u{201D} now",
+                "src/my dir/c.txt",
+            ),
+            (
+                "open \u{201C}Can\u{2019}t open \u{2018}src/my dir/d.txt\u{2019}\u{201D} now",
+                "src/my dir/d.txt",
+            ),
+        ];
+        for (line, expected) in cases {
+            let links = scan([line], root.path());
+            assert_eq!(links.len(), 1, "{line}: {links:?}");
+            assert_eq!(links[0].path, expected, "{line}");
+            assert_eq!(links[0].line, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_route_folder_path_keeps_parenthesized_and_colon_lines() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("app/(shop)/[id]")).unwrap();
+        std::fs::write(root.path().join("app/(shop)/[id]/page.tsx"), "x\n").unwrap();
+        let links = scan(
+            [
+                "[tsl] ERROR in app/(shop)/[id]/page.tsx(10,5)",
+                "check app/(shop)/[id]/page.tsx:12",
+                "at app/(shop)/[id]/page.tsx:3:1",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 3, "{links:?}");
+        assert!(
+            links
+                .iter()
+                .all(|link| link.path == "app/(shop)/[id]/page.tsx"),
+            "{links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|link| (link.line, link.column) == (Some(10), Some(5))),
+            "{links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|link| (link.line, link.column) == (Some(12), None)),
+            "{links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|link| (link.line, link.column) == (Some(3), Some(1))),
+            "{links:?}"
+        );
+    }
+
+    #[test]
+    fn sveltekit_and_tanstack_route_folders_keep_their_line_suffix() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/routes/[[lang=lang]]/[id=int]")).unwrap();
+        std::fs::write(
+            root.path()
+                .join("src/routes/[[lang=lang]]/[id=int]/+page.svelte"),
+            "x\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.path().join("src/routes/{-$locale}")).unwrap();
+        std::fs::write(root.path().join("src/routes/{-$locale}/x.tsx"), "x\n").unwrap();
+        let links = scan(
+            [
+                "src/routes/[[lang=lang]]/[id=int]/+page.svelte:3",
+                "src/routes/{-$locale}/x.tsx:4",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(
+            links.iter().any(
+                |link| link.path == "src/routes/[[lang=lang]]/[id=int]/+page.svelte"
+                    && link.line == Some(3)
+            ),
+            "{links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|link| link.path == "src/routes/{-$locale}/x.tsx" && link.line == Some(4)),
+            "{links:?}"
+        );
+    }
+
+    #[test]
+    fn wrapper_punctuation_and_assignments_do_not_join_a_route_path() {
+        let root = project();
+        let links = scan(
+            ["(src/a.rs:3)", "[src/a.rs:4]", "KEY=src/a.rs:5"],
+            root.path(),
+        );
+        assert_eq!(links.len(), 3, "{links:?}");
+        assert!(
+            links.iter().all(|link| link.path == "src/a.rs"),
+            "{links:?}"
+        );
     }
 }

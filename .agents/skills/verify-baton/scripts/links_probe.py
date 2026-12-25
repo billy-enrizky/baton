@@ -3,9 +3,11 @@
 
 A fake Codex prints the Orca file-link shapes a tool would print: an unquoted
 spaced first folder, a GNU ls shell-escaped name, a quoted git binary line, a
-remote scp target that must not link, and an email sentence beside a local
-path. The probe opens `/links`, filters it, opens one link in a stub editor,
-and asserts the picker rows and the editor argument.
+remote scp target that must not link, an email sentence beside a local path,
+curly-quoted paths (also inside curly prose), and a route-folder path with a
+parenthesized or colon line. The probe opens `/links`, scrolls past the first
+window, filters it, opens one link in a stub editor, and asserts the picker
+rows and the editor argument.
 
 No model tokens are spent and the real store is never touched.
 """
@@ -36,6 +38,12 @@ TRANSCRIPT = "\n".join(
         "scp deploy@host:docs/readme.md:12 .",
         "Binary files a/assets/logo.png and b/assets/logo.png differ",
         '"bob@x.com: see src/a.rs:4"',
+        "open \u201Csrc/my dir/a.txt\u201D now",
+        "open \u2018src/my dir/b.txt\u2019 now",
+        "open \u201CCan't open 'src/my dir/c.txt'\u201D now",
+        "open \u201CCan\u2019t open \u2018src/my dir/d.txt\u2019\u201D now",
+        "[tsl] ERROR in app/(shop)/[id]/page.tsx(10,5)",
+        "check app/(shop)/[id]/page.tsx:12",
     ]
 )
 
@@ -122,6 +130,13 @@ def prepare() -> tuple[str, str, str, Path]:
     (repo / "assets/logo.png").write_bytes(b"\x89PNG\r\n")
     (repo / "it's & co.md").write_text("# co\n")
     (repo / "a & b.md'").write_text("# trailing apostrophe\n")
+    (repo / "src/my dir").mkdir()
+    for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+        (repo / "src/my dir" / name).write_text("# curly\n")
+    (repo / "app/(shop)/[id]").mkdir(parents=True)
+    (repo / "app/(shop)/[id]/page.tsx").write_text(
+        "".join(f"line {n}\n" for n in range(1, 20))
+    )
 
     editor_log = root / "editor.log"
     vim = bin_dir / "vim"
@@ -193,13 +208,27 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         picker = picker_text(screen)
         screens["all"] = screen
-        checks["spaced folder line 1"] = "My Docs/a.txt:1" in picker
         checks["spaced folder after label"] = "My Docs/a.txt:2" in picker
         checks["gnu ls escaped name"] = "it's & co.md" in picker
         checks["git binary path"] = "assets/logo.png" in picker
         checks["email sentence local path"] = "src/a.rs:4" in picker
         checks["remote target filtered"] = "docs/readme.md" not in picker
-        checks["five links"] = "1/5" in picker
+        checks["curly double quoted path"] = "src/my dir/a.txt" in picker
+        checks["curly single quoted path"] = "src/my dir/b.txt" in picker
+        checks["straight quote inside curly prose"] = "src/my dir/c.txt" in picker
+        checks["curly path inside curly prose"] = "src/my dir/d.txt" in picker
+        checks["route folder parenthesized line"] = "app/(shop)/[id]/page.tsx:10:5" in picker
+        checks["route folder colon line"] = "app/(shop)/[id]/page.tsx:12" in picker
+        checks["eleven links"] = "1/11" in picker
+        checks["spaced folder line 1 hidden"] = "My Docs/a.txt:1" not in picker
+
+        os.write(master, b"j" * 10)
+        probe.pump(master, 0.5, transcript)
+        screen = screen_text(transcript, args.width, args.height)
+        scrolled = picker_text(screen)
+        screens["scrolled"] = screen
+        checks["picker scrolls to the last link"] = "11/11" in scrolled
+        checks["spaced folder line 1"] = "My Docs/a.txt:1" in scrolled
 
         os.write(master, b"\x1b")
         probe.pump(master, 0.3, transcript)
@@ -211,7 +240,7 @@ def main() -> int:
         screen = screen_text(transcript, args.width, args.height)
         filtered = picker_text(screen)
         screens["filtered"] = screen
-        checks["query keeps match"] = "src/a.rs:4" in filtered and "1/1" in filtered
+        checks["query keeps match"] = "src/a.rs:4" in filtered and "1/5" in filtered
         checks["query drops others"] = "My Docs/a.txt" not in filtered
 
         os.write(master, b"\x1b")
@@ -238,6 +267,7 @@ def main() -> int:
         (evidence / "screen.txt").write_text(screens["all"] + "\n")
         (evidence / "raw.txt").write_text(bytes(transcript).decode("utf-8", "replace"))
         (evidence / "filtered.txt").write_text(screens["filtered"] + "\n")
+        (evidence / "scrolled.txt").write_text(screens["scrolled"] + "\n")
         (evidence / "after-open.txt").write_text(screens["after open"] + "\n")
         passed = all(checks.values())
         summary = {

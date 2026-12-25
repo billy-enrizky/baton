@@ -6,6 +6,8 @@
 - An unquoted path whose first folder contains a space is grown left from its second word: `My Docs/a.txt:1:hello`, `rg: My Docs/a.txt:12:needle`, `modified:   My Docs/a.txt:2`, and `ok  My Docs/a.txt:8` all link the whole path. Growth stops at a sibling file (`src/a.ts src/b.ts:2`), a flag (`--flag src/b.ts:4`), a word with a path separator, a file name, or a path name longer than 255 bytes.
 - `ls` shell-quoted names link: `"it's.md"`, `'a!b.md'`, `'a&b.md'`, and the GNU ls escaped apostrophe shape `'it'\''s & co.md'`. A quoted glob (`"src/**/*.ts"`), markup (`"</div>"`), a URL, or a bare word is not a link. A name continued by a `$'...'` chunk is not shortened.
 - `git diff` and `git show` binary lines link the unprefixed repo paths of `Binary files a/old and b/new differ`, including a `/dev/null` side.
+- Curly-quoted paths link: “src/my dir/a.txt” and ‘src/my dir/b.txt’, a straight-quoted path inside curly prose (“Can't open 'src/my dir/c.txt'”), and a curly single-quoted path inside curly double quotes (“Can’t open ‘src/my dir/d.txt’”). A closing ’ followed by a letter stays an apostrophe.
+- A route folder links with a colon, column, hash, or parenthesized line: `app/(shop)/[id]/page.tsx:12`, `app/(shop)/[id]/page.tsx:3:1`, and `[tsl] ERROR in app/(shop)/[id]/page.tsx(10,5)` resolve the whole path. SvelteKit `[[lang=lang]]/[id=int]` and TanStack `{-$locale}` folders link too. Wrapper punctuation (`(src/a.rs:3)`), an assignment (`KEY=src/a.rs:5`), and a bracket before a path (`[src/a.rs:4]`) do not join the path.
 - A remote target (`scp`, `rsync`, `ssh` `user@host:path`, an `IPv6` bracketed host, a quoted remote path, or `host:"/tmp/a b"`) is not a link, while a local path beside it still is. An email sentence (`"bob@x.com: see src/a.rs:4"`), a local `@` file name (`system/foo@bar.service:ExecStart=src/a.rs:5`), and a local package scheme (`pkg@workspace:src/a.rs:12`) keep their local link.
 - A candidate must resolve to an existing regular file under the thread cwd. The picker is the terminal form of a clickable link, and Enter opens the selected file at its line in the configured `VISUAL`/`EDITOR`.
 - The empty state names the picker and says a path:line a turn printed appears here.
@@ -27,7 +29,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/links_probe.py \
   --evidence-dir local_docs/verification/evidence
 ```
 
-The probe runs a fake Codex app server on an isolated `BATON_HOME` (default provider `codex`) whose turn prints the spaced folder, the GNU ls escaped name, a remote `scp` target, the git binary line, and the email sentence. It opens `/links`, requires all five rows and no remote row, filters with `/links src`, opens `/links my docs` and presses Enter after the one second view-transition guard, then requires the `opened My Docs/a.txt:2` notice and a stub `vim` receiving `+2` and the resolved spaced path. It spends no model tokens.
+The probe runs a fake Codex app server on an isolated `BATON_HOME` (default provider `codex`) whose turn prints eleven references: the spaced folder, the GNU ls escaped name, a remote `scp` target, the git binary line, the email sentence, four curly-quote shapes (double, single, straight inside curly prose, and curly single inside curly double quotes), and a route-folder path with a parenthesized line and column and with a colon line. It opens `/links`, requires the eleven rows and no remote row, scrolls with `j` to the hidden eleventh row, filters with `/links src` (five matches), opens `/links my docs` and presses Enter after the one second view-transition guard, then requires the `opened My Docs/a.txt:2` notice and a stub `vim` receiving `+2` and the resolved spaced path. It spends no model tokens.
 
 The focused parser checks:
 ```sh
@@ -39,5 +41,6 @@ cargo test --locked --lib file_links::tests
 ## Gotchas
 - The open Enter is ignored inside the one second view-transition guard after the picker opens, with `enter ignored while the view changes; release it and press again`. A probe that confirms a row must wait past that window.
 - The screen also shows the transcript above the picker, so a probe must scope row checks to the picker box or the raw printed text will match.
+- The picker shows ten rows at a time; press Down or `j` to reach the rest. The probe scrolls to row 11 before Esc.
 - `/links` scans stored messages as well as live tool rows; a long thread keeps its older pages searchable.
 - A path with a space inside the second folder is not grown: growth only reaches the words before the file name, and every candidate costs one host file check.

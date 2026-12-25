@@ -4588,6 +4588,281 @@ try {
   });
   await workspace.locator('textarea[name="prompt"]').fill("");
 
+  // Worker panes: an orchestration run's tasks open as stacked Orca-style
+  // worker panes in the right panel with a live elapsed clock, the worker
+  // thread's transcript, a real composer, and a status line. The follow-up
+  // turn and the reload both read host state.
+  const workerDb = new Database(join(batonHome, "baton.sqlite"));
+  const workerNow = Date.now();
+  const workerIso = (offsetMs: number) => new Date(workerNow + offsetMs).toISOString();
+  const workerTaxThread = crypto.randomUUID();
+  const workerPromoThread = crypto.randomUUID();
+  const workerRunId = "run-worker-pane";
+  const workerWorktree = join(projectDir, "eu-promo-checkout");
+  const insertWorkerThread = workerDb.query(
+    "insert into threads (id, title, cwd, current_provider, current_model, permission_mode, session_mode, created_at, updated_at) values (?, ?, ?, 'codex', 'gpt-6.2-sol', 'default', 'single', ?, ?)",
+  );
+  insertWorkerThread.run(
+    workerTaxThread,
+    "tax-rules",
+    projectDir,
+    workerIso(-44_000),
+    workerIso(-44_000),
+  );
+  insertWorkerThread.run(
+    workerPromoThread,
+    "promo-tests",
+    projectDir,
+    workerIso(-120_000),
+    workerIso(-82_000),
+  );
+  const insertWorkerMessage = workerDb.query(
+    "insert into messages (thread_id, turn, role, provider, model, text, created_at) values (?, ?, ?, ?, ?, ?, ?)",
+  );
+  insertWorkerMessage.run(
+    workerTaxThread,
+    1,
+    "user",
+    "codex",
+    null,
+    "Make EU promo codes apply after regional VAT in src/checkout/tax.ts",
+    workerIso(-43_000),
+  );
+  insertWorkerMessage.run(
+    workerTaxThread,
+    1,
+    "assistant",
+    "codex",
+    "gpt-6.2-sol",
+    "Covering EU10 and EU20 across DE, FR and NL tax rates.",
+    workerIso(-30_000),
+  );
+  insertWorkerMessage.run(
+    workerTaxThread,
+    1,
+    "tool",
+    "codex",
+    null,
+    "Reading 1 file, editing 1 file, and running 1 command",
+    workerIso(-10_000),
+  );
+  insertWorkerMessage.run(
+    workerPromoThread,
+    1,
+    "user",
+    "codex",
+    null,
+    "Add regression tests for EU promo codes combined with VAT.",
+    workerIso(-119_000),
+  );
+  insertWorkerMessage.run(
+    workerPromoThread,
+    1,
+    "assistant",
+    "codex",
+    "gpt-6.2-sol",
+    "Done. Sent the result to the coordinator.",
+    workerIso(-83_000),
+  );
+  insertWorkerMessage.run(
+    workerPromoThread,
+    1,
+    "tool",
+    "codex",
+    null,
+    "Read 1 file and edited 1 file",
+    workerIso(-90_000),
+  );
+  workerDb
+    .query(
+      "insert into orchestration_runs (id, goal, coordinator_provider, coordinator_model, summary, plan_json, status, dirty_source, created_at) values (?, ?, 'codex', 'gpt-6.2-sol', null, '{}', 'completed', 0, ?)",
+    )
+    .run(workerRunId, "Split the EU promo fix between two workers", workerIso(-125_000));
+  const insertWorkerTask = workerDb.query(
+    "insert into orchestration_tasks (id, run_id, position, title, provider, model, prompt, worktree_path, branch, thread_id, status, text, error, created_at, finished_at, reasoning_effort) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  insertWorkerTask.run(
+    "task-worker-tax",
+    workerRunId,
+    1,
+    "tax-rules",
+    "codex",
+    "gpt-6.2-sol",
+    "Make EU promo codes apply after regional VAT in src/checkout/tax.ts",
+    workerWorktree,
+    "fix/eu-promo-checkout",
+    workerTaxThread,
+    "running",
+    null,
+    null,
+    workerIso(-44_000),
+    null,
+    "high",
+  );
+  insertWorkerTask.run(
+    "task-worker-promo",
+    workerRunId,
+    2,
+    "promo-tests",
+    "grok",
+    "grok-4.7",
+    "Add regression tests for EU promo codes combined with VAT.",
+    workerWorktree,
+    "fix/eu-promo-checkout",
+    workerPromoThread,
+    "completed",
+    "Done. Sent the result to the coordinator.",
+    null,
+    workerIso(-120_000),
+    workerIso(-82_000),
+    "medium",
+  );
+  workerDb.close();
+
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.bringToFront();
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  if ((await workspace.locator("[data-right-panel]").count()) > 0) {
+    await workspace.locator('[data-right-tab="activity"]').click();
+  } else {
+    await workspace.locator('[data-rail="activity"]').click();
+  }
+  await workspace.locator("[data-activity]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-activity"]').click();
+  const workerRunRow = workspace
+    .locator('[data-action="toggle-run"]')
+    .filter({ hasText: "Split the EU promo fix" });
+  await workerRunRow.waitFor({ timeout: 15000 });
+  await workerRunRow.click();
+  const openWorker = workspace.locator(
+    '[data-action="open-worker"][data-worker-task="task-worker-tax"]',
+  );
+  await openWorker.waitFor({ timeout: 15000 });
+  await openWorker.click();
+  await workspace.locator("[data-workers]").waitFor({ timeout: 15000 });
+  const taxPane = workspace.locator('[data-worker-pane="task-worker-tax"]');
+  const promoPane = workspace.locator('[data-worker-pane="task-worker-promo"]');
+  await taxPane.waitFor({ timeout: 15000 });
+  await promoPane.waitFor({ timeout: 15000 });
+  await taxPane
+    .locator("[data-worker-transcript]")
+    .getByText("Covering EU10 and EU20 across DE, FR and NL tax rates.")
+    .waitFor({ timeout: 15000 });
+  await promoPane
+    .locator("[data-worker-transcript]")
+    .getByText("Done. Sent the result to the coordinator.")
+    .waitFor({ timeout: 15000 });
+  const taxPaneText = await taxPane.textContent();
+  for (const word of [
+    "tax-rules",
+    "Worker",
+    "Task",
+    "Make EU promo codes apply after regional VAT",
+    "Working for ",
+    "Covering EU10 and EU20 across DE, FR and NL tax rates.",
+    "Reading 1 file, editing 1 file, and running 1 command",
+    "eu-promo-checkout",
+    "fix/eu-promo-checkout",
+    "codex · gpt-6.2-sol · high",
+  ]) {
+    if (!taxPaneText?.includes(word)) {
+      throw new Error(`worker pane missing ${word}: ${taxPaneText}`);
+    }
+  }
+  const promoPaneText = await promoPane.textContent();
+  for (const word of [
+    "promo-tests",
+    "Worker",
+    "Task",
+    "Add regression tests for EU promo codes combined with VAT.",
+    "Worked for 38s",
+    "Done. Sent the result to the coordinator.",
+    "Read 1 file and edited 1 file",
+    "grok · grok-4.7 · medium",
+  ]) {
+    if (!promoPaneText?.includes(word)) {
+      throw new Error(`worker pane missing ${word}: ${promoPaneText}`);
+    }
+  }
+  await workspace.waitForFunction(
+    () =>
+      /^Working for \d+s$/.test(
+        document
+          .querySelector('[data-worker-pane="task-worker-tax"] [data-worker-elapsed]')
+          ?.textContent?.trim() ?? "",
+      ) === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const firstWorkerElapsed = (
+    await taxPane.locator("[data-worker-elapsed]").textContent()
+  )?.trim();
+  await workspace.waitForFunction(
+    (previous) => {
+      const value =
+        document
+          .querySelector('[data-worker-pane="task-worker-tax"] [data-worker-elapsed]')
+          ?.textContent?.trim() ?? "";
+      return value !== previous && /^Working for \d+s$/.test(value);
+    },
+    firstWorkerElapsed,
+    { timeout: 5000 },
+  );
+  if (process.env.BATON_E2E_WORKER_PANE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_WORKER_PANE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  // The settled worker's composer takes a real follow-up on its own thread.
+  await promoPane.locator("[data-worker-prompt]").fill("Also cover the UK VAT rate");
+  await promoPane.locator("[data-worker-send]").click();
+  await promoPane
+    .locator("[data-worker-transcript]")
+    .getByText("rewrote the file")
+    .waitFor({ timeout: 30000 });
+  const promoPromptAfter = await promoPane.locator("[data-worker-prompt]").inputValue();
+  if (promoPromptAfter !== "") {
+    throw new Error(`worker prompt was not cleared after send: ${promoPromptAfter}`);
+  }
+  await workspace.locator('[data-action="close-workers"]').click();
+  await workspace
+    .locator("[data-workers]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.bringToFront();
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-right-tab="activity"]').click();
+  await workspace.locator("[data-activity]").scrollIntoViewIfNeeded();
+  await workspace.locator('[data-action="refresh-activity"]').click();
+  await workerRunRow.waitFor({ timeout: 15000 });
+  await workerRunRow.click();
+  await workspace
+    .locator('[data-action="open-worker"][data-worker-task="task-worker-tax"]')
+    .click();
+  await workspace.locator("[data-workers]").waitFor({ timeout: 15000 });
+  const reloadedPromo = workspace.locator('[data-worker-pane="task-worker-promo"]');
+  await reloadedPromo
+    .locator("[data-worker-transcript]")
+    .getByText("rewrote the file")
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="close-workers"]').click();
+  await workspace
+    .locator("[data-workers]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  if ((await workspace.locator("[data-right-panel]").count()) > 0) {
+    await workspace.locator('[data-action="close-right-panel"]').click();
+    await workspace
+      .locator("[data-right-panel]")
+      .waitFor({ state: "detached", timeout: 15000 });
+  }
+
   // Settings: theme, notifications, and default directory persist.
   await workspace.locator('[data-rail="settings"]').click();
   await workspace.locator("[data-settings]").scrollIntoViewIfNeeded();
@@ -4711,6 +4986,10 @@ try {
   )?.trim();
   if (!savedProjectKey) throw new Error("project key missing before save");
   await workspace.locator('[data-rail="threads"]').click();
+  // Pick a catalog model available under both default and work Codex profiles
+  // so switching to the work profile below still keeps the saved default valid.
+  await selectHarness(workspace, "codex");
+  await selectModel(workspace, "gpt-6.3-astra");
   const savedProjectModel = await composerTrigger(workspace, "model");
   const savedProjectEffort = await composerTrigger(workspace, "effort");
   if (!savedProjectModel) {

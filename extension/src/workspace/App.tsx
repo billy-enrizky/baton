@@ -117,6 +117,13 @@ import {
   type McpSyncHarnessId,
 } from "./skills";
 import { workedForTurn, workingForLabel } from "./turnStatus";
+import {
+  canSaveQueuedEdit,
+  canSubmitCommit,
+  checkStatusLabel,
+  checkStatusTone,
+  summarizeChecks,
+} from "./checksModel";
 import { freshTurnRejection, turnRejectionNotice } from "./turnRejection";
 import { WorkerDock } from "./WorkerDock";
 import { WorkerPane } from "./WorkerPane";
@@ -147,6 +154,8 @@ import {
   type FilePreview,
   type GrepListing,
   type GrepMatch,
+  type GitChecksReport,
+  type GitCommitResult,
   type GitSettings,
   type Harness,
   type LocalImportReport,
@@ -161,6 +170,7 @@ import {
   type ProfileCatalog,
   type InterruptResult,
   type QueueDrainResult,
+  type QueueEditResult,
   type QueueEntry,
   type HandoffPreview,
   type LatestDiff,
@@ -270,6 +280,7 @@ function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
 const RIGHT_TABS = [
   { id: "files", label: "Files", badge: "F" },
   { id: "changes", label: "Changes", badge: "D" },
+  { id: "checks", label: "Checks", badge: "K" },
   { id: "terminal", label: "Terminal", badge: "T" },
   { id: "worktrees", label: "Worktrees", badge: "W" },
   { id: "usage", label: "Usage", badge: "U" },
@@ -520,6 +531,18 @@ export function App() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [changesBusy, setChangesBusy] = useState(false);
+  const [checksReport, setChecksReport] = useState<GitChecksReport | null>(null);
+  const [checksBusy, setChecksBusy] = useState(false);
+  const [checksLoadedKey, setChecksLoadedKey] = useState<string | null>(null);
+  const [commitMessage, setCommitMessage] = useState("");
+  const [commitMode, setCommitMode] = useState<"all" | "staged">("all");
+  const [commitConfirmOpen, setCommitConfirmOpen] = useState(false);
+  const [commitBusy, setCommitBusy] = useState(false);
+  const [commitNotice, setCommitNotice] = useState<string | null>(null);
+  const [commitError, setCommitError] = useState<string | null>(null);
+  const [editingQueueId, setEditingQueueId] = useState<number | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState("");
+  const [queueEditBusy, setQueueEditBusy] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
   const [fileResults, setFileResults] = useState<string[]>([]);
   const [grepQuery, setGrepQuery] = useState("");
@@ -2386,9 +2409,90 @@ export function App() {
         id: queueId,
         idempotency_key: crypto.randomUUID(),
       });
+      if (editingQueueId === queueId) {
+        setEditingQueueId(null);
+        setEditingQueueText("");
+      }
       await refreshQueue(thread.id);
     } catch (caught) {
       setError(String(caught));
+    }
+  }
+
+  async function saveQueuedEdit(queueId: number) {
+    if (!thread || queueEditBusy) return;
+    const trimmed = editingQueueText.trim();
+    if (!trimmed) return;
+    setQueueEditBusy(true);
+    setError(null);
+    try {
+      await request<QueueEditResult>("queue-edit", {
+        thread: thread.id,
+        id: queueId,
+        text: trimmed,
+        idempotency_key: crypto.randomUUID(),
+      });
+      setEditingQueueId(null);
+      setEditingQueueText("");
+      await refreshQueue(thread.id);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setQueueEditBusy(false);
+    }
+  }
+
+  async function refreshChecks(targetCwd = thread?.cwd ?? cwd) {
+    const cleanCwd = targetCwd.trim();
+    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
+    setChecksBusy(true);
+    try {
+      const args: Record<string, unknown> = {};
+      if (thread?.id) args.thread = thread.id;
+      else if (cleanCwd) args.cwd = cleanCwd;
+      const report = await request<GitChecksReport>("git-checks", args);
+      setChecksReport(report);
+      setChecksLoadedKey(targetKey);
+    } catch (caught) {
+      setChecksReport({
+        cwd: cleanCwd,
+        forge: null,
+        pr: null,
+        checks: [],
+        error: String(caught),
+      });
+      setChecksLoadedKey(targetKey);
+    } finally {
+      setChecksBusy(false);
+    }
+  }
+
+  async function runGitCommit() {
+    if (commitBusy || !commitMessage.trim()) return;
+    setCommitBusy(true);
+    setCommitError(null);
+    setCommitNotice(null);
+    try {
+      const args: Record<string, unknown> = {
+        message: commitMessage.trim(),
+        mode: commitMode,
+      };
+      if (thread?.id) args.thread = thread.id;
+      else if (cwd.trim()) args.cwd = cwd.trim();
+      const outcome = await request<GitCommitResult>("git-commit", args);
+      const shortSha = outcome.sha.slice(0, 7);
+      const noun = outcome.files === 1 ? "file" : "files";
+      setCommitNotice(
+        `Committed ${shortSha} on ${outcome.branch} (${outcome.files} ${noun})`,
+      );
+      setCommitMessage("");
+      setCommitConfirmOpen(false);
+      if (thread?.id) void refreshChanges(thread.id);
+      if (rightPanelOpen && rightPanelTab === "checks") void refreshChecks();
+    } catch (caught) {
+      setCommitError(String(caught));
+    } finally {
+      setCommitBusy(false);
     }
   }
 
@@ -2495,6 +2599,8 @@ export function App() {
     setLive("");
     setPrompt(drafts.new ?? "");
     setQueue([]);
+    setEditingQueueId(null);
+    setEditingQueueText("");
     setRetryable([]);
     setHandoff(null);
     setTurnRunning(false);
@@ -2872,6 +2978,8 @@ export function App() {
     setMessages([]);
     setLive("");
     setQueue([]);
+    setEditingQueueId(null);
+    setEditingQueueText("");
     setHandoff(null);
     setPrompt(drafts[summary.id] ?? "");
     setTurnRunning(summary.running_turns > 0);
@@ -3541,6 +3649,14 @@ export function App() {
     }, 2000);
     return () => window.clearInterval(timer);
   }, [rightPanelOpen, rightPanelTab, workerRun]);
+
+  useEffect(() => {
+    if (!rightPanelOpen || rightPanelTab !== "checks") return;
+    const cleanCwd = (thread?.cwd ?? cwd).trim();
+    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
+    if (checksLoadedKey === targetKey || checksBusy) return;
+    void refreshChecks(cleanCwd);
+  }, [rightPanelOpen, rightPanelTab, thread?.id, thread?.cwd, cwd, checksLoadedKey, checksBusy]);
 
   useEffect(() => {
     if (paletteOpen) return;
@@ -4432,6 +4548,174 @@ export function App() {
         {checkpointDiff ? (
           <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
         ) : null}
+        <details className="commit-box" data-commit-section>
+          <summary>Commit changes</summary>
+          <div className="commit-box__body">
+            <label>
+              Commit message
+              <input
+                type="text"
+                name="commitMessage"
+                value={commitMessage}
+                onChange={(event) => {
+                  setCommitMessage(event.target.value);
+                  setCommitConfirmOpen(false);
+                  setCommitError(null);
+                }}
+                placeholder="Describe this commit"
+              />
+            </label>
+            <label>
+              Files to include
+              <select
+                name="commitMode"
+                value={commitMode}
+                onChange={(event) =>
+                  setCommitMode(event.target.value === "staged" ? "staged" : "all")
+                }
+              >
+                <option value="all">Stage all changes</option>
+                <option value="staged">Staged changes only</option>
+              </select>
+            </label>
+            {commitConfirmOpen ? (
+              <div className="commit-box__confirm" data-commit-confirm>
+                <p className="workspace__detail">
+                  Create a local git commit on the active workspace?
+                </p>
+                <div className="commit-box__actions">
+                  <button
+                    type="button"
+                    data-action="confirm-git-commit"
+                    onClick={() => void runGitCommit()}
+                    disabled={!canSubmitCommit(commitMessage, commitBusy)}
+                  >
+                    {commitBusy ? "Committing..." : "Confirm commit"}
+                  </button>
+                  <button
+                    type="button"
+                    data-action="cancel-git-commit"
+                    onClick={() => setCommitConfirmOpen(false)}
+                    disabled={commitBusy}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="commit-box__actions">
+                <button
+                  type="button"
+                  data-action="review-git-commit"
+                  onClick={() => setCommitConfirmOpen(true)}
+                  disabled={!canSubmitCommit(commitMessage, commitBusy)}
+                >
+                  Commit changes
+                </button>
+              </div>
+            )}
+            {commitNotice ? (
+              <p className="workspace__detail" role="status" data-commit-result>
+                {commitNotice}
+              </p>
+            ) : null}
+            {commitError ? (
+              <p className="workspace__error" role="alert" data-commit-error>
+                {commitError}
+              </p>
+            ) : null}
+          </div>
+        </details>
+      </section>
+      <section
+        className="checks"
+        aria-labelledby="checks-heading"
+        data-checks
+        data-surface="checks"
+      >
+        <div className="section-header">
+          <h2 id="checks-heading">Checks</h2>
+          <button
+            type="button"
+            data-action="refresh-checks"
+            onClick={() => void refreshChecks()}
+            disabled={checksBusy}
+          >
+            {checksBusy ? "Refreshing..." : "Refresh"}
+          </button>
+        </div>
+        {checksReport?.pr ? (
+          <div className="checks__pr" data-checks-pr>
+            <div className="checks__pr-head">
+              <span className="checks__pr-number">#{checksReport.pr.number}</span>
+              <span className="checks__pr-title">{checksReport.pr.title}</span>
+              {checksReport.pr.url ? (
+                <a
+                  href={checksReport.pr.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="checks__link"
+                >
+                  Open
+                  <ExternalLinkIcon aria-hidden width={12} height={12} />
+                </a>
+              ) : null}
+            </div>
+            <p className="workspace__detail">
+              {checksReport.pr.head_ref}
+              {checksReport.pr.draft ? " · Draft" : ""}
+              {checksReport.pr.state ? ` · ${checksReport.pr.state}` : ""}
+            </p>
+          </div>
+        ) : null}
+        {checksReport && checksReport.checks.length > 0 ? (() => {
+          const summary = summarizeChecks(checksReport.checks);
+          return (
+            <>
+              <div className="checks__summary" data-checks-summary>
+                <span>{summary.total} checks</span>
+                {summary.passed > 0 ? <span>{summary.passed} passed</span> : null}
+                {summary.failed > 0 ? <span>{summary.failed} failed</span> : null}
+                {summary.pending > 0 ? <span>{summary.pending} pending</span> : null}
+              </div>
+              <ul className="checks__list" data-check-rows>
+                {checksReport.checks.map((check) => {
+                  const tone = checkStatusTone(check);
+                  return (
+                    <li
+                      key={`${check.name}-${check.state}`}
+                      className="checks__row"
+                      data-check-status={tone}
+                    >
+                      <span className="checks__name">
+                        {check.link ? (
+                          <a href={check.link} target="_blank" rel="noreferrer">
+                            {check.name}
+                          </a>
+                        ) : (
+                          check.name
+                        )}
+                      </span>
+                      <span className={`checks__pill checks__pill--${tone}`}>
+                        {checkStatusLabel(check)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          );
+        })() : checksReport?.error ? (
+          <p className="workspace__detail" data-checks-empty>
+            {checksReport.error}
+          </p>
+        ) : checksBusy ? (
+          <p className="workspace__detail">Checking pull request status...</p>
+        ) : (
+          <p className="workspace__detail" data-checks-empty>
+            No checks recorded for this branch.
+          </p>
+        )}
       </section>
       <section className="worktrees" aria-labelledby="worktrees-heading" data-worktrees data-surface="worktrees">
         <div className="section-header">
@@ -7581,18 +7865,81 @@ export function App() {
             <p className="workspace__detail">No queued follow-ups.</p>
           ) : (
             <ul className="grant-list queue-list">
-              {queue.map((entry) => (
-                <li key={entry.id} data-queue-id={entry.id}>
-                  <span className="queue-text">{entry.text}</span>
-                  <button
-                    type="button"
-                    data-action="delete-queued"
-                    onClick={() => void deleteQueued(entry.id)}
-                  >
-                    Remove
-                  </button>
-                </li>
-              ))}
+              {queue.map((entry) => {
+                const editing = editingQueueId === entry.id;
+                return (
+                  <li key={entry.id} data-queue-id={entry.id}>
+                    {editing ? (
+                      <div className="queue-edit-row">
+                        <input
+                          type="text"
+                          className="queue-edit-input"
+                          data-queue-edit-input
+                          aria-label="Edit queued follow-up"
+                          value={editingQueueText}
+                          onChange={(event) => setEditingQueueText(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              if (canSaveQueuedEdit(editingQueueText, entry.text, queueEditBusy)) {
+                                void saveQueuedEdit(entry.id);
+                              }
+                            } else if (event.key === "Escape") {
+                              event.preventDefault();
+                              setEditingQueueId(null);
+                              setEditingQueueText("");
+                            }
+                          }}
+                        />
+                        <div className="queue-actions">
+                          <button
+                            type="button"
+                            data-action="save-queued-edit"
+                            disabled={!canSaveQueuedEdit(editingQueueText, entry.text, queueEditBusy)}
+                            onClick={() => void saveQueuedEdit(entry.id)}
+                          >
+                            {queueEditBusy ? "Saving..." : "Save"}
+                          </button>
+                          <button
+                            type="button"
+                            data-action="cancel-queued-edit"
+                            disabled={queueEditBusy}
+                            onClick={() => {
+                              setEditingQueueId(null);
+                              setEditingQueueText("");
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="queue-text">{entry.text}</span>
+                        <div className="queue-actions">
+                          <button
+                            type="button"
+                            data-action="edit-queued"
+                            onClick={() => {
+                              setEditingQueueId(entry.id);
+                              setEditingQueueText(entry.text);
+                            }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            data-action="delete-queued"
+                            onClick={() => void deleteQueued(entry.id)}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </section>

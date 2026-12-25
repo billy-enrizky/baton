@@ -2878,8 +2878,20 @@ try {
   if (!queueHeading?.includes("Queue (1)")) {
     throw new Error(`queue count did not update: ${queueHeading}`);
   }
-  await removeRow.locator('[data-action="delete-queued"]').click();
-  await removeRow.waitFor({ state: "detached", timeout: 15000 });
+  const removeRowId = await removeRow.getAttribute("data-queue-id");
+  if (!removeRowId) throw new Error("missing data-queue-id on queued row");
+  await removeRow.locator('[data-action="edit-queued"]').click();
+  const editRow = workspace.locator(`[data-queue-id="${removeRowId}"]`);
+  const editInput = editRow.locator("[data-queue-edit-input]");
+  await editInput.waitFor({ timeout: 15000 });
+  await editInput.fill("remove me edited");
+  await editRow.locator('[data-action="save-queued-edit"]').click();
+  const editedRow = workspace.locator("[data-queue-id]", {
+    hasText: "remove me edited",
+  });
+  await editedRow.waitFor({ timeout: 15000 });
+  await editedRow.locator('[data-action="delete-queued"]').click();
+  await editedRow.waitFor({ state: "detached", timeout: 15000 });
   await workspace.waitForFunction(
     () =>
       document
@@ -5471,6 +5483,48 @@ try {
     undefined,
     { timeout: 15000 },
   );
+
+  // Local commit flow in Changes and Checks tab in the right panel.
+  writeFileSync(join(projectDir, "commit-e2e.txt"), "committed from changes panel\n");
+  const commitSection = workspace.locator("[data-commit-section]").first();
+  await commitSection.locator("summary").click();
+  await commitSection.locator('input[name="commitMessage"]').fill("e2e local commit");
+  await commitSection.locator('[data-action="review-git-commit"]').click();
+  await commitSection.locator('[data-action="confirm-git-commit"]').click();
+  await commitSection.locator("[data-commit-result]").waitFor({ timeout: 15000 });
+  const commitResultText = (
+    await commitSection.locator("[data-commit-result]").textContent()
+  )?.trim();
+  if (!commitResultText?.includes("Committed")) {
+    throw new Error(`git commit result is wrong: ${commitResultText}`);
+  }
+  const latestCommitSubject = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "log",
+    "-1",
+    "--pretty=%s",
+  ]).stdout.toString().trim();
+  if (latestCommitSubject !== "e2e local commit") {
+    throw new Error(`git commit did not land: ${latestCommitSubject}`);
+  }
+  const checksOpenedRightPanel =
+    (await workspace.locator("[data-right-panel]").count()) === 0;
+  if (checksOpenedRightPanel) {
+    await workspace.locator('[data-action="toggle-right-panel"]').click();
+  }
+  await workspace.locator('[data-right-tab="checks"]').click();
+  await workspace.locator("[data-checks]").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-checks-empty], [data-check-rows]").first().waitFor({
+    timeout: 15000,
+  });
+  if (checksOpenedRightPanel) {
+    await workspace.locator('[data-action="toggle-right-panel"]').click();
+    await workspace
+      .locator("[data-right-panel]")
+      .waitFor({ state: "detached", timeout: 10000 });
+  }
 
   // Auth banner: a signed-out harness shows the Orca-style banner above the
   // composer, its action opens Settings accounts, and clearing the marker

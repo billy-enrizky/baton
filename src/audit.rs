@@ -59,6 +59,7 @@ pub enum AuditAction {
     QueueAdd,
     QueueClear,
     QueueDelete,
+    QueueEdit,
     ThreadFork,
     ThreadCreate,
     ThreadConfig,
@@ -134,6 +135,7 @@ impl AuditAction {
             AuditAction::QueueAdd => "queue.add",
             AuditAction::QueueClear => "queue.clear",
             AuditAction::QueueDelete => "queue.delete",
+            AuditAction::QueueEdit => "queue.edit",
             AuditAction::ThreadFork => "thread.fork",
             AuditAction::ThreadCreate => "thread.create",
             AuditAction::ThreadConfig => "thread.config",
@@ -227,7 +229,8 @@ impl AuditAction {
             | AuditAction::TurnSteer
             | AuditAction::TurnInterrupt
             | AuditAction::QueueAdd
-            | AuditAction::QueueDelete => OPERATE_SCOPE,
+            | AuditAction::QueueDelete
+            | AuditAction::QueueEdit => OPERATE_SCOPE,
             AuditAction::ThreadCreate
             | AuditAction::ThreadConfig
             | AuditAction::ThreadPermission
@@ -529,6 +532,8 @@ mod tests {
         assert_eq!(AuditAction::QueueDelete.as_str(), "queue.delete");
         assert_eq!(AuditAction::WorkerKeepOpen.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::WorkerKeepOpen.as_str(), "worker.keep_open");
+        assert_eq!(AuditAction::QueueEdit.scope(), OPERATE_SCOPE);
+        assert_eq!(AuditAction::QueueEdit.as_str(), "queue.edit");
         assert_eq!(AuditAction::SkillToggle.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::SkillToggle.as_str(), "skill.toggle");
         assert_eq!(AuditAction::ScheduleAdd.scope(), ADMIN_SCOPE);

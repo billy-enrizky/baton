@@ -513,3 +513,42 @@ export type SkillPublishResult = {
   already_published: boolean;
   updated?: boolean;
 };
+
+export type QueueEditResult = {
+  thread_id: string;
+  queue_id: number;
+  text: string;
+  edited: boolean;
+  replayed?: boolean;
+};
+
+export type GitCheckRow = {
+  name: string;
+  state: string;
+  bucket: string;
+  description: string | null;
+  link: string | null;
+};
+
+export type GitChecksReport = {
+  cwd: string;
+  forge: "github" | "gitlab" | null;
+  pr: {
+    number: number;
+    title: string;
+    url: string;
+    state: string;
+    mergeable: string | null;
+    head_ref: string;
+    draft: boolean;
+  } | null;
+  checks: GitCheckRow[];
+  error: string | null;
+};
+
+export type GitCommitResult = {
+  sha: string;
+  files: number;
+  message: string;
+  branch: string;
+};

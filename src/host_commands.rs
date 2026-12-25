@@ -540,6 +540,207 @@ pub fn create_thread(
     crate::serve::response(id, json!({ "thread": thread_json(&thread) }))
 }
 
+fn resolve_git_target_cwd(
+    store: &BatonStore,
+    grant: &GrantSummary,
+    id: Value,
+    args: &serde_json::Map<String, Value>,
+) -> Result<(PathBuf, Option<String>), Value> {
+    let thread_id = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (raw_cwd, thread_ref) = if let Some(thread_id) = thread_id {
+        match store.get_thread(thread_id) {
+            Ok(Some(thread)) => (PathBuf::from(thread.cwd), Some(thread.id)),
+            Ok(None) => {
+                return Err(crate::serve::error_response(
+                    id,
+                    "not_found",
+                    format!("no thread matches {thread_id}"),
+                ))
+            }
+            Err(error) => {
+                return Err(crate::serve::error_response(
+                    id,
+                    "internal",
+                    error.to_string(),
+                ))
+            }
+        }
+    } else if let Some(cwd) = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        (PathBuf::from(cwd), None)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => (cwd, None),
+            Err(error) => {
+                return Err(crate::serve::error_response(
+                    id,
+                    "internal",
+                    error.to_string(),
+                ))
+            }
+        }
+    };
+    let cwd = std::fs::canonicalize(&raw_cwd).unwrap_or(raw_cwd);
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return Err(crate::serve::error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        ));
+    }
+    Ok((cwd, thread_ref))
+}
+
+pub fn git_checks(store: &BatonStore, grant: &GrantSummary, id: Value, value: &Value) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, _thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    match crate::git_workflow::checks(&cwd) {
+        Ok(report) => {
+            let forge = match report.pr.forge {
+                crate::git_workflow::Forge::GitHub => "github",
+                crate::git_workflow::Forge::GitLab => "gitlab",
+            };
+            let checks: Vec<Value> = report
+                .checks
+                .iter()
+                .map(|check| {
+                    json!({
+                        "name": check.name,
+                        "state": check.state,
+                        "bucket": check.bucket,
+                        "description": check.description,
+                        "link": check.link,
+                    })
+                })
+                .collect();
+            crate::serve::response(
+                id,
+                json!({
+                    "cwd": cwd.display().to_string(),
+                    "forge": forge,
+                    "pr": {
+                        "number": report.pr.number,
+                        "title": report.pr.title,
+                        "url": report.pr.url,
+                        "state": report.pr.state,
+                        "mergeable": report.pr.mergeable,
+                        "head_ref": report.pr.head_ref,
+                        "draft": report.pr.draft,
+                    },
+                    "checks": checks,
+                    "error": Value::Null,
+                }),
+            )
+        }
+        Err(error) => crate::serve::response(
+            id,
+            json!({
+                "cwd": cwd.display().to_string(),
+                "forge": Value::Null,
+                "pr": Value::Null,
+                "checks": [],
+                "error": error.to_string(),
+            }),
+        ),
+    }
+}
+
+pub fn git_commit(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("all") {
+        "all" => crate::git_workflow::CommitMode::All,
+        "staged" => crate::git_workflow::CommitMode::Staged,
+        _ => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-commit args.mode must be all or staged",
+            )
+        }
+    };
+    let message = match args.get("message") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-commit args.message must be a string",
+            )
+        }
+    };
+    let plan = match crate::git_workflow::plan_commit(&cwd, mode, message) {
+        Ok(plan) => plan,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    let outcome = match crate::git_workflow::commit(&plan) {
+        Ok(outcome) => outcome,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        thread_id.as_deref(),
+        Some(&cwd.display().to_string()),
+        AuditAction::GitCommit,
+        &json!({
+            "sha": outcome.sha,
+            "files": outcome.files,
+            "mode": match mode {
+                crate::git_workflow::CommitMode::All => "all",
+                crate::git_workflow::CommitMode::Staged => "staged",
+            },
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    crate::serve::response(
+        id,
+        json!({
+            "sha": outcome.sha,
+            "files": outcome.files,
+            "message": outcome.message,
+            "branch": plan.branch,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,5 +942,59 @@ mod tests {
             &json!({"args": {"provider": "codex", "profile": "missing"}}),
         );
         assert_eq!(missing["error"]["code"], "malformed_line");
+    }
+
+    #[test]
+    fn git_commit_creates_a_commit_and_records_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.name", "Baton Tester"]);
+        git(&repo, &["config", "user.email", "tester@baton.test"]);
+        std::fs::write(repo.join("README.md"), "initial\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(repo.join("note.txt"), "hello\n").unwrap();
+        let store = BatonStore::memory().unwrap();
+        let grant = GrantSummary {
+            grant_id: "grant-git".to_string(),
+            label: Some("test".to_string()),
+            scopes: vec!["read".to_string(), "operate".to_string()],
+            permission_ceiling: crate::types::PermissionMode::Default.as_str().to_string(),
+            project_allowlist: Vec::new(),
+            issued_at: "2026-12-25T00:00:00Z".to_string(),
+            expires_at: "2026-12-26T00:00:00Z".to_string(),
+            revoked_at: None,
+        };
+        let committed = git_commit(
+            &store,
+            None,
+            &grant,
+            json!(1),
+            &json!({"args": {"cwd": repo, "message": "add note", "mode": "all"}}),
+        );
+        assert_eq!(committed["ok"], true, "{committed}");
+        assert_eq!(committed["result"]["files"], 1);
+        assert_eq!(committed["result"]["message"], "add note");
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "git.commit"));
+
+        let nothing = git_commit(
+            &store,
+            None,
+            &grant,
+            json!(2),
+            &json!({"args": {"cwd": repo, "message": "empty", "mode": "all"}}),
+        );
+        assert_eq!(nothing["error"]["code"], "git_error");
+
+        let checks = git_checks(&store, &grant, json!(3), &json!({"args": {"cwd": repo}}));
+        assert_eq!(checks["ok"], true, "{checks}");
+        assert!(checks["result"]["error"].is_string());
     }
 }

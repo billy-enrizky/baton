@@ -607,6 +607,29 @@ pub enum QueueDeleteOutcome {
     Conflict(String),
 }
 
+/// Inputs for one atomic remote queued follow-up edit.
+pub struct QueueEditParams<'a> {
+    pub thread_id: &'a str,
+    pub id: i64,
+    pub new_text: &'a str,
+    pub key: &'a str,
+    pub operation: &'a str,
+    pub response: &'a str,
+}
+
+/// The result of one remote per-follow-up edit. The text update, draft
+/// cleanup, audit row, and idempotency claim commit in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueEditOutcome {
+    Edited {
+        message: QueuedMessage,
+        event: Box<AuditEventRow>,
+    },
+    Replayed(String),
+    Missing,
+    Conflict(String),
+}
+
 /// The result of one remote queue add. The queue row, audit row, and
 /// idempotency claim commit together, so a retry cannot enqueue twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6964,6 +6987,78 @@ impl BatonStore {
         })
     }
 
+    /// Updates one queued follow-up by id, clears any stale edit draft for it,
+    /// writes the audit row, and claims the request key in one transaction.
+    pub fn edit_queued_message_with_audit(
+        &self,
+        params: &QueueEditParams<'_>,
+        event: &NewAuditEvent,
+    ) -> Result<QueueEditOutcome> {
+        let QueueEditParams {
+            thread_id,
+            id,
+            new_text,
+            key,
+            operation,
+            response,
+        } = *params;
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "DELETE FROM idempotent_requests WHERE created_at < ?",
+            params![idempotency_cutoff()],
+        )?;
+        let stored: Option<(String, String)> = write
+            .query_row(
+                "SELECT operation, response FROM idempotent_requests WHERE key = ?",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_operation, stored_response)) = stored {
+            write.commit()?;
+            return if stored_operation == operation {
+                Ok(QueueEditOutcome::Replayed(stored_response))
+            } else {
+                Ok(QueueEditOutcome::Conflict(format!(
+                    "idempotency key was used for {stored_operation}, not {operation}"
+                )))
+            };
+        }
+        let existing: Option<String> = write
+            .query_row(
+                "SELECT text FROM queued_messages WHERE id = ? AND thread_id = ?",
+                params![id, thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_none() {
+            write.commit()?;
+            return Ok(QueueEditOutcome::Missing);
+        }
+        write.execute(
+            "UPDATE queued_messages SET text = ? WHERE id = ? AND thread_id = ?",
+            params![new_text, id, thread_id],
+        )?;
+        write.execute(
+            "DELETE FROM queue_edit_drafts WHERE thread_id = ? AND queue_id = ?",
+            params![thread_id, id],
+        )?;
+        let audit_id = Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.execute(
+            "INSERT INTO idempotent_requests (key, operation, thread_id, response, created_at) VALUES (?, ?, ?, ?, ?)",
+            params![key, operation, thread_id, response, created_at],
+        )?;
+        write.commit()?;
+        Ok(QueueEditOutcome::Edited {
+            message: QueuedMessage {
+                id,
+                text: new_text.to_string(),
+            },
+            event: Box::new(Self::audit_event_row(audit_id, created_at, event)),
+        })
+    }
+
     /// Removes and returns the oldest queued message for a thread.
     pub fn pop_queued_message(&self, thread_id: &str) -> Result<Option<String>> {
         let tx = self.write()?;
@@ -12908,6 +13003,107 @@ CREATE TABLE audit_events (
         assert_eq!(
             store.list_queued_messages(&thread.id).unwrap(),
             vec!["one", "three"]
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn edit_queued_message_with_audit_updates_row_clears_draft_and_replays() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "queue edit".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.enqueue_message(&thread.id, "one").unwrap();
+        store.enqueue_message(&thread.id, "two").unwrap();
+        store.enqueue_message(&thread.id, "three").unwrap();
+        let entries = store.list_queued_message_entries(&thread.id).unwrap();
+        store
+            .save_queue_edit_draft(&thread.id, entries[1].id, "wip draft")
+            .unwrap();
+
+        let mut event = sample_audit_event("queue.edit");
+        event.thread_id = Some(thread.id.clone());
+        event.scope = "operate".into();
+        let body = serde_json::json!({
+            "thread_id": thread.id,
+            "queue_id": entries[1].id,
+            "text": "two updated",
+            "edited": true,
+        })
+        .to_string();
+        let edited = store
+            .edit_queued_message_with_audit(
+                &QueueEditParams {
+                    thread_id: &thread.id,
+                    id: entries[1].id,
+                    new_text: "two updated",
+                    key: "edit-queue-1",
+                    operation: "queue-edit",
+                    response: &body,
+                },
+                &event,
+            )
+            .unwrap();
+        let QueueEditOutcome::Edited {
+            message,
+            event: audit,
+        } = edited
+        else {
+            panic!("expected edited outcome: {edited:?}");
+        };
+        assert_eq!(message.id, entries[1].id);
+        assert_eq!(message.text, "two updated");
+        assert_eq!(audit.action, "queue.edit");
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["one", "two updated", "three"]
+        );
+        assert!(store.load_queue_edit_draft(&thread.id).unwrap().is_none());
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+
+        assert_eq!(
+            store
+                .edit_queued_message_with_audit(
+                    &QueueEditParams {
+                        thread_id: &thread.id,
+                        id: entries[1].id,
+                        new_text: "ignored on replay",
+                        key: "edit-queue-1",
+                        operation: "queue-edit",
+                        response: &body,
+                    },
+                    &event,
+                )
+                .unwrap(),
+            QueueEditOutcome::Replayed(body.clone())
+        );
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["one", "two updated", "three"]
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+
+        assert_eq!(
+            store
+                .edit_queued_message_with_audit(
+                    &QueueEditParams {
+                        thread_id: &thread.id,
+                        id: 9999,
+                        new_text: "missing",
+                        key: "edit-queue-missing",
+                        operation: "queue-edit",
+                        response: &body,
+                    },
+                    &event,
+                )
+                .unwrap(),
+            QueueEditOutcome::Missing
         );
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
     }

@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { ScheduleRow } from "../src/workspace/catalog";
 import {
+  AUTOMATION_TEMPLATES,
+  applyAutomationTemplate,
+  blankAutomationForm,
   filterSchedules,
   formatScheduleTimestamp,
   scheduleCounts,
@@ -72,6 +75,54 @@ describe("automations surface", () => {
     expect(scheduleThreadLabel(schedules[1]!, [])).toBe("thread-2");
     expect(formatScheduleTimestamp(null)).toBe("Never");
     expect(formatScheduleTimestamp("not-a-date")).toBe("not-a-date");
+  });
+
+  test("ships the four starter templates with valid unique schedules", () => {
+    const ids = new Set(AUTOMATION_TEMPLATES.map((template) => template.id));
+    const labels = new Set(AUTOMATION_TEMPLATES.map((template) => template.label));
+    expect(ids.size).toBe(AUTOMATION_TEMPLATES.length);
+    expect(labels.size).toBe(AUTOMATION_TEMPLATES.length);
+    expect(AUTOMATION_TEMPLATES.map((template) => template.id)).toEqual([
+      "repo-health-weekday",
+      "release-prep-weekly",
+      "recurring-review-daily",
+      "maintenance-hourly",
+    ]);
+    expect(AUTOMATION_TEMPLATES.map((template) => template.label)).toEqual([
+      "Weekday repo audit",
+      "Release readiness",
+      "Daily change review",
+      "Hourly queue check",
+    ]);
+    expect(AUTOMATION_TEMPLATES.map((template) => template.cron)).toEqual([
+      "0 9 * * 1-5",
+      "0 14 * * 4",
+      "30 16 * * *",
+      "15 * * * *",
+    ]);
+    for (const template of AUTOMATION_TEMPLATES) {
+      expect(template.cron.trim().split(/\s+/)).toHaveLength(5);
+      expect(template.prompt.trim().length).toBeGreaterThan(0);
+      expect(template.category.trim().length).toBeGreaterThan(0);
+      expect(template.description.trim().length).toBeGreaterThan(0);
+      expect(
+        validateScheduleForm(applyAutomationTemplate(template, "thread-1")),
+      ).toBeNull();
+    }
+  });
+
+  test("applying a template keeps the thread and Add new clears cron and prompt", () => {
+    const template = AUTOMATION_TEMPLATES[0]!;
+    expect(applyAutomationTemplate(template, "thread-2")).toEqual({
+      thread: "thread-2",
+      cron: template.cron,
+      prompt: template.prompt,
+    });
+    expect(blankAutomationForm("thread-2")).toEqual({
+      thread: "thread-2",
+      cron: "",
+      prompt: "",
+    });
   });
 
   test("names the schedule a run came from and tolerates a removed one", () => {

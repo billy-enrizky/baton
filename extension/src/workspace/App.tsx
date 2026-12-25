@@ -110,6 +110,9 @@ import {
   type McpSyncHarnessId,
 } from "./skills";
 import {
+  AUTOMATION_TEMPLATES,
+  applyAutomationTemplate,
+  blankAutomationForm,
   filterSchedules,
   formatScheduleTimestamp,
   scheduleCounts,
@@ -5853,6 +5856,62 @@ export function App() {
           id="automations-panel-list"
           aria-labelledby="automations-tab-list"
         >
+          <section
+            className="automations__templates"
+            aria-labelledby="automation-templates-heading"
+            data-automation-templates
+          >
+            <div className="automations__panel-head">
+              <h3 id="automation-templates-heading">Start from a template</h3>
+              <span>{AUTOMATION_TEMPLATES.length} starters</span>
+            </div>
+            <ul className="automations__template-list">
+              {AUTOMATION_TEMPLATES.map((template) => (
+                <li key={template.id}>
+                  <button
+                    type="button"
+                    data-action="automation-template"
+                    data-template={template.id}
+                    aria-pressed={
+                      scheduleForm.cron === template.cron &&
+                      scheduleForm.prompt === template.prompt
+                    }
+                    onClick={() => {
+                      setScheduleNotice(null);
+                      setScheduleForm((current) =>
+                        applyAutomationTemplate(template, current.thread),
+                      );
+                    }}
+                  >
+                    <span className="automations__template-category">
+                      {template.category}
+                    </span>
+                    <strong>{template.label}</strong>
+                    <span className="automations__template-description">
+                      {template.description}
+                    </span>
+                  </button>
+                </li>
+              ))}
+              <li className="automations__template-add">
+                <button
+                  type="button"
+                  data-action="automation-template"
+                  data-template="new"
+                  aria-pressed={!scheduleForm.cron && !scheduleForm.prompt}
+                  onClick={() => {
+                    setScheduleNotice(null);
+                    setScheduleForm((current) =>
+                      blankAutomationForm(current.thread),
+                    );
+                  }}
+                >
+                  <PlusIcon aria-hidden width={13} height={13} />
+                  <strong>Add new</strong>
+                </button>
+              </li>
+            </ul>
+          </section>
           <section
             className="automations__panel"
             aria-labelledby="automation-create-heading"

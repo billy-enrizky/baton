@@ -67,3 +67,70 @@ export function formatScheduleTimestamp(value: string | null) {
     minute: "2-digit",
   });
 }
+
+export type AutomationTemplate = {
+  id: string;
+  category: string;
+  label: string;
+  description: string;
+  cron: string;
+  prompt: string;
+};
+
+/// The four starters Orca lists under "Start from a template", with the same
+/// labels, descriptions, and prompts at the pinned source. Orca builds the
+/// schedule from presets (weekdays 09:00, weekly 14:00 on day 4, daily 16:30,
+/// hourly at :15); Baton stores the five-field cron expression directly.
+export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
+  {
+    id: "repo-health-weekday",
+    category: "Repo health",
+    label: "Weekday repo audit",
+    description:
+      "Check dependencies, failing tests, and risky open changes each weekday.",
+    cron: "0 9 * * 1-5",
+    prompt:
+      "Review the repository health. Check dependency updates, failing tests, lint/typecheck status, and risky open changes. Summarize findings and suggest the next action.",
+  },
+  {
+    id: "release-prep-weekly",
+    category: "Release prep",
+    label: "Release readiness",
+    description:
+      "Prepare a weekly release risk summary from the current project state.",
+    cron: "0 14 * * 4",
+    prompt:
+      "Prepare a release readiness summary. Look for blockers, unmerged risky changes, missing validation, and documentation gaps. End with a concise release/no-release recommendation.",
+  },
+  {
+    id: "recurring-review-daily",
+    category: "Recurring review",
+    label: "Daily change review",
+    description:
+      "Scan recent work and call out correctness, UX, and test coverage risks.",
+    cron: "30 16 * * *",
+    prompt:
+      "Review recent changes in this workspace. Focus on correctness risks, UX regressions, missing tests, and follow-up tasks. Keep the report short and actionable.",
+  },
+  {
+    id: "maintenance-hourly",
+    category: "Maintenance",
+    label: "Hourly queue check",
+    description:
+      "Look for stuck work, stale generated files, and failed local validation.",
+    cron: "15 * * * *",
+    prompt:
+      "Check for stuck work, stale generated files, failing validation, and anything that needs human attention. Report only actionable issues.",
+  },
+];
+
+export function applyAutomationTemplate(
+  template: AutomationTemplate,
+  thread: string,
+): ScheduleForm {
+  return { thread, cron: template.cron, prompt: template.prompt };
+}
+
+export function blankAutomationForm(thread: string): ScheduleForm {
+  return { thread, cron: "", prompt: "" };
+}

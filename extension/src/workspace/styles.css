@@ -5218,6 +5218,81 @@ button:active:not(:disabled) {
   gap: 12px;
 }
 
+.automations__templates {
+  display: grid;
+  grid-column: 1 / -1;
+  gap: 10px;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  padding: 14px;
+}
+
+.automations__template-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.automations__template-list button {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 9px 10px;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.automations__template-list button strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.automations__template-list button span {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.automations__template-list button .automations__template-category {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.automations__template-list button:hover,
+.automations__template-list button:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: var(--surface-hover);
+}
+
+.automations__template-list button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--canvas));
+}
+
+.automations__template-add {
+  grid-column: 1 / -1;
+}
+
+.automations__template-list button[data-template="new"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-style: dashed;
+}
+
 .automations__panel {
   display: grid;
   gap: 9px;

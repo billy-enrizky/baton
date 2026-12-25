@@ -75,6 +75,49 @@ export function composerTriggerLabel(input: {
   };
 }
 
+export type FileMentionToken = {
+  start: number;
+  end: number;
+  query: string;
+};
+
+/// Finds an active `@file` mention at the cursor. Requires start-of-input or
+/// whitespace before `@` so email addresses never trigger the file picker, and
+/// stops on whitespace inside the token.
+export function activeFileMention(
+  prompt: string,
+  cursor: number,
+): FileMentionToken | null {
+  const clamped = Math.max(0, Math.min(cursor, prompt.length));
+  const prefix = prompt.slice(0, clamped);
+  let start = clamped;
+  while (start > 0 && !/\s/.test(prefix[start - 1] ?? "")) {
+    start -= 1;
+  }
+  const token = prefix.slice(start, clamped);
+  if (!token.startsWith("@")) return null;
+  if (start > 0 && !/\s/.test(prompt[start - 1] ?? "")) return null;
+  const query = token.slice(1);
+  if (query.includes("@")) return null;
+  return { start, end: clamped, query };
+}
+
+/// Replaces the active `@query` token with `@path ` and returns the next cursor.
+export function applyFileMention(
+  prompt: string,
+  mention: Pick<FileMentionToken, "start" | "end">,
+  path: string,
+): { prompt: string; cursor: number } {
+  const before = prompt.slice(0, mention.start);
+  const after = prompt.slice(mention.end);
+  const needsSpace = after.length === 0 || !/^\s/.test(after);
+  const inserted = `@${path}${needsSpace ? " " : ""}`;
+  return {
+    prompt: `${before}${inserted}${after}`,
+    cursor: before.length + inserted.length,
+  };
+}
+
 export type ComposerSendState = "ready" | "queue" | "running" | "handoff" | "sending";
 
 /// Resolves the primary composer action for the next click. Mirrors T3 Code's

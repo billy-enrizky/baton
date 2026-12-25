@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  activeFileMention,
+  applyFileMention,
   composerFieldRows,
   composerSendState,
   composerTriggerLabel,
@@ -153,5 +155,41 @@ describe("composer field rows", () => {
     expect(
       shouldQueueSubmit({ turnRunning: false, pendingSubmit: false, queueLength: 1 }),
     ).toBe(true);
+  });
+});
+
+describe("composer @ file mentions", () => {
+  test("detects an active @ token at the start or after whitespace and ignores emails", () => {
+    expect(activeFileMention("@src/app", 8)).toEqual({
+      start: 0,
+      end: 8,
+      query: "src/app",
+    });
+    expect(activeFileMention("check @demo", 11)).toEqual({
+      start: 6,
+      end: 11,
+      query: "demo",
+    });
+    expect(activeFileMention("line one\n@", 10)).toEqual({
+      start: 9,
+      end: 10,
+      query: "",
+    });
+    expect(activeFileMention("email user@example.com", 22)).toBeNull();
+    expect(activeFileMention("check @demo next", 16)).toBeNull();
+  });
+
+  test("replaces the active @ token cleanly and advances the cursor", () => {
+    const mention = activeFileMention("review @dem", 11);
+    expect(mention).not.toBeNull();
+    expect(applyFileMention("review @dem", mention!, "demo.txt")).toEqual({
+      prompt: "review @demo.txt ",
+      cursor: 17,
+    });
+    const mid = activeFileMention("review @dem please", 11);
+    expect(applyFileMention("review @dem please", mid!, "demo.txt")).toEqual({
+      prompt: "review @demo.txt please",
+      cursor: 16,
+    });
   });
 });

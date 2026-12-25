@@ -6976,3 +6976,52 @@ button:active:not(:disabled) {
     transform: none;
   }
 }
+
+.composer[data-drag-active="true"] {
+  outline: 2px dashed color-mix(in srgb, var(--accent) 75%, transparent);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface-raised));
+}
+
+.composer__drop-hint {
+  margin: 0 0 6px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.suggestions--mentions {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.suggestions__mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+}
+
+.suggestions__mention svg {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.suggestions__mention span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.suggestions__mention[data-active="true"] {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.suggestions__empty {
+  padding: 6px 10px;
+  color: var(--muted);
+  font-size: 12px;
+}

@@ -93,11 +93,18 @@ export type Message = {
   created_at: string;
 };
 
+export type TurnRejection = {
+  seq: number;
+  reason: string;
+  retry?: boolean;
+};
+
 export type MessagesPage = {
   thread_id: string;
   cursor: number;
   running_turns: number;
   turn_started_at?: string | null;
+  rejection?: TurnRejection | null;
   messages: Message[];
   live: { text: string; streaming: boolean } | null;
 };

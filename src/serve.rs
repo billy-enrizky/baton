@@ -6608,6 +6608,12 @@ fn orchestration_runs_request(store: &BatonStore, id: Value, value: &Value) -> V
                             "thread_id": task.thread_id,
                             "worktree_path": task.worktree_path,
                             "branch": task.branch,
+                            "prompt": task.prompt,
+                            "text": task.text,
+                            "error": task.error,
+                            "reasoning_effort": task.reasoning_effort,
+                            "created_at": task.created_at,
+                            "finished_at": task.finished_at,
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -13248,6 +13254,68 @@ exit 1
             .unwrap()
             .iter()
             .all(|event| event["thread_id"] == thread.id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orchestration_runs_expose_worker_pane_fields() {
+        let (_dir, store) = claimed_store();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        store
+            .create_orchestration_run(&NewOrchestrationRun::new(
+                "run-worker-pane",
+                "split the fix between two workers",
+                crate::types::ProviderId::Codex,
+                "gpt-6.2-sol",
+                None,
+                "{}",
+                false,
+            ))
+            .unwrap();
+        store
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-worker-pane",
+                run_id: "run-worker-pane",
+                position: 1,
+                title: "tax-rules",
+                provider: &crate::types::ProviderId::Codex.into(),
+                model: "gpt-6.2-sol",
+                prompt: "Make EU promo codes apply after regional VAT",
+                worktree_path: Some("/tmp/eu-promo-checkout"),
+                branch: Some("fix/eu-promo-checkout"),
+                commit_sha: None,
+                thread_id: Some(&thread.id),
+                status: "completed",
+                text: Some("Done. Sent the result to the coordinator."),
+                error: None,
+                created_at: "2026-12-25T12:00:00.000Z",
+                finished_at: Some("2026-12-25T12:00:38.000Z"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: Some("high"),
+            })
+            .unwrap();
+
+        let runs = orchestration_runs_request(&store, json!(1), &json!({"args": {}}));
+        assert_eq!(runs["ok"], true, "{runs}");
+        let task = &runs["result"]["runs"][0]["tasks"][0];
+        assert_eq!(task["id"], "task-worker-pane");
+        assert_eq!(
+            task["prompt"],
+            "Make EU promo codes apply after regional VAT"
+        );
+        assert_eq!(task["text"], "Done. Sent the result to the coordinator.");
+        assert_eq!(task["error"], serde_json::Value::Null);
+        assert_eq!(task["reasoning_effort"], "high");
+        assert_eq!(task["created_at"], "2026-12-25T12:00:00.000Z");
+        assert_eq!(task["finished_at"], "2026-12-25T12:00:38.000Z");
+        assert_eq!(task["thread_id"], thread.id);
+        assert_eq!(task["branch"], "fix/eu-promo-checkout");
     }
 
     #[cfg(unix)]

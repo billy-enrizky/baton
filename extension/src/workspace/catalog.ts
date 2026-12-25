@@ -263,6 +263,12 @@ export type OrchestrationTask = {
   thread_id: string | null;
   worktree_path: string | null;
   branch: string | null;
+  prompt?: string | null;
+  text?: string | null;
+  error?: string | null;
+  reasoning_effort?: string | null;
+  created_at?: string | null;
+  finished_at?: string | null;
 };
 
 export type OrchestrationRun = {

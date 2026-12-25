@@ -116,6 +116,8 @@ import {
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import { freshTurnRejection, turnRejectionNotice } from "./turnRejection";
 import { WorkerDock } from "./WorkerDock";
+import { WorkerPane } from "./WorkerPane";
+import { workerPaneState, workerPaneTasks } from "./workerPaneModel";
 import { mergeSubagentRoster, subagentKey } from "./workerDockModel";
 import { SubagentRun } from "./SubagentRun";
 import { mergeTranscriptRuns, turnSubagentRuns } from "./subagentRunModel";
@@ -272,7 +274,7 @@ const RIGHT_TABS = [
   { id: "agents", label: "Agents", badge: "G" },
 ] as const;
 
-type RightTab = (typeof RIGHT_TABS)[number]["id"] | "side";
+type RightTab = (typeof RIGHT_TABS)[number]["id"] | "side" | "worker";
 
 const roleLabels: Record<string, string> = {
   user: "You",
@@ -489,6 +491,7 @@ export function App() {
   const [resumeBusy, setResumeBusy] = useState(false);
   const [agentQuery, setAgentQuery] = useState("");
   const [sideThread, setSideThread] = useState<ThreadSummary | null>(null);
+  const [workerRunId, setWorkerRunId] = useState<string | null>(null);
   const [sideMessages, setSideMessages] = useState<Message[]>([]);
   const [sideBusy, setSideBusy] = useState(false);
   const [handoff, setHandoff] = useState<{
@@ -693,12 +696,14 @@ export function App() {
   const [openBrowserMessage, setOpenBrowserMessage] = useState<string | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const rightTabs = sideThread
-    ? [
-        ...RIGHT_TABS,
-        { id: "side" as const, label: sideThread.title || "Side chat", badge: "S" },
-      ]
-    : RIGHT_TABS;
+  const workerRun = runs.find((run) => run.id === workerRunId) ?? null;
+  const rightTabs = [
+    ...RIGHT_TABS,
+    ...(sideThread
+      ? [{ id: "side" as const, label: sideThread.title || "Side chat", badge: "S" }]
+      : []),
+    ...(workerRun ? [{ id: "worker" as const, label: "Workers", badge: "W" }] : []),
+  ];
   const cursor = useRef(0);
   const interactionSignature = useRef("");
   const harnessSelections = useRef<Record<string, HarnessSelection>>({});
@@ -2694,6 +2699,16 @@ export function App() {
     openRightPanel(tab);
   }
 
+  function openWorkerRun(runId: string) {
+    setWorkerRunId(runId);
+    openRightPanel("worker");
+  }
+
+  function closeWorkerRun() {
+    setWorkerRunId(null);
+    if (rightPanelTab === "worker") openRightPanel("files");
+  }
+
   function toggleTerminalPanel() {
     if (rightPanelOpen && rightPanelTab === "terminal") {
       setRightPanelOpen(false);
@@ -3471,6 +3486,21 @@ export function App() {
   }, [rightPanelOpen, rightPanelTab]);
 
   useEffect(() => {
+    if (!rightPanelOpen || rightPanelTab !== "worker" || !workerRun) return;
+    const live = workerRun.tasks.some((task) => {
+      const state = workerPaneState(task.status);
+      return state === "running" || state === "queued";
+    });
+    if (!live) return;
+    const timer = window.setInterval(() => {
+      void request<{ runs: OrchestrationRun[] }>("orchestration-runs", { limit: 10 })
+        .then((page) => setRuns(page.runs))
+        .catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [rightPanelOpen, rightPanelTab, workerRun]);
+
+  useEffect(() => {
     if (paletteOpen) return;
     setPaletteQuery("");
     setPaletteFiles([]);
@@ -3884,6 +3914,39 @@ export function App() {
 
   const surfaces = (
     <>
+      {rightPanelOpen && workerRun ? (
+        <section
+          className="workers"
+          aria-labelledby="workers-heading"
+          data-workers
+          data-surface="worker"
+        >
+          <div className="section-header workers__head">
+            <div className="workers__heading">
+              <h2 id="workers-heading">Workers</h2>
+              <p className="workspace__detail" data-workers-goal>
+                {workerRun.goal}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-action="close-workers"
+              onClick={closeWorkerRun}
+            >
+              Close
+            </button>
+          </div>
+          {workerPaneTasks(workerRun.tasks).length === 0 ? (
+            <p className="workspace__detail">No worker threads for this run.</p>
+          ) : (
+            <div className="workers__stack" data-worker-stack>
+              {workerPaneTasks(workerRun.tasks).map((task) => (
+                <WorkerPane key={task.id} task={task} />
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
       {rightPanelOpen && sideThread ? (
         <section
           className="side-thread"
@@ -4316,12 +4379,31 @@ export function App() {
                   <ul className="grant-list" data-run-tasks>
                     {run.tasks.map((task) => (
                       <li key={task.id}>
-                        <span>{task.title}</span>
-                        <span className="tab-origin">
-                          {[task.status, task.provider, task.branch]
-                            .filter(Boolean)
-                            .join(", ")}
-                        </span>
+                        {task.thread_id ? (
+                          <button
+                            type="button"
+                            className="thread-row"
+                            data-action="open-worker"
+                            data-worker-task={task.id}
+                            onClick={() => openWorkerRun(run.id)}
+                          >
+                            <span>{task.title}</span>
+                            <span className="tab-origin">
+                              {[task.status, task.provider, task.branch]
+                                .filter(Boolean)
+                                .join(", ")}
+                            </span>
+                          </button>
+                        ) : (
+                          <>
+                            <span>{task.title}</span>
+                            <span className="tab-origin">
+                              {[task.status, task.provider, task.branch]
+                                .filter(Boolean)
+                                .join(", ")}
+                            </span>
+                          </>
+                        )}
                       </li>
                     ))}
                   </ul>

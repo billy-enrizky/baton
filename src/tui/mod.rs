@@ -7210,6 +7210,42 @@ fn recent_thread_notice(
     (count > 0).then(|| format!("{count} recent thread(s) in this folder. Open one with /threads."))
 }
 
+/// Sections of the loaded transcript plus whatever the live turn has shown so
+/// far: pre-tool assistant Markdown and the current streaming answer. A stream
+/// already stored as the last assistant message is skipped so an export in the
+/// final event cannot duplicate the reply.
+fn export_sections(state: &TuiState) -> Vec<String> {
+    let mut sections: Vec<String> = state
+        .history
+        .iter()
+        .map(|message| {
+            let speaker = if message.role == "user" {
+                "you"
+            } else {
+                message.provider.as_deref().unwrap_or("assistant")
+            };
+            let text = crate::sanitize::sanitize_for_terminal(&message.text);
+            format!("[{speaker}]\n{text}")
+        })
+        .collect();
+    let live_speaker = state.thread.current_provider.as_str();
+    for (_, block) in &state.pre_tool_blocks {
+        let text = crate::sanitize::sanitize_for_terminal(block);
+        if !text.trim().is_empty() {
+            sections.push(format!("[{live_speaker}]\n{text}"));
+        }
+    }
+    let streaming = crate::sanitize::sanitize_for_terminal(&state.streaming_text);
+    let persisted = state.history.last().is_some_and(|message| {
+        message.role == "assistant"
+            && crate::sanitize::sanitize_for_terminal(&message.text) == streaming.as_ref()
+    });
+    if !streaming.trim().is_empty() && !persisted {
+        sections.push(format!("[{live_speaker}]\n{streaming}"));
+    }
+    sections
+}
+
 /// Writes a new transcript export and never replaces an earlier one, so an
 /// export cannot destroy a file the user already opened. A same-second retry
 /// takes the next free suffix.
@@ -28311,18 +28347,7 @@ fn handle_command(
             _ => state.notice = Some("usage: /memory [--settings]".into()),
         },
         "/export" => {
-            let lines: Vec<String> = state
-                .history
-                .iter()
-                .map(|message| {
-                    let speaker = if message.role == "user" {
-                        "you"
-                    } else {
-                        message.provider.as_deref().unwrap_or("assistant")
-                    };
-                    format!("[{speaker}]\n{}", message.text)
-                })
-                .collect();
+            let lines = export_sections(state);
             if lines.is_empty() {
                 state.notice = Some("nothing to export".into());
             } else {
@@ -60994,6 +61019,75 @@ mod tests {
         let path = std::path::Path::new(notice.trim_start_matches("exported to "));
         let contents = std::fs::read_to_string(path).unwrap();
         assert!(contents.contains("export this line"), "{contents}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn the_export_command_includes_live_streamed_markdown_during_a_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let provider = state.thread.current_provider.as_str();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "user".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: "export live".into(),
+            created_at: String::new(),
+        }];
+        state.running = true;
+        state
+            .pre_tool_blocks
+            .push((0, "before \u{1b}[31mred\u{1b}[0m **tool**".into()));
+        state.streaming_text = "streamed **answer**".into();
+        handle_command(&mut state, &store, &engine_command_sender, "/export");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.starts_with("exported to "), "{notice}");
+        let path = std::path::PathBuf::from(notice.trim_start_matches("exported to "));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("[you]\nexport live"), "{contents}");
+        assert!(
+            contents.contains(&format!("[{provider}]\nbefore red **tool**")),
+            "{contents}"
+        );
+        assert!(
+            contents.contains(&format!("[{provider}]\nstreamed **answer**")),
+            "{contents}"
+        );
+        assert!(
+            !contents.contains('\u{1b}'),
+            "export keeps no terminal escapes: {contents:?}"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn export_skips_a_stream_that_is_already_in_the_last_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.history = vec![MessageRow {
+            id: 2,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "assistant".into(),
+            provider: Some("claude".into()),
+            model: None,
+            text: "same answer".into(),
+            created_at: String::new(),
+        }];
+        state.streaming_text = "same answer".into();
+        handle_command(&mut state, &store, &engine_command_sender, "/export");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.starts_with("exported to "), "{notice}");
+        let path = std::path::PathBuf::from(notice.trim_start_matches("exported to "));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.matches("same answer").count(), 1, "{contents}");
         std::fs::remove_file(path).ok();
     }
 

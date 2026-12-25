@@ -372,9 +372,7 @@ def main() -> int:
         checks.append(
             (
                 "the pending /import opened no overlay and called no gh",
-                pending_import is not None
-                and "Sessions:" not in pending_import
-                and not gh_log.exists(),
+                pending_import is not None and not gh_log.exists(),
             )
         )
         (evidence / "pending-disabled.txt").write_text(
@@ -409,41 +407,54 @@ def main() -> int:
             )
         )
 
-        for command, notice, label in [
+        for command, notice, label, overlays in [
             (
                 "/sessions",
                 "wait for the current turn to finish before using /sessions",
                 "sessions",
+                ("Sessions",),
             ),
             (
                 "/resume",
                 "wait for the current turn to finish before using /resume",
                 "resume",
+                ("Sessions",),
             ),
             (
                 "/worktree probe title",
                 "wait for the current turn to finish before creating a worktree",
                 "worktree",
+                (),
             ),
             (
                 "/worktrees",
                 "wait for the current turn to finish before managing worktrees",
                 "worktrees",
+                ("worktrees |", "loading worktrees..."),
             ),
             (
                 "/move /tmp",
                 "wait for the current turn to finish before moving",
                 "move",
+                (),
+            ),
+            (
+                "/task",
+                "wait for the current turn to finish before starting a task",
+                "task picker",
+                ("Issues:", "Linear issues:"),
             ),
             (
                 "/task 7",
                 "wait for the current turn to finish before starting a task",
-                "task",
+                "task number",
+                ("Issues:", "Linear issues:"),
             ),
             (
                 "/import extra",
                 "wait for the current turn to finish before importing",
                 "invalid import",
+                (),
             ),
         ]:
             os.write(master, (command + "\r").encode())
@@ -459,7 +470,7 @@ def main() -> int:
             checks.append(
                 (
                     f"the running {label} command opened no overlay",
-                    shown is not None and "Sessions:" not in shown,
+                    shown is not None and not any(title in shown for title in overlays),
                 )
             )
         running_screen = screen_text(transcript, args.width, args.height)

@@ -228,3 +228,65 @@ export function workerPromptText(task: OrchestrationTask) {
 export function workerTaskTitle(task: OrchestrationTask) {
   return task.title.trim() || "Untitled task";
 }
+
+export const WORKER_AUTO_CLOSE_GRACE_MS = 2 * 60_000;
+
+export function formatWorkerCountdown(remainingMs: number): string {
+  const clampedMs = Math.max(0, remainingMs);
+  const totalSeconds = Math.ceil(clampedMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+export type WorkerLifetimeState =
+  | { kind: "kept"; label: null; remainingMs: null; shouldAutoClose: false }
+  | { kind: "running"; label: string; remainingMs: null; shouldAutoClose: false }
+  | {
+      kind: "countdown";
+      label: string;
+      remainingMs: number;
+      shouldAutoClose: boolean;
+    };
+
+/// Orca-parity worker pane lifetime banner state:
+/// - Kept open: hides the auto-close text and button, never auto-closes.
+/// - Running/queued or active follow-up turn: shows `Closes 2 min after finishing`.
+/// - Settled temporary worker: counts down from the host's `auto_close.closes_at`
+///   (falling back to `finished_at + 2 min`) as `Finished · closes in m:ss`.
+export function workerLifetimeState(
+  task: Pick<
+    OrchestrationTask,
+    "status" | "finished_at" | "keep_open" | "auto_close"
+  >,
+  nowMs: number,
+  threadRunning = false,
+): WorkerLifetimeState {
+  if (task.keep_open || task.auto_close?.kept) {
+    return { kind: "kept", label: null, remainingMs: null, shouldAutoClose: false };
+  }
+  const state = workerPaneState(task.status);
+  if (threadRunning || state === "running" || state === "queued") {
+    return {
+      kind: "running",
+      label: "Closes 2 min after finishing",
+      remainingMs: null,
+      shouldAutoClose: false,
+    };
+  }
+  const explicitDeadline = stamp(task.auto_close?.closes_at);
+  const finishedAt = stamp(task.finished_at);
+  const closesAt =
+    explicitDeadline ??
+    (finishedAt !== null ? finishedAt + WORKER_AUTO_CLOSE_GRACE_MS : null);
+  if (closesAt === null) {
+    return { kind: "kept", label: null, remainingMs: null, shouldAutoClose: false };
+  }
+  const remainingMs = Math.max(0, closesAt - nowMs);
+  return {
+    kind: "countdown",
+    label: `Finished · closes in ${formatWorkerCountdown(remainingMs)}`,
+    remainingMs,
+    shouldAutoClose: remainingMs <= 0,
+  };
+}

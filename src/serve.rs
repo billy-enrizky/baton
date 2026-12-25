@@ -2162,6 +2162,7 @@ fn handle_socket_line_with_pty(
             | "thread-archive"
             | "thread-unarchive"
             | "task-start"
+            | "worker-keep-open"
             | "review-note-add"
             | "review-note-delete"
             | "review-notes-send"
@@ -3751,6 +3752,10 @@ fn handle_socket_line_with_pty(
     }
     if command == "orchestration-runs" {
         return orchestration_runs_request(store, id, &value);
+    }
+    if command == "worker-keep-open" {
+        let grant = grant.expect("worker-keep-open requires a verified grant");
+        return worker_keep_open_request(store, engine, &grant, id, &value);
     }
     if command == "audit" {
         return audit_request(store, id, &value);
@@ -6564,6 +6569,35 @@ fn subagents_request(
     )
 }
 
+const WORKER_AUTO_CLOSE_GRACE_SECS: i64 = 120;
+
+fn worker_auto_close_json(
+    task: &crate::store::OrchestrationTaskRow,
+    thread_running: bool,
+) -> Value {
+    if task.keep_open {
+        return json!({ "kept": true, "closes_at": Value::Null });
+    }
+    if thread_running
+        || matches!(
+            task.status.trim().to_ascii_lowercase().as_str(),
+            "queued" | "running"
+        )
+    {
+        return json!({ "kept": false, "closes_at": Value::Null });
+    }
+    let closes_at = task
+        .finished_at
+        .as_deref()
+        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+        .map(|finished| {
+            (finished.with_timezone(&chrono::Utc)
+                + chrono::Duration::seconds(WORKER_AUTO_CLOSE_GRACE_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+    json!({ "kept": false, "closes_at": closes_at })
+}
+
 fn orchestration_runs_request(store: &BatonStore, id: Value, value: &Value) -> Value {
     let args = value.get("args").and_then(Value::as_object);
     let limit = args
@@ -6599,6 +6633,12 @@ fn orchestration_runs_request(store: &BatonStore, id: Value, value: &Value) -> V
                 "tasks": tasks
                     .iter()
                     .map(|task| {
+                        let thread_running = task
+                            .thread_id
+                            .as_deref()
+                            .and_then(|tid| store.count_open_turns(Some(tid)).ok())
+                            .unwrap_or(0)
+                            > 0;
                         json!({
                             "id": task.id,
                             "title": task.title,
@@ -6614,6 +6654,8 @@ fn orchestration_runs_request(store: &BatonStore, id: Value, value: &Value) -> V
                             "reasoning_effort": task.reasoning_effort,
                             "created_at": task.created_at,
                             "finished_at": task.finished_at,
+                            "keep_open": task.keep_open,
+                            "auto_close": worker_auto_close_json(task, thread_running),
                         })
                     })
                     .collect::<Vec<_>>(),
@@ -6621,6 +6663,115 @@ fn orchestration_runs_request(store: &BatonStore, id: Value, value: &Value) -> V
         })
         .collect();
     response(id, json!({ "runs": values }))
+}
+
+fn worker_keep_open_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(args) = value.get("args").and_then(Value::as_object) else {
+        return error_response(
+            id,
+            "malformed_line",
+            "worker-keep-open args must be an object",
+        );
+    };
+    let task_id = args
+        .get("task")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let thread_id = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let task = if let Some(task_id) = task_id {
+        match store.get_orchestration_task(task_id) {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("no orchestration task matches {task_id}"),
+                )
+            }
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        }
+    } else if let Some(thread_id) = thread_id {
+        match store.orchestration_task_for_thread(thread_id) {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("no orchestration task matches thread {thread_id}"),
+                )
+            }
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        }
+    } else {
+        return error_response(
+            id,
+            "malformed_line",
+            "worker-keep-open requires args.task or args.thread",
+        );
+    };
+    if let Some(ref tid) = task.thread_id {
+        if let Ok(Some(thread)) = store.get_thread(tid) {
+            let cwd = Path::new(&thread.cwd);
+            if !crate::grants::allows_project(&grant.project_allowlist, cwd) {
+                return error_response(
+                    id,
+                    "not_permitted",
+                    format!("the grant does not allow project {}", cwd.display()),
+                );
+            }
+        }
+    } else if let Some(ref worktree) = task.worktree_path {
+        let cwd = Path::new(worktree);
+        if !crate::grants::allows_project(&grant.project_allowlist, cwd) {
+            return error_response(
+                id,
+                "not_permitted",
+                format!("the grant does not allow project {}", cwd.display()),
+            );
+        }
+    }
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let event = match crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        task.thread_id.as_deref(),
+        Some(&task.id),
+        crate::audit::AuditAction::WorkerKeepOpen,
+        &json!({ "task_id": task.id, "run_id": task.run_id }),
+    ) {
+        Ok(event) => event,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    match store.keep_orchestration_task_open_with_audit(&task.id, &event) {
+        Ok(Some((changed, _))) => response(
+            id,
+            json!({
+                "task_id": task.id,
+                "kept": true,
+                "changed": changed,
+                "auto_close": { "kept": true, "closes_at": Value::Null },
+            }),
+        ),
+        Ok(None) => error_response(
+            id,
+            "not_found",
+            format!("no orchestration task matches {}", task.id),
+        ),
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
 }
 
 fn audit_request(store: &BatonStore, id: Value, value: &Value) -> Value {
@@ -13261,10 +13412,13 @@ exit 1
     fn orchestration_runs_expose_worker_pane_fields() {
         let (_dir, store) = claimed_store();
         let thread = store
-            .list_threads(None)
-            .unwrap()
-            .into_iter()
-            .find(|thread| thread.title == "protocol")
+            .create_thread(NewThread {
+                title: "worker-pane-idle".into(),
+                cwd: "/tmp/eu-promo-checkout".into(),
+                provider_key: None,
+                current_provider: crate::types::ProviderId::Codex,
+                current_model: Some("gpt-6.2-sol".into()),
+            })
             .unwrap();
         store
             .create_orchestration_run(&NewOrchestrationRun::new(
@@ -13316,6 +13470,127 @@ exit 1
         assert_eq!(task["finished_at"], "2026-12-25T12:00:38.000Z");
         assert_eq!(task["thread_id"], thread.id);
         assert_eq!(task["branch"], "fix/eu-promo-checkout");
+        assert_eq!(task["keep_open"], false);
+        assert_eq!(task["auto_close"]["kept"], false);
+        assert_eq!(task["auto_close"]["closes_at"], "2026-12-25T12:02:38.000Z");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_keep_open_requires_operate_clears_deadline_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .unwrap();
+        store
+            .create_orchestration_run(&NewOrchestrationRun::new(
+                "run-lifetime",
+                "worker lifetime test",
+                crate::types::ProviderId::Codex,
+                "gpt-6.2-sol",
+                None,
+                "{}",
+                false,
+            ))
+            .unwrap();
+        store
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-lifetime",
+                run_id: "run-lifetime",
+                position: 0,
+                title: "promo-tests",
+                provider: &crate::types::ProviderId::Codex.into(),
+                model: "gpt-6.2-sol",
+                prompt: "add regression tests",
+                worktree_path: Some(&thread.cwd),
+                branch: Some("fix/eu-promo"),
+                commit_sha: None,
+                thread_id: Some(&thread.id),
+                status: "completed",
+                text: Some("done"),
+                error: None,
+                created_at: "2026-12-25T12:00:00.000Z",
+                finished_at: Some("2026-12-25T12:00:38.000Z"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
+            .unwrap();
+        let req = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let denied = handle_socket_line(
+            &store,
+            home.path(),
+            &req(&read, 1, "worker-keep-open", r#"{"task":"task-lifetime"}"#),
+            None,
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+
+        let kept = handle_socket_line(
+            &store,
+            home.path(),
+            &req(
+                &operate,
+                2,
+                "worker-keep-open",
+                r#"{"task":"task-lifetime"}"#,
+            ),
+            None,
+        );
+        assert_eq!(kept["ok"], true, "{kept}");
+        assert_eq!(kept["result"]["kept"], true);
+        assert_eq!(kept["result"]["changed"], true);
+        assert_eq!(kept["result"]["auto_close"]["kept"], true);
+        assert_eq!(
+            kept["result"]["auto_close"]["closes_at"],
+            serde_json::Value::Null
+        );
+
+        let again = handle_socket_line(
+            &store,
+            home.path(),
+            &req(
+                &operate,
+                3,
+                "worker-keep-open",
+                r#"{"task":"task-lifetime"}"#,
+            ),
+            None,
+        );
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["result"]["changed"], false);
+
+        let runs = orchestration_runs_request(&store, json!(4), &json!({"args": {}}));
+        let task = &runs["result"]["runs"][0]["tasks"][0];
+        assert_eq!(task["keep_open"], true);
+        assert_eq!(task["auto_close"]["kept"], true);
+        assert_eq!(task["auto_close"]["closes_at"], serde_json::Value::Null);
+
+        let audit: Vec<_> = store
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.action == "worker.keep_open")
+            .collect();
+        assert_eq!(audit.len(), 1);
     }
 
     #[cfg(unix)]

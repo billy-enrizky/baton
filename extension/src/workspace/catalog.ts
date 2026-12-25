@@ -254,6 +254,11 @@ export type Subagent = {
   finished_at: string | null;
 };
 
+export type WorkerAutoClose = {
+  kept: boolean;
+  closes_at: string | null;
+};
+
 export type OrchestrationTask = {
   id: string;
   title: string;
@@ -269,6 +274,15 @@ export type OrchestrationTask = {
   reasoning_effort?: string | null;
   created_at?: string | null;
   finished_at?: string | null;
+  keep_open?: boolean;
+  auto_close?: WorkerAutoClose | null;
+};
+
+export type WorkerKeepOpenResult = {
+  task_id: string;
+  kept: boolean;
+  changed: boolean;
+  auto_close: WorkerAutoClose;
 };
 
 export type OrchestrationRun = {

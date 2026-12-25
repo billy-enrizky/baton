@@ -492,6 +492,7 @@ export function App() {
   const [agentQuery, setAgentQuery] = useState("");
   const [sideThread, setSideThread] = useState<ThreadSummary | null>(null);
   const [workerRunId, setWorkerRunId] = useState<string | null>(null);
+  const [dismissedWorkerIds, setDismissedWorkerIds] = useState<string[]>([]);
   const [sideMessages, setSideMessages] = useState<Message[]>([]);
   const [sideBusy, setSideBusy] = useState(false);
   const [handoff, setHandoff] = useState<{
@@ -2701,12 +2702,42 @@ export function App() {
 
   function openWorkerRun(runId: string) {
     setWorkerRunId(runId);
+    setDismissedWorkerIds([]);
     openRightPanel("worker");
   }
 
   function closeWorkerRun() {
     setWorkerRunId(null);
+    setDismissedWorkerIds([]);
     if (rightPanelTab === "worker") openRightPanel("files");
+  }
+
+  function dismissWorkerPane(taskId: string) {
+    setDismissedWorkerIds((current) =>
+      current.includes(taskId) ? current : [...current, taskId],
+    );
+  }
+
+  function reopenWorkerPane(taskId: string) {
+    setDismissedWorkerIds((current) => current.filter((id) => id !== taskId));
+  }
+
+  function markWorkerKeptOpen(taskId: string) {
+    setRuns((current) =>
+      current.map((run) => ({
+        ...run,
+        tasks: run.tasks.map((task) =>
+          task.id === taskId
+            ? {
+                ...task,
+                keep_open: true,
+                auto_close: { kept: true, closes_at: null },
+              }
+            : task,
+        ),
+      })),
+    );
+    void refreshActivity();
   }
 
   function toggleTerminalPanel() {
@@ -3938,13 +3969,58 @@ export function App() {
           </div>
           {workerPaneTasks(workerRun.tasks).length === 0 ? (
             <p className="workspace__detail">No worker threads for this run.</p>
-          ) : (
-            <div className="workers__stack" data-worker-stack>
-              {workerPaneTasks(workerRun.tasks).map((task) => (
-                <WorkerPane key={task.id} task={task} />
-              ))}
-            </div>
-          )}
+          ) : (() => {
+            const allPanes = workerPaneTasks(workerRun.tasks);
+            const openPanes = allPanes.filter(
+              (task) => !dismissedWorkerIds.includes(task.id),
+            );
+            return (
+              <>
+                {dismissedWorkerIds.length > 0 ? (
+                  <div className="workers__strip" data-worker-strip>
+                    {allPanes.map((task) => {
+                      const open = !dismissedWorkerIds.includes(task.id);
+                      return (
+                        <button
+                          key={task.id}
+                          type="button"
+                          className="workers__chip"
+                          data-worker-chip={task.id}
+                          data-worker-open={open ? "true" : "false"}
+                          onClick={() =>
+                            open
+                              ? dismissWorkerPane(task.id)
+                              : reopenWorkerPane(task.id)
+                          }
+                        >
+                          <span>{task.title || "Untitled task"}</span>
+                          <span className="workers__chip-action">
+                            {open ? "Open" : "Reopen"}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                {openPanes.length === 0 ? (
+                  <p className="workspace__detail" data-workers-empty>
+                    All worker panes are closed. Choose a worker above to reopen it.
+                  </p>
+                ) : (
+                  <div className="workers__stack" data-worker-stack>
+                    {openPanes.map((task) => (
+                      <WorkerPane
+                        key={task.id}
+                        task={task}
+                        onDismiss={dismissWorkerPane}
+                        onKeptOpen={markWorkerKeptOpen}
+                      />
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </section>
       ) : null}
       {rightPanelOpen && sideThread ? (

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpIcon,
   CommitIcon,
+  Cross2Icon,
   DesktopIcon,
   FileIcon,
 } from "@radix-ui/react-icons";
@@ -15,12 +16,14 @@ import {
   type OrchestrationTask,
   type QueueDrainResult,
   type QueuePage,
+  type WorkerKeepOpenResult,
 } from "./catalog";
 import {
   workerActivityIsDuplicate,
   workerActivityLine,
   workerElapsed,
   workerFollowUpControl,
+  workerLifetimeState,
   workerPaneGlyph,
   workerPaneState,
   workerPaneStateWord,
@@ -62,7 +65,15 @@ function useWorkerClock(active: boolean) {
 /// transcript, and a composer that submits, queues, and stops through the same
 /// host commands as the main thread. State is read from the host on open and
 /// polled only while the task or its thread is live.
-export function WorkerPane({ task }: { task: OrchestrationTask }) {
+export function WorkerPane({
+  task,
+  onDismiss,
+  onKeptOpen,
+}: {
+  task: OrchestrationTask;
+  onDismiss?: (taskId: string) => void;
+  onKeptOpen?: (taskId: string) => void;
+}) {
   const threadId = task.thread_id;
   const state = workerPaneState(task.status);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -74,17 +85,25 @@ export function WorkerPane({ task }: { task: OrchestrationTask }) {
   const [prompt, setPrompt] = useState("");
   const [sending, setSending] = useState(false);
   const [stopBusy, setStopBusy] = useState(false);
+  const [keepBusy, setKeepBusy] = useState(false);
+  const [keptLocally, setKeptLocally] = useState(false);
   const [epoch, setEpoch] = useState(0);
   const cursor = useRef(0);
   const loadedThread = useRef<string | null>(null);
   const draining = useRef(false);
   const pendingUntil = useRef(0);
+  const autoClosed = useRef(false);
   const sendRef = useRef<HTMLButtonElement | null>(null);
   const transcriptRef = useRef<HTMLDivElement | null>(null);
 
   const running = state === "running" || threadRunning;
-  const nowMs = useWorkerClock(running);
+  const effectiveTask = keptLocally
+    ? { ...task, keep_open: true, auto_close: { kept: true, closes_at: null } }
+    : task;
+  const provisionalLifetime = workerLifetimeState(effectiveTask, Date.now(), running);
+  const nowMs = useWorkerClock(running || provisionalLifetime.kind === "countdown");
   const elapsed = workerElapsed(task, nowMs);
+  const lifetime = workerLifetimeState(effectiveTask, nowMs, running);
   const result = workerResult(task);
   const showResult =
     result?.kind === "text" && !workerResultIsDuplicate(result.text, messages);
@@ -221,6 +240,38 @@ export function WorkerPane({ task }: { task: OrchestrationTask }) {
     }
   }
 
+  useEffect(() => {
+    if (
+      !onDismiss ||
+      autoClosed.current ||
+      !lifetime.shouldAutoClose ||
+      running ||
+      sending ||
+      prompt.trim().length > 0
+    ) {
+      return;
+    }
+    autoClosed.current = true;
+    onDismiss(task.id);
+  }, [lifetime.shouldAutoClose, running, sending, prompt, onDismiss, task.id]);
+
+  async function keepWorkerOpen() {
+    if (keepBusy) return;
+    setKeepBusy(true);
+    setError(null);
+    try {
+      await request<WorkerKeepOpenResult>("worker-keep-open", {
+        task: task.id,
+      });
+      setKeptLocally(true);
+      onKeptOpen?.(task.id);
+    } catch (caught) {
+      setError(String(caught));
+    } finally {
+      setKeepBusy(false);
+    }
+  }
+
   async function stopWorker() {
     if (!threadId || stopBusy) return;
     setStopBusy(true);
@@ -257,9 +308,31 @@ export function WorkerPane({ task }: { task: OrchestrationTask }) {
         <span className="worker-pane__state" data-worker-state-word>
           {stateWord}
         </span>
+        {onDismiss ? (
+          <button
+            type="button"
+            className="worker-pane__dismiss"
+            data-action="dismiss-worker-pane"
+            data-worker-dismiss={task.id}
+            aria-label={`Close ${title} pane`}
+            title={`Close ${title} pane`}
+            onClick={() => onDismiss(task.id)}
+          >
+            <Cross2Icon aria-hidden width={12} height={12} />
+          </button>
+        ) : null}
       </header>
       <div className="worker-pane__banner">
         <span className="worker-pane__badge">Worker</span>
+        {lifetime.label ? (
+          <span
+            className="worker-pane__lifetime"
+            data-worker-lifetime={lifetime.kind}
+            aria-hidden={lifetime.kind === "countdown" || undefined}
+          >
+            {lifetime.label}
+          </span>
+        ) : null}
         {elapsed.label ? (
           <span
             className="worker-pane__elapsed"
@@ -269,6 +342,21 @@ export function WorkerPane({ task }: { task: OrchestrationTask }) {
             {elapsed.label}
           </span>
         ) : null}
+        {lifetime.kind !== "kept" ? (
+          <button
+            type="button"
+            className="worker-pane__keep-open"
+            data-action="worker-keep-open"
+            data-worker-keep-open={task.id}
+            disabled={keepBusy}
+            onClick={() => void keepWorkerOpen()}
+          >
+            {keepBusy ? "Keeping..." : "Keep open"}
+          </button>
+        ) : null}
+        <span className="sr-only" role="status" data-worker-lifetime-status>
+          {lifetime.kind === "countdown" ? "Worker finished · closes soon" : ""}
+        </span>
       </div>
       <div className="worker-pane__task" data-worker-task>
         <span className="worker-pane__task-kind">Task</span>

@@ -2088,6 +2088,47 @@ try {
   if (compactRows !== "1") {
     throw new Error(`composer should collapse to one row, got ${compactRows}`);
   }
+  // The prompt is its own bordered text box inside the composer card rather
+  // than a borderless line sharing the card edge.
+  const compactField = await workspace.evaluate(() => {
+    const composer = document.querySelector(".composer")?.getBoundingClientRect();
+    const field = document.querySelector("[data-composer-input]");
+    if (!composer || !field) return null;
+    const rect = field.getBoundingClientRect();
+    const style = getComputedStyle(field);
+    return {
+      borderTopWidth: style.borderTopWidth,
+      borderTopStyle: style.borderTopStyle,
+      borderTopColor: style.borderTopColor,
+      backgroundColor: style.backgroundColor,
+      height: rect.height,
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      composerLeft: composer.left,
+      composerRight: composer.right,
+      composerTop: composer.top,
+    };
+  });
+  if (!compactField) throw new Error("composer field is missing");
+  if (
+    parseFloat(compactField.borderTopWidth) < 1 ||
+    compactField.borderTopStyle !== "solid"
+  ) {
+    throw new Error(`composer field has no border: ${JSON.stringify(compactField)}`);
+  }
+  if (compactField.backgroundColor === "rgba(0, 0, 0, 0)") {
+    throw new Error(`composer field has no background: ${JSON.stringify(compactField)}`);
+  }
+  if (
+    compactField.left < compactField.composerLeft + 4 ||
+    compactField.right > compactField.composerRight - 4 ||
+    compactField.top < compactField.composerTop
+  ) {
+    throw new Error(
+      `composer field is not a separate box inside the card: ${JSON.stringify(compactField)}`,
+    );
+  }
   await promptInput.click();
   await workspace.waitForFunction(
     () =>
@@ -2100,6 +2141,52 @@ try {
   const expandedRows = await promptInput.getAttribute("rows");
   if (expandedRows !== "8") {
     throw new Error(`composer should expand to eight rows, got ${expandedRows}`);
+  }
+  await workspace.waitForFunction(
+    (idleColor) => {
+      const field = document.querySelector("[data-composer-input]");
+      return field ? getComputedStyle(field).borderTopColor !== idleColor : false;
+    },
+    compactField.borderTopColor,
+    { timeout: 5000 },
+  );
+  const expandedHeight = await workspace.evaluate(
+    () => document.querySelector("[data-composer-input]")?.getBoundingClientRect().height ?? 0,
+  );
+  if (expandedHeight < compactField.height + 40) {
+    throw new Error(
+      `composer did not grow into a long rectangle: compact ${compactField.height}px, expanded ${expandedHeight}px`,
+    );
+  }
+  if (process.env.BATON_E2E_COMPOSER_BOX_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_COMPOSER_BOX_SCREENSHOT });
+  }
+  // Escape collapses the long rectangle, and a click opens it again.
+  await workspace.keyboard.press("Escape");
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
+  const escapedRows = await promptInput.getAttribute("rows");
+  if (escapedRows !== "1") {
+    throw new Error(`Escape should collapse the composer, got ${escapedRows}`);
+  }
+  await promptInput.click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "true",
+    undefined,
+    { timeout: 5000 },
+  );
+  const reopenedRows = await promptInput.getAttribute("rows");
+  if (reopenedRows !== "8") {
+    throw new Error(`a click should reopen the long rectangle, got ${reopenedRows}`);
   }
   // Composer attachments: a picked file stages through the host, shows a
   // chip that can be removed, and its marker becomes a transcript chip.

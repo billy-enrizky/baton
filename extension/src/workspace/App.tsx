@@ -92,6 +92,7 @@ import { filterProjects } from "./projects";
 import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
+  composerFieldRows,
   composerSendState,
   resolveComposerSelection,
   type ComposerCatalog,
@@ -7450,10 +7451,11 @@ export function App() {
           >
             <textarea
               name="prompt"
-              rows={composerExpanded ? 8 : 1}
+              rows={composerFieldRows(composerExpanded, prompt)}
               value={prompt}
               placeholder="Ask anything, @ files, $ skills, / commands"
               onFocus={() => setComposerExpanded(true)}
+              onClick={() => setComposerExpanded(true)}
               onBlur={() => {
                 if (!prompt.trim() && attachments.length === 0) setComposerExpanded(false);
               }}
@@ -7470,6 +7472,9 @@ export function App() {
                   event.preventDefault();
                   setPrompt("");
                   clearDraft(thread?.id ?? "new");
+                } else if (event.key === "Escape" && composerExpanded) {
+                  event.preventDefault();
+                  setComposerExpanded(false);
                 }
               }}
               aria-expanded={slashMatches.length > 0}

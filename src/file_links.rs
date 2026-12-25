@@ -22,6 +22,10 @@ pub struct FileLink {
 
 const MAX_LINKS: usize = 50;
 const MAX_CONTEXT_CHARS: usize = 120;
+/// A printed path spans at most ten words and a file name at most 255 bytes,
+/// so left growth stops there.
+const MAX_SPACED_WORDS: usize = 10;
+const MAX_SPACED_WORD_BYTES: usize = 255;
 
 fn suffix_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
@@ -85,6 +89,16 @@ fn quoted_regex() -> &'static Regex {
     })
 }
 
+/// The tail of the compiler `"path", line 9, column 2` shape, matched from the
+/// closing quote. The quoted-line rule owns that shape, so the shell-quoted
+/// rule must not add a second line-less link for the same file.
+fn quoted_line_tail_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"^["']?,?[ ]+lines?[ ]+[0-9]+"#).expect("quoted line tail regex")
+    })
+}
+
 /// Links from the newest text first. A candidate must resolve to an existing
 /// regular file under `cwd`, so a version number or a URL cannot become one.
 pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<FileLink> {
@@ -107,17 +121,433 @@ pub fn scan<'a>(texts: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Vec<Fil
     links
 }
 
+fn words_with_offsets(text: &str) -> Vec<(usize, &str)> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(from) = start.take() {
+                words.push((from, &text[from..index]));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(from) = start {
+        words.push((from, &text[from..]));
+    }
+    words
+}
+
+fn join_words(words: &[(usize, &str)]) -> String {
+    words
+        .iter()
+        .map(|(_, word)| *word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_user_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '|'
+                | ','
+                | ';'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '/'
+                | '\\'
+                | '@'
+        )
+}
+
+fn is_host_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-')
+}
+
+/// Yarn and pnpm print local packages as `pkg@workspace:packages/pkg`.
+const LOCAL_PACKAGE_SCHEMES: [&str; 5] = ["workspace", "file", "link", "portal", "patch"];
+
+fn is_remote_path_char(ch: char) -> bool {
+    !ch.is_whitespace() && !matches!(ch, '"' | '\'' | '`' | '<' | '>' | '|' | ',' | ';')
+}
+
+/// Byte ranges that name a path on another machine: from the `@` of an scp or
+/// rsync target (`user@host:path`) through the end of the target, including a
+/// quoted path (`host:"/tmp/a b"`, `"user@host:my dir/a.txt"`). A candidate
+/// that starts inside one of these ranges names no local file.
+fn remote_target_ranges(line: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if !line.contains('@') {
+        return ranges;
+    }
+    for (at, _) in line.match_indices('@') {
+        let mut user_start = at;
+        for (index, ch) in line[..at].char_indices().rev() {
+            if is_user_delimiter(ch) {
+                break;
+            }
+            user_start = index;
+        }
+        if user_start == at {
+            continue;
+        }
+        // A `@` inside a local path component (`system/foo@bar.service`) names
+        // no user@host.
+        if line[..user_start]
+            .chars()
+            .next_back()
+            .is_some_and(|before| before == '/' || before == '\\')
+        {
+            continue;
+        }
+        let after_at = &line[at + 1..];
+        let host_end = if let Some(rest) = after_at.strip_prefix('[') {
+            let Some(close) = rest.find(']') else {
+                continue;
+            };
+            at + 2 + close + 1
+        } else {
+            let length: usize = after_at
+                .chars()
+                .take_while(|ch| is_host_char(*ch))
+                .map(char::len_utf8)
+                .sum();
+            let host = &after_at[..length];
+            let mut host_chars = host.chars();
+            let starts_alphanumeric = host_chars.next().is_some_and(char::is_alphanumeric);
+            if !starts_alphanumeric || host_chars.next().is_none() {
+                continue;
+            }
+            at + 1 + length
+        };
+        if line.as_bytes().get(host_end) != Some(&b':') {
+            continue;
+        }
+        let host = &line[at + 1..host_end];
+        if LOCAL_PACKAGE_SCHEMES.contains(&host) {
+            continue;
+        }
+        let path_start = host_end + 1;
+        let after_colon = &line[path_start..];
+        let Some(first) = after_colon.chars().next() else {
+            continue;
+        };
+        // `bob@x.com: see src/a.ts` is a sentence, not a target.
+        if first.is_whitespace() {
+            continue;
+        }
+        // A line number (`host:12` or `host:12:5`) is not a path.
+        if first.is_ascii_digit() {
+            let digits: usize = after_colon
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .map(char::len_utf8)
+                .sum();
+            let rest = &after_colon[digits..];
+            match rest.chars().next() {
+                None => continue,
+                Some(':') => continue,
+                Some(ch) if !is_remote_path_char(ch) => continue,
+                _ => {}
+            }
+        }
+        let quoted_whole = line[..user_start]
+            .chars()
+            .next_back()
+            .filter(|ch| *ch == '"' || *ch == '\'');
+        let end = if let Some(quote) = quoted_whole {
+            match line[path_start..].find(quote) {
+                Some(offset) => path_start + offset + quote.len_utf8(),
+                None => line.len(),
+            }
+        } else if let Some(quote) = line[path_start..]
+            .chars()
+            .next()
+            .filter(|ch| *ch == '"' || *ch == '\'')
+        {
+            let body = &line[path_start + 1..];
+            let mut end = line.len();
+            let mut escaped = false;
+            for (offset, ch) in body.char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    end = path_start + 1 + offset + 1;
+                    break;
+                }
+            }
+            end
+        } else {
+            let mut end = line.len();
+            let mut escaped = false;
+            for (offset, ch) in line[path_start..].char_indices() {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if !is_remote_path_char(ch) && ch != '\\' {
+                    end = path_start + offset;
+                    break;
+                }
+            }
+            end
+        };
+        if end > at {
+            ranges.push((at, end));
+        }
+    }
+    ranges
+}
+
+struct ShellQuotedSpan {
+    inner_start: usize,
+    inner_end: usize,
+    text: String,
+}
+
+fn is_quote_glued_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '/' || ch == '\\'
+}
+
+/// A quote opens a shell-quoted token only at a token start: not after a word
+/// character, underscore, or path separator, so a prose apostrophe (`don't`)
+/// or a quote glued to a path (`other/'my dir/a.txt'`) never does. A Python
+/// string prefix (`b'...'`) still opens one.
+fn quote_opens_at(line: &str, index: usize) -> bool {
+    let before = &line[..index];
+    let Some(previous) = before.chars().next_back() else {
+        return true;
+    };
+    if !is_quote_glued_char(previous) {
+        return true;
+    }
+    let trimmed = before.trim_end_matches(['b', 'B', 'r', 'R', 'u', 'U', 'f', 'F']);
+    let prefix = before.len() - trimmed.len();
+    if prefix == 0 || prefix > 2 {
+        return false;
+    }
+    !trimmed.chars().next_back().is_some_and(is_quote_glued_char)
+}
+
+/// Inner spans and decoded text of shell-quoted tokens: `ls` prints names with
+/// spaces, quotes, `!`, or `&` inside `"..."` or `'...'`, and GNU ls joins an
+/// apostrophe as `'it'\''s & co.md'`.
+fn shell_quoted_spans(line: &str) -> Vec<ShellQuotedSpan> {
+    let mut spans = Vec::new();
+    if !line.contains('"') && !line.contains('\'') {
+        return spans;
+    }
+    let mut index = 0;
+    while index < line.len() {
+        let Some(ch) = line[index..].chars().next() else {
+            break;
+        };
+        if ch != '"' && ch != '\'' {
+            index += ch.len_utf8();
+            continue;
+        }
+        if !quote_opens_at(line, index) {
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch == '\'' {
+            if let Some(span) = shell_escaped_quoted_span(line, index) {
+                index = span.inner_end + 1;
+                spans.push(span);
+                continue;
+            }
+        }
+        let Some(relative) = line[index + 1..].find(ch) else {
+            break;
+        };
+        let inner_end = index + 1 + relative;
+        spans.push(ShellQuotedSpan {
+            inner_start: index + 1,
+            inner_end,
+            text: line[index + 1..inner_end].to_string(),
+        });
+        index = inner_end + ch.len_utf8();
+    }
+    spans
+}
+
+/// GNU ls writes an apostrophe as `'it'\''s & co.md'`: after a closing quote,
+/// `\'` reopens another single-quoted chunk. A `$'` chunk after the token
+/// continues the name past what this reads, so no shortened name is offered.
+fn shell_escaped_quoted_span(line: &str, open: usize) -> Option<ShellQuotedSpan> {
+    if !line[open..].starts_with('\'') || !line[open..].contains("\\''") {
+        return None;
+    }
+    let mut text = String::new();
+    let mut cursor = open + 1;
+    let mut saw_escape = false;
+    loop {
+        let relative = line[cursor..].find('\'')?;
+        let close = cursor + relative;
+        text.push_str(&line[cursor..close]);
+        let after = &line[close + 1..];
+        if after.starts_with("\\''") {
+            saw_escape = true;
+            text.push('\'');
+            cursor = close + 1 + 3;
+            continue;
+        }
+        if !saw_escape || after.starts_with("$'") {
+            return None;
+        }
+        return Some(ShellQuotedSpan {
+            inner_start: open + 1,
+            inner_end: close,
+            text,
+        });
+    }
+}
+
+fn is_spaced_word_char(ch: char) -> bool {
+    !ch.is_whitespace()
+        && !matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '\'' | '"' | ',' | ';' | '<' | '>' | '|' | '`'
+        )
+}
+
+/// Whether the two characters before `start` are where a tool printed the
+/// path: line start or indent, a column gap, or a `label: `.
+fn printed_path_start(line: &str, start: usize) -> bool {
+    let last: Vec<char> = line[..start].chars().rev().take(2).collect();
+    if last.iter().all(|ch| ch.is_whitespace()) {
+        return true;
+    }
+    if last
+        .first()
+        .is_some_and(|ch| ch.is_whitespace() && *ch != ' ')
+    {
+        return true;
+    }
+    last.len() == 2 && last[1] == ':' && last[0].is_whitespace()
+}
+
+fn filename_word_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"\.[\p{L}\p{N}][\p{L}\p{N}\p{M}_+-]*(?::[0-9]+)?(?::[0-9]+)?[.,;:!?]*$")
+            .expect("filename word regex")
+    })
+}
+
+/// rg, grep, and git grep print a relative path with an unquoted spaced first
+/// folder (`My Docs/a.txt:1:hello`), so the path regex starts at its second
+/// word. Walk the words to the left back to where the tool printed the path.
+/// A sibling file (a word with a path separator or a file name) or a flag
+/// ends the walk. Every guess costs a file check, so no other start is offered.
+fn grow_left_spaced_path(line: &str, start: usize) -> Option<usize> {
+    let mut start_index = start;
+    for _ in 0..=MAX_SPACED_WORDS {
+        if printed_path_start(line, start_index) {
+            return (start_index < start).then_some(start_index);
+        }
+        let word_end = start_index.checked_sub(1)?;
+        if line.as_bytes()[word_end] != b' ' {
+            return None;
+        }
+        let mut word_start = word_end;
+        let earliest = word_end.saturating_sub(MAX_SPACED_WORD_BYTES);
+        while word_start > earliest {
+            let Some(previous) = line[..word_start].chars().next_back() else {
+                break;
+            };
+            if !is_spaced_word_char(previous) {
+                break;
+            }
+            word_start -= previous.len_utf8();
+        }
+        let word = &line[word_start..word_end];
+        if word.is_empty()
+            || word.contains('/')
+            || word.contains('\\')
+            || word.starts_with('-')
+            || filename_word_regex().is_match(word)
+        {
+            return None;
+        }
+        start_index = word_start;
+    }
+    None
+}
+
+/// A shell-quoted name is worth a file check only when it can name a file: a
+/// glob (`src/*.ts`), markup (`</div>`), a URL, or a bare word (`"done"`) is
+/// not one, and every candidate costs a file lookup.
+fn quoted_name_is_path_candidate(text: &str) -> bool {
+    if text.is_empty() || text.contains("://") || text.starts_with("http") {
+        return false;
+    }
+    if text
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '<' | '>' | '{' | '}' | '|' | '\n'))
+    {
+        return false;
+    }
+    if text.contains('/') || text.contains('\\') {
+        return true;
+    }
+    let name = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    name.contains('.') && !name.starts_with('.') && !name.ends_with('.')
+}
+
+/// `git diff` and `git show` name both sides of a binary change with the same
+/// a/ and b/ prefixes as the other diff headers: `Binary files a/old and
+/// b/new differ`. The unprefixed paths are the repo-root files.
+fn git_binary_files(line: &str) -> Vec<&str> {
+    let Some(rest) = line.strip_prefix("Binary files ") else {
+        return Vec::new();
+    };
+    let Some(rest) = rest.strip_suffix(" differ") else {
+        return Vec::new();
+    };
+    let Some((old, new)) = rest.split_once(" and ") else {
+        return Vec::new();
+    };
+    [old.trim(), new.trim()]
+        .into_iter()
+        .map(|path| {
+            path.strip_prefix("a/")
+                .or_else(|| path.strip_prefix("b/"))
+                .unwrap_or(path)
+        })
+        .collect()
+}
+
 fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
     let mut links = Vec::new();
+    let remote = remote_target_ranges(line);
+    let blocked = |start: usize| {
+        remote
+            .iter()
+            .any(|(from, to)| start >= *from && start < *to)
+    };
     // A compiler can print a path with spaces without quoting it. Try the
     // words before a `line:column` from the left, so the longest suffix that
     // names a real file wins and a leading tool name is dropped.
     for caps in line_column_regex().captures_iter(line) {
-        let Some(prefix) = line.get(..caps.get(0).map(|m| m.start()).unwrap_or(0)) else {
+        let Some(matched) = caps.get(0) else {
             continue;
         };
-        let words: Vec<&str> = prefix.split_whitespace().collect();
-        if words.len() > 12 {
+        let prefix = &line[..matched.start()];
+        let words = words_with_offsets(prefix);
+        if words.len() > MAX_SPACED_WORDS {
             continue;
         }
         let line_number = caps
@@ -127,7 +557,10 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             .name("column")
             .and_then(|m| m.as_str().parse::<u64>().ok());
         for start in 0..words.len() {
-            let candidate = words[start..].join(" ");
+            if blocked(words[start].0) {
+                continue;
+            }
+            let candidate = join_words(&words[start..]);
             let candidate = candidate.trim_end_matches(':');
             if let Some(link) = resolved(candidate, line_number, column, cwd, line) {
                 links.push(link);
@@ -135,8 +568,14 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             }
         }
     }
+    // `path.ext:line[:column]` and `path.ext#Lline`. rg and grep print a
+    // relative path with an unquoted spaced first folder (`My Docs/a.txt:1:hello`),
+    // so grow left across the words that lead to the printed path.
     for caps in suffix_regex().captures_iter(line) {
-        let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
+        let Some(path_match) = caps.name("path") else {
+            continue;
+        };
+        let path = path_match.as_str();
         let line_number = caps
             .name("line")
             .or_else(|| caps.name("hash_line"))
@@ -144,11 +583,31 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         let column = caps
             .name("column")
             .and_then(|m| m.as_str().parse::<u64>().ok());
-        if let Some(link) = resolved(path, line_number, column, cwd, line) {
-            links.push(link);
+        let prefix = &line[..path_match.start()];
+        let mut candidates: Vec<(usize, String)> = Vec::new();
+        if prefix.is_empty() || prefix.ends_with(char::is_whitespace) {
+            if let Some(start) = grow_left_spaced_path(line, path_match.start()) {
+                candidates.push((start, format!("{}{path}", &line[start..path_match.start()])));
+            }
+        }
+        candidates.push((path_match.start(), path.to_string()));
+        for (offset, candidate) in candidates {
+            if blocked(offset) {
+                continue;
+            }
+            if let Some(link) = resolved(&candidate, line_number, column, cwd, line) {
+                links.push(link);
+                break;
+            }
         }
     }
     for caps in paren_regex().captures_iter(line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
         let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
         let line_number = caps
             .name("line")
@@ -166,6 +625,12 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
         }
     }
     for caps in quoted_regex().captures_iter(line) {
+        let Some(matched) = caps.get(0) else {
+            continue;
+        };
+        if blocked(matched.start()) {
+            continue;
+        }
         let path = caps.name("path").map(|m| m.as_str()).unwrap_or("");
         let line_number = caps
             .name("line")
@@ -175,6 +640,28 @@ fn line_links(line: &str, cwd: &Path) -> Vec<FileLink> {
             .or_else(|| caps.name("word_column"))
             .and_then(|m| m.as_str().parse::<u64>().ok());
         if let Some(link) = resolved(path, line_number, column, cwd, line) {
+            links.push(link);
+        }
+    }
+    for span in shell_quoted_spans(line) {
+        if remote
+            .iter()
+            .any(|(from, to)| span.inner_start < *to && span.inner_end > *from)
+        {
+            continue;
+        }
+        if quoted_line_tail_regex().is_match(&line[span.inner_end..]) {
+            continue;
+        }
+        if !quoted_name_is_path_candidate(&span.text) {
+            continue;
+        }
+        if let Some(link) = resolved(&span.text, None, None, cwd, line) {
+            links.push(link);
+        }
+    }
+    for path in git_binary_files(line) {
+        if let Some(link) = resolved(path, None, None, cwd, line) {
             links.push(link);
         }
     }
@@ -290,6 +777,204 @@ mod tests {
                 && link.column == Some(3)),
             "{links:?}"
         );
+    }
+
+    #[test]
+    fn a_spaced_first_folder_keeps_its_line() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("My Docs")).unwrap();
+        std::fs::write(root.path().join("My Docs/a.txt"), "hello\n").unwrap();
+        let links = scan(
+            ["My Docs/a.txt:1:hello", "rg: My Docs/a.txt:12:needle"],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links
+            .iter()
+            .any(|link| link.path == "My Docs/a.txt" && link.line == Some(12)));
+        assert!(links.iter().any(|link| link.path == "My Docs/a.txt"
+            && link.line == Some(1)
+            && link.column.is_none()));
+    }
+
+    #[test]
+    fn a_shell_quoted_name_from_ls_is_a_link() {
+        let root = project();
+        std::fs::write(root.path().join("it's.md"), "#\n").unwrap();
+        std::fs::write(root.path().join("a!b.md"), "#\n").unwrap();
+        std::fs::write(root.path().join("a&b.md"), "#\n").unwrap();
+        let links = scan(
+            [
+                "-rw-rw-r-- 1 user user 0 Dec 25 04:23 \"it's.md\"",
+                "-rw-rw-r-- 1 user user 0 Dec 25 04:23 'a!b.md'",
+                "-rw-rw-r-- 1 user user 0 Dec 25 04:23 'a&b.md'",
+            ],
+            root.path(),
+        );
+        let paths: Vec<&str> = links.iter().map(|link| link.path.as_str()).collect();
+        assert_eq!(paths.len(), 3, "{links:?}");
+        for name in ["it's.md", "a!b.md", "a&b.md"] {
+            assert!(paths.contains(&name), "{links:?}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_glob_markup_or_remote_target_is_not_a_link() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/readme.md"), "#\n").unwrap();
+        let links = scan(
+            [
+                "eslint \"src/**/*.ts\" \"</div>\"",
+                "scp \"deploy@host:docs/readme.md:12\" .",
+                "scp deploy@host:docs/readme.md:12 .",
+                "rsync -av deploy@host:\"docs/readme.md:12\" ./readme.md",
+            ],
+            root.path(),
+        );
+        assert!(links.is_empty(), "{links:?}");
+    }
+
+    #[test]
+    fn a_local_reference_beside_a_remote_target_is_still_a_link() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/readme.md"), "#\n").unwrap();
+        let links = scan(
+            ["scp deploy@host:docs/readme.md:12 src/a.rs:4"],
+            root.path(),
+        );
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "src/a.rs");
+        assert_eq!(links[0].line, Some(4));
+    }
+
+    #[test]
+    fn a_local_package_scheme_is_not_a_remote_target() {
+        let root = project();
+        let links = scan(["pnpm add pkg@workspace:src/a.rs:12"], root.path());
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path, "src/a.rs");
+    }
+
+    #[test]
+    fn git_binary_files_lines_link_the_unprefixed_paths() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("assets")).unwrap();
+        std::fs::write(root.path().join("assets/logo.png"), b"x").unwrap();
+        std::fs::write(root.path().join("assets/old logo.png"), b"x").unwrap();
+        let links = scan(
+            [
+                "Binary files a/assets/logo.png and b/assets/logo.png differ",
+                "Binary files a/assets/old logo.png and b/assets/logo.png differ",
+                "Binary files /dev/null and b/assets/logo.png differ",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links
+            .iter()
+            .any(|link| link.path == "assets/logo.png" && link.line.is_none()));
+        assert!(links
+            .iter()
+            .any(|link| link.path == "assets/old logo.png" && link.line.is_none()));
+    }
+
+    #[test]
+    fn an_email_sentence_and_a_local_at_filename_keep_the_local_link() {
+        let root = project();
+        let links = scan(
+            [
+                "\"bob@x.com: see src/a.rs:4\"",
+                "system/foo@bar.service:ExecStart=src/a.rs:5",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src/a.rs" && link.line == Some(4)));
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src/a.rs" && link.line == Some(5)));
+    }
+
+    #[test]
+    fn a_spaced_path_after_a_label_or_column_gap_is_grown() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("My Docs")).unwrap();
+        std::fs::write(root.path().join("My Docs/a.txt"), "hello\n").unwrap();
+        let links = scan(
+            [
+                "modified:   My Docs/a.txt:7",
+                "ok  My Docs/a.txt:8",
+                "named: My Docs/a.txt:9",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 3, "{links:?}");
+        for line in [7, 8, 9] {
+            assert!(
+                links
+                    .iter()
+                    .any(|link| link.path == "My Docs/a.txt" && link.line == Some(line)),
+                "{links:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spaced_left_growth_stops_at_a_sibling_file_or_flag() {
+        let root = project();
+        std::fs::create_dir_all(root.path().join("My Docs")).unwrap();
+        std::fs::write(root.path().join("My Docs/a.txt"), "hello\n").unwrap();
+        std::fs::write(root.path().join("src/b.ts"), "x\n").unwrap();
+        let links = scan(
+            [
+                "src/a.rs src/b.ts:2",
+                "I moved src/a.rs and then the parser to src/b.ts:3",
+                "--flag src/b.ts:4",
+                "see My Docs/a.txt:5",
+            ],
+            root.path(),
+        );
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src/b.ts" && link.line == Some(2)));
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src/b.ts" && link.line == Some(3)));
+        assert!(links
+            .iter()
+            .any(|link| link.path == "src/b.ts" && link.line == Some(4)));
+        assert!(
+            !links.iter().any(|link| link.path.contains(' ')),
+            "prose must not join into a path: {links:?}"
+        );
+    }
+
+    #[test]
+    fn a_gnu_ls_escaped_apostrophe_name_is_a_link() {
+        let root = project();
+        std::fs::write(root.path().join("it's & co.md"), "#\n").unwrap();
+        std::fs::write(root.path().join("a & b.md'"), "#\n").unwrap();
+        let links = scan(
+            [
+                "-rw-rw-r-- 1 user group 0 Dec 25 13:01 'it'\\''s & co.md'",
+                "'a & b.md'\\'''",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 2, "{links:?}");
+        assert!(links.iter().any(|link| link.path == "it's & co.md"));
+        assert!(links.iter().any(|link| link.path == "a & b.md'"));
+    }
+
+    #[test]
+    fn a_quoted_name_continued_by_a_dollar_chunk_is_not_shortened() {
+        let root = project();
+        std::fs::write(root.path().join("a'b.md"), "#\n").unwrap();
+        assert!(scan(["'a'\\''b.md'$'\\t''d'"], root.path()).is_empty());
     }
 
     #[test]

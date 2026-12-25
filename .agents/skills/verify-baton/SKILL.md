@@ -123,6 +123,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 
 | Journey | Script | Cost |
 |---|---|---|
+| Transcript file links (`/links`) | `scripts/links_probe.py` | zero, fake Codex app server; a turn prints the spaced-folder, GNU ls escaped, git binary, remote target, and email-sentence shapes; the picker rows, query filter, and stub editor `+line` argv are required |
 | Baton installation shadow check | `scripts/doctor_installation_probe.py` | zero, temp PATH and a symlink to the binary |
 | Review overlay, line note, unsent storage | `scripts/review_probe.py` | one small Codex turn |
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |

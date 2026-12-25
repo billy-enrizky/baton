@@ -3,6 +3,7 @@ import {
   Suspense,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -113,6 +114,8 @@ import {
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import { WorkerDock } from "./WorkerDock";
 import { mergeSubagentRoster, subagentKey } from "./workerDockModel";
+import { SubagentRun } from "./SubagentRun";
+import { mergeTranscriptRuns, turnSubagentRuns } from "./subagentRunModel";
 import {
   AUTOMATION_TEMPLATES,
   applyAutomationTemplate,
@@ -4367,6 +4370,14 @@ export function App() {
   const workingDuration = turnRunning
     ? workingForLabel(turnStartedAt, turnClock)
     : null;
+  const transcriptThreadId = thread?.id ?? "";
+  const inlineSubagentRuns = useMemo(
+    () =>
+      transcriptThreadId
+        ? turnSubagentRuns(subagents, transcriptThreadId)
+        : [],
+    [subagents, transcriptThreadId],
+  );
 
   return (
     <div
@@ -7108,17 +7119,31 @@ export function App() {
           </div>
         ) : null}
         {(findQuery
-          ? messages.filter((message) =>
-              message.text.toLowerCase().includes(findQuery.toLowerCase()),
-            )
-          : messages
-        ).map((message) => (
-          <TranscriptMessage
-            key={message.id}
-            message={message}
-            workedFor={workedForTurn(messages, message)}
-          />
-        ))}
+          ? messages
+              .filter((message) =>
+                message.text.toLowerCase().includes(findQuery.toLowerCase()),
+              )
+              .map((message) => ({ kind: "message" as const, message }))
+          : mergeTranscriptRuns(messages, inlineSubagentRuns)
+        ).map((item) =>
+          item.kind === "message" ? (
+            <TranscriptMessage
+              key={`message:${item.message.id}`}
+              message={item.message}
+              workedFor={workedForTurn(messages, item.message)}
+            />
+          ) : (
+            <SubagentRun
+              key={`run:${item.run.turn}`}
+              run={item.run}
+              nowMs={turnClock}
+              selectedKey={
+                selectedSubagent ? subagentKey(selectedSubagent) : null
+              }
+              onOpen={(subagent) => setSelectedSubagent(subagent)}
+            />
+          ),
+        )}
         {live ? (
           <article
             className="transcript__message transcript__message--assistant transcript__message--live"

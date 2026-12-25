@@ -3986,6 +3986,15 @@ impl BatonAdapter for AcpAdapter {
             session_id.clone(),
             PathBuf::from(&input.cwd),
         )?;
+        let mut receiver = match self.notification_receiver.take() {
+            Some(receiver) => receiver,
+            None => anyhow::bail!("acp notification receiver missing"),
+        };
+        // ACP carries no turn id. Updates the agent sent after the previous
+        // reply belong to no open prompt, so drop them before writing this
+        // one instead of letting a stale idle settle the turn or a stale
+        // chunk join its transcript.
+        while receiver.try_recv().is_ok() {}
         let write_result = {
             let mut writer = runtime.writer.lock().await;
             writer.write_line(&serialized).await
@@ -3993,13 +4002,9 @@ impl BatonAdapter for AcpAdapter {
         if let Err(error) = write_result {
             runtime.pending.lock().unwrap().remove(&prompt_id);
             runtime.open_prompts.lock().unwrap().remove(&prompt_id);
+            self.notification_receiver = Some(receiver);
             return Err(error);
         }
-
-        let mut receiver = match self.notification_receiver.take() {
-            Some(receiver) => receiver,
-            None => anyhow::bail!("acp notification receiver missing"),
-        };
         let mut final_text = String::new();
         let mut message_id: Option<String> = None;
         let mut usage: Option<TurnUsage> = None;

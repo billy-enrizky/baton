@@ -681,10 +681,15 @@ def main() -> int:
         final_visible = final_seen and final_marker in read_screen()
         worker_screen = read_screen()
         (evidence / "screen-worker-thread.txt").write_text(worker_screen)
+        worker_text = " ".join(worker_screen.split())
         # The worker tab pins the compact header above the transcript, so the
         # brand, harness, folder, and permissions survive scrolling.
         pinned_header_seen = ">_ baton v" in worker_screen and (
             "permissions:" in worker_screen
+        )
+        shared_stash_guidance_seen = (
+            "set work aside with a WIP commit instead" in worker_text
+            and "git stash apply" in worker_text
         )
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         switch_groups = {
@@ -767,6 +772,7 @@ def main() -> int:
             "worker_elapsed_seen": worker_elapsed_seen,
             "wrap_tail_seen": wrap_tail_seen,
             "pinned_header_seen": pinned_header_seen,
+            "shared_stash_guidance_seen": shared_stash_guidance_seen,
             "picker": picker,
             "thread_row": thread_row,
             "worker_opened": selected_worker,
@@ -834,6 +840,7 @@ def main() -> int:
         and metrics.get("worker_elapsed_seen") is True
         and metrics.get("wrap_tail_seen") is True
         and metrics.get("pinned_header_seen") is True
+        and metrics.get("shared_stash_guidance_seen") is True
         and metrics.get("picker_ms") is not None
         and metrics["picker_ms"] <= budget
         and metrics.get("thread_row_ms") is not None

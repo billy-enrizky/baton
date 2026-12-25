@@ -72,6 +72,7 @@ import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { parseRailHidden, toggleRailHidden } from "./rail";
+import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
 import { TasksPage } from "./TasksPage";
 import { taskKey, taskStartLabel, type TaskReport, type TaskStart } from "./tasks";
 import {
@@ -525,6 +526,7 @@ export function App() {
   const [filesBusy, setFilesBusy] = useState(false);
   const [usage, setUsage] = useState<UsageReport | null>(null);
   const [usageBusy, setUsageBusy] = useState(false);
+  const [hostUsage, setHostUsage] = useState<HostUsage | null>(null);
   const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [worktreesBusy, setWorktreesBusy] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -1058,7 +1060,7 @@ export function App() {
           ok?: boolean;
           response?: {
             ok?: boolean;
-            result?: { permission_ceiling?: string };
+            result?: { permission_ceiling?: string; usage?: unknown };
             error?: { message?: string };
           };
           error?: string;
@@ -1081,6 +1083,7 @@ export function App() {
           setBridge({ kind: "connected" });
           const ceiling = reply.response.result?.permission_ceiling;
           if (typeof ceiling === "string" && ceiling) setGrantCeiling(ceiling);
+          setHostUsage(parseHostUsage(reply.response.result?.usage));
           void refreshThreads();
         } else {
           setBridge({
@@ -1959,11 +1962,22 @@ export function App() {
     }
   }
 
+  async function refreshHostUsage() {
+    try {
+      const host = await request<{ usage?: unknown }>("status", {});
+      const parsed = parseHostUsage(host.usage);
+      if (parsed) setHostUsage(parsed);
+    } catch {
+      // The status bar already names the bridge state; keep the last total.
+    }
+  }
+
   async function refreshUsage(threadId = thread?.id) {
     if (!threadId) return;
     setUsageBusy(true);
     try {
       setUsage(await request<UsageReport>("usage", { thread: threadId }));
+      void refreshHostUsage();
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -3719,6 +3733,7 @@ export function App() {
     },
   ];
 
+  const usageChip = usageStatusChip(hostUsage);
   const status =
     bridge.kind === "connecting"
       ? "Contacting the local Baton host..."
@@ -7577,6 +7592,23 @@ export function App() {
       ) : null}
       {!homeView ? (
       <footer className="status-bar" data-status-bar>
+        {usageChip ? (
+          <button
+            type="button"
+            className="status-bar__usage"
+            data-action="status-usage"
+            data-usage-state={usageChip.state}
+            title={usageChip.detail}
+            onClick={() =>
+              usageChip.state === "configure"
+                ? revealWorkspace("settings", "settings-accounts")
+                : revealWorkspace("usage", "usage-heading")
+            }
+          >
+            <BarChartIcon aria-hidden width={13} height={13} />
+            <span>{usageChip.label}</span>
+          </button>
+        ) : null}
         <span>{workspaceSection}</span>
         <span>{status}</span>
         <span>{thread ? thread.title : "No thread"}</span>

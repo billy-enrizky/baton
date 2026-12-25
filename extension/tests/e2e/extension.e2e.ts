@@ -1888,6 +1888,42 @@ try {
   if (newThreadHeading?.trim() !== "New thread") {
     throw new Error(`new thread header is wrong: ${newThreadHeading}`);
   }
+  // Status bar: an empty host offers Orca's usage-tracking prompt, which
+  // opens Settings accounts; the chip stays in the bar.
+  await workspace
+    .locator('[data-action="status-usage"][data-usage-state="configure"]')
+    .waitFor({ timeout: 15000 });
+  const configureUsageLabel = await workspace
+    .locator('[data-action="status-usage"]')
+    .textContent();
+  if (!configureUsageLabel?.includes("Configure usage tracking")) {
+    throw new Error(`usage configure prompt is wrong: ${configureUsageLabel}`);
+  }
+  if (process.env.BATON_E2E_USAGE_CHIP_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_USAGE_CHIP_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace
+    .locator('[data-action="status-usage"][data-usage-state="configure"]')
+    .click();
+  await workspace.waitForFunction(
+    () => {
+      const accounts = document.getElementById("settings-accounts");
+      if (!accounts) return false;
+      const rect = accounts.getBoundingClientRect();
+      return rect.top < window.innerHeight && rect.bottom > 0;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await workspace.waitForFunction(
+    () => document.querySelector("h1")?.textContent?.trim() === "New thread",
+    undefined,
+    { timeout: 15000 },
+  );
   const promptInput = workspace.locator('textarea[name="prompt"]');
   await promptInput.evaluate((element) => (element as HTMLTextAreaElement).blur());
   await workspace.waitForFunction(
@@ -2934,6 +2970,32 @@ try {
   if (!usageText?.match(/[1-9][0-9]*/)) {
     throw new Error(`usage totals are empty: ${usageText}`);
   }
+  // Status bar: once a turn recorded usage the configure prompt becomes the
+  // host total, and clicking it opens the Usage page.
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="status-usage"]')
+        ?.getAttribute("data-usage-state") === "summary",
+    undefined,
+    { timeout: 15000 },
+  );
+  const usageChipLabel = await workspace
+    .locator('[data-action="status-usage"][data-usage-state="summary"]')
+    .textContent();
+  if (!usageChipLabel?.startsWith("Usage ")) {
+    throw new Error(`usage status summary is wrong: ${usageChipLabel}`);
+  }
+  if (process.env.BATON_E2E_USAGE_SUMMARY_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_USAGE_SUMMARY_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace
+    .locator('[data-action="status-usage"][data-usage-state="summary"]')
+    .click();
+  await workspace.locator("[data-usage]").scrollIntoViewIfNeeded();
 
   // Worktrees: the fixture project is a git repository.
   await workspace.locator('[data-rail="files"]').click();

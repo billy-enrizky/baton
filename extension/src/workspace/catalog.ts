@@ -97,6 +97,7 @@ export type MessagesPage = {
   thread_id: string;
   cursor: number;
   running_turns: number;
+  turn_started_at?: string | null;
   messages: Message[];
   live: { text: string; streaming: boolean } | null;
 };

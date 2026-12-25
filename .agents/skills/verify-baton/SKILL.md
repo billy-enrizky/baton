@@ -143,6 +143,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Subscription sign-in from `/auth` or `/login` and the bare pickers | `scripts/auth_login_probe.py` (surfaces `auth`, `login`, `picker-auth`, `picker-login`, `picker-api`) | zero, uses a fake harness binary |
 | Harness sign-out from `/logout` or `baton logout` | `scripts/logout_probe.py` (surfaces `logout`, `picker-logout`, `cli-logout`) | zero, fake harness binaries and isolated Antigravity tokens |
+| Harness sign-out during a running turn (`/logout` confirmation) | `scripts/logout_confirm_probe.py` | zero, fake Codex app server; No is highlighted by default, typed `y` does not bypass it, No keeps the turn live, and Yes interrupts the turn before the logout command runs |
 | Remote exec over SSH | `scripts/ssh_exec_probe.py` | zero, starts a temporary local sshd and a fake remote Baton |
 | Remote worktree commands | `scripts/ssh_exec_probe.py` | zero, forwards list, create, and clean to the remote Baton |
 | Managed worktree report (`/worktrees`) | `scripts/worktrees_report_probe.py` | zero, seeds one managed folder and drives the real TUI |

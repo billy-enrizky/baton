@@ -5991,6 +5991,45 @@ try {
     }
   }
 
+  // Host reachability truth check: a transport timeout flips the status to
+  // unavailable instead of claiming reachable, and Reconnect runs a real ping
+  // + status check against the host to restore connected state.
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (
+      window as unknown as { __batonOrigTransport?: typeof original }
+    ).__batonOrigTransport = original;
+    runtime.sendMessage = (async () => ({
+      ok: false,
+      error: "Error: native host timed out",
+    })) as typeof runtime.sendMessage;
+  });
+  await workspace.locator('[data-rail="activity"]').click();
+  await workspace.locator('[data-action="refresh-activity"]').click();
+  await workspace
+    .locator('.workspace__status[data-state="unavailable"]')
+    .waitFor({ timeout: 10000 });
+  const unreachableStatus = (
+    await workspace.locator(".workspace__status").textContent()
+  )?.trim();
+  if (!unreachableStatus?.includes("Baton host not reachable")) {
+    throw new Error(`host unreachable status is wrong: ${unreachableStatus}`);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const saved = (
+      window as unknown as { __batonOrigTransport?: unknown }
+    ).__batonOrigTransport;
+    if (saved) runtime.sendMessage = saved;
+  });
+  await workspace.locator('[data-action="reconnect-host"]').click();
+  await workspace
+    .locator('.workspace__status[data-state="connected"]')
+    .waitFor({ timeout: 15000 });
+
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);
   console.log(

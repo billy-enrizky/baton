@@ -116,6 +116,7 @@ import {
   skillPublishSummary,
   type McpSyncHarnessId,
 } from "./skills";
+import { harnessPreviewModel } from "./hostHealth";
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
   canSaveQueuedEdit,
@@ -145,6 +146,7 @@ import {
 } from "./automations";
 import {
   request,
+  subscribeTransportHealth,
   type Approval,
   type AuditEvent,
   type Checkpoint,
@@ -460,6 +462,7 @@ type BridgeState =
 export function App() {
   const version = chrome.runtime.getManifest().version;
   const [bridge, setBridge] = useState<BridgeState>({ kind: "connecting" });
+  const [reconnecting, setReconnecting] = useState(false);
   const [harnesses, setHarnesses] = useState<Harness[]>([]);
   const [selected, setSelected] = useState("");
   const [models, setModels] = useState<string[]>([]);
@@ -1398,6 +1401,43 @@ export function App() {
       setProfileMessage(String(caught));
     } finally {
       setProfileBusy(null);
+    }
+  }
+
+  useEffect(() => {
+    return subscribeTransportHealth((event) => {
+      if (event.ok) {
+        setBridge((current) =>
+          current.kind === "connected" ? current : { kind: "connected" },
+        );
+      } else {
+        setBridge({ kind: "unavailable", detail: event.detail });
+      }
+    });
+  }, []);
+
+  async function reconnectHost() {
+    if (reconnecting) return;
+    setReconnecting(true);
+    setBridge({ kind: "connecting" });
+    setError(null);
+    try {
+      await request("ping");
+      const result = await request<{
+        permission_ceiling?: string;
+        usage?: unknown;
+      }>("status");
+      setBridge({ kind: "connected" });
+      if (typeof result.permission_ceiling === "string" && result.permission_ceiling) {
+        setGrantCeiling(result.permission_ceiling);
+      }
+      setHostUsage(parseHostUsage(result.usage));
+      void refreshThreads();
+      void refreshHarnesses();
+    } catch (caught) {
+      setBridge({ kind: "unavailable", detail: String(caught) });
+    } finally {
+      setReconnecting(false);
     }
   }
 
@@ -3210,6 +3250,9 @@ export function App() {
   async function switchHarness(harness: Harness) {
     setSelected(harness.id);
     const remembered = harnessSelections.current[harness.id];
+    const previewModel = harnessPreviewModel(harness, remembered);
+    setModel(previewModel);
+    if (remembered?.effort) setEffort(remembered.effort);
     const selection = await loadHarness(harness, remembered);
     if (!selection) return;
     rememberHarnessSelection(harness.id, selection.model, selection.effort);
@@ -5673,7 +5716,18 @@ export function App() {
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
         {bridge.kind === "unavailable" ? (
-          <p className="workspace__detail">{bridge.detail}</p>
+          <div className="workspace__status-recovery">
+            <p className="workspace__detail">{bridge.detail}</p>
+            <button
+              type="button"
+              className="workspace__reconnect"
+              data-action="reconnect-host"
+              disabled={reconnecting}
+              onClick={() => void reconnectHost()}
+            >
+              {reconnecting ? "Reconnecting..." : "Reconnect"}
+            </button>
+          </div>
         ) : null}
       </section>
       {!homeView && workspaceSection === "threads" && localImport && hasLocalImport ? (

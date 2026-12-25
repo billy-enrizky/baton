@@ -6679,6 +6679,42 @@ button:active:not(:disabled) {
   }
 }
 
+.workspace__status[data-state="unavailable"] {
+  border-color: color-mix(in srgb, #f85149 45%, var(--border));
+}
+
+.workspace__status-recovery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace__reconnect {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.workspace__reconnect:hover:not(:disabled) {
+  background: var(--surface);
+}
+
+.workspace__reconnect:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.workspace__reconnect:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
 /* Worker panes in the right panel, Orca worker anatomy. */
 .right-panel[data-active="worker"] .right-panel__body {
   padding: 0;

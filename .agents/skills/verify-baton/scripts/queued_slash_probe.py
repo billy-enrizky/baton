@@ -73,8 +73,16 @@ def next_turn():
 def wait_for_release(turn):
     (release_dir / f"turn-{turn}.ready").write_text("ready")
     release = release_dir / f"release-{turn}"
-    deadline = time.time() + 30
-    while not release.exists() and time.time() < deadline:
+    budget = float(os.environ.get("BATON_PROBE_RELEASE_TIMEOUT", "120"))
+    deadline = time.time() + budget
+    while not release.exists():
+        if time.time() >= deadline:
+            print(
+                f"release-{turn} did not arrive within {budget:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(3)
         time.sleep(0.05)
 
 
@@ -316,6 +324,7 @@ def main() -> int:
         env["BATON_QUEUED_SLASH_LOG"] = str(log)
         env["BATON_PROBE_RELEASE_DIR"] = str(release_dir)
         env["BATON_PROBE_REPO"] = str(repo)
+        env["BATON_PROBE_RELEASE_TIMEOUT"] = str(max(args.timeout * 4, 60))
         env["TERM"] = "xterm-256color"
         env["NO_COLOR"] = "1"
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"

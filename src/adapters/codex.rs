@@ -874,17 +874,24 @@ impl CodexAdapter {
                             );
                         } else {
                             let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                            if status == "completed" || status == "failed" {
-                                let exit_code = item.get("exitCode").and_then(Value::as_i64);
+                            if status == "completed" || status == "failed" || status == "declined" {
+                                let declined = status == "declined";
+                                let exit_code = item
+                                    .get("exitCode")
+                                    .and_then(Value::as_i64)
+                                    .filter(|_| !declined);
                                 let failed =
                                     status == "failed" || exit_code.is_some_and(|code| code != 0);
                                 let output = item.get("aggregatedOutput").and_then(Value::as_str);
-                                if let Some(output) = output.filter(|text| !text.trim().is_empty())
-                                {
-                                    let _ = emit.send(TurnEvent::ToolOutput {
-                                        id: call_id.clone(),
-                                        output: output.to_string(),
-                                    });
+                                if !declined {
+                                    if let Some(output) =
+                                        output.filter(|text| !text.trim().is_empty())
+                                    {
+                                        let _ = emit.send(TurnEvent::ToolOutput {
+                                            id: call_id.clone(),
+                                            output: output.to_string(),
+                                        });
+                                    }
                                 }
                                 let _ = emit.send(TurnEvent::ToolCompleted {
                                     id: call_id,
@@ -893,6 +900,7 @@ impl CodexAdapter {
                                         &command, failed, output,
                                     )),
                                     exit_code,
+                                    declined,
                                 });
                             }
                         }
@@ -964,6 +972,7 @@ impl CodexAdapter {
                                 tool,
                                 detail,
                                 exit_code,
+                                declined: false,
                             });
                         } else {
                             emit_tool_started(emit, call_id, tool, detail, input);
@@ -985,6 +994,7 @@ impl CodexAdapter {
                                 tool: "image".into(),
                                 detail: path,
                                 exit_code: Some(0),
+                                declined: false,
                             });
                         } else {
                             emit_tool_started(emit, call_id, "image".into(), path, input);
@@ -1003,6 +1013,7 @@ impl CodexAdapter {
                             tool: "review".into(),
                             detail: Some("code review".into()),
                             exit_code: Some(0),
+                            declined: false,
                         });
                     }
                     "webSearch" => {
@@ -1020,6 +1031,7 @@ impl CodexAdapter {
                                 tool,
                                 detail: Some(query),
                                 exit_code: Some(0),
+                                declined: false,
                             });
                         } else {
                             emit_tool_started(emit, call_id, tool, Some(query), input);
@@ -1051,6 +1063,7 @@ impl CodexAdapter {
                                 tool,
                                 detail,
                                 exit_code,
+                                declined: false,
                             });
                         } else {
                             emit_tool_started(emit, call_id, tool, detail, input);
@@ -1077,6 +1090,7 @@ impl CodexAdapter {
                                 tool: "compact".into(),
                                 detail: Some(detail),
                                 exit_code: Some(0),
+                                declined: false,
                             });
                         } else {
                             if let Some(id) = call_id.as_ref() {
@@ -1155,8 +1169,12 @@ impl CodexAdapter {
                             .collect::<Vec<_>>()
                             .join(", ");
                         let tool = file_change_tool(&changes);
-                        if let Some(text) = codex_file_patch(&changes) {
-                            let _ = emit.send(TurnEvent::DiffPatch { text });
+                        let declined =
+                            item.get("status").and_then(Value::as_str) == Some("declined");
+                        if !declined {
+                            if let Some(text) = codex_file_patch(&changes) {
+                                let _ = emit.send(TurnEvent::DiffPatch { text });
+                            }
                         }
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if !completed {
@@ -1171,6 +1189,7 @@ impl CodexAdapter {
                                 tool: tool.into(),
                                 detail: Some(paths),
                                 exit_code: None,
+                                declined,
                             });
                         }
                     }

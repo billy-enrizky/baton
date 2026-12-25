@@ -656,8 +656,17 @@ impl Drop for ProviderOwnerGuard {
 struct ToolRecord {
     id: Option<String>,
     label: String,
-    /// None while running, Some(false) when it failed.
-    ok: Option<bool>,
+    outcome: ToolOutcome,
+}
+
+/// How a recorded tool call settled. A declined call was refused before it
+/// ran, so it has no exit code and is not a failure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ToolOutcome {
+    Running,
+    Done,
+    Failed,
+    Declined,
 }
 
 /// Pairs ToolStarted/ToolCompleted events the same way the live TUI list does:
@@ -670,11 +679,9 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
                 None => tool.clone(),
             };
             if let Some(id) = id.as_deref() {
-                if let Some(record) = records
-                    .iter_mut()
-                    .rev()
-                    .find(|record| record.ok.is_none() && record.id.as_deref() == Some(id))
-                {
+                if let Some(record) = records.iter_mut().rev().find(|record| {
+                    record.outcome == ToolOutcome::Running && record.id.as_deref() == Some(id)
+                }) {
                     record.label = label;
                     return;
                 }
@@ -682,7 +689,7 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
             records.push(ToolRecord {
                 id: id.clone(),
                 label,
-                ok: None,
+                outcome: ToolOutcome::Running,
             });
         }
         TurnEvent::ToolCompleted {
@@ -690,29 +697,37 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
             tool,
             detail,
             exit_code,
+            declined,
         } => {
             let label = match detail {
                 Some(detail) => format!("{tool} {detail}"),
                 None => tool.clone(),
             };
-            let failed = exit_code.map(|code| code != 0).unwrap_or(false);
+            let outcome = if *declined {
+                ToolOutcome::Declined
+            } else if exit_code.is_some_and(|code| code != 0) {
+                ToolOutcome::Failed
+            } else {
+                ToolOutcome::Done
+            };
             // Prefer the provider's call id. Two identical commands running at
             // once must not settle each other's row.
             let matched = match id.as_deref() {
-                Some(id) => records
-                    .iter_mut()
-                    .rev()
-                    .find(|record| record.ok.is_none() && record.id.as_deref() == Some(id)),
+                Some(id) => records.iter_mut().rev().find(|record| {
+                    record.outcome == ToolOutcome::Running && record.id.as_deref() == Some(id)
+                }),
                 None => {
                     let position = records
                         .iter()
-                        .rposition(|record| record.ok.is_none() && record.label == label)
+                        .rposition(|record| {
+                            record.outcome == ToolOutcome::Running && record.label == label
+                        })
                         .or_else(|| {
                             // A completed row may carry more detail than its
                             // start row, such as a failed command's error line.
                             let prefix = format!("{tool} ");
                             records.iter().rposition(|record| {
-                                record.ok.is_none()
+                                record.outcome == ToolOutcome::Running
                                     && (record.label.as_str() == tool.as_str()
                                         || record.label.starts_with(&prefix))
                             })
@@ -725,12 +740,12 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
                     // The completion may carry more detail than the start row,
                     // such as a failed command's last output line.
                     record.label = label;
-                    record.ok = Some(!failed);
+                    record.outcome = outcome;
                 }
                 None => records.push(ToolRecord {
                     id: id.clone(),
                     label,
-                    ok: Some(!failed),
+                    outcome,
                 }),
             }
         }
@@ -888,10 +903,11 @@ fn persist_tool_records(
     records: &[ToolRecord],
 ) -> Result<()> {
     for record in records {
-        let (marker, label) = match record.ok {
-            Some(true) => ("✓", record.label.clone()),
-            Some(false) => ("✗", record.label.clone()),
-            None => ("■", format!("{} (stopped)", record.label)),
+        let (marker, label) = match record.outcome {
+            ToolOutcome::Done => ("✓", record.label.clone()),
+            ToolOutcome::Failed => ("✗", record.label.clone()),
+            ToolOutcome::Declined => ("⊘", record.label.clone()),
+            ToolOutcome::Running => ("■", format!("{} (stopped)", record.label)),
         };
         store.add_message(
             thread_id,
@@ -3467,6 +3483,7 @@ mod tests {
                 tool: "shell".into(),
                 detail: Some("curl -H 'Authorization: sk-live-abcdef123456'".into()),
                 exit_code: Some(1),
+                declined: false,
             },
             TurnEvent::SubagentStarted {
                 id: None,
@@ -4157,6 +4174,7 @@ mod tests {
                         tool: "shell".into(),
                         detail: Some("echo hi".into()),
                         exit_code: Some(0),
+                        declined: false,
                     });
                     let _ = emit.send(TurnEvent::TextDelta {
                         text: "post-tool".into(),
@@ -9530,6 +9548,7 @@ mod tests {
                 tool: "shell".into(),
                 detail: Some("cargo test".into()),
                 exit_code: Some(101),
+                declined: false,
             },
         );
         record_tool_event(
@@ -9539,17 +9558,41 @@ mod tests {
                 tool: "edit".into(),
                 detail: Some("src/lib.rs".into()),
                 exit_code: None,
+                declined: false,
             },
         );
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].label, "shell cargo test");
         assert_eq!(
-            records[0].ok,
-            Some(false),
+            records[0].outcome,
+            ToolOutcome::Failed,
             "non-zero exit marks the record failed"
         );
         assert_eq!(records[1].label, "edit src/lib.rs");
-        assert_eq!(records[1].ok, Some(true));
+        assert_eq!(records[1].outcome, ToolOutcome::Done);
+
+        // a declined call settles without an exit code and is not a failure
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolStarted {
+                id: Some("c4".into()),
+                tool: "shell".into(),
+                detail: Some("rm -rf build".into()),
+            },
+        );
+        record_tool_event(
+            &mut records,
+            &TurnEvent::ToolCompleted {
+                id: Some("c4".into()),
+                tool: "shell".into(),
+                detail: Some("rm -rf build".into()),
+                exit_code: None,
+                declined: true,
+            },
+        );
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2].label, "shell rm -rf build");
+        assert_eq!(records[2].outcome, ToolOutcome::Declined);
 
         // a completion with no running match becomes its own record
         record_tool_event(
@@ -9559,13 +9602,14 @@ mod tests {
                 tool: "shell".into(),
                 detail: Some("ls".into()),
                 exit_code: Some(0),
+                declined: false,
             },
         );
         {
             let mut records = vec![ToolRecord {
                 id: None,
                 label: "shell cargo test".into(),
-                ok: None,
+                outcome: ToolOutcome::Running,
             }];
             record_tool_event(
                 &mut records,
@@ -9574,15 +9618,16 @@ mod tests {
                     tool: "shell".into(),
                     detail: Some("cargo test | error: boom".into()),
                     exit_code: Some(1),
+                    declined: false,
                 },
             );
             assert_eq!(records.len(), 1, "one started row settles in place");
             assert_eq!(records[0].label, "shell cargo test | error: boom");
-            assert_eq!(records[0].ok, Some(false));
+            assert_eq!(records[0].outcome, ToolOutcome::Failed);
         }
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[2].label, "shell ls");
-        assert_eq!(records[2].ok, Some(true));
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[3].label, "shell ls");
+        assert_eq!(records[3].outcome, ToolOutcome::Done);
     }
 
     #[test]
@@ -9697,11 +9742,20 @@ mod tests {
                 tool: "shell".into(),
                 detail: Some("ls".into()),
                 exit_code: Some(1),
+                declined: false,
             },
         );
 
-        assert_eq!(records[0].ok, None, "the first call is still running");
-        assert_eq!(records[1].ok, Some(false), "the second call settled by id");
+        assert_eq!(
+            records[0].outcome,
+            ToolOutcome::Running,
+            "the first call is still running"
+        );
+        assert_eq!(
+            records[1].outcome,
+            ToolOutcome::Failed,
+            "the second call settled by id"
+        );
     }
 
     #[test]
@@ -9720,12 +9774,17 @@ mod tests {
             ToolRecord {
                 id: None,
                 label: "shell cargo test".into(),
-                ok: Some(false),
+                outcome: ToolOutcome::Failed,
             },
             ToolRecord {
                 id: None,
                 label: "edit src/lib.rs".into(),
-                ok: Some(true),
+                outcome: ToolOutcome::Done,
+            },
+            ToolRecord {
+                id: None,
+                label: "shell rm -rf build".into(),
+                outcome: ToolOutcome::Declined,
             },
         ];
         persist_tool_records(
@@ -9741,12 +9800,13 @@ mod tests {
             .unwrap();
 
         let messages = store.list_messages(&thread.id).unwrap();
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
         assert_eq!(messages[0].role, "tool");
         assert_eq!(messages[0].text, "✗ shell cargo test");
         assert_eq!(messages[1].text, "✓ edit src/lib.rs");
+        assert_eq!(messages[2].text, "⊘ shell rm -rf build");
         assert_eq!(
-            messages[2].role, "assistant",
+            messages[3].role, "assistant",
             "tool history lands before the reply"
         );
     }
@@ -9767,12 +9827,12 @@ mod tests {
             ToolRecord {
                 id: None,
                 label: "bash sleep 99".into(),
-                ok: None,
+                outcome: ToolOutcome::Running,
             },
             ToolRecord {
                 id: None,
                 label: "edit src/lib.rs".into(),
-                ok: Some(true),
+                outcome: ToolOutcome::Done,
             },
         ];
 

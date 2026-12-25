@@ -1524,6 +1524,7 @@ impl BatonAdapter for ClaudeAdapter {
                                         tool,
                                         detail,
                                         exit_code,
+                                        declined: false,
                                     });
                                 }
                             }

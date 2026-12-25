@@ -981,13 +981,10 @@ fn main_result(started: Instant) -> Result<()> {
                             tool,
                             detail,
                             exit_code,
+                            declined,
                             ..
                         } if show_progress => {
-                            let marker = if exit_code.unwrap_or(0) == 0 {
-                                "✓"
-                            } else {
-                                "✗"
-                            };
+                            let marker = tool_progress_marker(*exit_code, *declined);
                             match detail {
                                 Some(detail) => eprintln!("{marker} {tool} {detail}"),
                                 None => eprintln!("{marker} {tool}"),
@@ -4695,6 +4692,16 @@ fn print_json(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+fn tool_progress_marker(exit_code: Option<i64>, declined: bool) -> &'static str {
+    if declined {
+        "⊘"
+    } else if exit_code.unwrap_or(0) == 0 {
+        "✓"
+    } else {
+        "✗"
+    }
+}
+
 fn print_file_paths(paths: &[String]) -> Result<()> {
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     for path in paths {
@@ -7101,6 +7108,15 @@ fn parse_answers(answers: Option<String>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_progress_marker_names_declined_apart_from_failed() {
+        assert_eq!(tool_progress_marker(Some(0), false), "✓");
+        assert_eq!(tool_progress_marker(Some(2), false), "✗");
+        assert_eq!(tool_progress_marker(None, false), "✓");
+        assert_eq!(tool_progress_marker(Some(-1), true), "⊘");
+        assert_eq!(tool_progress_marker(None, true), "⊘");
+    }
 
     #[test]
     fn answers_accept_a_utf16_file() {

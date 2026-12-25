@@ -749,6 +749,8 @@ enum ToolStatus {
     Running,
     Done,
     Failed,
+    /// The user declined the call before it ran, so it has no exit code.
+    Declined,
     /// The turn ended before this tool reported a result. The row stays visible
     /// so the user sees which tool was cut off, but it never looks active.
     Stopped,
@@ -6415,6 +6417,7 @@ fn apply_orchestration_event(
                 detail,
                 completed,
                 exit_code,
+                declined,
             } => {
                 if let Some(planner) = &mut state.orchestration_planner {
                     let mut label = match detail {
@@ -6422,7 +6425,9 @@ fn apply_orchestration_event(
                         _ => tool,
                     };
                     if completed {
-                        if let Some(code) = exit_code.filter(|code| *code != 0) {
+                        if declined {
+                            label.push_str(" (declined)");
+                        } else if let Some(code) = exit_code.filter(|code| *code != 0) {
                             label.push_str(&format!(" (exit {code})"));
                         }
                     }
@@ -6604,6 +6609,7 @@ fn apply_orchestration_event(
                 detail,
                 completed,
                 exit_code,
+                declined,
             } => {
                 let thread_id = state
                     .orchestration_workers
@@ -6613,7 +6619,9 @@ fn apply_orchestration_event(
                 let view = orchestration_worker(state, index, &title);
                 view.last_activity = Some(std::time::Instant::now());
                 let label = if completed {
-                    let mark = if exit_code.unwrap_or(0) == 0 {
+                    let mark = if declined {
+                        "declined"
+                    } else if exit_code.unwrap_or(0) == 0 {
                         "done"
                     } else {
                         "failed"
@@ -6640,6 +6648,7 @@ fn apply_orchestration_event(
                                 tool,
                                 detail,
                                 exit_code,
+                                declined,
                             );
                         } else {
                             state.running = true;
@@ -6649,7 +6658,14 @@ fn apply_orchestration_event(
                     } else {
                         let run = state.background_runs.entry(thread_id).or_default();
                         if completed {
-                            track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code);
+                            track_tool_completed(
+                                &mut run.tool_lines,
+                                id,
+                                tool,
+                                detail,
+                                exit_code,
+                                declined,
+                            );
                         } else {
                             run.running = true;
                             run.provider_finished = false;
@@ -7960,12 +7976,15 @@ fn track_tool_completed(
     tool: String,
     detail: Option<String>,
     exit_code: Option<i64>,
+    declined: bool,
 ) {
     let label = match detail {
         Some(detail) => format!("{tool} {detail}"),
         None => tool.clone(),
     };
-    let status = if exit_code.unwrap_or(0) != 0 {
+    let status = if declined {
+        ToolStatus::Declined
+    } else if exit_code.unwrap_or(0) != 0 {
         ToolStatus::Failed
     } else {
         ToolStatus::Done
@@ -7992,7 +8011,7 @@ fn track_tool_completed(
         line.label = label;
         line.status = status;
         line.duration = line.started.map(|started| started.elapsed());
-        line.exit_code = exit_code;
+        line.exit_code = exit_code.filter(|_| !declined);
     } else {
         lines.push(ToolLine {
             id,
@@ -8000,7 +8019,7 @@ fn track_tool_completed(
             status,
             started: None,
             duration: None,
-            exit_code,
+            exit_code: exit_code.filter(|_| !declined),
             output: None,
             input: None,
         });
@@ -8241,7 +8260,8 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             tool,
             detail,
             exit_code,
-        } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
+            declined,
+        } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code, declined),
         TurnEvent::ToolInput { id, input } => track_tool_input(&mut state.tool_lines, id, input),
         TurnEvent::ToolOutput { id, output } => {
             track_tool_output(&mut state.tool_lines, id, output)
@@ -8543,7 +8563,8 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             tool,
             detail,
             exit_code,
-        } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code),
+            declined,
+        } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code, declined),
         TurnEvent::ToolInput { id, input } => track_tool_input(&mut run.tool_lines, id, input),
         TurnEvent::ToolOutput { id, output } => track_tool_output(&mut run.tool_lines, id, output),
         TurnEvent::ToolProgress { id, label } => {
@@ -23145,6 +23166,7 @@ fn tool_row_lines(
         ToolStatus::Running => (COLORS.accent, COLORS.accent),
         ToolStatus::Done => (COLORS.success, COLORS.text),
         ToolStatus::Failed => (COLORS.error, COLORS.error),
+        ToolStatus::Declined => (COLORS.warning, COLORS.text),
         ToolStatus::Stopped => (COLORS.muted, COLORS.muted),
     };
     let (tool, detail) = label.split_once(' ').unwrap_or((label, ""));
@@ -23420,7 +23442,9 @@ fn indented_markdown(text: &str, width: usize, indent: usize) -> Vec<Line<'stati
 /// the expected result; the duration is always shown for a finished row.
 fn tool_line_meta(line: &ToolLine) -> Option<String> {
     let mut parts = Vec::new();
-    if let Some(code) = line.exit_code.filter(|code| *code != 0) {
+    if line.status == ToolStatus::Declined {
+        parts.push("declined".to_string());
+    } else if let Some(code) = line.exit_code.filter(|code| *code != 0) {
         parts.push(format!("exit {code}"));
     }
     if let Some(duration) = line.duration {
@@ -23497,6 +23521,8 @@ fn stored_tool_parts(text: &str) -> (&str, &str, ToolStatus) {
         ("✓", label, ToolStatus::Done)
     } else if let Some(label) = text.strip_prefix("✗ ") {
         ("✗", label, ToolStatus::Failed)
+    } else if let Some(label) = text.strip_prefix("⊘ ") {
+        ("⊘", label, ToolStatus::Declined)
     } else if let Some(label) = text.strip_prefix("■ ") {
         ("■", label, ToolStatus::Stopped)
     } else {
@@ -37031,6 +37057,7 @@ fn agent_entries(state: &TuiState) -> Vec<AgentEntry> {
             ToolStatus::Running => "running",
             ToolStatus::Done => "done",
             ToolStatus::Failed => "failed",
+            ToolStatus::Declined => "declined",
             ToolStatus::Stopped => "stopped",
         };
         if entries
@@ -44471,6 +44498,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             ToolStatus::Running => spinner,
             ToolStatus::Done => "✓",
             ToolStatus::Failed => "✗",
+            ToolStatus::Declined => "⊘",
             ToolStatus::Stopped => "■",
         };
         let meta = tool_line_meta(tool_line);
@@ -47371,6 +47399,7 @@ fn draw_secondary_body(
                 ToolStatus::Running => spinner,
                 ToolStatus::Done => "✓",
                 ToolStatus::Failed => "✗",
+                ToolStatus::Declined => "⊘",
                 ToolStatus::Stopped => "■",
             };
             let meta = tool_line_meta(tool_line);
@@ -59119,6 +59148,7 @@ mod tests {
                 tool: "tool kb/lookup".into(),
                 detail: None,
                 exit_code: Some(0),
+                declined: false,
             },
         );
         assert_eq!(state.tool_lines.len(), 1);
@@ -59401,6 +59431,7 @@ mod tests {
             "shell".into(),
             Some("false".into()),
             Some(2),
+            false,
         );
         assert_eq!(lines[0].status, ToolStatus::Failed);
         assert_eq!(lines[0].exit_code, Some(2));
@@ -59427,6 +59458,56 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
         assert!(rendered.contains("exit 2"), "{rendered}");
+    }
+
+    #[test]
+    fn a_declined_tool_row_says_declined_and_hides_a_sentinel_exit() {
+        let mut lines = vec![ToolLine {
+            id: Some("call-1".into()),
+            label: "shell rm -rf build".into(),
+            status: ToolStatus::Running,
+            started: Some(Instant::now() - Duration::from_millis(400)),
+            duration: None,
+            exit_code: None,
+            output: None,
+            input: None,
+        }];
+        track_tool_completed(
+            &mut lines,
+            Some("call-1".into()),
+            "shell".into(),
+            Some("rm -rf build".into()),
+            Some(-1),
+            true,
+        );
+        assert_eq!(lines[0].status, ToolStatus::Declined);
+        assert_eq!(
+            lines[0].exit_code, None,
+            "a declined call carries no exit code even when the provider sends a sentinel"
+        );
+        let meta = tool_line_meta(&lines[0]).expect("meta");
+        assert!(meta.contains("declined"), "{meta}");
+        assert!(!meta.contains("exit"), "{meta}");
+        let rendered = tool_row_lines(
+            "⊘",
+            &lines[0].label,
+            ToolStatus::Declined,
+            Some(&meta),
+            80,
+            false,
+            ToolBody::default(),
+        )
+        .iter()
+        .map(line_plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(rendered.contains("⊘ shell"), "{rendered}");
+        assert!(rendered.contains("declined"), "{rendered}");
+        assert!(!rendered.contains("exit -1"), "{rendered}");
+        let (marker, label, status) = stored_tool_parts("⊘ shell rm -rf build");
+        assert_eq!(marker, "⊘");
+        assert_eq!(label, "shell rm -rf build");
+        assert_eq!(status, ToolStatus::Declined);
     }
 
     #[test]
@@ -93627,6 +93708,7 @@ exit 1
                 detail: Some("cargo test --lib".to_string()),
                 completed: false,
                 exit_code: None,
+                declined: false,
             }),
         );
         assert_eq!(
@@ -93859,6 +93941,7 @@ exit 1
                 detail: Some("echo DEEP_TOOL".to_string()),
                 completed: false,
                 exit_code: None,
+                declined: false,
             }),
         );
         assert_eq!(state.tool_lines.len(), 1);
@@ -93875,6 +93958,7 @@ exit 1
                 detail: Some("echo DEEP_TOOL".to_string()),
                 completed: true,
                 exit_code: Some(0),
+                declined: false,
             }),
         );
         assert!(matches!(state.tool_lines[0].status, ToolStatus::Done));
@@ -93889,6 +93973,7 @@ exit 1
                 detail: Some("src/lib.rs".to_string()),
                 completed: false,
                 exit_code: None,
+                declined: false,
             }),
         );
         apply_orchestration_event(
@@ -93902,6 +93987,7 @@ exit 1
                 detail: Some("src/lib.rs".to_string()),
                 completed: true,
                 exit_code: Some(0),
+                declined: false,
             }),
         );
         assert_eq!(state.tool_lines.len(), 2);
@@ -93954,6 +94040,7 @@ exit 1
                 detail: Some("src/main.rs".to_string()),
                 completed: false,
                 exit_code: None,
+                declined: false,
             }),
         );
         let run = &background_state.background_runs[&background.id];
@@ -95111,6 +95198,7 @@ exit 1
                 detail: Some("rg planner".into()),
                 completed: false,
                 exit_code: None,
+                declined: false,
             }),
         );
         let running = buffer_lines(&render_state(&state, 120, 30)).join("\n");
@@ -95128,6 +95216,7 @@ exit 1
                 detail: Some("rg planner".into()),
                 completed: true,
                 exit_code: Some(0),
+                declined: false,
             }),
         );
         let planner = state.orchestration_planner.as_ref().unwrap();

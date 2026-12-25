@@ -887,6 +887,7 @@ fn emit_sync_turn(emit: &TurnEventSender, turn: &SyncTurn) {
             tool: tool.tool.clone(),
             detail: tool.detail.clone(),
             exit_code: None,
+            declined: false,
         });
     }
     let _ = emit.send(TurnEvent::AssistantText {
@@ -1360,6 +1361,7 @@ fn handle_event(
                 tool: name,
                 detail,
                 exit_code: Some(if event_type.ends_with("failed") { 1 } else { 0 }),
+                declined: false,
             });
             false
         }

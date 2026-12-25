@@ -294,6 +294,56 @@ async fn fake_server_full_turn(
                     &mut write,
                     json!({
                         "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "commandExecution", "id": "cmd-declined",
+                                "command": "rm -rf build", "status": "inProgress"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "commandExecution", "id": "cmd-declined",
+                                "command": "rm -rf build", "status": "declined", "exitCode": -1,
+                                "aggregatedOutput": "Command declined"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "fileChange", "id": "patch-declined",
+                                "status": "declined",
+                                "changes": [{
+                                    "path": "src/declined.rs", "kind": { "type": "add" },
+                                    "diff": "+let refused = true;\n"
+                                }]
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
                         "method": "turn/completed",
                         "params": {
                             "threadId": "native-t1",
@@ -1583,6 +1633,48 @@ async fn codex_adapter_runs_a_full_turn() {
         baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
             if tool == "compact" && *exit_code == Some(0)
     )));
+    let declined_command = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolCompleted {
+            id,
+            tool,
+            exit_code,
+            declined,
+            ..
+        } if id.as_deref() == Some("cmd-declined") => Some((tool.clone(), *exit_code, *declined)),
+        _ => None,
+    });
+    assert_eq!(
+        declined_command,
+        Some(("shell".to_string(), None, true)),
+        "a declined command has no exit code even when the server sends a sentinel"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::ToolOutput { id, .. }
+                if id.as_deref() == Some("cmd-declined")
+        )),
+        "a declined command has no output to show"
+    );
+    let declined_patch = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolCompleted {
+            id, tool, declined, ..
+        } if id.as_deref() == Some("patch-declined") => Some((tool.clone(), *declined)),
+        _ => None,
+    });
+    assert_eq!(
+        declined_patch,
+        Some(("created".to_string(), true)),
+        "a declined patch is not a completed edit"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::DiffPatch { text }
+                if text.contains("src/declined.rs")
+        )),
+        "a declined patch must not join the turn diff"
+    );
     adapter.dispose().await.unwrap();
 }
 

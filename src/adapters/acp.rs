@@ -3092,6 +3092,7 @@ fn handle_session_update(
                         tool,
                         detail: Some(detail),
                         exit_code: if status == "failed" { Some(1) } else { Some(0) },
+                        declined: false,
                     });
                 }
                 _ => {

@@ -147,12 +147,14 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             tool,
             detail,
             exit_code,
+            declined,
         } => json!({
             "type": "tool_completed",
             "id": id,
             "tool": tool,
             "detail": detail,
             "exit_code": exit_code,
+            "declined": declined,
         }),
         TurnEvent::ToolInput { id, input } => json!({
             "type": "tool_input",
@@ -483,6 +485,7 @@ mod tests {
                 tool: "shell".into(),
                 detail: Some("ls".into()),
                 exit_code: Some(0),
+                declined: false,
             },
         );
         assert_eq!(tool["type"], "tool_completed");

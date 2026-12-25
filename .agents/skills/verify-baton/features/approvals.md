@@ -9,6 +9,7 @@
 - A child-thread approval names the first eight characters of the child thread id and stays on the same stack as an open picker or review.
 - The exec JSON stream includes the choices and never includes the responder.
 - An approval rings the terminal bell when `notifications.bell` is on. The shared two-second limiter is the same one used on turn end and questions.
+- A declined Codex command or file change settles as `Declined` (`⊘`) with a `declined` meta part instead of an exit code: a sentinel `exitCode` and output are dropped, a failed command keeps `exit N`, the stored transcript keeps `⊘`, and a declined patch adds no turn diff.
 
 ## How to get to it (user POV)
 
@@ -38,5 +39,7 @@ Run a turn that asks for permission. The overlay appears above the composer with
 - `permission_choices_keep_the_provider_labels_and_ids`
 - `a_typed_choice_must_be_one_of_the_offered_options`
 - `approval_events_do_not_leak_the_responder`
+- `scripts/codex_declined_tool_probe.py` (14 checks: declined command, failed command, declined patch, stored rows, no diff)
+- `a_declined_tool_row_says_declined_and_hides_a_sentinel_exit`
 - `claude_adapter_answers_the_control_request_id_the_frame_carried`
 - `approval_probe.py` runs a fake `agy` ACP agent, selects `opt-reject` with two Down presses and Enter, answers an `interaction_` question with `opt-sqlite`, checks two xAI multi-select options with Space and Enter, then answers a duplicate-label question and selects `opt-two` from `Same label [opt-one]` and `Same label [opt-two]`. It verifies all four native responses.

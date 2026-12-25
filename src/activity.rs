@@ -325,7 +325,8 @@ mod tests {
             message(2, 1, "tool", "✓ shell cargo test"),
             message(3, 1, "tool", "✗ shell cargo build"),
             message(4, 1, "diff", "diff --git a/a b/a"),
-            message(5, 1, "assistant", "done"),
+            message(5, 1, "tool", "⊘ shell rm -rf build"),
+            message(6, 1, "assistant", "done"),
         ];
         let usage = vec![UsageRow {
             thread_id: "thread-1".into(),
@@ -348,16 +349,20 @@ mod tests {
             &usage,
         );
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].tool_calls.len(), 2);
+        assert_eq!(rows[0].tool_calls.len(), 3);
         assert_eq!(rows[0].tool_calls[0].ok, Some(true));
         assert_eq!(rows[0].tool_calls[1].ok, Some(false));
+        assert_eq!(
+            rows[0].tool_calls[2].ok, None,
+            "a declined call is neither a success nor a failure"
+        );
         assert!(rows[0].has_diff);
         assert_eq!(rows[0].diff_message_id, Some(4));
         assert_eq!(rows[0].usage.as_ref().unwrap().input_tokens, 100);
         assert_eq!(rows[0].source, "mixed");
         let summary = summary(&rows[0]);
         assert!(
-            summary.contains("2 tool calls, 1 diff, 160 in / 20 out"),
+            summary.contains("3 tool calls, 1 diff, 160 in / 20 out"),
             "{summary}"
         );
     }

@@ -687,6 +687,9 @@ pub enum TurnEvent {
         tool: String,
         detail: Option<String>,
         exit_code: Option<i64>,
+        /// The user declined the call before it ran, so there is no exit code
+        /// even when the provider sends a sentinel.
+        declined: bool,
     },
     /// A tool call's structured arguments as compact JSON. The TUI parses
     /// this back so an expanded row can show an argument table; the row label

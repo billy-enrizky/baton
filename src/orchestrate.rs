@@ -666,6 +666,7 @@ pub enum OrchestrationProgress {
         detail: Option<String>,
         completed: bool,
         exit_code: Option<i64>,
+        declined: bool,
     },
     /// A whole coordinator message before the plan is parsed.
     PlannerMessage { text: String },
@@ -720,6 +721,7 @@ pub enum OrchestrationProgress {
         detail: Option<String>,
         completed: bool,
         exit_code: Option<i64>,
+        declined: bool,
     },
     /// A whole assistant message from a running worker. Text deltas use the
     /// separate live stream path.
@@ -779,6 +781,7 @@ struct WorkerToolRow {
     detail: Option<String>,
     completed: bool,
     exit_code: Option<i64>,
+    declined: bool,
 }
 
 fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
@@ -802,11 +805,16 @@ fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
                 detail,
                 completed: false,
                 exit_code: None,
+                declined: false,
             })
         }
         "tool_completed" => {
             let tool = value.get("tool").and_then(serde_json::Value::as_str)?;
             let exit_code = value.get("exit_code").and_then(serde_json::Value::as_i64);
+            let declined = value
+                .get("declined")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             let detail = value
                 .get("detail")
                 .and_then(serde_json::Value::as_str)
@@ -818,6 +826,7 @@ fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
                 detail,
                 completed: true,
                 exit_code,
+                declined,
             })
         }
         _ => None,
@@ -916,11 +925,14 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             detail,
             completed,
             exit_code,
+            declined,
             ..
         } => format!(
             "coordinator tool: {}",
             if *completed {
-                let mark = if exit_code.unwrap_or(0) == 0 {
+                let mark = if *declined {
+                    "declined"
+                } else if exit_code.unwrap_or(0) == 0 {
                     "done"
                 } else {
                     "failed"
@@ -996,11 +1008,14 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             detail,
             completed,
             exit_code,
+            declined,
             ..
         } => format!(
             "[{index}] {title} | tool: {}",
             if *completed {
-                let mark = if exit_code.unwrap_or(0) == 0 {
+                let mark = if *declined {
+                    "declined"
+                } else if exit_code.unwrap_or(0) == 0 {
                     "done"
                 } else {
                     "failed"
@@ -1036,6 +1051,7 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             detail,
             completed,
             exit_code,
+            declined,
         } => serde_json::json!({
             "type": "planner_tool",
             "id": id,
@@ -1043,6 +1059,7 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             "detail": detail,
             "completed": completed,
             "exit_code": exit_code,
+            "declined": declined,
         }),
         OrchestrationProgress::PlannerMessage { text } => serde_json::json!({
             "type": "planner_message",
@@ -1111,6 +1128,7 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             detail,
             completed,
             exit_code,
+            declined,
         } => serde_json::json!({
             "type": "worker_tool",
             "index": index,
@@ -1120,6 +1138,7 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             "detail": detail,
             "completed": completed,
             "exit_code": exit_code,
+            "declined": declined,
         }),
         OrchestrationProgress::WorkerMessage { index, title, text } => serde_json::json!({
             "type": "worker_message",
@@ -2457,6 +2476,7 @@ fn run_coordinator(
                     detail: tool.detail,
                     completed: tool.completed,
                     exit_code: tool.exit_code,
+                    declined: tool.declined,
                 },
             );
             return;
@@ -3758,6 +3778,7 @@ fn run_worker_inner(
                     detail: tool.detail,
                     completed: tool.completed,
                     exit_code: tool.exit_code,
+                    declined: tool.declined,
                 },
             );
             return;
@@ -8327,6 +8348,10 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         let failed = r#"{"type":"tool_completed","tool":"shell","exit_code":2}"#;
         let row = worker_tool_row(failed).expect("failed tool");
         assert_eq!(row.exit_code, Some(2));
+        let declined = r#"{"type":"tool_completed","tool":"shell","exit_code":-1,"declined":true}"#;
+        let row = worker_tool_row(declined).expect("declined tool");
+        assert!(row.declined);
+        assert_eq!(row.exit_code, Some(-1));
     }
 
     #[test]
@@ -8510,6 +8535,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             detail: Some("cargo test".into()),
             completed: false,
             exit_code: None,
+            declined: false,
         });
         assert_eq!(tool["type"], "worker_tool");
         assert_eq!(tool["id"], "t1");
@@ -8525,6 +8551,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
                 detail: Some("cargo test".into()),
                 completed: false,
                 exit_code: None,
+                declined: false,
             }),
             "[2] two | tool: shell cargo test"
         );
@@ -8537,8 +8564,22 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
                 detail: None,
                 completed: true,
                 exit_code: Some(2),
+                declined: false,
             }),
             "[2] two | tool: failed shell"
+        );
+        assert_eq!(
+            render_progress(&OrchestrationProgress::WorkerTool {
+                index: 2,
+                title: "two".into(),
+                id: Some("t2".into()),
+                tool: "shell".into(),
+                detail: Some("rm -rf build".into()),
+                completed: true,
+                exit_code: None,
+                declined: true,
+            }),
+            "[2] two | tool: declined shell"
         );
         let message = progress_json(&OrchestrationProgress::WorkerMessage {
             index: 1,

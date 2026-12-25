@@ -4263,8 +4263,23 @@ fn tasks_list_request(
             "labels": issue.labels,
         })
     };
+    let pull_request_json = |pull_request: &crate::tasks::PullRequest| {
+        json!({
+            "number": pull_request.number,
+            "title": pull_request.title,
+            "url": pull_request.url,
+            "state": pull_request.state,
+            "draft": pull_request.draft,
+            "review": pull_request.review,
+            "reviewers": pull_request.reviewers,
+            "checks": pull_request.checks,
+            "merge": pull_request.merge,
+            "updated_at": pull_request.updated_at,
+        })
+    };
     let is_gitlab = crate::tasks::origin_is_gitlab(&cwd);
     let mut repo = String::new();
+    let mut repo_root: Option<PathBuf> = None;
     let (issues, github_error) = if is_gitlab {
         (
             Vec::new(),
@@ -4273,6 +4288,7 @@ fn tasks_list_request(
     } else {
         match crate::tasks::list_open_issues(&cwd, limit) {
             Ok(list) => {
+                repo_root = Some(list.root);
                 repo = list.repo;
                 (list.issues.iter().map(issue_json).collect::<Vec<_>>(), None)
             }
@@ -4282,6 +4298,7 @@ fn tasks_list_request(
     let (gitlab, gitlab_error) = if is_gitlab {
         match crate::tasks::list_gitlab_issues(&cwd, limit) {
             Ok(list) => {
+                repo_root = Some(list.root);
                 repo = list.repo;
                 (list.issues.iter().map(issue_json).collect::<Vec<_>>(), None)
             }
@@ -4292,6 +4309,67 @@ fn tasks_list_request(
             Vec::new(),
             Some("the origin remote is not a GitLab repository".to_string()),
         )
+    };
+    let (pull_requests, pull_requests_error) = if is_gitlab {
+        match repo_root.as_deref() {
+            Some(root) if !repo.is_empty() => {
+                match crate::tasks::list_gitlab_merge_requests_at(root, &repo, limit) {
+                    Ok(pull_requests) => (
+                        pull_requests
+                            .iter()
+                            .map(pull_request_json)
+                            .collect::<Vec<_>>(),
+                        None,
+                    ),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                }
+            }
+            _ => match crate::tasks::list_gitlab_merge_requests(&cwd, limit) {
+                Ok(list) => {
+                    if repo.is_empty() {
+                        repo = list.repo;
+                    }
+                    (
+                        list.pull_requests
+                            .iter()
+                            .map(pull_request_json)
+                            .collect::<Vec<_>>(),
+                        None,
+                    )
+                }
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
+        }
+    } else {
+        match repo_root.as_deref() {
+            Some(root) if !repo.is_empty() => {
+                match crate::tasks::list_open_pull_requests_at(root, &repo, limit) {
+                    Ok(pull_requests) => (
+                        pull_requests
+                            .iter()
+                            .map(pull_request_json)
+                            .collect::<Vec<_>>(),
+                        None,
+                    ),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                }
+            }
+            _ => match crate::tasks::list_open_pull_requests(&cwd, limit) {
+                Ok(list) => {
+                    if repo.is_empty() {
+                        repo = list.repo;
+                    }
+                    (
+                        list.pull_requests
+                            .iter()
+                            .map(pull_request_json)
+                            .collect::<Vec<_>>(),
+                        None,
+                    )
+                }
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            },
+        }
     };
     let (linear, linear_error) = if crate::linear::is_configured(home) {
         match crate::linear::fetch_issues(home) {
@@ -4322,8 +4400,11 @@ fn tasks_list_request(
         json!({
             "cwd": cwd.display().to_string(),
             "repo": repo,
+            "forge": if is_gitlab { "gitlab" } else { "github" },
             "issues": issues,
             "gitlab": gitlab,
+            "pull_requests": pull_requests,
+            "pull_requests_error": pull_requests_error,
             "linear": linear,
             "github_error": github_error,
             "gitlab_error": gitlab_error,
@@ -10278,6 +10359,10 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   printf '%s\n' '{"number":12,"title":"Fix the parser","url":"https://github.com/example/repo/issues/12","body":"The parser drops tokens.","state":"OPEN","labels":[{"name":"bug"}]}'
   exit 0
 fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  printf '%s\n' '[{"number":34,"title":"Wire PR tab","url":"https://github.com/example/repo/pull/34","state":"OPEN","isDraft":false,"reviewDecision":"APPROVED","reviewRequests":[],"latestReviews":[{"author":{"login":"maya"},"state":"APPROVED"}],"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}],"updatedAt":"2026-12-25T00:00:00Z"}]'
+  exit 0
+fi
 exit 1
 "#,
         )
@@ -10317,8 +10402,15 @@ exit 1
         std::env::remove_var("BATON_GH_BIN");
         assert_eq!(listed["ok"], true, "{listed}");
         assert_eq!(listed["result"]["repo"], "example/repo");
+        assert_eq!(listed["result"]["forge"], "github");
         assert_eq!(listed["result"]["issues"][0]["number"], 12);
         assert_eq!(listed["result"]["issues"][0]["labels"][0], "bug");
+        assert_eq!(listed["result"]["pull_requests"][0]["number"], 34);
+        assert_eq!(listed["result"]["pull_requests"][0]["review"], "approved");
+        assert_eq!(listed["result"]["pull_requests"][0]["reviewers"][0], "maya");
+        assert_eq!(listed["result"]["pull_requests"][0]["checks"], "passing");
+        assert_eq!(listed["result"]["pull_requests"][0]["merge"], "ready");
+        assert!(listed["result"]["pull_requests_error"].is_null());
         assert!(listed["result"]["linear"].as_array().unwrap().is_empty());
 
         let missing_cwd = request(&read, 2, "tasks-list", json!({"cwd": "/no/such/dir"}));
@@ -10769,6 +10861,10 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   printf '%s\n' '{"iid":21,"title":"Fix the uploader","web_url":"https://gitlab.com/group/project/-/issues/21","description":"uploader drops bytes","state":"opened","labels":["bug"]}'
   exit 0
 fi
+if [ "$1" = "mr" ] && [ "$2" = "list" ]; then
+  printf '%s\n' '[{"iid":41,"title":"Ship merge requests","web_url":"https://gitlab.com/group/project/-/merge_requests/41","state":"opened","draft":false,"reviewers":[{"name":"Maya"}],"detailed_merge_status":"ci_must_pass","merge_status":"can_be_merged","head_pipeline":{"status":"failed"},"updated_at":"2026-12-25T00:00:00Z"}]'
+  exit 0
+fi
 exit 1
 "#,
         )
@@ -10828,9 +10924,15 @@ exit 1
 
         assert_eq!(listed["ok"], true, "{listed}");
         assert_eq!(listed["result"]["repo"], "group/project");
+        assert_eq!(listed["result"]["forge"], "gitlab");
         assert_eq!(listed["result"]["gitlab"][0]["number"], 21);
         assert_eq!(listed["result"]["gitlab"][0]["title"], "Fix the uploader");
         assert_eq!(listed["result"]["gitlab"][0]["labels"][0], "bug");
+        assert_eq!(listed["result"]["pull_requests"][0]["number"], 41);
+        assert_eq!(listed["result"]["pull_requests"][0]["reviewers"][0], "Maya");
+        assert_eq!(listed["result"]["pull_requests"][0]["checks"], "failing");
+        assert_eq!(listed["result"]["pull_requests"][0]["merge"], "checks_failing");
+        assert!(listed["result"]["pull_requests_error"].is_null());
         assert!(listed["result"]["issues"].as_array().unwrap().is_empty());
         assert!(listed["result"]["github_error"]
             .as_str()

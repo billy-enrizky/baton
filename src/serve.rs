@@ -7431,6 +7431,35 @@ fn with_grant_status(payload: &mut Value, grant: Option<&crate::store::GrantSumm
     }
 }
 
+/// Sums the usage rows the caller can see so the browser status bar can show
+/// the usage-tracking prompt before the first turn and the running total after.
+fn status_usage(store: &BatonStore, threads: Option<&[crate::store::ThreadRow]>) -> Result<Value> {
+    let allowed: Option<std::collections::HashSet<&str>> =
+        threads.map(|threads| threads.iter().map(|thread| thread.id.as_str()).collect());
+    let mut turns = 0i64;
+    let mut input_tokens = 0i64;
+    let mut output_tokens = 0i64;
+    let mut cost_usd = 0f64;
+    for row in store.list_usage(None)? {
+        if allowed
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(row.thread_id.as_str()))
+        {
+            continue;
+        }
+        turns += 1;
+        input_tokens += row.usage.input_tokens;
+        output_tokens += row.usage.output_tokens;
+        cost_usd += row.usage.cost_usd.unwrap_or(0.0);
+    }
+    Ok(json!({
+        "turns": turns,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": cost_usd,
+    }))
+}
+
 fn status(
     store: &BatonStore,
     args: Option<&Value>,
@@ -7481,6 +7510,7 @@ fn status(
                     "scope": "host",
                     "threads": store.list_threads(None)?.len(),
                     "running_turns": store.count_open_turns(None)?,
+                    "usage": status_usage(store, None)?,
                 });
                 with_grant_status(&mut payload, grant);
                 return Ok(response(Value::Null, payload));
@@ -7504,6 +7534,7 @@ fn status(
                 "scope": "host",
                 "threads": rows.len(),
                 "running_turns": running_turns,
+                "usage": status_usage(store, Some(&rows))?,
             });
             with_grant_status(&mut payload, Some(grant));
             Ok(response(Value::Null, payload))
@@ -8947,6 +8978,36 @@ mod tests {
                 "inside prompt",
             )
             .unwrap();
+        store
+            .add_usage(
+                &inside_thread.id,
+                1,
+                ProviderId::Codex,
+                Some("gpt-test"),
+                &crate::types::TurnUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: Some(0.01),
+                },
+            )
+            .unwrap();
+        store
+            .add_usage(
+                &outside_thread.id,
+                1,
+                ProviderId::Codex,
+                Some("gpt-test"),
+                &crate::types::TurnUsage {
+                    input_tokens: 100,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: Some(0.5),
+                },
+            )
+            .unwrap();
 
         let home = tempfile::tempdir().unwrap();
         let mut scoped_request = GrantRequest::new(vec![Scope::Read]);
@@ -8998,6 +9059,9 @@ mod tests {
         );
         assert_eq!(host_status["result"]["threads"], 1, "{host_status}");
         assert_eq!(host_status["result"]["running_turns"], 1);
+        assert_eq!(host_status["result"]["usage"]["turns"], 1, "{host_status}");
+        assert_eq!(host_status["result"]["usage"]["input_tokens"], 10);
+        assert_eq!(host_status["result"]["usage"]["output_tokens"], 5);
 
         let allowed_status = handle_socket_line(
             &store,
@@ -9055,6 +9119,15 @@ mod tests {
             2,
             "{open_threads}"
         );
+        let open_status = handle_socket_line(
+            &store,
+            home.path(),
+            &request(&open, 9, "status", r#"{"thread":null}"#.to_string()),
+            None,
+        );
+        assert_eq!(open_status["result"]["usage"]["turns"], 2, "{open_status}");
+        assert_eq!(open_status["result"]["usage"]["input_tokens"], 110);
+        assert_eq!(open_status["result"]["usage"]["output_tokens"], 55);
 
         let open_messages = handle_socket_line(
             &store,
@@ -12963,6 +13036,59 @@ exit 1
         assert_eq!(usage["result"]["totals"]["cache_creation_tokens"], 5);
         assert_eq!(usage["result"]["totals"]["cost_usd"], 0.25);
         assert_eq!(usage["result"]["rows"][0]["model"], "gpt-test");
+    }
+
+    #[test]
+    fn status_reports_host_usage_totals() {
+        let (_dir, store) = claimed_store();
+        let thread = store.list_threads(None).unwrap().remove(0).id;
+        let before = handle_line(
+            &store,
+            r#"{"v":1,"kind":"request","id":1,"command":"status","args":{"thread":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(before["result"]["usage"]["turns"], 0, "{before}");
+        assert_eq!(before["result"]["usage"]["cost_usd"], 0.0);
+
+        store
+            .add_usage(
+                &thread,
+                1,
+                ProviderId::Codex,
+                Some("gpt-test"),
+                &crate::types::TurnUsage {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_read_tokens: 10,
+                    cache_creation_tokens: 5,
+                    cost_usd: Some(0.25),
+                },
+            )
+            .unwrap();
+        store
+            .add_usage(
+                &thread,
+                2,
+                ProviderId::Codex,
+                Some("gpt-test"),
+                &crate::types::TurnUsage {
+                    input_tokens: 50,
+                    output_tokens: 10,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        let after = handle_line(
+            &store,
+            r#"{"v":1,"kind":"request","id":2,"command":"status","args":{"thread":null}}"#,
+        )
+        .unwrap();
+        assert_eq!(after["result"]["usage"]["turns"], 2, "{after}");
+        assert_eq!(after["result"]["usage"]["input_tokens"], 150);
+        assert_eq!(after["result"]["usage"]["output_tokens"], 50);
+        assert_eq!(after["result"]["usage"]["cost_usd"], 0.25);
     }
 
     #[cfg(unix)]

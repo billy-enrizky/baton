@@ -12,6 +12,7 @@
   --accent: #6c9ef8;
   --diff-add: #67cf8d;
   --diff-del: #f07178;
+  --status-bar-height: 24px;
   --motion-fast: 150ms;
   --motion-panel: 180ms;
   --motion-card: 240ms;
@@ -1417,15 +1418,48 @@ textarea:focus-visible {
 }
 
 .status-bar {
-  grid-column: 1 / -1;
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 25;
   display: flex;
   gap: 16px;
   align-items: center;
-  min-height: 24px;
-  padding: 4px 12px;
+  min-height: var(--status-bar-height);
+  padding: 0 12px;
   border-top: 1px solid color-mix(in srgb, var(--canvas-text) 15%, transparent);
+  background: color-mix(in srgb, var(--canvas) 97%, var(--canvas-text));
+  color: color-mix(in srgb, var(--canvas-text) 80%, transparent);
   font-size: 12px;
-  opacity: 0.8;
+}
+
+.status-bar__usage {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: -1px -4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  padding: 1px 4px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.status-bar__usage[data-usage-state="configure"] {
+  color: var(--muted);
+}
+
+.status-bar__usage:hover,
+.status-bar__usage:focus-visible {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.status-bar__usage svg {
+  flex: 0 0 auto;
 }
 
 .workspace-shell {
@@ -2637,7 +2671,7 @@ button:active:not(:disabled) {
 .workspace-shell[data-home="false"][data-section="threads"] .workspace {
   display: flex;
   flex-direction: column;
-  min-height: 100dvh;
+  min-height: calc(100dvh - var(--status-bar-height));
 }
 
 .workspace-shell[data-home="false"][data-section="threads"] .composer {
@@ -2794,6 +2828,7 @@ button:active:not(:disabled) {
   width: 100%;
   max-width: none;
   min-height: 100dvh;
+  padding-bottom: var(--status-bar-height);
   grid-template-columns: 44px auto minmax(0, 1fr);
   background: var(--canvas);
 }
@@ -2808,7 +2843,7 @@ button:active:not(:disabled) {
   width: 100%;
   max-width: none;
   min-width: 0;
-  min-height: 100dvh;
+  min-height: calc(100dvh - var(--status-bar-height));
   margin: 0;
   padding: 0;
 }
@@ -2822,7 +2857,7 @@ button:active:not(:disabled) {
   align-items: center;
   gap: 6px;
   width: 44px;
-  height: 100dvh;
+  height: calc(100dvh - var(--status-bar-height));
   padding: 10px 5px;
   border-right: 1px solid var(--border);
   background: color-mix(in srgb, var(--canvas) 97%, var(--canvas-text));
@@ -2981,7 +3016,7 @@ button:active:not(:disabled) {
   top: 0;
   display: flex;
   flex-direction: column;
-  height: 100dvh;
+  height: calc(100dvh - var(--status-bar-height));
   min-width: 220px;
   overflow-y: auto;
   border-right: 1px solid var(--border);
@@ -4281,7 +4316,7 @@ button:active:not(:disabled) {
 /* Composer card. */
 .workspace-shell[data-home="false"][data-section="threads"] .composer {
   position: sticky;
-  bottom: 16px;
+  bottom: calc(16px + var(--status-bar-height));
   z-index: 8;
   display: flex;
   flex-direction: column;
@@ -4493,7 +4528,7 @@ button:active:not(:disabled) {
 /* Right panel as a rounded workspace card. */
 .workspace-shell[data-home="false"] .right-panel {
   margin: 8px 8px 8px 0;
-  height: calc(100dvh - 16px);
+  height: calc(100dvh - 16px - var(--status-bar-height));
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--surface);

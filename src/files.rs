@@ -203,26 +203,50 @@ fn editor_program_name(program: &str) -> String {
     name
 }
 
-/// Split a trailing `:<line>` from a quick-open path. A literal colon is escaped as `\:`.
+/// Split a trailing `:<line>`, `:<line>:<column>`, or either form with one trailing
+/// colon from a quick-open path. Compilers print `path:line:column: message`, so a
+/// pasted location keeps its line when the selection includes the colon. A literal
+/// colon is escaped as `\:`.
 pub fn split_line_target(query: &str) -> (String, Option<u64>) {
     let query = query.trim();
-    if let Some((path, digits)) = query.rsplit_once(':') {
-        if path.ends_with('\\') {
-            return (query.replace("\\:", ":"), None);
-        }
-        let digits = digits.trim();
-        if !path.trim().is_empty()
-            && !digits.is_empty()
-            && digits.bytes().all(|byte| byte.is_ascii_digit())
+    let candidate = query.strip_suffix(':').unwrap_or(query);
+    if let Some((path, line)) = split_line_and_column(candidate) {
+        return (path, Some(line));
+    }
+    (query.replace("\\:", ":"), None)
+}
+
+fn split_line_and_column(text: &str) -> Option<(String, u64)> {
+    let (path, digits) = text.rsplit_once(':')?;
+    if path.ends_with('\\') {
+        return None;
+    }
+    let digits = digits.trim();
+    if path.trim().is_empty()
+        || digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let number: u64 = digits.parse().ok()?;
+    if number == 0 {
+        return None;
+    }
+    if let Some((prefix, line_digits)) = path.rsplit_once(':') {
+        let line_digits = line_digits.trim();
+        if !prefix.ends_with('\\')
+            && !prefix.trim().is_empty()
+            && !line_digits.is_empty()
+            && line_digits.bytes().all(|byte| byte.is_ascii_digit())
         {
-            if let Ok(line) = digits.parse::<u64>() {
+            if let Ok(line) = line_digits.parse::<u64>() {
                 if line > 0 {
-                    return (path.trim().replace("\\:", ":"), Some(line));
+                    return Some((prefix.trim().replace("\\:", ":"), line));
                 }
             }
         }
     }
-    (query.replace("\\:", ":"), None)
+    Some((path.trim().replace("\\:", ":"), number))
 }
 
 pub fn split_command_line(input: &str) -> Result<Vec<String>> {
@@ -1037,6 +1061,31 @@ mod tests {
         assert_eq!(split_line_target("parser:42").0, "parser");
         assert_eq!(split_line_target("app\\:12"), ("app:12".into(), None));
         assert_eq!(split_line_target("parser:0"), ("parser:0".into(), None));
+    }
+
+    #[test]
+    fn compiler_locations_keep_their_line_past_a_trailing_colon() {
+        assert_eq!(
+            split_line_target("src/app.py:12:"),
+            ("src/app.py".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("main.go:12:5:"),
+            ("main.go".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("main.go:12:5"),
+            ("main.go".into(), Some(12))
+        );
+        assert_eq!(
+            split_line_target("src/app.py:12: error"),
+            ("src/app.py:12: error".into(), None)
+        );
+        assert_eq!(
+            split_line_target("src/app.py::"),
+            ("src/app.py::".into(), None)
+        );
+        assert_eq!(split_line_target("app\\:12:5:"), ("app:12".into(), Some(5)));
     }
 
     #[test]

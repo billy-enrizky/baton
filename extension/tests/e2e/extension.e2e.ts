@@ -508,6 +508,7 @@ const forwardedEnv = {
   BATON_DEMO_SLOW_SECONDS: "14",
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
   BATON_DEMO_WORKER_SECONDS: "10",
+  BATON_DEMO_WORKER_GROUP_SECONDS: "10",
   BATON_NATIVE_HOST_NO_AUTOSTART: autoStart ? "0" : "1",
   PATH: `${fakeBin}:/usr/bin:/bin`,
 };
@@ -4074,12 +4075,53 @@ try {
     throw new Error("PTY session did not survive the service worker crash");
   }
 
-  // Worker dock: a running subagent shows an Orca-style count pill above the
-  // composer, expands to a row with an advancing elapsed value, opens the
-  // subagent sheet, survives a reload from host state, and settles in place.
+  // Worker dock and inline subagent row: a running subagent shows both an
+  // Orca-style count pill above the composer and an inline transcript row.
+  // The row opens its details and the existing sheet; the dock row has an
+  // advancing elapsed value and both survive a reload from host state.
   await waitForSendState(workspace, "ready");
   await workspace.locator('textarea[name="prompt"]').fill("worker dock");
   await workspace.locator('[data-action="send"]').click();
+  const inlineRow = workspace
+    .locator(
+      '[data-subagent-run] [data-subagent-run-row][data-subagent-run-state="running"]',
+    )
+    .first();
+  await inlineRow.waitFor({ timeout: 15000 });
+  const inlineText = await inlineRow.textContent();
+  if (
+    !inlineText?.includes("Subagent") ||
+    !inlineText.includes("Explore") ||
+    !inlineText.includes("Working")
+  ) {
+    throw new Error(`inline subagent row missing its words: ${inlineText}`);
+  }
+  await inlineRow.click();
+  const inlineDetails = inlineRow
+    .locator("xpath=..")
+    .locator("[data-subagent-run-details]");
+  await inlineDetails.waitFor({ timeout: 15000 });
+  const inlineDetailsText = await inlineDetails.textContent();
+  if (
+    !inlineDetailsText?.includes("gpt-6.2-sol@high") ||
+    !inlineDetailsText.includes("codex · high effort")
+  ) {
+    throw new Error(
+      `inline subagent details missing its facts: ${inlineDetailsText}`,
+    );
+  }
+  await inlineDetails.locator('[data-action="open-subagent"]').click();
+  await workspace.locator("[data-subagent-sheet]").waitFor({ timeout: 15000 });
+  const inlineSheetText = await workspace
+    .locator("[data-subagent-sheet]")
+    .textContent();
+  if (!inlineSheetText?.includes("Explore")) {
+    throw new Error(`inline subagent sheet missing its name: ${inlineSheetText}`);
+  }
+  await workspace.locator('[data-action="close-subagent"]').click();
+  await workspace
+    .locator("[data-subagent-sheet]")
+    .waitFor({ state: "detached", timeout: 15000 });
   await workspace.locator("[data-worker-dock-pill]").waitFor({ timeout: 15000 });
   await workspace.waitForFunction(
     () =>
@@ -4181,6 +4223,119 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(
+        '[data-subagent-run] [data-subagent-run-row][data-subagent-run-state="done"]',
+      ) !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+
+  // Inline subagent group: a turn with two children reads as one closed summary
+  // in the transcript, opens to Orca-style child rows and details, opens the
+  // existing sheet, and settles to Ran ... completed after the turn.
+  await waitForSendState(workspace, "ready");
+  await workspace.locator('textarea[name="prompt"]').fill("worker group");
+  await workspace.locator('[data-action="send"]').click();
+  const group = workspace.locator("[data-subagent-run-group]");
+  await group.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => {
+      const summary = document.querySelector(
+        "[data-subagent-run-group] [data-subagent-run-summary]",
+      );
+      return (
+        summary?.textContent?.includes("Kicked off 2 subagents") === true &&
+        summary.textContent.includes("2 working")
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const groupSummary = group.locator("[data-subagent-run-summary]");
+  if ((await groupSummary.getAttribute("aria-expanded")) !== "false") {
+    throw new Error("inline subagent group should start closed");
+  }
+  const groupSummaryText = await groupSummary.textContent();
+  if (
+    !groupSummaryText?.includes("Kicked off 2 subagents") ||
+    !groupSummaryText.includes("2 working")
+  ) {
+    throw new Error(`inline subagent group summary is wrong: ${groupSummaryText}`);
+  }
+  await groupSummary.click();
+  if ((await groupSummary.getAttribute("aria-expanded")) !== "true") {
+    throw new Error("inline subagent group did not open");
+  }
+  const groupRows = group.locator("[data-subagent-run-row]");
+  await groupRows.first().waitFor({ timeout: 15000 });
+  if ((await groupRows.count()) !== 2) {
+    throw new Error(
+      `inline subagent group should show two children, saw ${await groupRows.count()}`,
+    );
+  }
+  const exploreChild = groupRows.filter({ hasText: "Explore" }).first();
+  const verifyChild = groupRows.filter({ hasText: "Verify" }).first();
+  if ((await exploreChild.count()) !== 1 || (await verifyChild.count()) !== 1) {
+    throw new Error("inline subagent group is missing a child");
+  }
+  await exploreChild.click();
+  const groupDetails = exploreChild
+    .locator("xpath=..")
+    .locator("[data-subagent-run-details]");
+  await groupDetails.waitFor({ timeout: 15000 });
+  const groupDetailsText = await groupDetails.textContent();
+  if (
+    !groupDetailsText?.includes("gpt-6.2-sol@high") ||
+    !groupDetailsText.includes("codex · high effort")
+  ) {
+    throw new Error(`inline subagent child details are wrong: ${groupDetailsText}`);
+  }
+  if (process.env.BATON_E2E_SUBAGENT_RUNS_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await group.scrollIntoViewIfNeeded();
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_SUBAGENT_RUNS_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await groupDetails.locator('[data-action="open-subagent"]').click();
+  await workspace.locator("[data-subagent-sheet]").waitFor({ timeout: 15000 });
+  const groupSheetText = await workspace
+    .locator("[data-subagent-sheet]")
+    .textContent();
+  if (!groupSheetText?.includes("Explore")) {
+    throw new Error(
+      `inline subagent group sheet missing its name: ${groupSheetText}`,
+    );
+  }
+  await workspace.locator('[data-action="close-subagent"]').click();
+  await workspace
+    .locator("[data-subagent-sheet]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await waitForSendState(workspace, "ready");
+  await workspace.waitForFunction(
+    () => {
+      const summary = document.querySelector(
+        "[data-subagent-run-group] [data-subagent-run-summary]",
+      );
+      return (
+        summary?.textContent?.includes("Ran 2 subagents") === true &&
+        summary.textContent.includes("completed")
+      );
+    },
+    undefined,
+    { timeout: 25000 },
+  );
+  if (
+    (await group
+      .locator('[data-subagent-run-row][data-subagent-run-state="done"]')
+      .count()) !== 2
+  ) {
+    throw new Error("inline subagent group children did not settle");
+  }
 
   // Settings: theme, notifications, and default directory persist.
   await workspace.locator('[data-rail="settings"]').click();

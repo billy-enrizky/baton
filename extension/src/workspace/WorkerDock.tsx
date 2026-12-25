@@ -1,63 +1,14 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import {
-  CheckIcon,
-  ChevronUpIcon,
-  Cross2Icon,
-} from "@radix-ui/react-icons";
+import { ChevronUpIcon } from "@radix-ui/react-icons";
 import type { Subagent } from "./catalog";
+import { WorkerGlyph } from "./WorkerGlyph";
 import {
   latestTurnSubagents,
   workerDockPillLabel,
   workerDockRowDetail,
   workerDockRowTime,
   workerDockSummary,
-  type WorkerDockGlyph as Glyph,
 } from "./workerDockModel";
-
-const DOT_CELLS = Array.from({ length: 9 }, (_, index) => index);
-
-function WorkerDockGlyph({
-  glyph,
-  chip = false,
-}: {
-  glyph: Glyph;
-  chip?: boolean;
-}) {
-  return (
-    <span
-      className="worker-dock__glyph"
-      data-worker-dock-glyph={glyph}
-      aria-hidden="true"
-    >
-      {glyph === "running" ? (
-        chip ? (
-          <span className="worker-dock__dot-grid" data-worker-dock-dot-grid>
-            {DOT_CELLS.map((index) => (
-              <span
-                key={index}
-                style={{
-                  animationDelay: `${250 * (Math.floor(index / 3) + (index % 3))}ms`,
-                }}
-              />
-            ))}
-          </span>
-        ) : (
-          <span className="worker-dock__dot" />
-        )
-      ) : glyph === "failed" ? (
-        <span className="worker-dock__mark worker-dock__mark--failed">
-          <Cross2Icon aria-hidden width={8} height={8} />
-        </span>
-      ) : glyph === "done" ? (
-        <span className="worker-dock__mark worker-dock__mark--done">
-          <CheckIcon aria-hidden width={8} height={8} />
-        </span>
-      ) : (
-        <span className="worker-dock__ring" />
-      )}
-    </span>
-  );
-}
 
 /// The running-thread subagent dock, above the composer. The chip carries
 /// the live count; pressing it opens the latest turn's rows above it. All
@@ -171,7 +122,7 @@ export function WorkerDock({
                       .join(" · ")}
                     onClick={() => onOpen(row.subagent)}
                   >
-                    <WorkerDockGlyph glyph={row.glyph} />
+                    <WorkerGlyph glyph={row.glyph} />
                     <span className="worker-dock__row-body">
                       <span className="worker-dock__row-title">{row.title}</span>
                       {detail ? (
@@ -207,7 +158,7 @@ export function WorkerDock({
           }
         }}
       >
-        <WorkerDockGlyph glyph={summary.topGlyph} chip />
+        <WorkerGlyph glyph={summary.topGlyph} chip />
         <span className="worker-dock__pill-title" data-worker-dock-pill-title>
           <span>{lead}</span>
           {rest.map((part, index) => (

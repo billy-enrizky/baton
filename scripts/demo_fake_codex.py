@@ -201,6 +201,15 @@ for line in sys.stdin:
             subagent_activity("demo-worker-1", "Explore", "started")
             time.sleep(float(os.environ.get("BATON_DEMO_WORKER_SECONDS", "10")))
             subagent_activity("demo-worker-1", "Explore", "completed")
+        if "worker group" in prompt_text:
+            window = float(os.environ.get("BATON_DEMO_WORKER_GROUP_SECONDS", "8"))
+            half = max(0.0, window / 2)
+            subagent_activity("demo-worker-2", "Explore", "started")
+            time.sleep(half)
+            subagent_activity("demo-worker-3", "Verify", "started")
+            time.sleep(half)
+            subagent_activity("demo-worker-2", "Explore", "completed")
+            subagent_activity("demo-worker-3", "Verify", "completed")
         edit()
         if os.environ.get("BATON_DEMO_STREAM"):
             send({

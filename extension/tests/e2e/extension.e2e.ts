@@ -23,6 +23,7 @@ const unpacked = mkdtempSync(join(tmpdir(), "baton-extension-unpacked-"));
 const batonHome = join(mkdtempSync(join(tmpdir(), "baton-extension-home-")), "home");
 const fakeBin = mkdtempSync(join(tmpdir(), "baton-fake-bin-"));
 const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
+const bareRemote = mkdtempSync(join(tmpdir(), "baton-extension-remote-"));
 const demoFile = join(projectDir, "demo.txt");
 const errors: string[] = [];
 const budgetLimits = {
@@ -104,6 +105,26 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
     12) printf '%s\\n' '{"number":12,"title":"Fix the tab broker","url":"https://github.com/billy-enrizky/baton-task-fixture/issues/12","body":"The tab broker drops a close.","state":"OPEN","labels":[{"name":"bug"}]}' ;;
     *) exit 1 ;;
   esac
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '%s\\n' 'github.com' '  ✓ Logged in to github.com account billy-enrizky (keyring)' '  - Token: gho_fixture_secret_must_never_leak'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || printf main)
+  HEAD_OID=$(git rev-parse HEAD 2>/dev/null || printf abc12345def67890)
+  printf '{"number":34,"title":"Wire the PR tab","url":"https://github.com/billy-enrizky/baton-task-fixture/pull/34","state":"OPEN","mergeable":"MERGEABLE","headRefName":"%s","headRefOid":"%s","isDraft":false}\\n' "$BRANCH" "$HEAD_OID"
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
+  printf '%s\\n' '[{"name":"CI / Build","state":"SUCCESS","bucket":"pass","description":"Build succeeded","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/1"},{"name":"CI / Lint","state":"SUCCESS","bucket":"pass","description":"Lint succeeded","link":"https://github.com/billy-enrizky/baton-task-fixture/actions/runs/2"}]'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "review" ]; then
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
   exit 0
 fi
 exit 1
@@ -3247,6 +3268,10 @@ try {
     ],
     { cwd: projectDir },
   );
+  Bun.spawnSync(["git", "init", "--bare", "-q"], { cwd: bareRemote });
+  Bun.spawnSync(["git", "remote", "add", "localpush", bareRemote], {
+    cwd: projectDir,
+  });
   await workspace.locator('[data-rail="files"]').click();
   await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
   await workspace.locator('input[name="fileQuery"]').fill("demo");
@@ -5509,6 +5534,66 @@ try {
   if (latestCommitSubject !== "e2e local commit") {
     throw new Error(`git commit did not land: ${latestCommitSubject}`);
   }
+  // Branch status, GitHub CLI auth (with zero token exposure), confirmed push
+  // to a real local bare remote, and confirmed PR review/merge in Checks.
+  const workflowBar = workspace.locator("[data-git-workflow-status]").first();
+  await workflowBar.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-git-workflow-status] .git-workflow-bar__auth")
+        ?.textContent?.includes("billy-enrizky") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const workflowText = (await workflowBar.textContent()) ?? "";
+  if (/gho_|ghp_|secret/i.test(workflowText)) {
+    throw new Error(`git workflow status leaked credentials: ${workflowText}`);
+  }
+  const pushPrSection = workspace.locator("[data-push-pr-section]").first();
+  await pushPrSection.locator("summary").click();
+  await pushPrSection.locator('select[name="pushRemote"]').selectOption("localpush");
+  await pushPrSection.locator('[data-action="review-git-push"]').click();
+  await pushPrSection.locator('[data-action="confirm-git-push"]').click();
+  await pushPrSection.locator("[data-push-result]").waitFor({ timeout: 15000 });
+  const pushResultText = (
+    await pushPrSection.locator("[data-push-result]").textContent()
+  )?.trim();
+  if (!pushResultText?.includes("Pushed")) {
+    throw new Error(`git push result is wrong: ${pushResultText}`);
+  }
+  const projectBranch = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "rev-parse",
+    "--abbrev-ref",
+    "HEAD",
+  ]).stdout.toString().trim();
+  const projectHead = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "rev-parse",
+    "HEAD",
+  ]).stdout.toString().trim();
+  const remoteHead = Bun.spawnSync([
+    "git",
+    "-C",
+    bareRemote,
+    "rev-parse",
+    `refs/heads/${projectBranch}`,
+  ]).stdout.toString().trim();
+  if (remoteHead !== projectHead) {
+    throw new Error(`bare remote did not receive push: ${remoteHead} != ${projectHead}`);
+  }
+  await pushPrSection.locator('[data-action="review-git-pr"]').click();
+  await pushPrSection.locator("[data-pr-create-confirm]").waitFor({ timeout: 10000 });
+  await pushPrSection.locator('[data-action="cancel-git-pr"]').click();
+  await pushPrSection
+    .locator("[data-pr-create-confirm]")
+    .waitFor({ state: "detached", timeout: 10000 });
+
   const checksOpenedRightPanel =
     (await workspace.locator("[data-right-panel]").count()) === 0;
   if (checksOpenedRightPanel) {
@@ -5516,9 +5601,54 @@ try {
   }
   await workspace.locator('[data-right-tab="checks"]').click();
   await workspace.locator("[data-checks]").waitFor({ timeout: 15000 });
-  await workspace.locator("[data-checks-empty], [data-check-rows]").first().waitFor({
+  await workspace.locator("[data-checks-pr]").getByText("Wire the PR tab").waitFor({
     timeout: 15000,
   });
+  await workspace.locator("[data-check-rows]").getByText("CI / Build").waitFor({
+    timeout: 15000,
+  });
+  const prReviewSection = workspace.locator("[data-pr-review-section]");
+  await prReviewSection.locator("summary").click();
+  await prReviewSection.locator('[data-action="review-git-pr-review"]').click();
+  await prReviewSection.locator('[data-action="confirm-git-pr-review"]').click();
+  await prReviewSection.locator("[data-pr-review-result]").waitFor({ timeout: 15000 });
+  const prReviewResultText = (
+    await prReviewSection.locator("[data-pr-review-result]").textContent()
+  )?.trim();
+  if (!prReviewResultText?.includes("Submitted approve review on #34")) {
+    throw new Error(`PR review result is wrong: ${prReviewResultText}`);
+  }
+  const prMergeSection = workspace.locator("[data-pr-merge-section]");
+  await prMergeSection.locator("summary").click();
+  await prMergeSection.locator('[data-action="review-git-pr-merge"]').click();
+  await prMergeSection.locator('[data-action="confirm-git-pr-merge"]').click();
+  await prMergeSection.locator("[data-pr-merge-result]").waitFor({ timeout: 15000 });
+  const prMergeResultText = (
+    await prMergeSection.locator("[data-pr-merge-result]").textContent()
+  )?.trim();
+  if (!prMergeResultText?.includes("Merged #34 (squash)")) {
+    throw new Error(`PR merge result is wrong: ${prMergeResultText}`);
+  }
+  const gitAuditActions = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9931,
+        command: "audit",
+        args: { limit: 100 },
+      },
+    });
+    return ((reply?.response?.result?.events ?? []) as { action: string }[]).map(
+      (event) => event.action,
+    );
+  });
+  for (const requiredAction of ["git.commit", "git.push", "git.review", "git.merge"]) {
+    if (!gitAuditActions.includes(requiredAction)) {
+      throw new Error(`missing ${requiredAction} audit row in [${gitAuditActions.join(", ")}]`);
+    }
+  }
   if (checksOpenedRightPanel) {
     await workspace.locator('[data-action="toggle-right-panel"]').click();
     await workspace
@@ -6067,6 +6197,7 @@ try {
   rmSync(batonHome, { recursive: true, force: true });
   rmSync(fakeBin, { recursive: true, force: true });
   rmSync(projectDir, { recursive: true, force: true });
+  rmSync(bareRemote, { recursive: true, force: true });
   rmSync(batonBinDir, { recursive: true, force: true });
   tabServer.stop(true);
 }

@@ -599,6 +599,196 @@ fn resolve_git_target_cwd(
     Ok((cwd, thread_ref))
 }
 
+fn forge_str(forge: crate::git_workflow::Forge) -> &'static str {
+    match forge {
+        crate::git_workflow::Forge::GitHub => "github",
+        crate::git_workflow::Forge::GitLab => "gitlab",
+    }
+}
+
+fn clean_auth_token(token: &str) -> Option<String> {
+    let trimmed = token.trim_matches(|ch: char| {
+        !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '.'
+    });
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_gh_auth_status_output(text: &str) -> (Option<String>, Option<String>) {
+    for line in text.lines() {
+        let Some(after) = line.split("Logged in to ").nth(1) else {
+            continue;
+        };
+        let parts: Vec<&str> = after.split_whitespace().collect();
+        let host = parts.first().and_then(|token| clean_auth_token(token));
+        let account = parts
+            .iter()
+            .position(|token| *token == "account" || *token == "as")
+            .and_then(|index| parts.get(index + 1))
+            .and_then(|token| clean_auth_token(token));
+        if host.is_some() || account.is_some() {
+            return (host, account);
+        }
+    }
+    (None, None)
+}
+
+fn probe_gh_auth(cwd: &Path) -> Value {
+    let gh = crate::git_workflow::gh_binary();
+    let output = std::process::Command::new(&gh)
+        .args(["auth", "status"])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .current_dir(cwd)
+        .output();
+    match output {
+        Ok(output) => {
+            if output.status.success() {
+                let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !combined.contains("Logged in to ") {
+                    combined.push('\n');
+                    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                let (host, account) = parse_gh_auth_status_output(&combined);
+                let detail = match (&account, &host) {
+                    (Some(account), Some(host)) => format!("Signed in as {account} on {host}"),
+                    (Some(account), None) => format!("Signed in as {account}"),
+                    (None, Some(host)) => format!("Signed in on {host}"),
+                    (None, None) => "Signed in to GitHub CLI".to_string(),
+                };
+                json!({
+                    "installed": true,
+                    "authenticated": true,
+                    "host": host,
+                    "account": account,
+                    "detail": detail,
+                })
+            } else {
+                json!({
+                    "installed": true,
+                    "authenticated": false,
+                    "host": Value::Null,
+                    "account": Value::Null,
+                    "detail": "GitHub CLI is not signed in. Run gh auth login.",
+                })
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({
+            "installed": false,
+            "authenticated": false,
+            "host": Value::Null,
+            "account": Value::Null,
+            "detail": "GitHub CLI (gh) is not installed.",
+        }),
+        Err(_) => json!({
+            "installed": true,
+            "authenticated": false,
+            "host": Value::Null,
+            "account": Value::Null,
+            "detail": "Could not inspect GitHub CLI auth status.",
+        }),
+    }
+}
+
+fn record_git_audit(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    thread_id: Option<&str>,
+    cwd: &Path,
+    action: AuditAction,
+    payload: &Value,
+) {
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        thread_id,
+        Some(&cwd.display().to_string()),
+        action,
+        payload,
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+}
+
+pub fn git_workflow_status(
+    store: &BatonStore,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, _thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let gh_auth = probe_gh_auth(&cwd);
+    match crate::git_workflow::inspect(&cwd) {
+        Ok(status) => {
+            let targets: Vec<Value> = crate::git_workflow::list_push_targets(&cwd)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|target| {
+                    json!({
+                        "remote": target.remote,
+                        "local_branch": target.local_branch,
+                        "remote_branch": target.remote_branch,
+                        "upstream": target.upstream,
+                        "ahead": target.ahead,
+                        "behind": target.behind,
+                    })
+                })
+                .collect();
+            crate::serve::response(
+                id,
+                json!({
+                    "cwd": cwd.display().to_string(),
+                    "is_repo": true,
+                    "branch": status.branch,
+                    "forge": forge_str(status.forge),
+                    "staged_count": status.staged.len(),
+                    "unstaged_count": status.unstaged.len(),
+                    "untracked_count": status.untracked.len(),
+                    "conflicts": status.conflicts,
+                    "operation": status.operation,
+                    "push_targets": targets,
+                    "gh_auth": gh_auth,
+                    "error": Value::Null,
+                }),
+            )
+        }
+        Err(error) => crate::serve::response(
+            id,
+            json!({
+                "cwd": cwd.display().to_string(),
+                "is_repo": false,
+                "branch": Value::Null,
+                "forge": Value::Null,
+                "staged_count": 0,
+                "unstaged_count": 0,
+                "untracked_count": 0,
+                "conflicts": false,
+                "operation": Value::Null,
+                "push_targets": [],
+                "gh_auth": gh_auth,
+                "error": error.to_string(),
+            }),
+        ),
+    }
+}
+
 pub fn git_checks(store: &BatonStore, grant: &GrantSummary, id: Value, value: &Value) -> Value {
     let args = match args(value) {
         Ok(args) => args,
@@ -710,14 +900,12 @@ pub fn git_commit(
         Ok(outcome) => outcome,
         Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
     };
-    let environment = engine
-        .map(EnginePool::environment)
-        .unwrap_or_else(|| "unclaimed".into());
-    if let Ok(event) = audit::grant_event(
-        &grant.grant_id,
-        &environment,
+    record_git_audit(
+        store,
+        engine,
+        grant,
         thread_id.as_deref(),
-        Some(&cwd.display().to_string()),
+        &cwd,
         AuditAction::GitCommit,
         &json!({
             "sha": outcome.sha,
@@ -727,9 +915,7 @@ pub fn git_commit(
                 crate::git_workflow::CommitMode::Staged => "staged",
             },
         }),
-    ) {
-        let _ = store.append_audit_event(&event);
-    }
+    );
     crate::serve::response(
         id,
         json!({
@@ -737,6 +923,294 @@ pub fn git_commit(
             "files": outcome.files,
             "message": outcome.message,
             "branch": plan.branch,
+        }),
+    )
+}
+
+pub fn git_push(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let remote = match args.get("remote") {
+        None | Some(Value::Null) => "origin",
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                "origin"
+            } else {
+                trimmed
+            }
+        }
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-push args.remote must be a string",
+            )
+        }
+    };
+    let plan = match crate::git_workflow::plan_push(&cwd, remote) {
+        Ok(plan) => plan,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    let outcome = match crate::git_workflow::push(&plan) {
+        Ok(outcome) => outcome,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    record_git_audit(
+        store,
+        engine,
+        grant,
+        thread_id.as_deref(),
+        &cwd,
+        AuditAction::GitPush,
+        &json!({
+            "remote": outcome.remote,
+            "branch": plan.branch,
+            "remote_branch": outcome.remote_branch,
+            "head": plan.head,
+            "upstream": outcome.upstream,
+        }),
+    );
+    crate::serve::response(
+        id,
+        json!({
+            "remote": outcome.remote,
+            "branch": plan.branch,
+            "remote_branch": outcome.remote_branch,
+            "upstream": outcome.upstream,
+            "head": plan.head,
+        }),
+    )
+}
+
+pub fn git_pr_create(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let title = match args.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-pr-create args.title must be a string",
+            )
+        }
+    };
+    let plan = match crate::git_workflow::plan_pr(&cwd, title) {
+        Ok(plan) => plan,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    let outcome = match crate::git_workflow::create_pr(&plan) {
+        Ok(outcome) => outcome,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    let forge = forge_str(outcome.forge);
+    record_git_audit(
+        store,
+        engine,
+        grant,
+        thread_id.as_deref(),
+        &cwd,
+        AuditAction::GitPr,
+        &json!({
+            "url": outcome.url,
+            "number": outcome.number,
+            "branch": plan.branch,
+            "base": plan.base,
+            "forge": forge,
+        }),
+    );
+    crate::serve::response(
+        id,
+        json!({
+            "url": outcome.url,
+            "number": outcome.number,
+            "title": plan.title,
+            "branch": plan.branch,
+            "base": plan.base,
+            "forge": forge,
+        }),
+    )
+}
+
+pub fn git_pr_review(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(action) = args
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(crate::git_workflow::PrReviewAction::parse)
+    else {
+        return crate::serve::error_response(
+            id,
+            "malformed_line",
+            "git-pr-review args.action must be approve, comment, or request-changes",
+        );
+    };
+    let body = match args.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-pr-review args.body must be a string",
+            )
+        }
+    };
+    let plan = match crate::git_workflow::plan_review(&cwd, action, body) {
+        Ok(plan) => plan,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    if let Err(error) = crate::git_workflow::review(&plan) {
+        return crate::serve::error_response(id, "git_error", error.to_string());
+    }
+    let forge = forge_str(plan.forge);
+    record_git_audit(
+        store,
+        engine,
+        grant,
+        thread_id.as_deref(),
+        &cwd,
+        AuditAction::GitReview,
+        &json!({
+            "number": plan.number,
+            "url": plan.url,
+            "action": action.as_str(),
+            "forge": forge,
+        }),
+    );
+    crate::serve::response(
+        id,
+        json!({
+            "number": plan.number,
+            "url": plan.url,
+            "title": plan.title,
+            "action": action.as_str(),
+            "forge": forge,
+        }),
+    )
+}
+
+pub fn git_pr_merge(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let method_str = args
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("squash");
+    let Some(method) = crate::git_workflow::PrMergeMethod::parse(method_str) else {
+        return crate::serve::error_response(
+            id,
+            "malformed_line",
+            "git-pr-merge args.method must be squash, merge, or rebase",
+        );
+    };
+    let plan = match crate::git_workflow::plan_merge(&cwd, method) {
+        Ok(plan) => plan,
+        Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+    };
+    if let Err(error) = crate::git_workflow::merge(&plan) {
+        return crate::serve::error_response(id, "git_error", error.to_string());
+    }
+    let forge = forge_str(plan.forge);
+    record_git_audit(
+        store,
+        engine,
+        grant,
+        thread_id.as_deref(),
+        &cwd,
+        AuditAction::GitMerge,
+        &json!({
+            "number": plan.number,
+            "url": plan.url,
+            "method": method.as_str(),
+            "forge": forge,
+        }),
+    );
+    crate::serve::response(
+        id,
+        json!({
+            "number": plan.number,
+            "url": plan.url,
+            "title": plan.title,
+            "method": method.as_str(),
+            "forge": forge,
         }),
     )
 }
@@ -996,5 +1470,71 @@ mod tests {
         let checks = git_checks(&store, &grant, json!(3), &json!({"args": {"cwd": repo}}));
         assert_eq!(checks["ok"], true, "{checks}");
         assert!(checks["result"]["error"].is_string());
+    }
+
+    #[test]
+    fn parse_gh_auth_status_extracts_host_and_account_without_tokens() {
+        let output = "github.com\n  ✓ Logged in to github.com account billy-enrizky (keyring)\n  - Token: gho_SUPERSECRETTOKEN123\n";
+        let (host, account) = parse_gh_auth_status_output(output);
+        assert_eq!(host.as_deref(), Some("github.com"));
+        assert_eq!(account.as_deref(), Some("billy-enrizky"));
+    }
+
+    #[test]
+    fn git_push_and_workflow_status_push_to_bare_remote_and_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let remote = temp.path().join("origin.git");
+        std::fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "--bare", "-q"]);
+
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Baton Tester"]);
+        git(&repo, &["config", "user.email", "tester@baton.test"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+
+        let store = BatonStore::memory().unwrap();
+        let grant = GrantSummary {
+            grant_id: "grant-push".to_string(),
+            label: Some("test".to_string()),
+            scopes: vec!["read".to_string(), "operate".to_string()],
+            permission_ceiling: crate::types::PermissionMode::Default.as_str().to_string(),
+            project_allowlist: Vec::new(),
+            issued_at: "2026-12-25T00:00:00Z".to_string(),
+            expires_at: "2026-12-26T00:00:00Z".to_string(),
+            revoked_at: None,
+        };
+
+        let status = git_workflow_status(&store, &grant, json!(1), &json!({"args": {"cwd": repo}}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["result"]["is_repo"], true);
+        assert_eq!(status["result"]["branch"], "main");
+        assert_eq!(status["result"]["push_targets"][0]["remote"], "origin");
+        assert!(!status.to_string().contains("gho_"));
+
+        let pushed = git_push(
+            &store,
+            None,
+            &grant,
+            json!(2),
+            &json!({"args": {"cwd": repo, "remote": "origin"}}),
+        );
+        assert_eq!(pushed["ok"], true, "{pushed}");
+        assert_eq!(pushed["result"]["remote"], "origin");
+        assert_eq!(pushed["result"]["branch"], "main");
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "git.push"));
+        let remote_head = git(&remote, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(remote_head, git(&repo, &["rev-parse", "HEAD"]));
     }
 }

@@ -1,4 +1,10 @@
-import type { GitCheckRow } from "./catalog";
+import type {
+  GhAuthStatus,
+  GitCheckRow,
+  GitChecksReport,
+  GitPrReviewAction,
+  GitPushTarget,
+} from "./catalog";
 
 export type CheckStatusTone = "pass" | "fail" | "pending" | "neutral";
 
@@ -63,4 +69,39 @@ export function canSaveQueuedEdit(draft: string, original: string, busy: boolean
 export function canSubmitCommit(message: string, busy: boolean): boolean {
   if (busy) return false;
   return message.trim().length > 0;
+}
+
+export function formatGhAuthSummary(auth: GhAuthStatus): string {
+  if (!auth.installed) return "GitHub CLI not installed";
+  if (!auth.authenticated) return "GitHub CLI not signed in";
+  if (auth.account) return `GitHub: ${auth.account}`;
+  return "GitHub CLI signed in";
+}
+
+export function formatPushTargetLabel(target: GitPushTarget): string {
+  const ref = `${target.remote}/${target.remote_branch}`;
+  if (!target.upstream) return `${ref} (new upstream)`;
+  if (target.behind > 0 && target.ahead > 0) {
+    return `${ref} (${target.ahead} ahead, ${target.behind} behind)`;
+  }
+  if (target.behind > 0) return `${ref} (${target.behind} behind)`;
+  if (target.ahead > 0) return `${ref} (${target.ahead} ahead)`;
+  return `${ref} (up to date)`;
+}
+
+export function canSubmitPrReview(
+  action: GitPrReviewAction,
+  body: string,
+  busy: boolean,
+): boolean {
+  if (busy) return false;
+  if (action === "approve") return true;
+  return body.trim().length > 0;
+}
+
+export function canMergePr(pr: GitChecksReport["pr"], busy: boolean): boolean {
+  if (busy || !pr) return false;
+  if (pr.state.trim().toUpperCase() !== "OPEN") return false;
+  if (pr.mergeable?.trim().toUpperCase() === "CONFLICTING") return false;
+  return true;
 }

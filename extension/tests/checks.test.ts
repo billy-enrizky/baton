@@ -1,9 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import {
+  canMergePr,
   canSaveQueuedEdit,
   canSubmitCommit,
+  canSubmitPrReview,
   checkStatusLabel,
   checkStatusTone,
+  formatGhAuthSummary,
+  formatPushTargetLabel,
   summarizeChecks,
 } from "../src/workspace/checksModel";
 
@@ -41,5 +45,80 @@ describe("checks model", () => {
     expect(canSubmitCommit("feat: add checks", false)).toBe(true);
     expect(canSubmitCommit("   ", false)).toBe(false);
     expect(canSubmitCommit("feat: add checks", true)).toBe(false);
+  });
+
+  it("formats GitHub auth summaries and push targets", () => {
+    expect(
+      formatGhAuthSummary({
+        installed: true,
+        authenticated: true,
+        host: "github.com",
+        account: "billy-enrizky",
+        detail: "Signed in as billy-enrizky on github.com",
+      }),
+    ).toBe("GitHub: billy-enrizky");
+    expect(
+      formatGhAuthSummary({
+        installed: true,
+        authenticated: false,
+        host: null,
+        account: null,
+        detail: "GitHub CLI is not signed in.",
+      }),
+    ).toBe("GitHub CLI not signed in");
+    expect(
+      formatGhAuthSummary({
+        installed: false,
+        authenticated: false,
+        host: null,
+        account: null,
+        detail: "GitHub CLI (gh) is not installed.",
+      }),
+    ).toBe("GitHub CLI not installed");
+
+    expect(
+      formatPushTargetLabel({
+        remote: "origin",
+        local_branch: "feat/demo",
+        remote_branch: "feat/demo",
+        upstream: false,
+        ahead: 2,
+        behind: 0,
+      }),
+    ).toBe("origin/feat/demo (new upstream)");
+    expect(
+      formatPushTargetLabel({
+        remote: "origin",
+        local_branch: "main",
+        remote_branch: "main",
+        upstream: true,
+        ahead: 3,
+        behind: 0,
+      }),
+    ).toBe("origin/main (3 ahead)");
+  });
+
+  it("gates pull request reviews and merges", () => {
+    expect(canSubmitPrReview("approve", "", false)).toBe(true);
+    expect(canSubmitPrReview("comment", "", false)).toBe(false);
+    expect(canSubmitPrReview("comment", "looks good", false)).toBe(true);
+    expect(canSubmitPrReview("request-changes", "   ", false)).toBe(false);
+    expect(canSubmitPrReview("request-changes", "please fix lint", false)).toBe(true);
+    expect(canSubmitPrReview("approve", "", true)).toBe(false);
+
+    const openPr = {
+      number: 34,
+      title: "Wire checks",
+      url: "https://github.com/billy-enrizky/baton/pull/34",
+      state: "OPEN",
+      mergeable: "MERGEABLE",
+      head_ref: "feat/checks",
+      draft: false,
+    };
+    expect(canMergePr(openPr, false)).toBe(true);
+    expect(canMergePr({ ...openPr, mergeable: "CONFLICTING" }, false)).toBe(false);
+    expect(canMergePr({ ...openPr, state: "MERGED" }, false)).toBe(false);
+    expect(canMergePr(openPr, true)).toBe(false);
+    expect(canMergePr(null, false)).toBe(false);
   });
 });

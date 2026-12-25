@@ -1297,6 +1297,38 @@ enum PendingCompact {
     Stored,
 }
 
+/// A local slash command entered during a running turn. It runs once that
+/// thread's turn settles, in input order; a thread that settled in the
+/// background waits for activation so the overlay belongs to the right thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingReviewDiff {
+    turn: i64,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingTurnCommand {
+    Plan,
+    Review {
+        turn: Option<i64>,
+        diff: Option<PendingReviewDiff>,
+    },
+    Init,
+}
+
+impl PendingTurnCommand {
+    fn invocation(&self) -> String {
+        match self {
+            Self::Plan => "/plan".to_string(),
+            Self::Review {
+                turn: Some(turn), ..
+            } => format!("/review {turn}"),
+            Self::Review { turn: None, .. } => "/review".to_string(),
+            Self::Init => "/init".to_string(),
+        }
+    }
+}
+
 enum NativeRewindEvent {
     Done {
         request: u64,
@@ -3141,6 +3173,9 @@ pub struct TuiState {
     /// A compaction chosen during a running turn, by thread, to run when that
     /// thread's turn finishes.
     pending_compacts: std::collections::HashMap<String, PendingCompact>,
+    /// Local slash commands entered during a running turn, by thread, in input
+    /// order. They run when that thread's turn settles and the thread is active.
+    pending_commands: std::collections::HashMap<String, VecDeque<PendingTurnCommand>>,
     native_rewind_request: u64,
     native_rewind_deadline: Option<Instant>,
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
@@ -3651,6 +3686,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         compact_request: 0,
         compact_running: false,
         pending_compacts: std::collections::HashMap::new(),
+        pending_commands: std::collections::HashMap::new(),
         native_rewind_request: 0,
         native_rewind_deadline: None,
         files_picker_sender,
@@ -5834,6 +5870,10 @@ fn apply_engine_event(
                     .map(|tab| tab.title().to_string());
                 let queued_compact = state.pending_compacts.remove(&thread_id);
                 if let Some(title) = title {
+                    let queued_command_count = state
+                        .pending_commands
+                        .get(&thread_id)
+                        .map_or(0, VecDeque::len);
                     let run = state.background_runs.entry(thread_id.clone()).or_default();
                     run.running = false;
                     run.provider_finished = false;
@@ -5857,11 +5897,22 @@ fn apply_engine_event(
                     let logout_in_flight = state.pending_logout.is_some();
                     let settled_logout = settle_pending_logout(state, &thread_id, false);
                     let logout_barrier = logout_in_flight || settled_logout.is_some();
+                    if logout_barrier && queued_command_count > 0 {
+                        state.pending_commands.remove(&thread_id);
+                    }
+                    let queued_command_count = if logout_barrier {
+                        0
+                    } else {
+                        queued_command_count
+                    };
                     if queued_compact.is_some() {
                         clear_queued_compact_notice(state);
                     }
                     if let Some(choice) = queued_compact {
                         if !logout_barrier {
+                            if matches!(&choice, PendingCompact::Stored) {
+                                capture_pending_review_diffs(state, store, &thread_id);
+                            }
                             run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
                         }
                     }
@@ -5873,7 +5924,7 @@ fn apply_engine_event(
                     } else if logout_barrier {
                         // Another thread's confirmed sign-out is still settling;
                         // hold new provider work until it queues its logout.
-                    } else if queued_compact.is_some() {
+                    } else if queued_compact.is_some() || queued_command_count > 0 {
                         let waiting = store
                             .lock()
                             .unwrap()
@@ -5886,6 +5937,15 @@ fn apply_engine_event(
                                 prefix,
                                 format!(
                                     "{waiting} queued message(s) kept for {title}; switch to that tab to send"
+                                ),
+                            ));
+                        }
+                        if queued_command_count > 0 {
+                            let prefix = state.notice.take();
+                            state.notice = Some(join_notices(
+                                prefix,
+                                format!(
+                                    "{title}: {queued_command_count} queued command(s) will run when you switch to that tab"
                                 ),
                             ));
                         }
@@ -5956,19 +6016,27 @@ fn apply_engine_event(
             let settled_logout = settle_pending_logout(state, &active_thread, true);
             let logout_barrier = logout_in_flight || settled_logout.is_some();
             let queued_compact = state.pending_compacts.remove(&state.thread.id);
-            if queued_compact.is_some() {
+            let queued_commands = state.pending_commands.remove(&state.thread.id);
+            let had_queued_work = queued_compact.is_some() || queued_commands.is_some();
+            if queued_compact.is_some() || queued_commands.is_some() {
                 clear_queued_compact_notice(state);
+                clear_queued_command_notice(state);
             }
-            // A confirmed sign-out wins over a queued compaction so auth never
-            // changes under new provider work.
+            // A confirmed sign-out wins over queued commands so auth never
+            // changes under new provider work. Queued commands run before a
+            // queued compaction so a review can read the turn diff before
+            // stored compaction removes it.
             if !logout_barrier {
+                if let Some(commands) = queued_commands {
+                    run_pending_turn_commands(state, store, commands);
+                }
                 if let Some(choice) = queued_compact {
                     run_queued_compact(state, store, choice);
                 }
             }
             // Only advance the queue after a clean turn. A failure, an
-            // interrupt, or a queued compaction holds the next prompt so the
-            // compacted context is what the next turn starts from.
+            // interrupt, or a queued command holds the next prompt so the
+            // command runs first and the user sees its result.
             if let Some(provider) = settled_logout {
                 state.notice = Some(format!(
                     "turn stopped; signing out of {}",
@@ -5983,7 +6051,7 @@ fn apply_engine_event(
                         format!("{waiting} queued message(s) kept; press enter to send"),
                     ));
                 }
-            } else if ok && queued_compact.is_none() {
+            } else if ok && !had_queued_work {
                 let next = store
                     .lock()
                     .unwrap()
@@ -6010,8 +6078,7 @@ fn apply_engine_event(
                     format!("{waiting} queued message(s) kept; press enter to send"),
                 ));
             }
-            if !logout_barrier && ok && queued_compact.is_none() && state.queued_messages.is_empty()
-            {
+            if !logout_barrier && ok && !had_queued_work && state.queued_messages.is_empty() {
                 let latest = state
                     .history
                     .iter()
@@ -6277,11 +6344,17 @@ fn apply_engine_event(
                 let settled_logout = settle_pending_logout(state, &thread_id, true);
                 let logout_barrier = logout_in_flight || settled_logout.is_some();
                 let queued_compact = state.pending_compacts.remove(&state.thread.id);
-                if queued_compact.is_some() {
+                let queued_commands = state.pending_commands.remove(&state.thread.id);
+                let had_queued_work = queued_compact.is_some() || queued_commands.is_some();
+                if queued_compact.is_some() || queued_commands.is_some() {
                     clear_queued_compact_notice(state);
+                    clear_queued_command_notice(state);
                 }
-                if let Some(choice) = queued_compact {
-                    if !logout_barrier {
+                if !logout_barrier {
+                    if let Some(commands) = queued_commands {
+                        run_pending_turn_commands(state, store, commands);
+                    }
+                    if let Some(choice) = queued_compact {
                         run_queued_compact(state, store, choice);
                     }
                 }
@@ -6294,7 +6367,7 @@ fn apply_engine_event(
                 let logout_notice = settled_logout.map(|provider| {
                     format!("turn stopped; signing out of {}", provider_label(provider))
                 });
-                state.notice = match (logout_notice, queued_compact.is_some()) {
+                state.notice = match (logout_notice, had_queued_work) {
                     (Some(logout), _) => Some(join_notices(Some(logout), after)),
                     (None, true) => {
                         let prior = state.notice.take();
@@ -6322,22 +6395,49 @@ fn apply_engine_event(
                 let settled_logout = settle_pending_logout(state, &thread_id, false);
                 let logout_barrier = logout_in_flight || settled_logout.is_some();
                 let queued_compact = state.pending_compacts.remove(&thread_id);
+                let queued_command_count = state
+                    .pending_commands
+                    .get(&thread_id)
+                    .map_or(0, VecDeque::len);
+                if logout_barrier && queued_command_count > 0 {
+                    state.pending_commands.remove(&thread_id);
+                }
+                let queued_command_count = if logout_barrier {
+                    0
+                } else {
+                    queued_command_count
+                };
                 if queued_compact.is_some() {
                     clear_queued_compact_notice(state);
                 }
                 if let Some(choice) = queued_compact {
                     if !logout_barrier {
+                        if matches!(&choice, PendingCompact::Stored) {
+                            capture_pending_review_diffs(state, store, &thread_id);
+                        }
                         run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
                     }
                 }
                 if !retry {
                     let _ = store.lock().unwrap().enqueue_message(&thread_id, &text);
                 }
-                let after = format!("background turn in {title} rejected: {reason}; queued again");
+                let mut after =
+                    format!("background turn in {title} rejected: {reason}; queued again");
+                if queued_command_count > 0 {
+                    after = join_notices(
+                        Some(after),
+                        format!(
+                            "{title}: {queued_command_count} queued command(s) will run when you switch to that tab"
+                        ),
+                    );
+                }
                 let logout_notice = settled_logout.map(|provider| {
                     format!("turn stopped; signing out of {}", provider_label(provider))
                 });
-                state.notice = match (logout_notice, queued_compact.is_some()) {
+                state.notice = match (
+                    logout_notice,
+                    queued_compact.is_some() || queued_command_count > 0,
+                ) {
                     (Some(logout), _) => Some(join_notices(Some(logout), after)),
                     (None, true) => {
                         let prior = state.notice.take();
@@ -9127,6 +9227,7 @@ fn order_worker_tabs(state: &mut TuiState) {
 fn forget_tab_layout(state: &mut TuiState, thread_id: &str) {
     forget_view_visits(state, thread_id);
     state.pending_compacts.remove(thread_id);
+    state.pending_commands.remove(thread_id);
     let closes_pair =
         state.thread.id == thread_id || state.secondary_tab.as_deref() == Some(thread_id);
     state.open_tabs.retain(|tab| tab.id() != thread_id);
@@ -9572,6 +9673,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         _ => format!("opened {}", thread.title),
     });
     hydrate_plans(state, &thread.id);
+    run_deferred_commands_on_activation(state, store);
 }
 
 fn input_index_at(state: &TuiState, column: u16, row: u16) -> Option<usize> {
@@ -13580,6 +13682,7 @@ fn activate_thread(
             },
         );
     }
+    run_deferred_commands_on_activation(state, store);
 }
 
 fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
@@ -21973,6 +22076,225 @@ fn run_queued_compact_for_thread(
     }
 }
 
+const QUEUED_COMMAND_NOTICE_SUFFIX: &str = "; it runs when this turn finishes";
+
+fn queue_turn_command(state: &mut TuiState, command: PendingTurnCommand) {
+    let invocation = command.invocation();
+    let queue = state
+        .pending_commands
+        .entry(state.thread.id.clone())
+        .or_default();
+    queue.push_back(command);
+    let waiting = queue.len();
+    state.notice = Some(if waiting > 1 {
+        format!("{invocation} queued ({waiting} waiting){QUEUED_COMMAND_NOTICE_SUFFIX}")
+    } else {
+        format!("{invocation} queued{QUEUED_COMMAND_NOTICE_SUFFIX}")
+    });
+}
+
+fn clear_queued_command_notice(state: &mut TuiState) {
+    if state
+        .notice
+        .as_deref()
+        .is_some_and(|notice| notice.ends_with(QUEUED_COMMAND_NOTICE_SUFFIX))
+    {
+        state.notice = None;
+    }
+}
+
+fn run_plan_command(state: &mut TuiState) {
+    let has_plan = current_plan(state).is_some_and(|plan| !plan.entries.is_empty());
+    if has_plan {
+        state.overlay = Overlay::PlanView { scroll: 0 };
+    } else {
+        state.notice = Some("no plan available for this thread".into());
+    }
+}
+
+fn run_init_command(state: &mut TuiState) {
+    state.notice = Some(
+        match crate::memory::init_memory_file(std::path::Path::new(&state.thread.cwd)) {
+            Ok(result) => result,
+            Err(error) => format!("cannot create memory file: {error}"),
+        },
+    );
+}
+
+fn run_review_command(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    requested: Option<i64>,
+    captured: Option<PendingReviewDiff>,
+) {
+    let (turn, text) = match captured.as_ref() {
+        Some(diff) => (diff.turn, diff.text.as_str()),
+        None => {
+            let message = match requested {
+                Some(turn) => state
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "diff" && message.turn == turn),
+                None => state
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "diff"),
+            };
+            let Some(message) = message else {
+                state.notice = Some("no turn diff yet; run a turn or use /review <turn>".into());
+                return;
+            };
+            (message.turn, message.text.as_str())
+        }
+    };
+    let rows = diff_render::review_rows(text);
+    let changed_count = rows.iter().filter(|row| row.added || row.removed).count();
+    if changed_count == 0 {
+        state.notice = Some("this turn has no changed lines to review".into());
+        return;
+    }
+    let fingerprint = diff_render::fingerprint(text);
+    let (saved, viewed) = {
+        let guard = store.lock().unwrap();
+        (
+            guard.list_unsent_review_notes(&state.thread.id, turn, &fingerprint),
+            guard.list_review_viewed(&state.thread.id, turn, &fingerprint),
+        )
+    };
+    let viewed: std::collections::HashSet<String> =
+        viewed.unwrap_or_default().into_iter().collect();
+    let (notes, load_error) = match saved {
+        Ok(rows) => (
+            rows.into_iter()
+                .map(|note| ReviewNote {
+                    id: note.id,
+                    path: note.path,
+                    line: note.line,
+                    added: note.added,
+                    body: note.body,
+                })
+                .collect(),
+            None,
+        ),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let selected = rows
+        .iter()
+        .position(|row| row.added || row.removed)
+        .unwrap_or(0);
+    state.review = Some(ReviewState {
+        turn,
+        fingerprint,
+        rows,
+        selected,
+        notes,
+        viewed,
+        note_input: None,
+        search_input: None,
+        search: None,
+    });
+    state.notice = load_error.map(|error| format!("cannot restore review notes: {error}"));
+}
+
+fn capture_pending_review_diffs(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+) {
+    let needs_diff = state
+        .pending_commands
+        .get(thread_id)
+        .is_some_and(|commands| {
+            commands
+                .iter()
+                .any(|command| matches!(command, PendingTurnCommand::Review { diff: None, .. }))
+        });
+    if !needs_diff {
+        return;
+    }
+    let messages = store
+        .lock()
+        .unwrap()
+        .list_messages(thread_id)
+        .unwrap_or_default();
+    let Some(commands) = state.pending_commands.get_mut(thread_id) else {
+        return;
+    };
+    for command in commands {
+        let PendingTurnCommand::Review { turn, diff } = command else {
+            continue;
+        };
+        if diff.is_some() {
+            continue;
+        }
+        let message = match turn {
+            Some(requested) => messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "diff" && message.turn == *requested),
+            None => messages.iter().rev().find(|message| message.role == "diff"),
+        };
+        if let Some(message) = message {
+            *diff = Some(PendingReviewDiff {
+                turn: message.turn,
+                text: message.text.clone(),
+            });
+        }
+    }
+}
+
+fn run_queued_command(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    command: PendingTurnCommand,
+) {
+    let prior = state.notice.take();
+    match command {
+        PendingTurnCommand::Plan => run_plan_command(state),
+        PendingTurnCommand::Review { turn, diff } => run_review_command(state, store, turn, diff),
+        PendingTurnCommand::Init => run_init_command(state),
+    }
+    if let Some(after) = state.notice.take() {
+        state.notice = Some(join_notices(prior, after));
+    } else {
+        state.notice = prior;
+    }
+}
+
+fn run_pending_turn_commands(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    commands: VecDeque<PendingTurnCommand>,
+) {
+    for command in commands {
+        run_queued_command(state, store, command);
+    }
+}
+
+fn logout_barrier_active(state: &TuiState) -> bool {
+    state.pending_logout.is_some()
+        || matches!(
+            &state.pending_login,
+            Some(PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout)
+        )
+}
+
+fn run_deferred_commands_on_activation(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    if turn_in_flight(state) {
+        return;
+    }
+    let Some(commands) = state.pending_commands.remove(&state.thread.id) else {
+        return;
+    };
+    clear_queued_command_notice(state);
+    if logout_barrier_active(state) {
+        return;
+    }
+    run_pending_turn_commands(state, store, commands);
+}
+
 fn start_native_compact(state: &mut TuiState) {
     if state.running {
         state.notice = Some("interrupt the current turn before compacting natively".into());
@@ -28518,10 +28840,13 @@ fn handle_command(
                 streaming_chars as f64 / 1000.0
             ));
         }
-        "/init" => match crate::memory::init_memory_file(std::path::Path::new(&state.thread.cwd)) {
-            Ok(result) => state.notice = Some(result),
-            Err(error) => state.notice = Some(format!("cannot create memory file: {error}")),
-        },
+        "/init" => {
+            if turn_in_flight(state) {
+                queue_turn_command(state, PendingTurnCommand::Init);
+            } else {
+                run_init_command(state);
+            }
+        }
         "/memory" => match args.as_slice() {
             [] => open_memory_picker(state, 0),
             [flag] if flag == "--settings" => open_memory_settings(state),
@@ -30294,11 +30619,10 @@ fn handle_command(
             }
         }
         "/plan" => {
-            let has_plan = current_plan(state).is_some_and(|plan| !plan.entries.is_empty());
-            if has_plan {
-                state.overlay = Overlay::PlanView { scroll: 0 };
+            if turn_in_flight(state) {
+                queue_turn_command(state, PendingTurnCommand::Plan);
             } else {
-                state.notice = Some("no plan available for this thread".into());
+                run_plan_command(state);
             }
         }
         "/checkpoints" => {
@@ -30322,81 +30646,16 @@ fn handle_command(
         }
         "/review" => {
             let requested = args.first().and_then(|turn| turn.parse::<i64>().ok());
-            let message = match requested {
-                Some(turn) => state
-                    .history
-                    .iter()
-                    .rev()
-                    .find(|message| message.role == "diff" && message.turn == turn),
-                None => state
-                    .history
-                    .iter()
-                    .rev()
-                    .find(|message| message.role == "diff"),
-            };
-            match message {
-                Some(message) => {
-                    let rows = diff_render::review_rows(&message.text);
-                    let changed_count = rows.iter().filter(|row| row.added || row.removed).count();
-                    if changed_count == 0 {
-                        state.notice = Some("this turn has no changed lines to review".into());
-                    } else {
-                        let fingerprint = diff_render::fingerprint(&message.text);
-                        let (saved, viewed) = {
-                            let guard = store.lock().unwrap();
-                            (
-                                guard.list_unsent_review_notes(
-                                    &state.thread.id,
-                                    message.turn,
-                                    &fingerprint,
-                                ),
-                                guard.list_review_viewed(
-                                    &state.thread.id,
-                                    message.turn,
-                                    &fingerprint,
-                                ),
-                            )
-                        };
-                        let viewed: std::collections::HashSet<String> =
-                            viewed.unwrap_or_default().into_iter().collect();
-                        let (notes, load_error) = match saved {
-                            Ok(rows) => (
-                                rows.into_iter()
-                                    .map(|note| ReviewNote {
-                                        id: note.id,
-                                        path: note.path,
-                                        line: note.line,
-                                        added: note.added,
-                                        body: note.body,
-                                    })
-                                    .collect(),
-                                None,
-                            ),
-                            Err(error) => (Vec::new(), Some(error)),
-                        };
-                        let selected = rows
-                            .iter()
-                            .position(|row| row.added || row.removed)
-                            .unwrap_or(0);
-                        state.review = Some(ReviewState {
-                            turn: message.turn,
-                            fingerprint,
-                            rows,
-                            selected,
-                            notes,
-                            viewed,
-                            note_input: None,
-                            search_input: None,
-                            search: None,
-                        });
-                        state.notice =
-                            load_error.map(|error| format!("cannot restore review notes: {error}"));
-                    }
-                }
-                None => {
-                    state.notice =
-                        Some("no turn diff yet; run a turn or use /review <turn>".into());
-                }
+            if turn_in_flight(state) {
+                queue_turn_command(
+                    state,
+                    PendingTurnCommand::Review {
+                        turn: requested,
+                        diff: None,
+                    },
+                );
+            } else {
+                run_review_command(state, store, requested, None);
             }
         }
         "/diff" => {
@@ -37912,7 +38171,15 @@ fn start_logout(state: &mut TuiState, provider: ProviderId) {
     queue_logout(state, provider);
 }
 
+/// A confirmed sign-out discards every thread's queued turn commands so a
+/// later activation cannot run one after the credentials changed.
+fn clear_pending_turn_commands(state: &mut TuiState) {
+    state.pending_commands.clear();
+    clear_queued_command_notice(state);
+}
+
 fn queue_logout(state: &mut TuiState, provider: ProviderId) {
+    clear_pending_turn_commands(state);
     match crate::cli::logout_command(provider) {
         Some(command) => state.pending_login = Some(PendingLogin::Logout { provider, command }),
         None => state.pending_login = Some(PendingLogin::AntigravityLogout),
@@ -50244,6 +50511,7 @@ mod tests {
             compact_request: 0,
             compact_running: false,
             pending_compacts: std::collections::HashMap::new(),
+            pending_commands: std::collections::HashMap::new(),
             native_rewind_request: 0,
             native_rewind_deadline: None,
             files_picker_sender,
@@ -87668,6 +87936,622 @@ exit 1
     }
 
     #[test]
+    fn queued_plan_review_and_init_wait_for_the_turn_and_run_in_order() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let provider = state.thread.current_provider;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::PlanUpdated {
+                provider: provider.into(),
+                plan_id: None,
+                turn_id: None,
+                entries: vec![crate::types::PlanEntry {
+                    content: "queued plan step".into(),
+                    status: "in_progress".into(),
+                    priority: None,
+                    kind: crate::types::PlanKind::Items,
+                    uri: None,
+                }],
+                explanation: None,
+            },
+        );
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/plan");
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state.pending_commands.get(&thread_id).map(VecDeque::len),
+            Some(1)
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("/plan queued; it runs when this turn finishes"));
+
+        handle_command(&mut state, &store, &sender, "/review 1");
+        assert!(state.review.is_none());
+        assert_eq!(
+            state.pending_commands.get(&thread_id).map(VecDeque::len),
+            Some(2)
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("/review 1 queued (2 waiting)"));
+
+        handle_command(&mut state, &store, &sender, "/init");
+        assert_eq!(
+            state.pending_commands.get(&thread_id).map(VecDeque::len),
+            Some(3)
+        );
+        assert!(!home.path().join("CLAUDE.md").exists());
+
+        let diff = review_diff_message(&thread_id);
+        store
+            .lock()
+            .unwrap()
+            .add_message(&thread_id, 1, "diff", None, None, &diff.text)
+            .unwrap();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(!state.pending_commands.contains_key(&thread_id));
+        assert!(matches!(state.overlay, Overlay::PlanView { scroll: 0 }));
+        let review = state.review.as_ref().expect("review opens after the turn");
+        assert_eq!(review.turn, 1);
+        assert_eq!(
+            review
+                .rows
+                .iter()
+                .filter(|row| row.added || row.removed)
+                .count(),
+            3
+        );
+        assert!(home.path().join("CLAUDE.md").is_file());
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("created"), "{notice}");
+        assert!(!notice.contains("queued"), "stale queue notice: {notice}");
+
+        handle_command(&mut state, &store, &sender, "/init");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("already exists"));
+    }
+
+    #[test]
+    fn queued_commands_run_in_input_order() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/init");
+        handle_command(&mut state, &store, &sender, "/plan");
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id,
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        let notice = state.notice.as_deref().unwrap_or("");
+        let created = notice.find("created").unwrap_or(usize::MAX);
+        let no_plan = notice.find("no plan available").unwrap_or(usize::MAX);
+        assert!(created < no_plan, "FIFO order lost: {notice}");
+    }
+
+    #[test]
+    fn queued_commands_hold_the_next_queued_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .enqueue_message(&thread_id, "follow up")
+            .unwrap();
+        state.queued_messages = store
+            .lock()
+            .unwrap()
+            .list_queued_messages(&thread_id)
+            .unwrap();
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/init");
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(!state.running);
+        assert!(
+            state.pending_commands.is_empty(),
+            "the queued command ran at settle"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread_id)
+                .unwrap(),
+            vec!["follow up".to_string()],
+            "the prompt stays queued until the user presses enter"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("1 queued message(s) kept"), "{notice}");
+    }
+
+    #[test]
+    fn a_pending_submit_rejection_runs_queued_commands_before_requeuing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.running = true;
+        state.submit_pending = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/init");
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id: thread_id.clone(),
+                text: "first prompt".into(),
+                reason: "provider refused the prompt".into(),
+                retry: false,
+            },
+            &sender,
+        );
+
+        assert!(home.path().join("CLAUDE.md").is_file());
+        assert!(!state.pending_commands.contains_key(&thread_id));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread_id)
+                .unwrap(),
+            vec!["first prompt".to_string()]
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("created"), "{notice}");
+        assert!(notice.contains("provider refused the prompt"), "{notice}");
+    }
+
+    #[test]
+    fn queued_commands_for_a_background_thread_wait_until_activation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        let provider = state.thread.current_provider;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::PlanUpdated {
+                provider: provider.into(),
+                plan_id: None,
+                turn_id: None,
+                entries: vec![crate::types::PlanEntry {
+                    content: "background plan".into(),
+                    status: "pending".into(),
+                    priority: None,
+                    kind: crate::types::PlanKind::Items,
+                    uri: None,
+                }],
+                explanation: None,
+            },
+        );
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/plan");
+        handle_command(&mut state, &store, &sender, "/init");
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(2)
+        );
+
+        open_thread_by_id(&mut state, &store, &first);
+        assert_eq!(state.thread.id, first);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(2),
+            "view commands wait for activation"
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(!home.path().join("CLAUDE.md").exists());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("will run when you switch to that tab"));
+
+        open_thread_by_id(&mut state, &store, &second);
+        assert!(!state.pending_commands.contains_key(&second));
+        assert!(matches!(state.overlay, Overlay::PlanView { scroll: 0 }));
+        assert!(home.path().join("CLAUDE.md").is_file());
+    }
+
+    #[test]
+    fn a_confirmed_logout_drops_queued_commands_without_running_them() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/init");
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(thread_id.clone()),
+        });
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &sender,
+        );
+
+        assert!(!state.pending_commands.contains_key(&thread_id));
+        assert!(!home.path().join("CLAUDE.md").exists());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout {
+                provider: ProviderId::Codex,
+                ..
+            })
+        ));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("signing out of codex"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_queued_review_survives_a_stored_compaction() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        add_compact_fixture_messages(&store, &thread_id);
+        let diff = review_diff_message(&thread_id);
+        store
+            .lock()
+            .unwrap()
+            .add_message(&thread_id, 1, "diff", None, None, &diff.text)
+            .unwrap();
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/review 1");
+        state
+            .pending_compacts
+            .insert(thread_id.clone(), PendingCompact::Stored);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(!state.pending_commands.contains_key(&thread_id));
+        let review = state
+            .review
+            .as_ref()
+            .expect("the queued review opens before stored compaction");
+        assert_eq!(review.turn, 1);
+        assert_eq!(
+            review
+                .rows
+                .iter()
+                .filter(|row| row.added || row.removed)
+                .count(),
+            3
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_messages(&thread_id)
+                .unwrap()
+                .len(),
+            2,
+            "stored compaction still runs"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("compacted 5 messages"), "{notice}");
+    }
+
+    #[test]
+    fn a_background_queued_review_survives_a_stored_compaction() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        add_compact_fixture_messages(&store, &second);
+        let diff = review_diff_message(&second);
+        store
+            .lock()
+            .unwrap()
+            .add_message(&second, 1, "diff", None, None, &diff.text)
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.history = store.lock().unwrap().list_messages(&second).unwrap();
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/review 1");
+        state
+            .pending_compacts
+            .insert(second.clone(), PendingCompact::Stored);
+        open_thread_by_id(&mut state, &store, &first);
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert_eq!(
+            store.lock().unwrap().list_messages(&second).unwrap().len(),
+            2,
+            "background stored compaction still runs"
+        );
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1),
+            "the view command stays pending until activation"
+        );
+
+        open_thread_by_id(&mut state, &store, &second);
+        assert!(state.pending_commands.is_empty());
+        let review = state
+            .review
+            .as_ref()
+            .expect("the captured diff opens after activation");
+        assert_eq!(review.turn, 1);
+        assert_eq!(
+            review
+                .rows
+                .iter()
+                .filter(|row| row.added || row.removed)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_confirmed_logout_drops_deferred_commands_on_activation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/init");
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1)
+        );
+        open_thread_by_id(&mut state, &store, &first);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1)
+        );
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(first.clone()),
+        });
+
+        open_thread_by_id(&mut state, &store, &second);
+
+        assert!(!state.pending_commands.contains_key(&second));
+        assert!(
+            !home.path().join("CLAUDE.md").exists(),
+            "a confirmed logout drops deferred commands"
+        );
+    }
+
+    #[test]
+    fn logout_acceptance_drops_a_deferred_queue_after_the_turn_settles() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/init");
+        open_thread_by_id(&mut state, &store, &first);
+        state.running = true;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1),
+            "the background queue waits for activation"
+        );
+
+        state.input = "/logout codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: first.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &sender,
+        );
+
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(
+            state.pending_commands.is_empty(),
+            "an accepted logout drops every thread's deferred queue"
+        );
+
+        state.pending_login = None;
+        open_thread_by_id(&mut state, &store, &second);
+        assert!(
+            !home.path().join("CLAUDE.md").exists(),
+            "a deferred command must not run after logout completes"
+        );
+    }
+
+    #[test]
+    fn idle_logout_acceptance_drops_a_deferred_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/init");
+        open_thread_by_id(&mut state, &store, &first);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1)
+        );
+
+        handle_command(&mut state, &store, &sender, "/logout codex");
+
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(
+            state.pending_commands.is_empty(),
+            "an idle logout drops every thread's deferred queue"
+        );
+        state.pending_login = None;
+        open_thread_by_id(&mut state, &store, &second);
+        assert!(
+            !home.path().join("CLAUDE.md").exists(),
+            "a deferred command must not run after an idle logout"
+        );
+    }
+
+    #[test]
     fn a_configured_droid_agent_gets_native_compaction() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -91966,6 +92850,9 @@ exit 1
         state
             .pending_compacts
             .insert(third.clone(), PendingCompact::Stored);
+        state
+            .pending_commands
+            .insert(third.clone(), VecDeque::from([PendingTurnCommand::Init]));
         handle_command(&mut state, &store, &sender, "/tab close");
         assert_eq!(state.thread.id, second);
         assert!(
@@ -91976,6 +92863,10 @@ exit 1
         assert!(
             !state.pending_compacts.contains_key(&third),
             "closing a tab drops its queued compaction"
+        );
+        assert!(
+            !state.pending_commands.contains_key(&third),
+            "closing a tab drops its queued commands"
         );
         handle_key(
             &mut state,

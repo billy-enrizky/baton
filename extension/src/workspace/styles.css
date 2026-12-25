@@ -4526,6 +4526,241 @@ button:active:not(:disabled) {
   font-size: 11px;
 }
 
+/* Worker dock: the running subagent chip above the composer, Orca anatomy. */
+.worker-dock {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.worker-dock__panel {
+  max-height: min(240px, 38dvh);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-raised);
+  padding: 4px;
+}
+
+.worker-dock__panel[data-motion="enter"] {
+  transform-origin: bottom left;
+  animation: baton-worker-dock-in var(--motion-panel) var(--ease-out-expo) both;
+}
+
+@keyframes baton-worker-dock-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.worker-dock__list {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.composer .worker-dock__row {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--canvas-text);
+  padding: 6px 8px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.composer .worker-dock__row:hover,
+.composer .worker-dock__row:focus-visible,
+.composer .worker-dock__row[data-worker-dock-expanded="true"] {
+  background: var(--surface-hover);
+}
+
+.composer .worker-dock__row:active {
+  transform: none;
+}
+
+.composer .worker-dock__pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 7px;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  padding: 0 10px 0 9px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.composer .worker-dock__pill:hover,
+.composer .worker-dock__pill[aria-expanded="true"] {
+  background: var(--surface-hover);
+  color: var(--canvas-text);
+}
+
+.worker-dock__row:focus-visible,
+.worker-dock__pill:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: 1px;
+}
+
+.worker-dock__pill-title {
+  display: inline-flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.worker-dock__pill-title > span {
+  flex: 0 0 auto;
+}
+
+.worker-dock__pill-title > span:first-child {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worker-dock__chevron {
+  flex: 0 0 auto;
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.worker-dock__chevron[data-expanded="true"] {
+  transform: rotate(180deg);
+}
+
+.worker-dock__glyph {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+}
+
+.worker-dock__dot-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 2px);
+  gap: 1px;
+}
+
+.worker-dock__dot-grid > span {
+  width: 2px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  opacity: 0.3;
+  animation: baton-worker-dock-wave 2s steps(6, end) infinite both;
+}
+
+.worker-dock__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.worker-dock__mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  color: var(--canvas);
+}
+
+.worker-dock__mark--failed {
+  background: var(--diff-del);
+}
+
+.worker-dock__mark--done {
+  background: var(--diff-add);
+}
+
+.worker-dock__ring {
+  width: 7px;
+  height: 7px;
+  border: 1.5px solid var(--muted);
+  border-radius: 999px;
+}
+
+@keyframes baton-worker-dock-wave {
+  0%,
+  50%,
+  100% {
+    opacity: 0.3;
+  }
+  25% {
+    opacity: 0.9;
+  }
+}
+
+.worker-dock__row-body {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 1px;
+  min-width: 0;
+}
+
+.worker-dock__row-title {
+  overflow: hidden;
+  color: var(--canvas-text);
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-dock__row-detail {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-dock__row-time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .worker-dock__panel[data-motion="enter"],
+  .worker-dock__dot-grid > span {
+    animation: none;
+  }
+
+  .worker-dock__chevron {
+    transition: none;
+  }
+}
+
 /* Right panel as a rounded workspace card. */
 .workspace-shell[data-home="false"] .right-panel {
   margin: 8px 8px 8px 0;

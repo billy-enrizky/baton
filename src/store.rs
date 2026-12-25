@@ -7176,6 +7176,59 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Upserts one live subagent row. Rows are matched by thread, turn,
+    /// call id (when present, else name), and start stamp, so a repeated
+    /// start changes its row in place, a completion settles the same row,
+    /// and a later start with the same call id gets a fresh row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_subagent(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        provider: &str,
+        call_id: Option<&str>,
+        name: &str,
+        detail: Option<&str>,
+        effort: Option<&str>,
+        status: &str,
+        started_at: &str,
+        finished_at: Option<&str>,
+    ) -> Result<()> {
+        let write = self.write()?;
+        let existing: Option<i64> = match call_id {
+            Some(call_id) => write
+                .query_row(
+                    "SELECT id FROM subagents WHERE thread_id = ? AND turn = ? AND call_id = ? AND started_at = ? ORDER BY id DESC LIMIT 1",
+                    params![thread_id, turn, call_id, started_at],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => write
+                .query_row(
+                    "SELECT id FROM subagents WHERE thread_id = ? AND turn = ? AND call_id IS NULL AND name = ? AND started_at = ? ORDER BY id DESC LIMIT 1",
+                    params![thread_id, turn, name, started_at],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        match existing {
+            Some(id) => {
+                write.execute(
+                    "UPDATE subagents SET provider = ?, name = ?, detail = ?, effort = ?, status = ?, finished_at = ? WHERE id = ?",
+                    params![provider, name, detail, effort, status, finished_at, id],
+                )?;
+            }
+            None => {
+                write.execute(
+                    "INSERT INTO subagents (thread_id, turn, provider, call_id, name, detail, effort, status, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![thread_id, turn, provider, call_id, name, detail, effort, status, started_at, finished_at],
+                )?;
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
     pub fn list_subagents(&self, thread_id: &str) -> Result<Vec<SubagentRow>> {
         let mut statement = self.db.prepare(
             "SELECT id, thread_id, turn, provider, call_id, name, detail, effort, status, started_at, finished_at FROM subagents WHERE thread_id = ? ORDER BY id",
@@ -14306,6 +14359,120 @@ CREATE TABLE audit_events (
         assert_eq!(rows[1].effort.as_deref(), Some("xhigh"));
         assert_eq!(rows[1].status, "unknown");
         assert!(rows[1].finished_at.is_none());
+    }
+
+    #[test]
+    fn upsert_subagent_updates_in_place_and_keeps_separate_runs() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store.draft_thread(NewThread {
+            title: "live subagents".into(),
+            cwd: "/repo".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        });
+        store
+            .upsert_subagent(
+                &thread.id,
+                1,
+                "codex",
+                Some("call-1"),
+                "Explore",
+                Some("parser"),
+                Some("medium"),
+                "running",
+                "2026-01-01T00:00:00Z",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_subagent(
+                &thread.id,
+                1,
+                "codex",
+                Some("call-1"),
+                "Explore",
+                Some("parser"),
+                Some("high"),
+                "running",
+                "2026-01-01T00:00:00Z",
+                None,
+            )
+            .unwrap();
+        let rows = store.list_subagents(&thread.id).unwrap();
+        assert_eq!(rows.len(), 1, "a repeated start updates the same row");
+        assert_eq!(rows[0].status, "running");
+        assert_eq!(rows[0].effort.as_deref(), Some("high"));
+        assert!(rows[0].finished_at.is_none());
+
+        store
+            .upsert_subagent(
+                &thread.id,
+                1,
+                "codex",
+                Some("call-1"),
+                "Explore",
+                Some("found the parser"),
+                Some("xhigh"),
+                "done",
+                "2026-01-01T00:00:00Z",
+                Some("2026-01-01T00:00:07Z"),
+            )
+            .unwrap();
+        let rows = store.list_subagents(&thread.id).unwrap();
+        assert_eq!(rows.len(), 1, "a completion settles the started row");
+        assert_eq!(rows[0].status, "done");
+        assert_eq!(rows[0].detail.as_deref(), Some("found the parser"));
+        assert_eq!(rows[0].finished_at.as_deref(), Some("2026-01-01T00:00:07Z"));
+
+        store
+            .upsert_subagent(
+                &thread.id,
+                1,
+                "codex",
+                Some("call-1"),
+                "Explore",
+                None,
+                None,
+                "running",
+                "2026-01-01T00:01:00Z",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_subagent(
+                &thread.id,
+                1,
+                "codex",
+                None,
+                "review",
+                None,
+                None,
+                "running",
+                "2026-01-01T00:02:00Z",
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_subagent(
+                &thread.id,
+                1,
+                "codex",
+                None,
+                "review",
+                Some("looked"),
+                None,
+                "unknown",
+                "2026-01-01T00:02:00Z",
+                None,
+            )
+            .unwrap();
+        let rows = store.list_subagents(&thread.id).unwrap();
+        assert_eq!(rows.len(), 3, "a fresh start stamp is a separate run");
+        assert_eq!(rows[1].status, "running");
+        assert_eq!(rows[2].name, "review");
+        assert_eq!(rows[2].status, "unknown");
+        assert_eq!(rows[2].detail.as_deref(), Some("looked"));
     }
 
     #[test]

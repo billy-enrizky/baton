@@ -362,7 +362,7 @@ fn help_all_text() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     help.push_str(
-        "\n\ntab or shift+tab cycles thread tabs\nalt+1 to alt+9 jumps to a tab\nshift+enter or alt+enter inserts a newline\nleft, right, home, and end edit\nup and down move through history or scroll\nesc clears\ndrag the transcript to copy",
+        "\n\ntab or shift+tab cycles thread tabs\nalt+1 to alt+9 jumps to a tab\nalt+left or alt+h goes back, alt+right or alt+l goes forward\nshift+enter or alt+enter inserts a newline\nleft, right, home, and end edit\nup and down move through history or scroll\nesc clears\ndrag the transcript to copy",
     );
     help.push_str(
         "\nctrl+tab or ctrl+shift+tab cycles tabs while a completion list is open\ntab also cycles from a draft",
@@ -3061,6 +3061,11 @@ pub struct TuiState {
     /// A click in the input box expands it into a tall rectangle. Escape or a
     /// click outside returns it to the compact one-row box.
     composer_expanded: bool,
+    /// Session-local back and forward history of visited threads, oldest
+    /// first. Pickers, dialogs, and other temporary views stay out.
+    view_history: Vec<String>,
+    /// The index of the active visit in `view_history`.
+    view_history_cursor: usize,
     /// The input box rectangle from the last frame, used for click-to-expand
     /// and outside-click collapse.
     composer_input_area: std::cell::Cell<Rect>,
@@ -3440,6 +3445,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         });
     }
     let startup_notice = mcp_adoption_notice;
+    let view_history = vec![thread.id.clone()];
     let mut state = TuiState {
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
@@ -3573,6 +3579,8 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         input_origin: std::cell::Cell::new((0, 0)),
         composer_width: std::cell::Cell::new(80),
         composer_expanded: false,
+        view_history,
+        view_history_cursor: 0,
         composer_input_area: std::cell::Cell::new(Rect::default()),
         transcript_view: std::cell::RefCell::new(None),
         transcript_selection: std::cell::Cell::new(None),
@@ -8939,6 +8947,7 @@ fn order_worker_tabs(state: &mut TuiState) {
 }
 
 fn forget_tab_layout(state: &mut TuiState, thread_id: &str) {
+    forget_view_visits(state, thread_id);
     let closes_pair =
         state.thread.id == thread_id || state.secondary_tab.as_deref() == Some(thread_id);
     state.open_tabs.retain(|tab| tab.id() != thread_id);
@@ -9327,6 +9336,7 @@ fn restore_context(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread:
 }
 
 fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread: ThreadRow) {
+    record_view_visit(state, &thread.id);
     state.file_preview = None;
     state.file_preview_scroll_max.set(0);
     state.stash_pane_layout();
@@ -13065,6 +13075,114 @@ fn resolve_thread_reference(store: &Arc<Mutex<BatonStore>>, reference: &str) -> 
     matches.next().is_none().then_some(first)
 }
 
+/// How many thread visits the session-local back and forward history keeps.
+const VIEW_HISTORY_LIMIT: usize = 100;
+
+/// Records that the active view moved to `thread_id`. A new visit after going
+/// back drops the forward entries, the oldest entry drops past the limit, and
+/// arriving at the visit already under the cursor is not a new entry.
+fn record_view_visit(state: &mut TuiState, thread_id: &str) {
+    if state
+        .view_history
+        .get(state.view_history_cursor)
+        .is_some_and(|visit| visit == thread_id)
+    {
+        return;
+    }
+    state.view_history.truncate(state.view_history_cursor + 1);
+    if state.view_history.len() == VIEW_HISTORY_LIMIT {
+        state.view_history.remove(0);
+    }
+    state.view_history.push(thread_id.to_string());
+    state.view_history_cursor = state.view_history.len() - 1;
+}
+
+/// Drops every visit to a thread that closed or archived, keeping the cursor
+/// on a visit that still exists.
+fn forget_view_visits(state: &mut TuiState, thread_id: &str) {
+    let mut index = 0;
+    while index < state.view_history.len() {
+        if state.view_history[index] != thread_id {
+            index += 1;
+            continue;
+        }
+        state.view_history.remove(index);
+        if index < state.view_history_cursor {
+            state.view_history_cursor -= 1;
+        }
+    }
+    if state.view_history_cursor >= state.view_history.len() {
+        state.view_history_cursor = state.view_history.len().saturating_sub(1);
+    }
+}
+
+/// Resolves a history visit to the thread it opens. A store row wins over an
+/// open tab so a renamed thread is fresh; an archived or deleted thread is
+/// gone, and an unsaved draft only lives in its tab. `true` means the visit is
+/// a stored thread.
+fn revisit_thread(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+) -> Option<(ThreadRow, bool)> {
+    let stored = store.lock().unwrap().get_thread(thread_id).ok().flatten();
+    if let Some(thread) = stored {
+        return thread.archived_at.is_none().then_some((thread, true));
+    }
+    state
+        .open_tabs
+        .iter()
+        .find(|tab| tab.id() == thread_id)
+        .map(|tab| (tab.thread.clone(), false))
+}
+
+/// Walks back or forward through the session's visited threads. A picker,
+/// overlay, or pending request owns the surface, so navigation waits for it to
+/// close. Missing or archived visits are forgotten on the way.
+fn navigate_view_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, back: bool) {
+    if pane_switch_blocked_notice(state).is_some() {
+        return;
+    }
+    loop {
+        let next = if back {
+            state.view_history_cursor.checked_sub(1)
+        } else {
+            (state.view_history_cursor + 1 < state.view_history.len())
+                .then_some(state.view_history_cursor + 1)
+        };
+        let Some(next) = next else {
+            state.notice = Some(if back {
+                "no earlier view".to_string()
+            } else {
+                "no later view".to_string()
+            });
+            return;
+        };
+        let target = state.view_history[next].clone();
+        if target == state.thread.id {
+            state.view_history_cursor = next;
+            continue;
+        }
+        match revisit_thread(state, store, &target) {
+            Some((thread, stored)) => {
+                state.view_history_cursor = next;
+                if stored {
+                    activate_thread(state, store, thread, false);
+                } else {
+                    load_thread_state(state, store, thread);
+                }
+                return;
+            }
+            None => {
+                state.view_history.remove(next);
+                if next < state.view_history_cursor {
+                    state.view_history_cursor -= 1;
+                }
+            }
+        }
+    }
+}
+
 fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
     let found = {
         let guard = store.lock().unwrap();
@@ -13104,6 +13222,7 @@ fn activate_thread(
     thread: ThreadRow,
     unarchive: bool,
 ) {
+    record_view_visit(state, &thread.id);
     state.file_preview = None;
     state.transcript_select.set(None);
     clear_transcript_selection(state);
@@ -13311,14 +13430,14 @@ fn palette_filter_indices(items: &[PaletteItem], query: &str) -> Vec<usize> {
 
 fn pane_switch_blocked_notice(state: &TuiState) -> Option<&'static str> {
     if !state.approvals.is_empty() || !state.questions.is_empty() {
-        Some("answer the pending request before switching tabs")
+        Some("answer the pending request before switching")
     } else if state.multi.is_some()
         || state.review.is_some()
         || state.orchestration_report.is_some()
         || state.activity.is_some()
         || !matches!(state.overlay, Overlay::None)
     {
-        Some("close or finish the current view before switching tabs")
+        Some("close or finish the current view before switching")
     } else {
         None
     }
@@ -14159,7 +14278,23 @@ fn handle_key(
     }
 
     if key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Left {
+            navigate_view_history(state, store, true);
+            return;
+        }
+        if key.code == KeyCode::Right {
+            navigate_view_history(state, store, false);
+            return;
+        }
         if let KeyCode::Char(character) = key.code {
+            if character == 'h' {
+                navigate_view_history(state, store, true);
+                return;
+            }
+            if character == 'l' {
+                navigate_view_history(state, store, false);
+                return;
+            }
             if character == 'w' {
                 if let Some(notice) = pane_switch_blocked_notice(state) {
                     state.notice = Some(notice.into());
@@ -22780,6 +22915,8 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
             current_model: None,
         })
     };
+    let new_thread_id = state.thread.id.clone();
+    record_view_visit(state, &new_thread_id);
     state.thread.session_mode = task_default_session_mode(state);
     state.thread.permission_mode = state.permission_mode;
     state.history.clear();
@@ -26865,6 +27002,8 @@ fn start_draft_thread(
             current_model: None,
         })
     };
+    let new_thread_id = state.thread.id.clone();
+    record_view_visit(state, &new_thread_id);
     state.thread.session_mode = effective_default_session_mode(state);
     state.thread.permission_mode = state.permission_mode;
     state.history.clear();
@@ -49345,6 +49484,7 @@ mod tests {
                 })
                 .collect()
         };
+        let view_history = vec![thread.id.clone()];
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
             monochrome: false,
@@ -49489,6 +49629,8 @@ mod tests {
             input_origin: std::cell::Cell::new((0, 0)),
             composer_width: std::cell::Cell::new(80),
             composer_expanded: false,
+            view_history,
+            view_history_cursor: 0,
             composer_input_area: std::cell::Cell::new(Rect::default()),
             transcript_view: std::cell::RefCell::new(None),
             transcript_selection: std::cell::Cell::new(None),
@@ -89893,6 +90035,225 @@ exit 1
             modified_key(KeyCode::Char('2'), KeyModifiers::ALT),
         );
         assert_eq!(state.thread.id, second.id);
+    }
+
+    #[test]
+    fn view_history_walks_back_and_forward_through_visited_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/new second");
+        let second = state.thread.id.clone();
+        handle_command(&mut state, &store, &sender, "/new third");
+        let third = state.thread.id.clone();
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+
+        let back = modified_key(KeyCode::Left, KeyModifiers::ALT);
+        let forward = modified_key(KeyCode::Right, KeyModifiers::ALT);
+        handle_key(&mut state, &store, &sender, back);
+        assert_eq!(
+            state.thread.id, second,
+            "a draft tab is revisited from its tab"
+        );
+        assert_eq!(state.notice.as_deref(), Some("opened second"));
+        handle_key(&mut state, &store, &sender, back);
+        assert_eq!(state.thread.id, first, "a stored thread is reopened");
+        handle_key(&mut state, &store, &sender, back);
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.notice.as_deref(), Some("no earlier view"));
+        handle_key(&mut state, &store, &sender, forward);
+        assert_eq!(state.thread.id, second);
+        handle_key(&mut state, &store, &sender, forward);
+        assert_eq!(state.thread.id, third);
+        handle_key(&mut state, &store, &sender, forward);
+        assert_eq!(state.thread.id, third);
+        assert_eq!(state.notice.as_deref(), Some("no later view"));
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('h'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second, "Alt+H goes back");
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('l'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, third, "Alt+L goes forward");
+    }
+
+    #[test]
+    fn a_new_view_after_going_back_clears_the_forward_history() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/new second");
+        let second = state.thread.id.clone();
+        handle_command(&mut state, &store, &sender, "/new third");
+        let third = state.thread.id.clone();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Left, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+        // Alt+1 opens the first tab, a new destination after going back.
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('1'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Right, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.notice.as_deref(), Some("no later view"));
+        assert!(
+            !state.view_history.iter().any(|visit| visit == &third),
+            "the forward visit is dropped: {:?}",
+            state.view_history
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Left, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+    }
+
+    #[test]
+    fn view_history_forgets_a_closed_tab_and_a_gone_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/new second");
+        let second = state.thread.id.clone();
+        handle_command(&mut state, &store, &sender, "/new third");
+        let third = state.thread.id.clone();
+        handle_command(&mut state, &store, &sender, "/tab close");
+        assert_eq!(state.thread.id, second);
+        assert!(
+            !state.view_history.iter().any(|visit| visit == &third),
+            "closing a tab drops its visits: {:?}",
+            state.view_history
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Right, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+        assert_eq!(state.notice.as_deref(), Some("no later view"));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Left, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+
+        // A stored thread archived after its visit is forgotten on the way to it.
+        let archived = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "archived".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: state.thread.current_provider,
+                current_model: None,
+            })
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &archived.id);
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Left, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        store.lock().unwrap().archive_thread(&archived.id).unwrap();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Right, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.notice.as_deref(), Some("no later view"));
+        assert_eq!(state.view_history, vec![first]);
+    }
+
+    #[test]
+    fn view_history_navigation_waits_for_a_picker_to_close() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/new second");
+        let second = state.thread.id.clone();
+        handle_command(&mut state, &store, &sender, "/new third");
+        let third = state.thread.id.clone();
+        handle_command(&mut state, &store, &sender, "/help all");
+        assert!(matches!(state.overlay, Overlay::Help { .. }));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Left, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, third, "a picker owns the surface");
+        assert_eq!(state.view_history_cursor, 2);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Left, KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+    }
+
+    #[test]
+    fn view_history_keeps_the_last_hundred_visits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        for index in 0..105 {
+            record_view_visit(&mut state, &format!("visit-{index}"));
+        }
+        assert_eq!(state.view_history.len(), VIEW_HISTORY_LIMIT);
+        assert_eq!(
+            state.view_history.first().map(String::as_str),
+            Some("visit-5")
+        );
+        assert_eq!(
+            state.view_history.last().map(String::as_str),
+            Some("visit-104")
+        );
+        assert_eq!(state.view_history_cursor, VIEW_HISTORY_LIMIT - 1);
+        record_view_visit(&mut state, "visit-104");
+        assert_eq!(state.view_history.len(), VIEW_HISTORY_LIMIT);
+        assert_eq!(state.view_history_cursor, VIEW_HISTORY_LIMIT - 1);
     }
 
     #[test]

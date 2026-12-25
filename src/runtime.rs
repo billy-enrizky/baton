@@ -312,6 +312,10 @@ pub enum EngineCommand {
         thread_id: String,
         provider: ProviderId,
         request_id: u64,
+        /// Profile chosen in the `/switch` flow: `Some("")` is the provider
+        /// entry, `Some(name)` is a named profile, and `None` follows the
+        /// thread's effective profile.
+        profile: Option<String>,
     },
     /// Builds the exact payload a different provider would receive, off the
     /// UI thread, so the preview frame paints before `git status` runs.
@@ -378,6 +382,8 @@ pub enum EngineEvent {
         provider: ProviderId,
         request_id: u64,
         models: Vec<String>,
+        /// Model id -> the reasoning efforts the harness reported for it.
+        efforts: std::collections::BTreeMap<String, Vec<String>>,
         live: usize,
         cached: usize,
         cached_age: Option<std::time::Duration>,
@@ -1382,29 +1388,46 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 thread_id,
                 provider,
                 request_id,
+                profile,
             } => {
                 let store = store.clone();
                 let home = home.clone();
                 let adapters = adapters.clone();
                 let sender = engine_event_sender.clone();
                 tokio::spawn(async move {
-                    let result =
-                        load_provider_models(&store, &home, &adapters, &thread_id, provider).await;
-                    let (models, live, cached, cached_age, error) = match result {
+                    let result = load_provider_models(
+                        &store,
+                        &home,
+                        &adapters,
+                        &thread_id,
+                        provider,
+                        profile.as_deref(),
+                    )
+                    .await;
+                    let (models, efforts, live, cached, cached_age, error) = match result {
                         Ok(catalog) => (
                             catalog.models,
+                            catalog.efforts,
                             catalog.live,
                             catalog.cached,
                             catalog.cached_age,
                             catalog.error,
                         ),
-                        Err(error) => (Vec::new(), 0, 0, None, Some(error.to_string())),
+                        Err(error) => (
+                            Vec::new(),
+                            Default::default(),
+                            0,
+                            0,
+                            None,
+                            Some(error.to_string()),
+                        ),
                     };
                     let _ = sender.send(EngineEvent::ModelsLoaded {
                         thread_id,
                         provider,
                         request_id,
                         models,
+                        efforts,
                         live,
                         cached,
                         cached_age,
@@ -1916,6 +1939,7 @@ async fn load_provider_models(
     adapters: &[SharedAdapter],
     thread_id: &str,
     provider: ProviderId,
+    profile: Option<&str>,
 ) -> Result<crate::models::ModelCatalog> {
     let cwd = {
         let store = store.lock().unwrap();
@@ -1924,10 +1948,13 @@ async fn load_provider_models(
             .ok_or_else(|| anyhow::anyhow!("thread not found: {thread_id}"))?
             .cwd
     };
-    let pinned = store
-        .lock()
-        .unwrap()
-        .thread_effective_profile(thread_id, provider)?;
+    let pinned = match profile {
+        Some(profile) => Some(profile.to_string()),
+        None => store
+            .lock()
+            .unwrap()
+            .thread_effective_profile(thread_id, provider)?,
+    };
     let provider_config = crate::config::resolve_provider_config_pinned(
         provider,
         home,
@@ -1947,7 +1974,15 @@ async fn load_provider_models(
         );
         if !models.is_empty() {
             return Ok(finish_catalog(
-                home, provider, profile, cache_tag, models, cached,
+                home,
+                provider,
+                profile,
+                cache_tag,
+                models
+                    .into_iter()
+                    .map(crate::models::ModelListing::id_only)
+                    .collect(),
+                cached,
             ));
         }
     }
@@ -2063,27 +2098,39 @@ fn finish_catalog(
     provider: ProviderId,
     profile: Option<&str>,
     cache_tag: Option<&str>,
-    live: Vec<String>,
+    live: Vec<crate::models::ModelListing>,
     cached: Vec<String>,
 ) -> crate::models::ModelCatalog {
-    if !live.is_empty() && live.len() >= cached.len() {
-        let _ =
-            crate::models::write_cached_catalog_tagged(home, provider, profile, cache_tag, &live);
+    let mut efforts = std::collections::BTreeMap::new();
+    let mut live_ids: Vec<String> = Vec::new();
+    for listing in live {
+        let id = listing.id.trim().to_string();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            continue;
+        }
+        if !live_ids.iter().any(|known| known == &id) {
+            live_ids.push(id.clone());
+        }
+        if !listing.efforts.is_empty() {
+            efforts.insert(id, listing.efforts);
+        }
+    }
+    if !live_ids.is_empty() && live_ids.len() >= cached.len() {
+        let _ = crate::models::write_cached_catalog_tagged(
+            home, provider, profile, cache_tag, &live_ids,
+        );
     }
     let cached_only = cached
         .iter()
-        .filter(|model| {
-            !live
-                .iter()
-                .any(|live_model| live_model.trim() == model.trim())
-        })
+        .filter(|model| !live_ids.iter().any(|live_model| live_model == model.trim()))
         .count();
     let cached_age =
         crate::models::read_cached_catalog_age_tagged(home, provider, profile, cache_tag);
-    let models = crate::models::merge_catalogs(provider, live.clone(), &cached);
+    let models = crate::models::merge_catalogs(provider, live_ids.clone(), &cached);
     crate::models::ModelCatalog {
         models,
-        live: live.len(),
+        efforts,
+        live: live_ids.len(),
         cached: cached_only,
         cached_age,
         error: None,
@@ -2103,6 +2150,7 @@ fn cached_catalog(
     let models = crate::models::merge_catalogs(provider, Vec::new(), &cached);
     crate::models::ModelCatalog {
         models,
+        efforts: std::collections::BTreeMap::new(),
         live: 0,
         cached: cached.len(),
         cached_age,
@@ -3638,7 +3686,7 @@ mod tests {
             ProviderId::Codex,
             None,
             None,
-            vec!["gpt-6.1-sol".to_string()],
+            vec![crate::models::ModelListing::id_only("gpt-6.1-sol")],
             cached,
         );
         assert_eq!(catalog.live, 1);
@@ -3667,9 +3715,16 @@ mod tests {
             Arc::new(|| {})
         }
 
-        async fn list_models(&mut self, _input: ModelListInput) -> Result<Vec<String>> {
+        async fn list_models(
+            &mut self,
+            _input: ModelListInput,
+        ) -> Result<Vec<crate::models::ModelListing>> {
             match &self.outcome {
-                Ok(models) => Ok(models.clone()),
+                Ok(models) => Ok(models
+                    .iter()
+                    .cloned()
+                    .map(crate::models::ModelListing::id_only)
+                    .collect()),
                 Err(error) => anyhow::bail!(error.clone()),
             }
         }
@@ -3740,6 +3795,7 @@ mod tests {
             &adapters,
             &thread.id,
             ProviderId::Codex,
+            None,
         )
         .await
         .unwrap();
@@ -3775,6 +3831,128 @@ mod tests {
         assert_eq!(catalog.error.as_deref(), Some("adapter busy"));
         assert!(catalog.models.contains(&"work-only".to_string()));
         assert!(!catalog.models.contains(&"default-only".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_list_models_profile_override_reads_the_selected_profiles_cache() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles": {"codex": {"work": {"mode": "api"}}}}"#,
+        )
+        .unwrap();
+        // Two cached entries stay put against the one-model live probe below,
+        // so each call proves which cache file it read rather than observing a
+        // previous call's overwrite.
+        crate::models::write_cached_catalog(
+            home.path(),
+            ProviderId::Codex,
+            &["default-only".to_string(), "default-extra".to_string()],
+        )
+        .unwrap();
+        crate::models::write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["work-only".to_string(), "work-extra".to_string()],
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ListModelsAdapter {
+                provider: ProviderId::Codex,
+                outcome: Ok(vec!["live-work".to_string()]),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+
+        let work = load_provider_models(
+            &store,
+            home.path(),
+            &adapters,
+            &thread.id,
+            ProviderId::Codex,
+            Some("work"),
+        )
+        .await
+        .unwrap();
+        assert!(work.models.contains(&"live-work".to_string()));
+        assert!(work.models.contains(&"work-only".to_string()));
+        assert!(work.models.contains(&"work-extra".to_string()));
+        assert!(
+            !work.models.contains(&"default-only".to_string()),
+            "the override reads the chosen profile's cache: {:?}",
+            work.models
+        );
+
+        let entry = load_provider_models(
+            &store,
+            home.path(),
+            &adapters,
+            &thread.id,
+            ProviderId::Codex,
+            Some(""),
+        )
+        .await
+        .unwrap();
+        assert!(entry.models.contains(&"default-only".to_string()));
+        assert!(entry.models.contains(&"default-extra".to_string()));
+        assert!(!entry.models.contains(&"work-only".to_string()));
+
+        let follow = load_provider_models(
+            &store,
+            home.path(),
+            &adapters,
+            &thread.id,
+            ProviderId::Codex,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(follow.models.contains(&"default-only".to_string()));
+        assert!(follow.models.contains(&"default-extra".to_string()));
+        assert!(
+            !follow.models.contains(&"work-only".to_string()),
+            "no override follows the unpinned thread to the default profile: {:?}",
+            follow.models
+        );
+    }
+
+    #[test]
+    fn finish_catalog_keeps_the_reported_model_efforts() {
+        let home = tempfile::tempdir().unwrap();
+        let live = vec![
+            crate::models::ModelListing {
+                id: "gpt-6.4".to_string(),
+                efforts: vec!["low".to_string(), "ultra".to_string()],
+            },
+            crate::models::ModelListing::id_only("gpt-plain"),
+        ];
+        let catalog = finish_catalog(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            None,
+            live,
+            Vec::new(),
+        );
+        assert_eq!(
+            catalog.efforts.get("gpt-6.4").cloned(),
+            Some(vec!["low".to_string(), "ultra".to_string()])
+        );
+        assert!(!catalog.efforts.contains_key("gpt-plain"));
+        assert!(catalog.models.contains(&"gpt-6.4".to_string()));
     }
 
     #[test]
@@ -4040,7 +4218,10 @@ mod tests {
             Arc::new(|| {})
         }
 
-        async fn list_models(&mut self, _input: ModelListInput) -> Result<Vec<String>> {
+        async fn list_models(
+            &mut self,
+            _input: ModelListInput,
+        ) -> Result<Vec<crate::models::ModelListing>> {
             Ok(Vec::new())
         }
 
@@ -5212,7 +5393,10 @@ mod tests {
             Arc::new(|| {})
         }
 
-        async fn list_models(&mut self, _input: ModelListInput) -> Result<Vec<String>> {
+        async fn list_models(
+            &mut self,
+            _input: ModelListInput,
+        ) -> Result<Vec<crate::models::ModelListing>> {
             Ok(Vec::new())
         }
 
@@ -6350,8 +6534,14 @@ mod tests {
             Arc::new(|| {})
         }
 
-        async fn list_models(&mut self, input: ModelListInput) -> Result<Vec<String>> {
-            Ok(vec![format!("live:{}", input.cwd)])
+        async fn list_models(
+            &mut self,
+            input: ModelListInput,
+        ) -> Result<Vec<crate::models::ModelListing>> {
+            Ok(vec![crate::models::ModelListing::id_only(format!(
+                "live:{}",
+                input.cwd
+            ))])
         }
 
         async fn read_rate_limits(
@@ -7800,6 +7990,7 @@ mod tests {
                 thread_id: thread.id.clone(),
                 provider: ProviderId::Codex,
                 request_id: 7,
+                profile: None,
             })
             .unwrap();
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -7818,6 +8009,7 @@ mod tests {
                 provider,
                 request_id,
                 models,
+                efforts: _,
                 live,
                 cached: _,
                 cached_age: _,

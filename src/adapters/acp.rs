@@ -3760,7 +3760,10 @@ impl BatonAdapter for AcpAdapter {
         usage.read(auth_env).await
     }
 
-    async fn list_models(&mut self, input: ModelListInput) -> Result<Vec<String>> {
+    async fn list_models(
+        &mut self,
+        input: ModelListInput,
+    ) -> Result<Vec<crate::models::ModelListing>> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("model-list");
         let runtime = self.ensure_runtime(&input.auth_env).await?;
@@ -3788,7 +3791,10 @@ impl BatonAdapter for AcpAdapter {
                 forget_model_option(&self.session_model_options, &previous.session_id);
             }
         }
-        Ok(model_options(&created))
+        Ok(model_options(&created)
+            .into_iter()
+            .map(crate::models::ModelListing::id_only)
+            .collect())
     }
 
     async fn warm(&mut self, input: crate::adapters::WarmInput) -> Result<()> {

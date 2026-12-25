@@ -447,7 +447,8 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
         })
         .await
         .unwrap();
-    assert_eq!(models, vec!["myprovider/model-a", "myprovider/model-b"]);
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, vec!["myprovider/model-a", "myprovider/model-b"]);
     let steer = adapter.steer_handle().expect("opencode exposes steering");
     let interrupt = adapter.interrupt_handle();
     let request = |text: &str| baton::adapters::SteerRequest {
@@ -1367,8 +1368,9 @@ async fn opencode_lists_the_provider_catalog() {
         })
         .await
         .unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(
-        models,
+        ids,
         vec!["myprovider/model-a", "myprovider/model-b", "opencode/free"]
     );
     assert!(

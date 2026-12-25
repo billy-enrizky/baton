@@ -1420,7 +1420,8 @@ async fn acp_adapter_lists_session_model_options() {
     .await
     .expect("model list completes")
     .expect("model list succeeds");
-    assert_eq!(models, vec!["grok-4.7", "grok-4.5"]);
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, vec!["grok-4.7", "grok-4.5"]);
     adapter.dispose().await.unwrap();
 }
 

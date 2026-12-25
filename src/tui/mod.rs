@@ -1783,6 +1783,21 @@ enum Overlay {
     SwitchPicker {
         selected: usize,
     },
+    /// `/switch` step: choose the Baton profile for the chosen harness before
+    /// its model list. Enter continues to the model picker for that profile.
+    SwitchProfilePicker {
+        provider: ProviderId,
+        selected: usize,
+    },
+    /// `/switch` step: choose the reasoning effort for the chosen model from
+    /// the levels that model advertises.
+    SwitchEffortPicker {
+        provider: ProviderId,
+        profile: String,
+        model: String,
+        levels: Vec<String>,
+        selected: usize,
+    },
     /// `/model` first asks which harness, then opens that harness's model
     /// list. Choosing a model here never returns the thread to single mode.
     ModelProviderPicker {
@@ -2811,6 +2826,14 @@ impl LiveRateLimit {
     }
 }
 
+/// The harness and profile chosen in the `/switch` flow before the model and
+/// effort pickers run. `profile` is `""` for the provider entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwitchFlow {
+    provider: ProviderId,
+    profile: String,
+}
+
 pub struct TuiState {
     /// Terminal bell on turn end, opt-in through config.json.
     bell_enabled: bool,
@@ -2853,6 +2876,12 @@ pub struct TuiState {
     /// every ordinary keystroke.
     queue_edit_draft_saved: bool,
     queue_edit_target: Option<QueueEditTarget>,
+    /// The harness and profile chosen in the `/switch` picker flow until the
+    /// effort step commits the switch.
+    switch_flow: Option<SwitchFlow>,
+    /// Model id -> the reasoning efforts the live catalog reported for the
+    /// open picker, used by the `/switch` effort step.
+    model_efforts: std::collections::BTreeMap<String, Vec<String>>,
     goal: Option<String>,
     goal_paused: bool,
     custom_commands: Vec<CustomCommand>,
@@ -3434,6 +3463,8 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         queued_messages,
         queue_edit_draft_saved: false,
         queue_edit_target: None,
+        switch_flow: None,
+        model_efforts: Default::default(),
         goal,
         goal_paused,
         custom_commands,
@@ -5902,6 +5933,7 @@ fn apply_engine_event(
             provider,
             request_id,
             models,
+            efforts,
             live,
             cached,
             cached_age,
@@ -5917,6 +5949,7 @@ fn apply_engine_event(
             if !picker_matches {
                 return;
             }
+            state.model_efforts = efforts;
             if models.is_empty() {
                 if let Some(error) = error {
                     state.notice = Some(format!(
@@ -5926,7 +5959,12 @@ fn apply_engine_event(
                 return;
             }
             let known = models.len().saturating_sub(live + cached);
-            let default_model = fresh_thread_provider_config(state, provider).model;
+            let default_model = match &state.overlay {
+                Overlay::ModelPicker {
+                    switch_mode: true, ..
+                } => switch_flow_default_model(state, provider),
+                _ => fresh_thread_provider_config(state, provider).model,
+            };
             let mut picker_models = models;
             if !default_model.is_empty() && !picker_models.contains(&default_model) {
                 picker_models.insert(0, default_model);
@@ -15469,7 +15507,9 @@ fn handle_key(
             let count = targets.len().max(1);
             selected = selected.min(count - 1);
             match key.code {
-                KeyCode::Esc => {}
+                KeyCode::Esc => {
+                    state.switch_flow = None;
+                }
                 KeyCode::Up => {
                     selected = (selected + count - 1) % count;
                     state.overlay = Overlay::SwitchPicker { selected };
@@ -15499,32 +15539,128 @@ fn handle_key(
                     } else if let Some(provider) =
                         targets.get(selected).and_then(|target| target.builtin())
                     {
-                        let default_model = fresh_thread_provider_config(state, provider).model;
-                        let mut models: Vec<String> = crate::models::catalog(provider)
-                            .iter()
-                            .map(|model| model.to_string())
-                            .collect();
-                        if !models.contains(&default_model) {
-                            models.insert(0, default_model);
-                        }
-                        let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
-                        state.model_request_id = state.model_request_id.wrapping_add(1);
-                        let _ = engine_command_sender.send(EngineCommand::ListModels {
-                            thread_id: state.thread.id.clone(),
-                            provider,
-                            request_id: state.model_request_id,
-                        });
-                        state.overlay = Overlay::ModelPicker {
-                            provider,
-                            models,
-                            selected: 0,
-                            filter: String::new(),
-                            switch_mode: true,
-                        };
+                        open_switch_profile_picker(state, provider);
                     }
                 }
                 _ => {
                     state.overlay = Overlay::SwitchPicker { selected };
+                }
+            }
+        }
+        Overlay::SwitchProfilePicker {
+            provider,
+            mut selected,
+        } => {
+            let (rows, _active) = switch_profile_rows(state, provider);
+            let count = rows.len().max(1);
+            selected = selected.min(count - 1);
+            match key.code {
+                KeyCode::Esc => {
+                    state.switch_flow = None;
+                    let selected = switch_targets(state)
+                        .iter()
+                        .position(|target| target.builtin() == Some(provider))
+                        .unwrap_or(0);
+                    state.overlay = Overlay::SwitchPicker { selected };
+                }
+                KeyCode::Up => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::SwitchProfilePicker { provider, selected };
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::SwitchProfilePicker { provider, selected };
+                }
+                KeyCode::Enter => {
+                    let row = rows
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    if let Some(until) = profile_cooldown_until(state, provider, &row) {
+                        let now = chrono::Utc::now();
+                        let reset = rate_limit_reset(Some(until), now);
+                        state.notice = Some(format!(
+                            "{provider} profile {} is cooling | {}",
+                            row,
+                            reset.trim_start_matches(" | ")
+                        ));
+                        state.overlay = Overlay::SwitchProfilePicker { provider, selected };
+                        return;
+                    }
+                    let pin = if row == "default" { String::new() } else { row };
+                    state.switch_flow = Some(SwitchFlow {
+                        provider,
+                        profile: pin.clone(),
+                    });
+                    open_switch_model_picker(state, store, engine_command_sender, provider, &pin);
+                }
+                _ => {
+                    state.overlay = Overlay::SwitchProfilePicker { provider, selected };
+                }
+            }
+        }
+        Overlay::SwitchEffortPicker {
+            provider,
+            profile,
+            model,
+            levels,
+            mut selected,
+        } => {
+            let count = levels.len().max(1);
+            selected = selected.min(count - 1);
+            match key.code {
+                KeyCode::Esc => {
+                    state.switch_flow = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::SwitchEffortPicker {
+                        provider,
+                        profile,
+                        model,
+                        levels,
+                        selected,
+                    };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::SwitchEffortPicker {
+                        provider,
+                        profile,
+                        model,
+                        levels,
+                        selected,
+                    };
+                }
+                KeyCode::Left => {
+                    state.switch_flow = Some(SwitchFlow {
+                        provider,
+                        profile: profile.clone(),
+                    });
+                    open_switch_model_picker(
+                        state,
+                        store,
+                        engine_command_sender,
+                        provider,
+                        &profile,
+                    );
+                }
+                KeyCode::Enter => {
+                    let level = levels
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    let effort = (level != "default").then_some(level);
+                    perform_switch_selection(state, store, provider, profile, model, effort);
+                }
+                _ => {
+                    state.overlay = Overlay::SwitchEffortPicker {
+                        provider,
+                        profile,
+                        model,
+                        levels,
+                        selected,
+                    };
                 }
             }
         }
@@ -16061,12 +16197,28 @@ fn handle_key(
             match key.code {
                 KeyCode::Esc => {
                     if filter.is_empty() {
+                        state.switch_flow = None;
                         return;
                     }
                     filter.clear();
                     selected = 0;
                 }
                 KeyCode::Left => {
+                    if switch_mode {
+                        let profile = state
+                            .switch_flow
+                            .as_ref()
+                            .filter(|flow| flow.provider == provider)
+                            .map(|flow| flow.profile.clone());
+                        if let Some(profile) = profile {
+                            let (rows, _active) = switch_profile_rows(state, provider);
+                            let selected = switch_profile_row_index(&rows, &profile);
+                            state.switch_flow = None;
+                            state.overlay = Overlay::SwitchProfilePicker { provider, selected };
+                            return;
+                        }
+                    }
+                    state.switch_flow = None;
                     state.overlay = Overlay::SwitchPicker { selected: 0 };
                     return;
                 }
@@ -16113,7 +16265,20 @@ fn handle_key(
                     if let Some(index) = filtered.get(selected) {
                         if let Some(model) = models.get(*index).cloned() {
                             if switch_mode {
-                                perform_switch(state, store, provider, Some(model));
+                                match state
+                                    .switch_flow
+                                    .take()
+                                    .filter(|flow| flow.provider == provider)
+                                {
+                                    Some(flow) => open_switch_effort_picker(
+                                        state,
+                                        store,
+                                        provider,
+                                        flow.profile,
+                                        model,
+                                    ),
+                                    None => perform_switch(state, store, provider, Some(model)),
+                                }
                             } else {
                                 set_current_model(state, store, model);
                             }
@@ -28178,10 +28343,16 @@ fn handle_command(
             match target {
                 None => {
                     state.invalidate_config();
+                    state.switch_flow = None;
                     state.overlay = Overlay::SwitchPicker { selected: 0 };
                 }
                 Some(value) => match ProviderId::parse(value) {
-                    Some(provider) => perform_switch(state, store, provider, args.get(1).cloned()),
+                    Some(provider) => match args.get(1) {
+                        Some(model) => {
+                            perform_switch(state, store, provider, Some(model.clone()));
+                        }
+                        None => open_switch_profile_picker(state, provider),
+                    },
                     None => {
                         let key = crate::types::ProviderKey::parse(value);
                         let configured = key.as_ref().is_some_and(|key| {
@@ -31110,6 +31281,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RetryPicker { choices, .. } => choices.len().min(6) + 9,
             Overlay::CodeConfirm { .. } => 4,
             Overlay::SwitchPicker { .. } => switch_targets(state).len() + 4,
+            Overlay::SwitchProfilePicker { provider, .. } => {
+                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+                crate::config::profile_names(&file, *provider).len() + 5
+            }
+            Overlay::SwitchEffortPicker { levels, .. } => levels.len() + 4,
             Overlay::ModelProviderPicker { .. } => switch_targets(state).len() + 4,
             Overlay::RegistryPicker { filtered, .. } => filtered.len().min(8) + 6,
             Overlay::RegistryInstalling { error, .. } => 6 + usize::from(error.is_some()),
@@ -31456,6 +31632,16 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SwitchPicker { selected } => {
                 draw_switch_picker(frame, chunks[2], state, *selected)
             }
+            Overlay::SwitchProfilePicker { provider, selected } => {
+                draw_switch_profile_picker(frame, chunks[2], state, *provider, *selected)
+            }
+            Overlay::SwitchEffortPicker {
+                provider,
+                model,
+                levels,
+                selected,
+                ..
+            } => draw_switch_effort_picker(frame, chunks[2], *provider, model, levels, *selected),
             Overlay::ModelProviderPicker { selected } => {
                 draw_model_provider_picker(frame, chunks[2], state, *selected)
             }
@@ -32773,11 +32959,14 @@ fn open_model_picker(
         .or(Some(configured))
         .and_then(|active| models.iter().position(|model| *model == active))
         .unwrap_or(0);
+    state.switch_flow = None;
+    state.model_efforts.clear();
     state.model_request_id = state.model_request_id.wrapping_add(1);
     let _ = engine_command_sender.send(EngineCommand::ListModels {
         thread_id: state.thread.id.clone(),
         provider,
         request_id: state.model_request_id,
+        profile: None,
     });
     state.overlay = Overlay::ModelPicker {
         provider,
@@ -32786,6 +32975,257 @@ fn open_model_picker(
         filter: String::new(),
         switch_mode: false,
     };
+}
+
+/// Rows for the `/switch` profile step: the provider entry first, then every
+/// named profile. The active row is what this thread would resolve on the
+/// provider today: its pin when it has one, otherwise the global active
+/// profile.
+fn switch_profile_rows(state: &TuiState, provider: ProviderId) -> (Vec<String>, Option<String>) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let mut rows = vec!["default".to_string()];
+    rows.extend(crate::config::profile_names(&file, provider));
+    let active = match thread_profile(state, provider) {
+        Some(profile) if profile.is_empty() => None,
+        Some(profile) if rows.iter().any(|row| row == &profile) => Some(profile),
+        // A pin to a deleted profile resolves to the provider entry.
+        Some(_) => None,
+        None => {
+            crate::config::active_profile_entry(&file, provider).map(|(name, _)| name.to_string())
+        }
+    };
+    (rows, active)
+}
+
+fn switch_profile_row_index(rows: &[String], profile: &str) -> usize {
+    if profile.is_empty() {
+        return 0;
+    }
+    rows.iter().position(|row| row == profile).unwrap_or(0)
+}
+
+fn open_switch_profile_picker(state: &mut TuiState, provider: ProviderId) {
+    let (rows, active) = switch_profile_rows(state, provider);
+    let selected = active
+        .as_ref()
+        .and_then(|name| rows.iter().position(|row| row == name))
+        .unwrap_or(0);
+    let unusable = profile_unusable_keys(state, provider);
+    let selected = if unusable.contains(profile_key(
+        rows.get(selected).map_or("default", String::as_str),
+    )) {
+        first_usable_profile(&rows, &unusable).unwrap_or(selected)
+    } else {
+        selected
+    };
+    state.switch_flow = None;
+    state.overlay = Overlay::SwitchProfilePicker { provider, selected };
+}
+
+fn switch_provider_config(
+    state: &TuiState,
+    provider: ProviderId,
+    profile: &str,
+) -> crate::config::EffectiveProviderConfig {
+    crate::config::resolve_provider_config_pinned(
+        provider,
+        &state.home,
+        std::path::Path::new(&state.thread.cwd),
+        None,
+        None,
+        None,
+        Some(profile),
+    )
+}
+
+fn switch_flow_default_model(state: &TuiState, provider: ProviderId) -> String {
+    match state
+        .switch_flow
+        .as_ref()
+        .filter(|flow| flow.provider == provider)
+    {
+        Some(flow) => switch_provider_config(state, provider, &flow.profile).model,
+        None => fresh_thread_provider_config(state, provider).model,
+    }
+}
+
+/// Opens the model list for the profile chosen in the `/switch` flow. The
+/// live catalog request names that profile so the models come from it, not
+/// from the thread's effective profile before the switch.
+fn open_switch_model_picker(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    provider: ProviderId,
+    profile: &str,
+) {
+    state.invalidate_config();
+    let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
+    let configured = switch_provider_config(state, provider, profile).model;
+    let same_binding = provider == state.thread.current_provider
+        && thread_profile(state, provider).unwrap_or_default() == profile;
+    let current = if same_binding {
+        state.thread.current_model.clone()
+    } else {
+        None
+    };
+    let mut models: Vec<String> = crate::models::catalog(provider)
+        .iter()
+        .map(|model| model.to_string())
+        .collect();
+    for extra in [Some(configured.clone()), current.clone()]
+        .into_iter()
+        .flatten()
+    {
+        if !models.contains(&extra) {
+            models.insert(0, extra);
+        }
+    }
+    let selected = current
+        .or(Some(configured))
+        .and_then(|active| models.iter().position(|model| *model == active))
+        .unwrap_or(0);
+    state.model_efforts.clear();
+    state.model_request_id = state.model_request_id.wrapping_add(1);
+    let _ = engine_command_sender.send(EngineCommand::ListModels {
+        thread_id: state.thread.id.clone(),
+        provider,
+        request_id: state.model_request_id,
+        profile: Some(profile.to_string()),
+    });
+    state.overlay = Overlay::ModelPicker {
+        provider,
+        models,
+        selected,
+        filter: String::new(),
+        switch_mode: true,
+    };
+}
+
+/// Opens the effort step for the model picked in the `/switch` flow, offering
+/// the levels that model reported and falling back to the provider list when
+/// the harness published none.
+fn open_switch_effort_picker(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    provider: ProviderId,
+    profile: String,
+    model: String,
+) {
+    if !provider.supports_effort() {
+        perform_switch_selection(state, store, provider, profile, model, None);
+        return;
+    }
+    let reported = state.model_efforts.get(&model).cloned().unwrap_or_default();
+    let levels = crate::models::model_effort_choices(provider, &reported);
+    let selected = if provider == state.thread.current_provider {
+        state
+            .thread
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| levels.iter().position(|level| level == effort))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    state.overlay = Overlay::SwitchEffortPicker {
+        provider,
+        profile,
+        model,
+        levels,
+        selected,
+    };
+}
+
+/// Applies the full `/switch` picker choice: provider, profile pin, model, and
+/// effort land together so a failed write cannot leave the thread half
+/// switched.
+fn perform_switch_selection(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    provider: ProviderId,
+    profile: String,
+    model: String,
+    effort: Option<String>,
+) {
+    state.switch_flow = None;
+    if let Some(reason) = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.provider_denial(&provider.into()))
+    {
+        state.notice = Some(reason);
+        state.overlay = Overlay::None;
+        return;
+    }
+    if let Some(hint) = crate::doctor::missing_provider_hint(provider) {
+        state.notice = Some(hint);
+        state.overlay = Overlay::None;
+        return;
+    }
+    let profile_label = if profile.is_empty() {
+        "default".to_string()
+    } else {
+        profile.clone()
+    };
+    let result = {
+        let guard = store.lock().unwrap();
+        ensure_persisted(&guard, &mut state.thread).and_then(|()| {
+            guard.apply_thread_switch(
+                &state.thread.id,
+                provider,
+                &profile,
+                &model,
+                effort.as_deref(),
+            )
+        })
+    };
+    match result {
+        Ok(()) => {
+            state.thread.provider_key = provider.into();
+            state.thread.current_provider = provider;
+            state.thread.current_model = Some(model.clone());
+            state.thread.model_explicit = true;
+            state.thread.reasoning_effort = effort.clone();
+            state.thread.session_mode = SessionMode::Single;
+            state.context_windows.remove(&state.thread.id);
+            state.context_used.remove(&state.thread.id);
+            state.rate_limits.remove(&provider);
+            state
+                .live_rate_limits
+                .retain(|key, _| key.builtin() != Some(provider));
+            state.limits_request_id = state.limits_request_id.wrapping_add(1);
+            state.limits_refreshing = None;
+            state.invalidate_config();
+            state.sync_active_tab();
+            state.permission_mode = fresh_thread_provider_config(state, provider).permission_mode;
+            let label = match effort.as_deref() {
+                Some(effort) => format!("{provider}/{model} ({profile_label}, effort {effort})"),
+                None => format!("{provider}/{model} ({profile_label})"),
+            };
+            let existing = crate::provider_runtime::current_session(
+                &store.lock().unwrap(),
+                &state.home,
+                &state.thread,
+                provider,
+            )
+            .unwrap_or(None);
+            state.notice = Some(match existing {
+                Some(session) => format!(
+                    "single harness: {label}, resuming native session {}",
+                    &session.native_session_id[..8.min(session.native_session_id.len())]
+                ),
+                None => {
+                    format!("single harness: {label}. First turn carries a context handoff.")
+                }
+            });
+            state.overlay = Overlay::None;
+        }
+        Err(error) => {
+            state.notice = Some(format!("switch failed: {error}"));
+            state.overlay = Overlay::None;
+        }
+    }
 }
 
 /// `/model` starts at the harness list so every built-in catalog is one
@@ -32839,6 +33279,7 @@ fn apply_switch_agent(
     store: &Arc<Mutex<BatonStore>>,
     key: &crate::types::ProviderKey,
 ) {
+    state.switch_flow = None;
     if let Some(reason) = state
         .policy
         .as_ref()
@@ -32903,6 +33344,7 @@ fn perform_switch(
     provider: ProviderId,
     model: Option<String>,
 ) {
+    state.switch_flow = None;
     if let Some(reason) = state
         .policy
         .as_ref()
@@ -33147,6 +33589,156 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
             "a add, s registry, enter select, esc cancel",
             "a add, s registry, enter, esc",
             "a add, enter, esc",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_switch_profile_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    provider: ProviderId,
+    selected: usize,
+) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let (rows, active) = switch_profile_rows(state, provider);
+    let cooling = profile_cooldowns(state, provider);
+    let signed_out = profile_sign_out_keys(state, provider);
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let now = chrono::Utc::now();
+    let count = rows.len().max(1);
+    let selected = selected.min(count - 1);
+    let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
+    let start = if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    };
+    let title = fit_picker_header(
+        &[
+            &format!("Switch profile: {provider}, {}/{}", selected + 1, count),
+            &format!("Profile: {provider}, {}/{}", selected + 1, count),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let auth = if row == "default" {
+            file.providers.get(provider.as_str())
+        } else {
+            file.profiles
+                .get(provider.as_str())
+                .and_then(|profiles| profiles.get(row))
+        };
+        let detail = auth
+            .map(describe_auth_entry)
+            .unwrap_or_else(|| "not configured".to_string());
+        let detail = if let Some(until) = cooling.get(profile_key(row)) {
+            format!(
+                "{detail}  cooling {}",
+                rate_limit_reset(Some(*until), now).trim_start_matches(", ")
+            )
+        } else {
+            detail
+        };
+        let detail = if signed_out.contains(profile_key(row)) {
+            format!("{detail}  signed out, pick to reuse")
+        } else {
+            detail
+        };
+        let is_active = match (&active, row.as_str()) {
+            (Some(name), row) => name == row,
+            (None, row) => row == "default",
+        };
+        let marker = if is_active { "●" } else { " " };
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {marker} {row}  {detail}"),
+            style,
+        ));
+    }
+    let footer = fit_picker_header(
+        &["↑↓ select, enter next, esc back", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_switch_effort_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    model: &str,
+    levels: &[String],
+    selected: usize,
+) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let count = levels.len().max(1);
+    let selected = selected.min(count - 1);
+    let title = fit_picker_header(
+        &[&format!(
+            "Effort: {provider}/{model}, {}/{}",
+            selected + 1,
+            count
+        )],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(
+        title,
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    for (index, level) in levels.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let label = match level.as_str() {
+            "default" => "default (harness/model default)",
+            "persistent" => "persistent (long-running)",
+            other => other,
+        };
+        lines.push(Line::styled(format!("{cursor} {label}"), style));
+    }
+    let footer = fit_picker_header(
+        &[
+            "↑↓ select, enter switch, esc cancel, ← models",
+            "↑↓, enter, esc",
         ],
         inner_width,
     );
@@ -33562,8 +34154,27 @@ fn draw_model_picker(
     selected: usize,
     filter: &str,
 ) {
-    let configured = thread_provider_config(state, provider).model;
-    let selected_model = if state.thread.current_provider == provider {
+    let switch_mode = matches!(
+        &state.overlay,
+        Overlay::ModelPicker {
+            provider: current,
+            switch_mode: true,
+            ..
+        } if *current == provider
+    );
+    let flow = if switch_mode {
+        state
+            .switch_flow
+            .as_ref()
+            .filter(|flow| flow.provider == provider)
+    } else {
+        None
+    };
+    let configured = match flow {
+        Some(flow) => switch_provider_config(state, provider, &flow.profile).model,
+        None => thread_provider_config(state, provider).model,
+    };
+    let selected_model = if flow.is_none() && state.thread.current_provider == provider {
         state.thread.current_model.clone().unwrap_or(configured)
     } else {
         configured
@@ -33587,8 +34198,20 @@ fn draw_model_picker(
         selected.min(filtered.len() - 1) + 1
     };
     let inner_width = area.width.saturating_sub(2) as usize;
+    let profile_note = flow
+        .map(|flow| {
+            if flow.profile.is_empty() {
+                ", default profile".to_string()
+            } else {
+                format!(", profile {}", flow.profile)
+            }
+        })
+        .unwrap_or_default();
     let title = fit_picker_header(
-        &[&format!("Model: {provider}, {position}/{}", filtered.len())],
+        &[&format!(
+            "Model: {provider}{profile_note}, {position}/{}",
+            filtered.len()
+        )],
         inner_width,
     );
     let mut lines: Vec<Line> = vec![Line::styled(
@@ -48725,6 +49348,8 @@ mod tests {
             queued_messages,
             queue_edit_draft_saved: false,
             queue_edit_target: None,
+            switch_flow: None,
+            model_efforts: Default::default(),
             goal: None,
             goal_paused: false,
             custom_commands: Vec::new(),
@@ -55417,6 +56042,7 @@ mod tests {
                 provider: ProviderId::Codex,
                 request_id,
                 models: vec!["selected-model".into(), "live-model".into()],
+                efforts: Default::default(),
                 live: 2,
                 cached: 0,
                 cached_age: None,
@@ -55477,6 +56103,7 @@ mod tests {
                 provider: ProviderId::Codex,
                 request_id,
                 models: vec!["live-model".into()],
+                efforts: Default::default(),
                 live: 1,
                 cached: 0,
                 cached_age: None,
@@ -55563,6 +56190,7 @@ mod tests {
                 provider: ProviderId::Codex,
                 request_id,
                 models: vec!["cached-model".into()],
+                efforts: Default::default(),
                 live: 0,
                 cached: 1,
                 cached_age: Some(std::time::Duration::from_secs(7200)),
@@ -55597,6 +56225,7 @@ mod tests {
                 provider: ProviderId::Codex,
                 request_id: 1,
                 models: vec!["stale-model".into()],
+                efforts: Default::default(),
                 live: 1,
                 cached: 0,
                 cached_age: None,
@@ -55618,6 +56247,7 @@ mod tests {
                 provider: ProviderId::Codex,
                 request_id: 2,
                 models: vec!["fresh-model".into()],
+                efforts: Default::default(),
                 live: 1,
                 cached: 0,
                 cached_age: None,
@@ -56479,6 +57109,14 @@ mod tests {
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(
             state.overlay,
+            Overlay::SwitchProfilePicker {
+                provider: ProviderId::Codex,
+                ..
+            }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
             Overlay::ModelPicker {
                 provider: ProviderId::Codex,
                 switch_mode: true,
@@ -56507,6 +57145,22 @@ mod tests {
         handle_command(&mut state, &store, &sender, "/switch");
         handle_key(&mut state, &store, &sender, key(KeyCode::Down));
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let selected = match &state.overlay {
+            Overlay::SwitchProfilePicker {
+                provider, selected, ..
+            } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                *selected
+            }
+            _ => panic!("expected the codex profile step"),
+        };
+        let (rows, _) = switch_profile_rows(&state, ProviderId::Codex);
+        assert_eq!(
+            rows.get(selected).map(String::as_str),
+            Some("work"),
+            "the profile step preselects the thread pin, not the global active profile: {rows:?}"
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
             Overlay::ModelPicker {
                 provider, models, ..
@@ -56524,6 +57178,443 @@ mod tests {
             }
             _ => panic!("expected the codex model picker"),
         }
+    }
+
+    fn switch_select_model(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        model: &str,
+    ) {
+        let index = match &state.overlay {
+            Overlay::ModelPicker { models, filter, .. } => {
+                let filtered = model_filter_indices(models, filter);
+                *filtered
+                    .iter()
+                    .find(|candidate| models[**candidate] == model)
+                    .expect("model is in the picker")
+            }
+            _ => panic!("expected the model picker"),
+        };
+        let mut steps = 0;
+        loop {
+            let selected = match &state.overlay {
+                Overlay::ModelPicker {
+                    models,
+                    filter,
+                    selected,
+                    ..
+                } => {
+                    let filtered = model_filter_indices(models, filter);
+                    filtered.get(*selected).copied().unwrap_or(usize::MAX)
+                }
+                _ => panic!("expected the model picker"),
+            };
+            if selected == index {
+                break;
+            }
+            steps += 1;
+            assert!(steps < 64, "the target model never got selected");
+            handle_key(state, store, sender, key(KeyCode::Down));
+        }
+        handle_key(state, store, sender, key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn switch_flow_walks_harness_profile_model_and_effort() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"personal"},"defaultModels":{"codex":"global-default","codex/work":"work-default","codex/personal":"personal-default"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/switch");
+        assert!(matches!(state.overlay, Overlay::SwitchPicker { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let (rows, active) = switch_profile_rows(&state, ProviderId::Codex);
+        assert_eq!(active.as_deref(), Some("personal"));
+        let selected = match &state.overlay {
+            Overlay::SwitchProfilePicker {
+                provider, selected, ..
+            } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                *selected
+            }
+            _ => panic!("expected the codex profile step"),
+        };
+        assert_eq!(rows.get(selected).map(String::as_str), Some("personal"));
+        let work = rows.iter().position(|row| row == "work").expect("work row");
+        for _ in 0..(work + rows.len() - selected) % rows.len() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::ModelPicker {
+                provider,
+                models,
+                switch_mode,
+                ..
+            } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert!(switch_mode);
+                assert_eq!(
+                    models.first().map(String::as_str),
+                    Some("work-default"),
+                    "the selected profile's default model leads the list: {models:?}"
+                );
+                assert!(
+                    !models.iter().any(|model| model == "personal-default"),
+                    "the global active profile's model must not leak in: {models:?}"
+                );
+            }
+            _ => panic!("expected the codex model picker"),
+        }
+        let mut listed_profile = None;
+        while let Ok(command) = receiver.try_recv() {
+            if let EngineCommand::ListModels { profile, .. } = command {
+                listed_profile = profile;
+            }
+        }
+        assert_eq!(
+            listed_profile.as_deref(),
+            Some("work"),
+            "the live catalog request names the selected profile"
+        );
+        let request_id = state.model_request_id;
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ModelsLoaded {
+                thread_id,
+                provider: ProviderId::Codex,
+                request_id,
+                models: vec!["gpt-6.4".to_string()],
+                efforts: [(
+                    "gpt-6.4".to_string(),
+                    vec!["low".to_string(), "high".to_string(), "ultra".to_string()],
+                )]
+                .into_iter()
+                .collect(),
+                live: 1,
+                cached: 0,
+                cached_age: None,
+                error: None,
+            },
+            &sender,
+        );
+        match &state.overlay {
+            Overlay::ModelPicker { models, .. } => {
+                assert!(models.iter().any(|model| model == "gpt-6.4"), "{models:?}");
+                assert!(
+                    models.iter().any(|model| model == "work-default"),
+                    "the profile default stays ahead of the live list: {models:?}"
+                );
+                assert!(
+                    !models.iter().any(|model| model == "personal-default"),
+                    "{models:?}"
+                );
+            }
+            _ => panic!("expected the codex model picker"),
+        }
+        switch_select_model(&mut state, &store, &sender, "gpt-6.4");
+        let levels = match &state.overlay {
+            Overlay::SwitchEffortPicker {
+                levels, selected, ..
+            } => {
+                assert_eq!(*selected, 0);
+                levels.clone()
+            }
+            _ => panic!("expected the effort step"),
+        };
+        assert_eq!(
+            levels,
+            vec!["default", "low", "high", "ultra", "persistent"],
+            "the effort rows come from the selected model, plus Baton's Codex extension"
+        );
+        for _ in 0..3 {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.current_provider, ProviderId::Codex);
+        assert_eq!(state.thread.current_model.as_deref(), Some("gpt-6.4"));
+        assert!(state.thread.model_explicit);
+        assert_eq!(state.thread.reasoning_effort.as_deref(), Some("ultra"));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the switch pins the thread to the chosen profile"
+        );
+        let persisted = store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .expect("persisted");
+        assert_eq!(persisted.current_provider, ProviderId::Codex);
+        assert_eq!(persisted.current_model.as_deref(), Some("gpt-6.4"));
+        assert_eq!(persisted.reasoning_effort.as_deref(), Some("ultra"));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("single harness: codex/gpt-6.4 (work, effort ultra)"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn switch_flow_refuses_a_cooling_profile() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let future = (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339();
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown_for(ProviderId::Codex, "work", None, &future)
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/switch codex");
+        let selected = match &state.overlay {
+            Overlay::SwitchProfilePicker {
+                provider, selected, ..
+            } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                *selected
+            }
+            _ => panic!("expected the codex profile step"),
+        };
+        let (rows, _) = switch_profile_rows(&state, ProviderId::Codex);
+        assert_eq!(
+            rows.get(selected).map(String::as_str),
+            Some("default"),
+            "the picker starts on a usable row instead of the cooling profile"
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("codex profile work is cooling"),
+            "{:?}",
+            state.notice
+        );
+        assert!(matches!(state.overlay, Overlay::SwitchProfilePicker { .. }));
+        assert_eq!(state.thread.current_provider, ProviderId::Claude);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn switch_flow_back_and_escape_leave_the_thread_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/switch codex");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::ModelPicker { .. }));
+        assert!(state.switch_flow.is_some());
+        handle_key(&mut state, &store, &sender, key(KeyCode::Left));
+        assert!(matches!(
+            state.overlay,
+            Overlay::SwitchProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 0,
+                ..
+            }
+        ));
+        assert!(
+            state.switch_flow.is_none(),
+            "stepping back to the profile list ends the model-stage flow"
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(state.switch_flow.is_none());
+        let selected = match &state.overlay {
+            Overlay::SwitchPicker { selected } => *selected,
+            _ => panic!("expected the harness list"),
+        };
+        assert_eq!(
+            switch_targets(&state)
+                .get(selected)
+                .and_then(|target| target.builtin()),
+            Some(ProviderId::Codex)
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.switch_flow.is_none());
+        assert_eq!(state.thread.current_provider, ProviderId::Claude);
+        assert_eq!(state.thread.current_model, None);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn switch_flow_falls_back_to_provider_efforts_and_skips_effortless_harnesses() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/switch codex");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let levels = match &state.overlay {
+            Overlay::SwitchEffortPicker { levels, .. } => levels.clone(),
+            _ => panic!("expected the effort step"),
+        };
+        assert_eq!(
+            levels,
+            crate::types::effort_values(&ProviderId::Codex.into())
+                .iter()
+                .map(|level| (*level).to_string())
+                .collect::<Vec<_>>(),
+            "no reported efforts fall back to the provider list"
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.current_provider, ProviderId::Claude);
+
+        handle_command(&mut state, &store, &sender, "/switch opencode");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
+            matches!(state.overlay, Overlay::None),
+            "a harness without effort commits right after the model step"
+        );
+        assert_eq!(state.thread.current_provider, ProviderId::OpenCode);
+        assert_eq!(state.thread.reasoning_effort, None);
+    }
+
+    #[test]
+    fn switch_flow_escape_cancels_and_does_not_leak_into_model_picker() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/switch codex");
+        let rows = match &state.overlay {
+            Overlay::SwitchProfilePicker { provider, .. } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                switch_profile_rows(&state, *provider).0
+            }
+            _ => panic!("expected the codex profile step"),
+        };
+        assert!(rows.len() >= 2, "{rows:?}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ModelPicker {
+                switch_mode: true,
+                ..
+            }
+        ));
+        assert!(state.switch_flow.is_some());
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(
+            state.switch_flow.is_none(),
+            "an escaped switch flow must not survive"
+        );
+
+        handle_command(&mut state, &store, &sender, "/model");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ModelPicker {
+                switch_mode: false,
+                ..
+            }
+        ));
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(
+            !text.contains("profile "),
+            "a cancelled switch must not label /model with its profile: {text}"
+        );
+        assert_eq!(state.thread.current_provider, ProviderId::Claude);
+        assert_eq!(state.thread.current_model, None);
+    }
+
+    #[test]
+    fn switch_profile_and_effort_pickers_fit_a_narrow_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/switch codex");
+        let profile_view = buffer_lines(&render_state(&state, 32, 32)).join("\n");
+        assert!(
+            profile_view.contains("Switch profile: codex"),
+            "the narrow profile header still names the harness: {profile_view}"
+        );
+        assert!(
+            profile_view.contains("↑↓, enter, esc"),
+            "the compact profile footer keeps its keys at thirty-two columns: {profile_view}"
+        );
+        assert!(
+            profile_view.lines().all(|line| line.chars().count() <= 32),
+            "the profile picker never paints past its frame: {profile_view}"
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let effort_view = buffer_lines(&render_state(&state, 32, 32)).join("\n");
+        assert!(
+            effort_view.contains("Effort: codex/"),
+            "the narrow effort header still names the model: {effort_view}"
+        );
+        assert!(
+            effort_view.contains("↑↓, enter, esc"),
+            "the compact effort footer keeps its keys: {effort_view}"
+        );
+        assert!(
+            effort_view.lines().all(|line| line.chars().count() <= 32),
+            "the effort picker never paints past its frame: {effort_view}"
+        );
     }
 
     #[test]
@@ -79103,7 +80194,21 @@ exit 1
             "Enter must run the switch, not complete it to a model: {}",
             state.input
         );
-        assert_eq!(state.thread.current_provider, ProviderId::Codex);
+        assert!(
+            matches!(
+                state.overlay,
+                Overlay::SwitchProfilePicker {
+                    provider: ProviderId::Codex,
+                    ..
+                }
+            ),
+            "Enter runs the switch flow instead of completing the hint to a model"
+        );
+        assert_eq!(
+            state.thread.current_provider,
+            ProviderId::Claude,
+            "the switch commits only after the effort step"
+        );
         assert_eq!(state.thread.current_model, None);
     }
 
@@ -91947,6 +93052,16 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.set_session_mode(&store, SessionMode::Orchestrate);
         handle_command(&mut state, &store, &engine_command_sender, "/switch claude");
+        // harness -> profile -> model -> effort
+        for _ in 0..3 {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Enter),
+            );
+        }
+        assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(state.thread.session_mode, SessionMode::Single);
         assert_eq!(
             store

@@ -286,6 +286,26 @@ def wait_for(fd: int, needle: str, timeout: float, transcript: bytearray) -> boo
     return False
 
 
+def walk_switch_flow(
+    fd: int,
+    harness: str,
+    transcript: bytearray,
+    effort: bool = True,
+    settle: float = 0.3,
+) -> None:
+    """Run `/switch <harness>` and confirm the profile, model, and effort rows.
+
+    The Down/Up pair before each Enter disarms the held-key view-transition
+    guard, so the walk confirms the preselected row without waiting out the
+    one-second window after every picker.
+    """
+    os.write(fd, f"/switch {harness}\r".encode())
+    pump(fd, settle, transcript)
+    for _ in range(3 if effort else 2):
+        os.write(fd, b"\x1b[B\x1b[A\r")
+        pump(fd, settle, transcript)
+
+
 def debug(message: str) -> None:
     if os.environ.get("BATON_VERIFY_DEBUG"):
         print(f"[probe] {message}", file=sys.stderr, flush=True)

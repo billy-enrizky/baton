@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::types::ProviderId;
@@ -15,10 +16,65 @@ const MAX_MODEL_CACHE_BYTES: u64 = 256 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCatalog {
     pub models: Vec<String>,
+    /// Model id -> the reasoning efforts the harness reported for that model.
+    /// Empty for models that only came from the cache or the static catalog.
+    pub efforts: BTreeMap<String, Vec<String>>,
     pub live: usize,
     pub cached: usize,
     pub cached_age: Option<std::time::Duration>,
     pub error: Option<String>,
+}
+
+/// One model a harness offered in a live catalog together with the reasoning
+/// efforts it advertises for it. An empty `efforts` list means the harness
+/// reported no per-model levels, so the picker falls back to the provider
+/// list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelListing {
+    pub id: String,
+    pub efforts: Vec<String>,
+}
+
+impl ModelListing {
+    pub fn id_only(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            efforts: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for ModelListing {
+    fn from(id: String) -> Self {
+        Self::id_only(id)
+    }
+}
+
+/// The effort rows the `/switch` effort step offers for one model: `default`,
+/// the levels the harness reported for that model, then Baton's Codex-only
+/// `persistent` extension. A model with no reported levels falls back to the
+/// provider's own list.
+pub fn model_effort_choices(provider: ProviderId, reported: &[String]) -> Vec<String> {
+    let mut levels = vec!["default".to_string()];
+    for level in reported {
+        let Some(level) = crate::types::normalize_reasoning_effort(level) else {
+            continue;
+        };
+        if crate::types::is_effort_clear(&level) || levels.iter().any(|known| known == &level) {
+            continue;
+        }
+        levels.push(level);
+    }
+    if levels.len() == 1 {
+        return crate::types::effort_values(&provider.into())
+            .iter()
+            .map(|level| (*level).to_string())
+            .collect();
+    }
+    if provider == ProviderId::Codex && !levels.iter().any(|level| level == "persistent") {
+        levels.push("persistent".to_string());
+    }
+    levels
 }
 
 pub fn catalog(provider: ProviderId) -> &'static [&'static str] {
@@ -972,5 +1028,41 @@ mod tests {
             Some("b90a7eabd017798e")
         )
         .is_empty());
+    }
+
+    #[test]
+    fn model_effort_choices_follow_the_reported_model_levels() {
+        let reported = vec!["low".to_string(), "high".to_string(), "ultra".to_string()];
+        assert_eq!(
+            model_effort_choices(ProviderId::Codex, &reported),
+            vec!["default", "low", "high", "ultra", "persistent"],
+            "reported levels come first, then Baton's Codex-only persistent row"
+        );
+        assert!(
+            !model_effort_choices(ProviderId::Codex, &reported).contains(&"xhigh".to_string()),
+            "levels the model did not report are not offered"
+        );
+
+        let with_none = vec!["none".to_string(), "low".to_string(), "none".to_string()];
+        assert_eq!(
+            model_effort_choices(ProviderId::Codex, &with_none),
+            vec!["default", "low", "persistent"],
+            "a model-reported none collapses into default and duplicates are dropped"
+        );
+
+        assert_eq!(
+            model_effort_choices(ProviderId::Codex, &[]),
+            crate::types::effort_values(&ProviderId::Codex.into()).to_vec(),
+            "no reported levels fall back to the provider list"
+        );
+        assert_eq!(
+            model_effort_choices(ProviderId::Claude, &[]),
+            crate::types::effort_values(&ProviderId::Claude.into()).to_vec()
+        );
+        assert_eq!(
+            model_effort_choices(ProviderId::Claude, &["high".to_string()]),
+            vec!["default", "high"],
+            "providers without a Codex extension keep only the reported levels"
+        );
     }
 }

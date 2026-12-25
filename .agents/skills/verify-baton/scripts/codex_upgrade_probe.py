@@ -15,7 +15,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from tui_probe import Screen, pump, reap, set_size, wait_for  # noqa: E402
+from tui_probe import Screen, pump, reap, set_size, wait_for, walk_switch_flow  # noqa: E402
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
@@ -130,8 +130,7 @@ def main() -> int:
     try:
         checks["ready"] = wait_for(master, "Ask anything", 20, transcript)
         pump(master, 2.0, transcript)
-        os.write(master, b"/switch codex\r")
-        pump(master, 1.2, transcript)
+        walk_switch_flow(master, "codex", transcript, effort=True, settle=0.5)
         os.write(master, b"first message\r")
         checks["first reply"] = wait_screen(
             master, "reply-v1", 12, transcript, args.width, args.height

@@ -4203,6 +4203,39 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Applies a `/switch` selection as one transaction: provider, model,
+    /// effort, single mode, and the profile pin move together. A failed pin
+    /// write rolls back the thread row instead of leaving it half switched.
+    pub fn apply_thread_switch(
+        &self,
+        id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+        profile: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
+        let now = now_iso();
+        let transaction = self.write()?;
+        let changed = transaction.execute(
+            "UPDATE threads SET current_provider = ?, current_model = ?, model_explicit = 1, reasoning_effort = ?, session_mode = 'single', updated_at = ? WHERE id = ?",
+            params![provider.as_str(), model, effort, now, id],
+        )?;
+        if changed != 1 {
+            anyhow::bail!("thread {id} not found");
+        }
+        transaction.execute(
+            r#"INSERT INTO thread_profiles (thread_id, provider, profile, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT (thread_id, provider) DO UPDATE SET
+                 profile = excluded.profile,
+                 updated_at = excluded.updated_at"#,
+            params![id, provider.as_str(), profile, now],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn set_thread_permission_mode(&self, id: &str, mode: PermissionMode) -> Result<()> {
         self.write_execute(
             "UPDATE threads SET permission_mode = ?, updated_at = ? WHERE id = ?",
@@ -10519,6 +10552,89 @@ mod tests {
         let row = store.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(row.current_model.as_deref(), Some("explicit"));
         assert!(row.model_explicit, "an explicit model stays explicit");
+    }
+
+    #[test]
+    fn apply_thread_switch_writes_the_thread_and_profile_pin_together() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "switch".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_session_mode(&thread.id, SessionMode::Orchestrate)
+            .unwrap();
+        store
+            .apply_thread_switch(
+                &thread.id,
+                ProviderId::Codex,
+                "work",
+                "gpt-6.4",
+                Some("high"),
+            )
+            .unwrap();
+        let row = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(row.current_provider, ProviderId::Codex);
+        assert_eq!(row.current_model.as_deref(), Some("gpt-6.4"));
+        assert!(row.model_explicit);
+        assert_eq!(row.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(row.session_mode, SessionMode::Single);
+        assert_eq!(
+            store
+                .get_thread_profile(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
+    }
+
+    #[test]
+    fn apply_thread_switch_rolls_back_when_the_pin_write_fails() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "rollback".into(),
+                cwd: "/tmp".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_session_mode(&thread.id, SessionMode::Orchestrate)
+            .unwrap();
+        store
+            .db
+            .execute(
+                "CREATE TRIGGER reject_profile_pin BEFORE INSERT ON thread_profiles BEGIN SELECT RAISE(ABORT, 'pin failed'); END",
+                [],
+            )
+            .unwrap();
+        assert!(store
+            .apply_thread_switch(
+                &thread.id,
+                ProviderId::Codex,
+                "work",
+                "gpt-6.4",
+                Some("high"),
+            )
+            .is_err());
+        let row = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(row.current_provider, ProviderId::Claude);
+        assert_eq!(row.current_model, None);
+        assert_eq!(row.reasoning_effort, None);
+        assert_eq!(row.session_mode, SessionMode::Orchestrate);
+        assert_eq!(
+            store
+                .get_thread_profile(&thread.id, ProviderId::Codex)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

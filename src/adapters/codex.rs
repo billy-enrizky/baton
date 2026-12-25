@@ -1275,6 +1275,37 @@ fn file_change_tool(changes: &[Value]) -> &'static str {
     }
 }
 
+/// The reasoning efforts a `model/list` entry advertises. The app-server
+/// sends camelCase `supportedReasoningEfforts`; a model catalog file uses the
+/// snake_case `supported_reasoning_levels` with an `effort` field.
+fn model_efforts(model: &Value) -> Vec<String> {
+    let entries = model
+        .get("supportedReasoningEfforts")
+        .or_else(|| model.get("supported_reasoning_levels"))
+        .and_then(Value::as_array);
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+    let mut efforts: Vec<String> = Vec::new();
+    for entry in entries {
+        let level = entry
+            .get("reasoningEffort")
+            .or_else(|| entry.get("reasoning_effort"))
+            .or_else(|| entry.get("effort"))
+            .and_then(Value::as_str);
+        let Some(level) = level.and_then(crate::types::normalize_reasoning_effort) else {
+            continue;
+        };
+        if !efforts.iter().any(|known| known == &level) {
+            efforts.push(level);
+        }
+        if efforts.len() == 16 {
+            break;
+        }
+    }
+    efforts
+}
+
 /// The configured reasoning effort an item reports, when it names one. Newer
 /// app-servers use `reasoningEffort`; older records carried the snake_case key.
 /// A transient provider error the app server says it will retry. The kind
@@ -1536,12 +1567,15 @@ impl BatonAdapter for CodexAdapter {
         }))
     }
 
-    async fn list_models(&mut self, input: ModelListInput) -> Result<Vec<String>> {
+    async fn list_models(
+        &mut self,
+        input: ModelListInput,
+    ) -> Result<Vec<crate::models::ModelListing>> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("model-list");
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         self.ensure_initialized(&runtime).await?;
-        let mut models: Vec<String> = Vec::new();
+        let mut models: Vec<crate::models::ModelListing> = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
             let mut params = json!({ "limit": 200 });
@@ -1564,8 +1598,11 @@ impl BatonAdapter for CodexAdapter {
                         .and_then(Value::as_str)
                         .filter(|slug| !slug.is_empty());
                     if let Some(slug) = slug {
-                        if !models.iter().any(|known| known == slug) {
-                            models.push(slug.to_string());
+                        if !models.iter().any(|known| known.id == slug) {
+                            models.push(crate::models::ModelListing {
+                                id: slug.to_string(),
+                                efforts: model_efforts(model),
+                            });
                         }
                     }
                 }
@@ -3061,5 +3098,28 @@ mod tests {
         assert!(tool_arguments_detail(&json!({}), 160).is_none());
         assert!(tool_arguments_detail(&json!("plain"), 160).is_none());
         assert!(tool_arguments_detail(&json!({"only": null}), 160).is_none());
+    }
+
+    #[test]
+    fn model_efforts_reads_camel_and_snake_levels_and_drops_invalid_entries() {
+        let camel = json!({
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "low" },
+                { "reasoningEffort": " HIGH " },
+                { "reasoningEffort": "low" },
+                { "reasoningEffort": "bad level" },
+                { "description": "missing level" }
+            ]
+        });
+        assert_eq!(model_efforts(&camel), vec!["low", "high"]);
+        let snake = json!({
+            "supported_reasoning_levels": [
+                { "effort": "medium" },
+                { "effort": "none" }
+            ]
+        });
+        assert_eq!(model_efforts(&snake), vec!["medium", "none"]);
+        assert!(model_efforts(&json!({ "model": "plain" })).is_empty());
+        assert!(model_efforts(&json!({ "supportedReasoningEfforts": "low" })).is_empty());
     }
 }

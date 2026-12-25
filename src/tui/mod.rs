@@ -347,7 +347,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/snippets",
         "list, add, or remove project prompt commands",
     ),
-    ("/copy", "copy the latest assistant reply to the clipboard"),
+    ("/copy", "copy a response, code block, or quote to the clipboard"),
     ("/clear", "clear panels and notices"),
     ("/quit", "exit baton"),
     ("/exit", "exit baton; alias for /quit"),
@@ -448,10 +448,11 @@ struct RunChoice {
     label: String,
 }
 
-struct ReplyChoice {
-    /// Position from the end, so 1 is the newest reply.
-    position: usize,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopyChoice {
+    label: String,
     text: String,
+    preview: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1984,7 +1985,7 @@ enum Overlay {
     },
     CopyPicker {
         selected: usize,
-        replies: Vec<ReplyChoice>,
+        choices: Vec<CopyChoice>,
     },
     RunPicker {
         selected: usize,
@@ -10192,6 +10193,76 @@ fn assistant_reply_count(state: &TuiState) -> usize {
         .count()
 }
 
+fn sanitize_copy_text(text: &str) -> String {
+    let stripped = crate::sanitize::strip_terminal_sequences(text);
+    let mut output = String::with_capacity(stripped.len());
+    let mut characters = stripped.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' && characters.peek() == Some(&'\n') {
+            output.push(character);
+        } else if crate::sanitize::is_forbidden_control(character) {
+            output.push(crate::sanitize::REPLACEMENT);
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
+fn copy_preview(text: &str) -> Option<String> {
+    const MAX_GRAPHEMES: usize = 72;
+    let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
+    let graphemes: Vec<&str> =
+        unicode_segmentation::UnicodeSegmentation::graphemes(line, true).collect();
+    if graphemes.len() <= MAX_GRAPHEMES {
+        return Some(line.to_string());
+    }
+    let mut preview = graphemes[..MAX_GRAPHEMES - 3].concat();
+    preview.push_str("...");
+    Some(preview)
+}
+
+fn copy_choices_for_reply(reply: &str) -> Vec<CopyChoice> {
+    let reply = sanitize_copy_text(reply);
+    let mut choices = vec![CopyChoice {
+        label: "Whole response".to_string(),
+        preview: copy_preview(&reply),
+        text: reply.clone(),
+    }];
+    for target in markdown::extract_copy_targets(&reply) {
+        let (label, content) = match target {
+            markdown::CopyTarget::Code { language, content } => {
+                let label = language.map_or_else(
+                    || "Code block".to_string(),
+                    |language| format!("{language} code"),
+                );
+                (label, sanitize_copy_text(&content))
+            }
+            markdown::CopyTarget::Quote(content) => {
+                let content = sanitize_copy_text(&content);
+                if content.trim().is_empty() {
+                    continue;
+                }
+                ("Blockquote".to_string(), content)
+            }
+        };
+        choices.push(CopyChoice {
+            preview: copy_preview(&content),
+            label,
+            text: content,
+        });
+    }
+    choices
+}
+
+fn copy_choice_notice(choice: &CopyChoice) -> String {
+    format!(
+        "copied {} ({} chars)",
+        choice.label.to_lowercase(),
+        choice.text.chars().count()
+    )
+}
+
 /// The stored usage line separates choices with `|` because `usage_verbs`
 /// parses it. The composer shows the same line with commas so it reads as
 /// prose instead of a syntax notation.
@@ -17276,46 +17347,44 @@ fn handle_key(
                 }
             }
         }
-        Overlay::CopyPicker { selected, replies } => match key.code {
+        Overlay::CopyPicker { selected, choices } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
-                if !replies.is_empty() {
-                    let new_selected = (selected + replies.len() - 1) % replies.len();
+                if !choices.is_empty() {
+                    let new_selected = (selected + choices.len() - 1) % choices.len();
                     state.overlay = Overlay::CopyPicker {
                         selected: new_selected,
-                        replies,
+                        choices,
                     };
                 }
             }
             KeyCode::Down => {
-                if !replies.is_empty() {
-                    let new_selected = (selected + 1) % replies.len();
+                if !choices.is_empty() {
+                    let new_selected = (selected + 1) % choices.len();
                     state.overlay = Overlay::CopyPicker {
                         selected: new_selected,
-                        replies,
+                        choices,
                     };
                 }
             }
             KeyCode::Enter => {
-                if let Some(reply) = replies.get(selected) {
-                    match crate::clipboard::copy(&reply.text) {
+                if let Some(choice) = choices.get(selected) {
+                    match crate::clipboard::copy(&choice.text) {
                         Ok(()) => {
-                            state.notice = Some(format!(
-                                "copied assistant reply {} ({} chars)",
-                                reply.position,
-                                reply.text.chars().count()
-                            ));
-                            state.overlay = Overlay::None;
+                            state.notice = Some(copy_choice_notice(choice));
                         }
                         Err(error) => {
-                            state.notice = Some(format!("cannot copy reply: {error}"));
-                            state.overlay = Overlay::CopyPicker { selected, replies };
+                            state.notice = Some(format!(
+                                "cannot copy {}: {error}",
+                                choice.label.to_lowercase()
+                            ));
+                            state.overlay = Overlay::CopyPicker { selected, choices };
                         }
                     }
                 }
             }
             _ => {
-                state.overlay = Overlay::CopyPicker { selected, replies };
+                state.overlay = Overlay::CopyPicker { selected, choices };
             }
         },
         Overlay::SkillDestinationPicker {
@@ -27628,24 +27697,21 @@ fn handle_command(
         }
         "/copy" => {
             if args.is_empty() {
-                let replies: Vec<ReplyChoice> = state
+                let reply = state
                     .history
                     .iter()
                     .rev()
-                    .filter(|message| message.role == "assistant")
-                    .enumerate()
-                    .map(|(index, message)| ReplyChoice {
-                        position: index + 1,
-                        text: message.text.clone(),
-                    })
-                    .collect();
-                if replies.is_empty() {
-                    state.notice = Some("no assistant replies to copy yet".into());
-                } else {
-                    state.overlay = Overlay::CopyPicker {
-                        selected: 0,
-                        replies,
-                    };
+                    .find(|message| message.role == "assistant" && !message.text.trim().is_empty());
+                match reply {
+                    Some(reply) => {
+                        state.overlay = Overlay::CopyPicker {
+                            selected: 0,
+                            choices: copy_choices_for_reply(&reply.text),
+                        };
+                    }
+                    None => {
+                        state.notice = Some("no assistant replies to copy yet".into());
+                    }
                 }
                 return;
             }
@@ -27661,16 +27727,19 @@ fn handle_command(
                 .filter(|message| message.role == "assistant")
                 .nth(index - 1);
             match reply {
-                Some(reply) => match crate::clipboard::copy(&reply.text) {
-                    Ok(()) => {
-                        state.notice = Some(format!(
-                            "copied assistant reply {} ({} chars)",
-                            index,
-                            reply.text.chars().count()
-                        ));
+                Some(reply) => {
+                    let text = sanitize_copy_text(&reply.text);
+                    match crate::clipboard::copy(&text) {
+                        Ok(()) => {
+                            state.notice = Some(format!(
+                                "copied assistant reply {} ({} chars)",
+                                index,
+                                text.chars().count()
+                            ));
+                        }
+                        Err(error) => state.notice = Some(format!("cannot copy reply: {error}")),
                     }
-                    Err(error) => state.notice = Some(format!("cannot copy reply: {error}")),
-                },
+                }
                 None => {
                     state.notice = Some(format!("no assistant reply at position {index}"));
                 }
@@ -31902,7 +31971,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     )
             }
             Overlay::RolesPicker { roles, .. } => roles.len() + 6,
-            Overlay::CopyPicker { replies, .. } => replies.len().min(8) + 4,
+            Overlay::CopyPicker { choices, .. } => choices.len().min(8) + 4,
             Overlay::RunPicker { runs, .. } => runs.len().min(8) + 4,
             Overlay::WorkerPicker { .. } => worker_choices(state).len().min(8) + 5,
             Overlay::ModePicker { .. } => 7,
@@ -32229,8 +32298,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RolesPicker { selected, roles } => {
                 draw_roles_picker(frame, chunks[2], roles, *selected)
             }
-            Overlay::CopyPicker { selected, replies } => {
-                draw_copy_picker(frame, chunks[2], replies, *selected)
+            Overlay::CopyPicker { selected, choices } => {
+                draw_copy_picker(frame, chunks[2], choices, *selected)
             }
             Overlay::RunPicker { selected, runs } => {
                 draw_run_picker(frame, chunks[2], runs, *selected)
@@ -35561,15 +35630,18 @@ fn draw_worker_picker(
 fn draw_copy_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
-    replies: &[ReplyChoice],
+    choices: &[CopyChoice],
     selected: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("copy reply ({}) | enter copies | esc close", replies.len()),
+        format!(
+            "copy to clipboard ({}) | enter copies | esc close",
+            choices.len()
+        ),
         Style::default().fg(COLORS.muted),
     )];
-    let (start, visible) = picker_window(replies.len(), selected, 8);
-    for (index, reply) in replies.iter().enumerate().skip(start).take(visible) {
+    let (start, visible) = picker_window(choices.len(), selected, 8);
+    for (index, choice) in choices.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
@@ -35577,19 +35649,16 @@ fn draw_copy_picker(
         } else {
             Style::default().fg(COLORS.muted)
         };
-        let preview: String = reply
-            .text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(70)
-            .collect();
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(
-            format!("{cursor} {} | {preview}", reply.position),
-            style,
-        ));
+        let row = match choice
+            .preview
+            .as_deref()
+            .filter(|preview| !preview.is_empty())
+        {
+            Some(preview) => format!("{cursor} {} | {preview}", choice.label),
+            None => format!("{cursor} {}", choice.label),
+        };
+        lines.push(Line::styled(row, style));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -56360,11 +56429,13 @@ mod tests {
     }
 
     #[test]
-    fn copy_without_an_argument_opens_a_picker_of_replies() {
+    fn copy_without_an_argument_opens_a_target_picker_for_the_latest_reply() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let thread_id = state.thread.id.clone();
+        let newest =
+            "Intro **bold**\n\n```python title=example\nprint('hi')\n```\n\n> quoted prose\n";
         state.history = vec![
             MessageRow {
                 id: 1,
@@ -56383,18 +56454,29 @@ mod tests {
                 role: "assistant".into(),
                 provider: None,
                 model: None,
-                text: "newer reply".into(),
+                text: newest.into(),
                 created_at: String::new(),
             },
         ];
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/copy");
-        let Overlay::CopyPicker { replies, .. } = &state.overlay else {
+        let Overlay::CopyPicker { selected, choices } = &state.overlay else {
             panic!("expected the copy picker");
         };
-        assert_eq!(replies.len(), 2, "both replies are offered");
-        assert_eq!(replies[0].position, 1);
-        assert_eq!(replies[0].text, "newer reply", "newest first");
+        assert_eq!(*selected, 0);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Whole response", "python code", "Blockquote"]
+        );
+        assert_eq!(choices[0].text, newest);
+        assert_eq!(choices[0].preview.as_deref(), Some("Intro **bold**"));
+        assert_eq!(choices[1].text, "print('hi')\n");
+        assert_eq!(choices[1].preview.as_deref(), Some("print('hi')"));
+        assert_eq!(choices[2].text, "quoted prose\n");
+        assert_eq!(choices[2].preview.as_deref(), Some("quoted prose"));
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
@@ -56402,7 +56484,124 @@ mod tests {
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("copied assistant reply 1"));
+            .contains("copied whole response"));
+    }
+
+    #[test]
+    fn copy_without_an_argument_skips_a_blank_latest_reply() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![
+            MessageRow {
+                id: 1,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: "older answer\n".into(),
+                created_at: String::new(),
+            },
+            MessageRow {
+                id: 2,
+                thread_id,
+                turn: 2,
+                role: "assistant".into(),
+                provider: None,
+                model: None,
+                text: " \n ".into(),
+                created_at: String::new(),
+            },
+        ];
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/copy");
+        let Overlay::CopyPicker { choices, .. } = &state.overlay else {
+            panic!("expected the copy picker for the older non-empty reply");
+        };
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].text, "older answer\n");
+    }
+
+    #[test]
+    fn copy_picker_down_enter_copies_the_selected_code_target() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "assistant".into(),
+            provider: None,
+            model: None,
+            text: "Intro\n\n```python\nprint('hi')\n```\n".into(),
+            created_at: String::new(),
+        }];
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/copy");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        assert!(matches!(
+            state.overlay,
+            Overlay::CopyPicker { selected: 1, .. }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("copied python code"));
+    }
+
+    #[test]
+    fn copy_picker_escape_leaves_the_clipboard_untouched() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "assistant".into(),
+            provider: None,
+            model: None,
+            text: "Do not copy this".into(),
+            created_at: String::new(),
+        }];
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/copy");
+        assert!(matches!(state.overlay, Overlay::CopyPicker { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.notice.is_none());
+    }
+
+    #[test]
+    fn copy_choices_keep_crlf_and_strip_terminal_sequences() {
+        let choices = copy_choices_for_reply(
+            "Intro \u{1b}[31mred\u{1b}[0m\r\n\r\n```powershell\r\nGet-Item .\r\nWrite-Output \u{1b}[32mok\u{1b}[0m\r\n```\r\n",
+        );
+        assert_eq!(choices.len(), 2);
+        assert_eq!(
+            choices[0].text,
+            "Intro red\r\n\r\n```powershell\r\nGet-Item .\r\nWrite-Output ok\r\n```\r\n"
+        );
+        assert_eq!(choices[1].label, "powershell code");
+        assert_eq!(choices[1].text, "Get-Item .\r\nWrite-Output ok\r\n");
+        assert!(!choices[0].text.contains('\u{1b}'));
+        assert!(!choices[1].text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn copy_previews_the_first_nonempty_line_in_seventy_two_graphemes() {
+        let text = format!("\n\n  {}\nsecond", "a".repeat(80));
+        let preview = copy_preview(&text).unwrap();
+        assert_eq!(preview, format!("{}...", "a".repeat(69)));
+        assert_eq!(preview.chars().count(), 72);
     }
 
     #[test]
@@ -74550,16 +74749,17 @@ exit 1
 
         state.overlay = Overlay::CopyPicker {
             selected: 9,
-            replies: (0..10)
-                .map(|index| ReplyChoice {
-                    position: index + 1,
-                    text: format!("reply {index:02}"),
+            choices: (0..10)
+                .map(|index| CopyChoice {
+                    label: format!("choice {index:02}"),
+                    text: format!("content {index:02}"),
+                    preview: Some(format!("content {index:02}")),
                 })
                 .collect(),
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("reply 09"), "{text}");
-        assert!(!text.contains("reply 00"), "{text}");
+        assert!(text.contains("choice 09"), "{text}");
+        assert!(!text.contains("choice 00"), "{text}");
         assert_eq!(text.matches('❯').count(), 1, "{text}");
 
         state.overlay = Overlay::AgentsPicker {

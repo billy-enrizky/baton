@@ -2056,6 +2056,10 @@ enum Overlay {
     LogoutPicker {
         selected: usize,
     },
+    LogoutConfirm {
+        provider: ProviderId,
+        selected: usize,
+    },
     AuthSourcePicker {
         provider: ProviderId,
         target: AuthTarget,
@@ -2698,6 +2702,16 @@ struct ThreadRunState {
     background_tasks: Vec<BackgroundTask>,
 }
 
+/// A sign-out confirmed while a turn was running. The interrupted thread must
+/// settle before the logout command runs; if another tab is running or an
+/// orchestration is pending in the meantime, `thread_id` becomes `None` and
+/// the sign-out waits for that work to settle instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLogout {
+    provider: ProviderId,
+    thread_id: Option<String>,
+}
+
 /// One thread's secondary pane and split percentage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PaneLayout {
@@ -3205,6 +3219,9 @@ pub struct TuiState {
     remote_pending_send: Option<(crate::attach::PairingCredential, String, String)>,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
+    /// A sign-out confirmed during a running turn. It waits for the
+    /// interrupted turn to settle so credentials never change under a stream.
+    pending_logout: Option<PendingLogout>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
     grep_picker_receiver: std::sync::mpsc::Receiver<GrepPickerEvent>,
     grep_picker_request: u64,
@@ -3694,6 +3711,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         remote_pending_send: None,
         pending_editor_open: None,
         pending_login: None,
+        pending_logout: None,
         grep_picker_sender,
         grep_picker_receiver,
         grep_picker_request: 0,
@@ -5835,11 +5853,26 @@ fn apply_engine_event(
                         let detail = error.unwrap_or_else(|| "unknown error".into());
                         state.notice = Some(format!("background turn in {title} failed: {detail}"));
                     }
+                    let logout_in_flight = state.pending_logout.is_some();
+                    let settled_logout = settle_pending_logout(state, &thread_id, false);
+                    let logout_barrier = logout_in_flight || settled_logout.is_some();
                     if queued_compact.is_some() {
                         clear_queued_compact_notice(state);
                     }
                     if let Some(choice) = queued_compact {
-                        run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
+                        if !logout_barrier {
+                            run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
+                        }
+                    }
+                    if let Some(provider) = settled_logout {
+                        state.notice = Some(format!(
+                            "turn stopped; signing out of {}",
+                            provider_label(provider)
+                        ));
+                    } else if logout_barrier {
+                        // Another thread's confirmed sign-out is still settling;
+                        // hold new provider work until it queues its logout.
+                    } else if queued_compact.is_some() {
                         let waiting = store
                             .lock()
                             .unwrap()
@@ -5915,20 +5948,41 @@ fn apply_engine_event(
                     _ => format!("turn failed: {detail}"),
                 });
             }
-            if !ok && phase == TurnPhase::Failed {
+            if !ok && phase == TurnPhase::Failed && state.pending_logout.is_none() {
                 queue_limit_resume(state, store);
             }
+            let logout_in_flight = state.pending_logout.is_some();
+            let settled_logout = settle_pending_logout(state, &active_thread, true);
+            let logout_barrier = logout_in_flight || settled_logout.is_some();
             let queued_compact = state.pending_compacts.remove(&state.thread.id);
             if queued_compact.is_some() {
                 clear_queued_compact_notice(state);
             }
-            if let Some(choice) = queued_compact {
-                run_queued_compact(state, store, choice);
+            // A confirmed sign-out wins over a queued compaction so auth never
+            // changes under new provider work.
+            if !logout_barrier {
+                if let Some(choice) = queued_compact {
+                    run_queued_compact(state, store, choice);
+                }
             }
             // Only advance the queue after a clean turn. A failure, an
             // interrupt, or a queued compaction holds the next prompt so the
             // compacted context is what the next turn starts from.
-            if ok && queued_compact.is_none() {
+            if let Some(provider) = settled_logout {
+                state.notice = Some(format!(
+                    "turn stopped; signing out of {}",
+                    provider_label(provider)
+                ));
+            } else if logout_barrier {
+                if !state.queued_messages.is_empty() {
+                    let waiting = state.queued_messages.len();
+                    let prefix = state.notice.take();
+                    state.notice = Some(join_notices(
+                        prefix,
+                        format!("{waiting} queued message(s) kept; press enter to send"),
+                    ));
+                }
+            } else if ok && queued_compact.is_none() {
                 let next = store
                     .lock()
                     .unwrap()
@@ -5955,7 +6009,8 @@ fn apply_engine_event(
                     format!("{waiting} queued message(s) kept; press enter to send"),
                 ));
             }
-            if ok && queued_compact.is_none() && state.queued_messages.is_empty() {
+            if !logout_barrier && ok && queued_compact.is_none() && state.queued_messages.is_empty()
+            {
                 let latest = state
                     .history
                     .iter()
@@ -6217,12 +6272,17 @@ fn apply_engine_event(
                     state.pre_tool_blocks.clear();
                     state.tool_lines.clear();
                 }
+                let logout_in_flight = state.pending_logout.is_some();
+                let settled_logout = settle_pending_logout(state, &thread_id, true);
+                let logout_barrier = logout_in_flight || settled_logout.is_some();
                 let queued_compact = state.pending_compacts.remove(&state.thread.id);
                 if queued_compact.is_some() {
                     clear_queued_compact_notice(state);
                 }
                 if let Some(choice) = queued_compact {
-                    run_queued_compact(state, store, choice);
+                    if !logout_barrier {
+                        run_queued_compact(state, store, choice);
+                    }
                 }
                 let after = if retry {
                     format!("{reason}; retry not queued")
@@ -6230,11 +6290,16 @@ fn apply_engine_event(
                     enqueue_message(state, store, text);
                     format!("{reason}; queued ({} waiting)", state.queued_messages.len())
                 };
-                state.notice = if queued_compact.is_some() {
-                    let prior = state.notice.take();
-                    Some(join_notices(prior, after))
-                } else {
-                    Some(after)
+                let logout_notice = settled_logout.map(|provider| {
+                    format!("turn stopped; signing out of {}", provider_label(provider))
+                });
+                state.notice = match (logout_notice, queued_compact.is_some()) {
+                    (Some(logout), _) => Some(join_notices(Some(logout), after)),
+                    (None, true) => {
+                        let prior = state.notice.take();
+                        Some(join_notices(prior, after))
+                    }
+                    (None, false) => Some(after),
                 };
             } else {
                 if let Some(run) = state.background_runs.get_mut(&thread_id) {
@@ -6252,22 +6317,32 @@ fn apply_engine_event(
                     .find(|tab| tab.id() == thread_id)
                     .map(|tab| tab.title().to_string())
                     .unwrap_or_else(|| thread_id[..8.min(thread_id.len())].to_string());
+                let logout_in_flight = state.pending_logout.is_some();
+                let settled_logout = settle_pending_logout(state, &thread_id, false);
+                let logout_barrier = logout_in_flight || settled_logout.is_some();
                 let queued_compact = state.pending_compacts.remove(&thread_id);
                 if queued_compact.is_some() {
                     clear_queued_compact_notice(state);
                 }
                 if let Some(choice) = queued_compact {
-                    run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
+                    if !logout_barrier {
+                        run_queued_compact_for_thread(state, store, &thread_id, &title, choice);
+                    }
                 }
                 if !retry {
                     let _ = store.lock().unwrap().enqueue_message(&thread_id, &text);
                 }
                 let after = format!("background turn in {title} rejected: {reason}; queued again");
-                state.notice = if queued_compact.is_some() {
-                    let prior = state.notice.take();
-                    Some(join_notices(prior, after))
-                } else {
-                    Some(after)
+                let logout_notice = settled_logout.map(|provider| {
+                    format!("turn stopped; signing out of {}", provider_label(provider))
+                });
+                state.notice = match (logout_notice, queued_compact.is_some()) {
+                    (Some(logout), _) => Some(join_notices(Some(logout), after)),
+                    (None, true) => {
+                        let prior = state.notice.take();
+                        Some(join_notices(prior, after))
+                    }
+                    (None, false) => Some(after),
                 };
             }
         }
@@ -6342,6 +6417,7 @@ fn apply_orchestration_event(
                 worker_count_label(preview.plan.tasks.len())
             ));
             state.overlay = Overlay::OrchestrationPreview { preview };
+            settle_pending_logout_after_orchestration(state);
         }
         OrchestrationEvent::PreviewFailed(error) => {
             state.orchestration_pending = false;
@@ -6353,6 +6429,7 @@ fn apply_orchestration_event(
             } else {
                 state.notice = Some(format!("planning failed: {error}"));
             }
+            settle_pending_logout_after_orchestration(state);
         }
         OrchestrationEvent::Done(report) => {
             let planner_thread = state
@@ -6428,6 +6505,7 @@ fn apply_orchestration_event(
             } else {
                 Some(*report)
             };
+            settle_pending_logout_after_orchestration(state);
         }
         OrchestrationEvent::Failed(error) => {
             let planner_thread = state
@@ -6453,6 +6531,7 @@ fn apply_orchestration_event(
                 record_orchestration_message(state, format!("run failed: {error}"));
                 state.notice = Some(format!("orchestration failed: {error}"));
             }
+            settle_pending_logout_after_orchestration(state);
         }
         OrchestrationEvent::Progress(progress) => match progress {
             OrchestrationProgress::PlannerPhase { status } => {
@@ -19100,6 +19179,35 @@ fn handle_key(
                 state.overlay = Overlay::LogoutPicker { selected };
             }
         },
+        Overlay::LogoutConfirm {
+            provider,
+            mut selected,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!("{} stays signed in", provider_label(provider)));
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Tab
+            | KeyCode::BackTab => {
+                selected = 1 - selected.min(1);
+                state.overlay = Overlay::LogoutConfirm { provider, selected };
+            }
+            KeyCode::Enter => {
+                if selected == 1 {
+                    confirm_logout(state, provider, engine_command_sender);
+                } else {
+                    state.overlay = Overlay::None;
+                    state.notice = Some(format!("{} stays signed in", provider_label(provider)));
+                }
+            }
+            _ => {
+                state.overlay = Overlay::LogoutConfirm { provider, selected };
+            }
+        },
         Overlay::AuthSourcePicker {
             provider,
             target,
@@ -26087,7 +26195,11 @@ fn fire_due_limit_resume(
     store: &Arc<Mutex<BatonStore>>,
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
 ) -> bool {
-    if state.client_refusal.is_some() || !matches!(state.overlay, Overlay::None) {
+    if state.client_refusal.is_some()
+        || state.pending_login.is_some()
+        || state.pending_logout.is_some()
+        || !matches!(state.overlay, Overlay::None)
+    {
         return false;
     }
     let now = chrono::Utc::now().timestamp();
@@ -31688,6 +31800,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 5,
             Overlay::LogoutPicker { .. } => PROVIDERS.len() + 5,
+            Overlay::LogoutConfirm { .. } => 8,
             Overlay::AuthSourcePicker {
                 provider, target, ..
             } => auth_source_rows(state, *provider, target).len() + 5,
@@ -32288,6 +32401,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             ),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
             Overlay::LogoutPicker { selected } => draw_logout_picker(frame, chunks[2], *selected),
+            Overlay::LogoutConfirm { provider, selected } => {
+                draw_logout_confirm(frame, chunks[2], *provider, *selected)
+            }
             Overlay::AuthSourcePicker {
                 provider,
                 target,
@@ -37706,14 +37822,123 @@ fn start_login(state: &mut TuiState, provider: ProviderId) {
 /// isolated token files itself.
 fn start_logout(state: &mut TuiState, provider: ProviderId) {
     state.overlay = Overlay::None;
+    if let Some(pending) = &state.pending_logout {
+        state.notice = Some(format!(
+            "{} sign-out is already waiting for a turn to stop",
+            provider_label(pending.provider)
+        ));
+        return;
+    }
+    if state.running {
+        state.overlay = Overlay::LogoutConfirm {
+            provider,
+            selected: 0,
+        };
+        return;
+    }
     if auth_change_blocked(state) {
         state.notice = Some("wait for the current work to finish before signing out".into());
         return;
     }
+    queue_logout(state, provider);
+}
+
+fn queue_logout(state: &mut TuiState, provider: ProviderId) {
     match crate::cli::logout_command(provider) {
         Some(command) => state.pending_login = Some(PendingLogin::Logout { provider, command }),
         None => state.pending_login = Some(PendingLogin::AntigravityLogout),
     }
+}
+
+/// Settles a pending sign-out for one thread that just finished or was
+/// rejected. The interrupted thread releases the sign-out; if another active
+/// turn is still running, the sign-out becomes owed until that turn settles.
+/// Returns the provider when the logout command was queued now.
+fn settle_pending_logout(
+    state: &mut TuiState,
+    thread_id: &str,
+    active: bool,
+) -> Option<ProviderId> {
+    let matches = state.pending_logout.as_ref().is_some_and(|pending| {
+        pending.thread_id.as_deref() == Some(thread_id) || (active && pending.thread_id.is_none())
+    });
+    if !matches {
+        return None;
+    }
+    let provider = state.pending_logout.as_ref()?.provider;
+    if auth_change_blocked(state) {
+        if let Some(pending) = state.pending_logout.as_mut() {
+            pending.thread_id = None;
+        }
+        return None;
+    }
+    state.pending_logout = None;
+    queue_logout(state, provider);
+    Some(provider)
+}
+
+/// A sign-out confirmed during a running turn stops that turn first. The
+/// logout command runs from `TurnFinished` or `TurnRejected` once the turn has
+/// settled.
+fn confirm_logout(
+    state: &mut TuiState,
+    provider: ProviderId,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+) {
+    state.overlay = Overlay::None;
+    if let Some(pending) = &state.pending_logout {
+        state.notice = Some(format!(
+            "{} sign-out is already waiting for a turn to stop",
+            provider_label(pending.provider)
+        ));
+        return;
+    }
+    if state.running {
+        state.interrupted_threads.insert(state.thread.id.clone());
+        let _ = engine_command_sender.send(EngineCommand::Interrupt {
+            thread_id: state.thread.id.clone(),
+        });
+        state.pending_logout = Some(PendingLogout {
+            provider,
+            thread_id: Some(state.thread.id.clone()),
+        });
+        state.notice = Some(format!(
+            "stopping the turn before signing out of {}",
+            provider_label(provider)
+        ));
+        return;
+    }
+    if auth_change_blocked(state) {
+        state.notice = Some("wait for the current work to finish before signing out".into());
+        return;
+    }
+    queue_logout(state, provider);
+}
+
+/// Queues a confirmed sign-out that was waiting on an orchestration once the
+/// orchestration finishes and no active turn is in flight.
+fn settle_idle_pending_logout(state: &mut TuiState) -> Option<ProviderId> {
+    let waiting = state
+        .pending_logout
+        .as_ref()
+        .is_some_and(|pending| pending.thread_id.is_none());
+    if !waiting || auth_change_blocked(state) {
+        return None;
+    }
+    let provider = state.pending_logout.take()?.provider;
+    queue_logout(state, provider);
+    Some(provider)
+}
+
+fn settle_pending_logout_after_orchestration(state: &mut TuiState) {
+    let Some(provider) = settle_idle_pending_logout(state) else {
+        return;
+    };
+    let prefix = state.notice.take();
+    state.notice = Some(join_notices(
+        prefix,
+        format!("signing out of {}", provider_label(provider)),
+    ));
 }
 
 fn auth_change_blocked(state: &TuiState) -> bool {
@@ -39242,6 +39467,55 @@ fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     }
     let footer = fit_picker_header(
         &["↑↓ select, enter run, esc close", "↑↓, enter, esc"],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_logout_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    selected: usize,
+) {
+    let label = provider_label(provider);
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let choice = |index: usize, text: &str| {
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        Line::styled(format!("{cursor} {text}"), style)
+    };
+    let mut lines = vec![
+        Line::styled(
+            format!("Sign out of {label}?"),
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            "This stops the current turn before signing out.",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::raw(""),
+        choice(0, "No, keep working"),
+        choice(1, "Yes, stop the turn and sign out"),
+    ];
+    let footer = fit_picker_header(
+        &["↑↓ select, enter confirm, esc cancel", "↑↓, enter, esc"],
         inner_width,
     );
     lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
@@ -49955,6 +50229,7 @@ mod tests {
             remote_pending_send: None,
             pending_editor_open: None,
             pending_login: None,
+            pending_logout: None,
             grep_picker_sender,
             grep_picker_receiver,
             grep_picker_request: 0,
@@ -67938,6 +68213,37 @@ JSON
     }
 
     #[test]
+    fn a_due_limit_resume_waits_while_a_logout_settles() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
+        let reset = chrono::Utc::now().timestamp() - 1;
+        state.pending_resumes.push(PendingResume {
+            thread_id: state.thread.id.clone(),
+            provider: state.thread.provider_key.clone(),
+            prompt: "continue me".to_string(),
+            turn: 1,
+            due_at: reset,
+            reset_stamp: reset,
+        });
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some("other-thread".into()),
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(!fire_due_limit_resume(&mut state, &store, &sender));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(state.pending_resumes.len(), 1);
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_pending_resumes()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn a_due_resume_starts_a_background_turn_for_a_closed_thread() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -81505,6 +81811,673 @@ exit 1
     }
 
     #[test]
+    fn logout_picker_during_a_running_turn_opens_the_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        state.overlay = Overlay::LogoutPicker { selected: 1 };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(state.pending_login.is_none(), "running turn must wait");
+        assert!(matches!(
+            state.overlay,
+            Overlay::LogoutConfirm {
+                provider: ProviderId::Codex,
+                selected: 0,
+            }
+        ));
+    }
+
+    #[test]
+    fn confirming_logout_during_a_running_turn_interrupts_then_signs_out() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/logout codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::empty()),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::LogoutConfirm {
+                provider: ProviderId::Codex,
+                selected: 1,
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state.pending_logout,
+            Some(PendingLogout {
+                provider: ProviderId::Codex,
+                thread_id: Some(thread_id.clone()),
+            })
+        );
+        assert!(
+            state.pending_login.is_none(),
+            "logout waits for the turn to settle"
+        );
+        assert!(state.interrupted_threads.contains(&thread_id));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("stopping the turn"),
+            "{:?}",
+            state.notice
+        );
+        match receiver.try_recv().expect("an interrupt is sent") {
+            EngineCommand::Interrupt { thread_id: id } => assert_eq!(id, thread_id),
+            _ => panic!("expected an interrupt command"),
+        }
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &engine_command_sender,
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(!state.running);
+        match state.pending_login.as_ref().expect("queued logout") {
+            PendingLogin::Logout { provider, command } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert_eq!(*command, ["codex", "logout"]);
+            }
+            PendingLogin::Command { .. }
+            | PendingLogin::Antigravity
+            | PendingLogin::McpCommand { .. } => panic!("expected a CLI logout"),
+            PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
+        }
+        assert!(
+            receiver.try_recv().is_err(),
+            "no new turn starts after the confirmed sign-out"
+        );
+    }
+
+    #[test]
+    fn canceling_logout_confirmation_keeps_the_turn_running() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/logout codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.pending_logout.is_none());
+        assert!(state.pending_login.is_none());
+        assert!(state.running);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("stays signed in"),
+            "{:?}",
+            state.notice
+        );
+        assert!(receiver.try_recv().is_err(), "canceling sends no interrupt");
+    }
+
+    #[test]
+    fn logout_confirmation_names_the_turn_stop_and_both_choices() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::LogoutConfirm {
+            provider: ProviderId::Codex,
+            selected: 0,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Sign out of codex?"), "{text}");
+        assert!(
+            text.contains("stops the current turn before signing out"),
+            "{text}"
+        );
+        assert!(text.contains("No, keep working"), "{text}");
+        assert!(text.contains("Yes, stop the turn and sign out"), "{text}");
+        assert_eq!(text.matches('❯').count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_failed_limit_turn_does_not_queue_a_resume_while_logging_out() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
+        let reset = chrono::Utc::now().timestamp() + 120;
+        state.live_rate_limits.insert(
+            state.thread.provider_key.clone(),
+            LiveRateLimit {
+                info: limit_snapshot(100, Some(reset)),
+                profile: None,
+                codex_profile_digest: None,
+            },
+        );
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(thread_id.clone()),
+        });
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id,
+                ok: false,
+                error: Some("usage limit reached".into()),
+                phase: TurnPhase::Failed,
+            },
+            &sender,
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(state.pending_resumes.is_empty());
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_pending_resumes()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_logout_wins_over_a_queued_prompt_and_compaction() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(thread_id.clone()),
+        });
+        state
+            .pending_compacts
+            .insert(thread_id.clone(), PendingCompact::Stored);
+        store
+            .lock()
+            .unwrap()
+            .enqueue_message(&thread_id, "queued prompt")
+            .unwrap();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &engine_command_sender,
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(state.pending_compacts.is_empty());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(
+            receiver.try_recv().is_err(),
+            "the queued prompt must not start after a confirmed sign-out"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread_id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_confirmed_logout_runs_when_the_interrupted_tab_finishes_in_the_background() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(second.clone()),
+        });
+        open_thread_by_id(&mut state, &store, &first);
+        state.running = false;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &sender,
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert_eq!(state.thread.id, first, "the active tab is untouched");
+        assert!(receiver.try_recv().is_err(), "no new turn starts");
+    }
+
+    #[test]
+    fn logout_confirmation_only_acts_on_the_highlighted_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.overlay = Overlay::LogoutConfirm {
+            provider: ProviderId::Codex,
+            selected: 0,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()),
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.overlay,
+            Overlay::LogoutConfirm { selected: 0, .. }
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_second_logout_waits_for_the_confirmed_one() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(thread_id),
+        });
+        state.input = "/logout claude".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.pending_login.is_none());
+        assert_eq!(
+            state
+                .pending_logout
+                .as_ref()
+                .map(|pending| pending.provider),
+            Some(ProviderId::Codex)
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("already waiting"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_rejected_turn_for_the_confirmed_logout_thread_signs_out() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.submit_pending = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(thread_id.clone()),
+        });
+        state
+            .pending_compacts
+            .insert(thread_id.clone(), PendingCompact::Stored);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id: thread_id.clone(),
+                text: "keep this prompt".into(),
+                reason: "provider refused".into(),
+                retry: false,
+            },
+            &sender,
+        );
+        assert!(!state.running);
+        assert!(state.pending_logout.is_none());
+        assert!(state.pending_compacts.is_empty());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(receiver.try_recv().is_err());
+        let queued = store
+            .lock()
+            .unwrap()
+            .list_queued_messages(&thread_id)
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0], "keep this prompt");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("signing out of codex"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_background_rejected_turn_for_the_confirmed_logout_thread_signs_out() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(second.clone()),
+        });
+        open_thread_by_id(&mut state, &store, &first);
+        state.running = false;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id: second.clone(),
+                text: "background prompt".into(),
+                reason: "provider refused".into(),
+                retry: false,
+            },
+            &sender,
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert_eq!(state.thread.id, first, "the active tab is untouched");
+        assert!(receiver.try_recv().is_err());
+        let queued = store.lock().unwrap().list_queued_messages(&second).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0], "background prompt");
+    }
+
+    #[test]
+    fn another_background_turn_does_not_consume_a_pending_logout() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let third = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "third".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: state.thread.current_provider,
+                current_model: None,
+            })
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &third.id);
+        open_thread_by_id(&mut state, &store, &first);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let pending = PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(second.clone()),
+        };
+        state.pending_logout = Some(pending.clone());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: third.id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert_eq!(state.pending_logout, Some(pending));
+        assert!(state.pending_login.is_none());
+        assert_eq!(state.thread.id, first);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_confirmed_logout_waits_for_an_other_tab_turn_before_signing_out() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(second.clone()),
+        });
+        open_thread_by_id(&mut state, &store, &first);
+        state.running = true;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_logout,
+            Some(PendingLogout {
+                provider: ProviderId::Codex,
+                thread_id: None,
+            })
+        );
+        assert!(state.pending_login.is_none());
+        assert!(state.running);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: first.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_confirmed_logout_waiting_on_orchestration_signs_out_when_the_run_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        state.orchestration_pending = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: Some(thread_id.clone()),
+        });
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id,
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_logout,
+            Some(PendingLogout {
+                provider: ProviderId::Codex,
+                thread_id: None,
+            }),
+            "the sign-out waits while the orchestration is still running"
+        );
+        assert!(state.pending_login.is_none());
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(sample_report(None))),
+        );
+        assert!(!state.orchestration_pending);
+        assert!(state.pending_logout.is_none());
+        match state.pending_login.as_ref().expect("queued logout") {
+            PendingLogin::Logout { provider, command } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert_eq!(*command, ["codex", "logout"]);
+            }
+            PendingLogin::Command { .. }
+            | PendingLogin::Antigravity
+            | PendingLogin::McpCommand { .. } => panic!("expected a CLI logout"),
+            PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
+        }
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("signing out of codex"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_confirmed_logout_waiting_on_orchestration_signs_out_when_planning_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Claude,
+            thread_id: None,
+        });
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Failed("planner stopped".into()),
+        );
+        assert!(!state.orchestration_pending);
+        assert!(state.pending_logout.is_none());
+        match state.pending_login.as_ref().expect("queued logout") {
+            PendingLogin::Logout { provider, command } => {
+                assert_eq!(*provider, ProviderId::Claude);
+                assert_eq!(*command, ["claude", "auth", "logout"]);
+            }
+            PendingLogin::Command { .. }
+            | PendingLogin::Antigravity
+            | PendingLogin::McpCommand { .. } => panic!("expected a CLI logout"),
+            PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
+        }
+    }
+
+    #[test]
+    fn a_confirmed_logout_still_waits_for_an_active_turn_when_planning_ends() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.running = true;
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: None,
+        });
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Failed("planner stopped".into()),
+        );
+        assert_eq!(
+            state.pending_logout,
+            Some(PendingLogout {
+                provider: ProviderId::Codex,
+                thread_id: None,
+            }),
+            "the active turn still owns the wait"
+        );
+        assert!(state.pending_login.is_none());
+    }
+
+    #[test]
     fn logout_command_line_queues_a_harness() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -81757,7 +82730,7 @@ exit 1
     }
 
     #[test]
-    fn logout_refuses_a_running_turn_and_extra_arguments() {
+    fn logout_during_a_running_turn_asks_for_confirmation() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -81770,18 +82743,18 @@ exit 1
             &engine_command_sender,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
-        assert!(state.pending_login.is_none(), "running turn must refuse");
-        assert!(
-            state
-                .notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("wait for the current work"),
-            "{:?}",
-            state.notice
-        );
+        assert!(state.pending_login.is_none(), "running turn must wait");
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.overlay,
+            Overlay::LogoutConfirm {
+                provider: ProviderId::Codex,
+                selected: 0,
+            }
+        ));
         state.running = false;
         state.notice = None;
+        state.overlay = Overlay::None;
         state.input = "/logout codex now".to_string();
         handle_key(
             &mut state,

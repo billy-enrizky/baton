@@ -66,6 +66,7 @@ pub enum AuditAction {
     ThreadArchive,
     ThreadUnarchive,
     TaskStart,
+    WorkerKeepOpen,
     ReviewNoteAdd,
     ReviewNoteDelete,
     ReviewNoteSend,
@@ -140,6 +141,7 @@ impl AuditAction {
             AuditAction::ThreadArchive => "thread.archive",
             AuditAction::ThreadUnarchive => "thread.unarchive",
             AuditAction::TaskStart => "task.start",
+            AuditAction::WorkerKeepOpen => "worker.keep_open",
             AuditAction::ReviewNoteAdd => "review.note.add",
             AuditAction::ReviewNoteDelete => "review.note.delete",
             AuditAction::ReviewNoteSend => "review.note.send",
@@ -232,6 +234,7 @@ impl AuditAction {
             | AuditAction::ThreadArchive
             | AuditAction::ThreadUnarchive
             | AuditAction::TaskStart
+            | AuditAction::WorkerKeepOpen
             | AuditAction::ReviewNoteAdd
             | AuditAction::ReviewNoteDelete
             | AuditAction::ReviewNoteSend
@@ -524,6 +527,8 @@ mod tests {
         assert_eq!(AuditAction::QueueAdd.as_str(), "queue.add");
         assert_eq!(AuditAction::QueueDelete.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::QueueDelete.as_str(), "queue.delete");
+        assert_eq!(AuditAction::WorkerKeepOpen.scope(), OPERATE_SCOPE);
+        assert_eq!(AuditAction::WorkerKeepOpen.as_str(), "worker.keep_open");
         assert_eq!(AuditAction::SkillToggle.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::SkillToggle.as_str(), "skill.toggle");
         assert_eq!(AuditAction::ScheduleAdd.scope(), ADMIN_SCOPE);

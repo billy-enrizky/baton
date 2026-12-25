@@ -4713,8 +4713,8 @@ try {
     "completed",
     "Done. Sent the result to the coordinator.",
     null,
-    workerIso(-120_000),
-    workerIso(-82_000),
+    workerIso(-58_000),
+    workerIso(-20_000),
     "medium",
   );
   workerDb.close();
@@ -4757,6 +4757,8 @@ try {
   for (const word of [
     "tax-rules",
     "Worker",
+    "Closes 2 min after finishing",
+    "Keep open",
     "Task",
     "Make EU promo codes apply after regional VAT",
     "Working for ",
@@ -4774,6 +4776,8 @@ try {
   for (const word of [
     "promo-tests",
     "Worker",
+    "Finished · closes in ",
+    "Keep open",
     "Task",
     "Add regression tests for EU promo codes combined with VAT.",
     "Worked for 38s",
@@ -4818,6 +4822,40 @@ try {
     if (previous) await workspace.setViewportSize(previous);
   }
 
+  // Keep open clears the auto-close deadline host-side, persists across reload,
+  // and writes a worker.keep_open audit row; per-pane dismiss and reopen work.
+  await promoPane.locator('[data-action="worker-keep-open"]').click();
+  await promoPane
+    .locator('[data-action="worker-keep-open"]')
+    .waitFor({ state: "detached", timeout: 15000 });
+  await promoPane
+    .locator('[data-action="dismiss-worker-pane"]')
+    .click();
+  await promoPane.waitFor({ state: "detached", timeout: 15000 });
+  const promoChip = workspace.locator('[data-worker-chip="task-worker-promo"]');
+  await promoChip.waitFor({ timeout: 15000 });
+  await promoChip.click();
+  await promoPane.waitFor({ timeout: 15000 });
+  if ((await promoPane.locator('[data-action="worker-keep-open"]').count()) !== 0) {
+    throw new Error("Keep open button returned after reopening a kept worker");
+  }
+  const keepOpenAudit = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9921,
+        command: "audit",
+        args: { limit: 100 },
+      },
+    });
+    return (reply?.response?.result?.events ?? []) as { action: string }[];
+  });
+  if (!keepOpenAudit.some((event) => event.action === "worker.keep_open")) {
+    throw new Error("missing worker.keep_open audit row");
+  }
+
   // The settled worker's composer takes a real follow-up on its own thread.
   await promoPane.locator("[data-worker-prompt]").fill("Also cover the UK VAT rate");
   await promoPane.locator("[data-worker-send]").click();
@@ -4852,6 +4890,9 @@ try {
     .locator("[data-worker-transcript]")
     .getByText("rewrote the file")
     .waitFor({ timeout: 15000 });
+  if ((await reloadedPromo.locator('[data-action="worker-keep-open"]').count()) !== 0) {
+    throw new Error("Keep open did not persist across reload");
+  }
   await workspace.locator('[data-action="close-workers"]').click();
   await workspace
     .locator("[data-workers]")

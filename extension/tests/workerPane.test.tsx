@@ -3,10 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Message, OrchestrationTask } from "../src/workspace/catalog";
 import { WorkerPane } from "../src/workspace/WorkerPane";
 import {
+  formatWorkerCountdown,
   workerActivityIsDuplicate,
   workerActivityLine,
   workerElapsed,
   workerFollowUpControl,
+  workerLifetimeState,
   workerPaneGlyph,
   workerPaneState,
   workerPaneStateWord,
@@ -306,5 +308,67 @@ describe("worker pane markup", () => {
     expect(html).toContain("provider exited 1");
     expect(html).toContain("Failed");
     expect(html).toContain("Worked for 9s");
+  });
+
+  test("formats auto-close countdowns and lifetime banner states", () => {
+    expect(formatWorkerCountdown(120_000)).toBe("2:00");
+    expect(formatWorkerCountdown(61_200)).toBe("1:02");
+    expect(formatWorkerCountdown(8_400)).toBe("0:09");
+    expect(formatWorkerCountdown(0)).toBe("0:00");
+
+    expect(workerLifetimeState(task(), NOW)).toEqual({
+      kind: "running",
+      label: "Closes 2 min after finishing",
+      remainingMs: null,
+      shouldAutoClose: false,
+    });
+
+    const settled = task({
+      status: "completed",
+      finished_at: "2026-12-25T12:00:38.000Z",
+      auto_close: { kept: false, closes_at: "2026-12-25T12:02:38.000Z" },
+    });
+    expect(workerLifetimeState(settled, NOW)).toEqual({
+      kind: "countdown",
+      label: "Finished · closes in 1:54",
+      remainingMs: 114_000,
+      shouldAutoClose: false,
+    });
+    expect(workerLifetimeState(settled, NOW + 115_000).shouldAutoClose).toBe(true);
+    expect(workerLifetimeState(settled, NOW, true).kind).toBe("running");
+
+    const kept = task({
+      status: "completed",
+      keep_open: true,
+      auto_close: { kept: true, closes_at: null },
+    });
+    expect(workerLifetimeState(kept, NOW)).toEqual({
+      kind: "kept",
+      label: null,
+      remainingMs: null,
+      shouldAutoClose: false,
+    });
+  });
+
+  test("renders Orca lifetime banner, Keep open action, and dismiss control", () => {
+    const runningHtml = renderToStaticMarkup(
+      <WorkerPane task={task()} onDismiss={() => undefined} />,
+    );
+    expect(runningHtml).toContain("Closes 2 min after finishing");
+    expect(runningHtml).toContain('data-action="worker-keep-open"');
+    expect(runningHtml).toContain('data-action="dismiss-worker-pane"');
+
+    const keptHtml = renderToStaticMarkup(
+      <WorkerPane
+        task={task({
+          status: "completed",
+          finished_at: "2026-12-25T12:00:38.000Z",
+          keep_open: true,
+          auto_close: { kept: true, closes_at: null },
+        })}
+      />,
+    );
+    expect(keptHtml).not.toContain('data-action="worker-keep-open"');
+    expect(keptHtml).not.toContain("Closes 2 min after finishing");
   });
 });

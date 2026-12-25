@@ -6588,10 +6588,31 @@ button:active:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
+.worker-pane__dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.worker-pane__dismiss:hover {
+  border-color: var(--border);
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+}
+
 .worker-pane__banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   min-width: 0;
   padding: 6px 12px 2px;
 }
@@ -6607,6 +6628,12 @@ button:active:not(:disabled) {
   line-height: 1.5;
 }
 
+.worker-pane__lifetime {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .worker-pane__elapsed {
   overflow: hidden;
   color: var(--canvas-text);
@@ -6614,6 +6641,62 @@ button:active:not(:disabled) {
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.worker-pane__keep-open {
+  flex: 0 0 auto;
+  margin-left: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--canvas-text);
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.worker-pane__keep-open:hover:not(:disabled) {
+  background: var(--surface-raised);
+}
+
+.worker-pane__keep-open:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.workers__strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--border);
+  padding: 8px 12px;
+  background: var(--surface);
+}
+
+.workers__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  padding: 4px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.workers__chip[data-worker-open="false"] {
+  border-style: dashed;
+  background: transparent;
+  color: var(--muted);
+}
+
+.workers__chip-action {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .worker-pane__task {
@@ -6849,6 +6932,9 @@ button:active:not(:disabled) {
 
 .worker-pane__stop:focus-visible,
 .worker-pane__send:focus-visible,
+.worker-pane__dismiss:focus-visible,
+.worker-pane__keep-open:focus-visible,
+.workers__chip:focus-visible,
 .workers__head > button:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
   outline-offset: 1px;

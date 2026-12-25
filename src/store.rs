@@ -535,6 +535,7 @@ pub struct OrchestrationTaskRow {
     pub reviewed_at: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
+    pub keep_open: bool,
 }
 
 /// One worker that cannot continue without a person. The question is already
@@ -937,7 +938,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1270,7 +1271,8 @@ CREATE TABLE IF NOT EXISTS orchestration_tasks (
   pr_url TEXT,
   snapshot_base TEXT,
   snapshot_tree TEXT,
-  reasoning_effort TEXT
+  reasoning_effort TEXT,
+  keep_open INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS orchestration_tasks_run_idx ON orchestration_tasks (run_id, created_at);
 CREATE TABLE IF NOT EXISTS plans (
@@ -1455,6 +1457,7 @@ SELECT
     orchestration_tasks.snapshot_base,
     orchestration_tasks.snapshot_tree,
     orchestration_tasks.reasoning_effort,
+    orchestration_tasks.keep_open,
     orchestration_runs.dirty_source,
     orchestration_runs.archived_at,
     orchestration_runs.owner_pid,
@@ -1534,6 +1537,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("orchestration_tasks", "snapshot_base"),
     ("orchestration_tasks", "snapshot_tree"),
     ("orchestration_tasks", "reasoning_effort"),
+    ("orchestration_tasks", "keep_open"),
     ("orchestration_runs", "dirty_source"),
     ("orchestration_runs", "archived_at"),
     ("orchestration_runs", "owner_pid"),
@@ -1635,6 +1639,12 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "orchestration_tasks", "snapshot_base", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "snapshot_tree", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "reasoning_effort", "TEXT")?;
+    ensure_column(
+        db,
+        "orchestration_tasks",
+        "keep_open",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     ensure_column(
         db,
         "orchestration_runs",
@@ -1993,6 +2003,7 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
         snapshot_base: row.get(21)?,
         snapshot_tree: row.get(22)?,
         reasoning_effort: row.get(23)?,
+        keep_open: row.get::<_, i64>(24)? != 0,
     })
 }
 
@@ -8353,7 +8364,7 @@ impl BatonStore {
 
     pub fn list_orchestration_tasks(&self, run_id: &str) -> Result<Vec<OrchestrationTaskRow>> {
         let mut statement = self.db.prepare(
-            "SELECT id, run_id, position, title, provider, model, prompt, worktree_path, branch, commit_sha, thread_id, status, text, error, review_status, review_text, reviewed_at, created_at, finished_at, merged_at, pr_url, snapshot_base, snapshot_tree, reasoning_effort FROM orchestration_tasks WHERE run_id = ? ORDER BY position, created_at, id",
+            "SELECT id, run_id, position, title, provider, model, prompt, worktree_path, branch, commit_sha, thread_id, status, text, error, review_status, review_text, reviewed_at, created_at, finished_at, merged_at, pr_url, snapshot_base, snapshot_tree, reasoning_effort, keep_open FROM orchestration_tasks WHERE run_id = ? ORDER BY position, created_at, id",
         )?;
         let rows = statement
             .query_map(params![run_id], map_orchestration_task)?
@@ -8361,17 +8372,65 @@ impl BatonStore {
         Ok(rows)
     }
 
+    pub fn get_orchestration_task(&self, task_id: &str) -> Result<Option<OrchestrationTaskRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, run_id, position, title, provider, model, prompt, worktree_path, branch, commit_sha, thread_id, status, text, error, review_status, review_text, reviewed_at, created_at, finished_at, merged_at, pr_url, snapshot_base, snapshot_tree, reasoning_effort, keep_open FROM orchestration_tasks WHERE id = ?",
+        )?;
+        let row = statement
+            .query_row(params![task_id], map_orchestration_task)
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn orchestration_task_for_thread(
         &self,
         thread_id: &str,
     ) -> Result<Option<OrchestrationTaskRow>> {
         let mut statement = self.db.prepare(
-            "SELECT id, run_id, position, title, provider, model, prompt, worktree_path, branch, commit_sha, thread_id, status, text, error, review_status, review_text, reviewed_at, created_at, finished_at, merged_at, pr_url, snapshot_base, snapshot_tree, reasoning_effort FROM orchestration_tasks WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT id, run_id, position, title, provider, model, prompt, worktree_path, branch, commit_sha, thread_id, status, text, error, review_status, review_text, reviewed_at, created_at, finished_at, merged_at, pr_url, snapshot_base, snapshot_tree, reasoning_effort, keep_open FROM orchestration_tasks WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1",
         )?;
         let row = statement
             .query_row(params![thread_id], map_orchestration_task)
             .optional()?;
         Ok(row)
+    }
+
+    /// Persists `keep_open = 1` on one orchestration worker task and writes its
+    /// audit row in the same transaction. Returns `None` when no task matches,
+    /// `Some((false, None))` when already kept open, or `Some((true, Some(event)))`
+    /// on the transition.
+    pub fn keep_orchestration_task_open_with_audit(
+        &self,
+        task_id: &str,
+        event: &NewAuditEvent,
+    ) -> Result<Option<(bool, Option<Box<AuditEventRow>>)>> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        let existing: Option<i64> = write
+            .query_row(
+                "SELECT keep_open FROM orchestration_tasks WHERE id = ?",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = existing else {
+            write.commit()?;
+            return Ok(None);
+        };
+        if current != 0 {
+            write.commit()?;
+            return Ok(Some((false, None)));
+        }
+        write.execute(
+            "UPDATE orchestration_tasks SET keep_open = 1 WHERE id = ?",
+            params![task_id],
+        )?;
+        let audit_id = Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(Some((
+            true,
+            Some(Box::new(Self::audit_event_row(audit_id, created_at, event))),
+        )))
     }
 
     /// Every running worker that is waiting for an answer, newest run first.
@@ -14942,5 +15001,77 @@ CREATE TABLE audit_events (
             .finish_turn_record(&thread.id, 2, TurnPhase::Interrupted, None)
             .unwrap();
         assert_eq!(store.open_turn_started_at(&thread.id).unwrap(), None);
+    }
+
+    #[test]
+    fn keep_orchestration_task_open_persists_and_audits_once() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .create_orchestration_run(&NewOrchestrationRun::new(
+                "run-keep-open",
+                "keep worker open",
+                ProviderId::Codex,
+                "gpt-6.2-sol",
+                None,
+                "{}",
+                false,
+            ))
+            .unwrap();
+        store
+            .add_orchestration_task(&NewOrchestrationTask {
+                id: "task-keep-open",
+                run_id: "run-keep-open",
+                position: 0,
+                title: "tax-rules",
+                provider: &ProviderId::Codex.into(),
+                model: "gpt-6.2-sol",
+                prompt: "check EU VAT",
+                worktree_path: None,
+                branch: None,
+                commit_sha: None,
+                thread_id: None,
+                status: "completed",
+                text: Some("done"),
+                error: None,
+                created_at: "2026-12-25T12:00:00.000Z",
+                finished_at: Some("2026-12-25T12:00:30.000Z"),
+                snapshot_base: None,
+                snapshot_tree: None,
+                reasoning_effort: None,
+            })
+            .unwrap();
+        assert!(
+            !store
+                .get_orchestration_task("task-keep-open")
+                .unwrap()
+                .unwrap()
+                .keep_open
+        );
+
+        let mut event = sample_audit_event("worker.keep_open");
+        event.scope = "operate".into();
+        let first = store
+            .keep_orchestration_task_open_with_audit("task-keep-open", &event)
+            .unwrap();
+        assert!(matches!(first, Some((true, Some(_)))));
+        assert!(
+            store
+                .get_orchestration_task("task-keep-open")
+                .unwrap()
+                .unwrap()
+                .keep_open
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+
+        let second = store
+            .keep_orchestration_task_open_with_audit("task-keep-open", &event)
+            .unwrap();
+        assert_eq!(second, Some((false, None)));
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+
+        let missing = store
+            .keep_orchestration_task_open_with_audit("task-missing", &event)
+            .unwrap();
+        assert!(missing.is_none());
     }
 }

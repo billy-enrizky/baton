@@ -3238,6 +3238,54 @@ fn threads_json_reports_pinned() {
 }
 
 #[test]
+fn threads_json_detached_session_follows_the_global_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "detached".to_string(),
+            cwd: work.path().to_string_lossy().to_string(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &thread.id,
+            ProviderId::Codex,
+            "native",
+            None,
+            None,
+            Some(""),
+        )
+        .unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"profiles":{"codex":{"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"personal"},"defaultModels":{"codex":"entry-model","codex/personal":"personal-model"}}"#,
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["-C", work.path().to_str().unwrap(), "threads", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        rows[0]["profile"], "personal",
+        "a detached session marker is not a provider-entry pin"
+    );
+    assert_eq!(rows[0]["model"], "personal-model");
+}
+
+#[test]
 fn threads_json_hides_archived_until_all() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
@@ -4507,7 +4555,7 @@ fn role_pin_refuses_a_thread_with_turns_at_the_write() {
         .set_thread_role_pin(
             &thread.id,
             ProviderId::Claude,
-            "claude-opus-5-5",
+            Some("claude-opus-5-5"),
             None,
             "orchestrator",
         )
@@ -4742,10 +4790,11 @@ fn deleting_a_profile_clears_only_its_pins_and_sessions() {
         Some("personal"),
         "another provider is untouched"
     );
-    assert!(store
+    let detached = store
         .get_provider_session(&thread.id, ProviderId::Codex)
         .unwrap()
-        .is_none());
+        .expect("the deleted profile's session row stays as a stale marker");
+    assert_eq!(detached.profile.as_deref(), Some(""));
     assert!(store
         .get_provider_session(&other.id, ProviderId::Codex)
         .unwrap()
@@ -4766,6 +4815,76 @@ fn deleting_a_profile_clears_only_its_pins_and_sessions() {
             .clear_profile_references(ProviderId::Codex, "")
             .is_err(),
         "an empty profile never means every session"
+    );
+}
+
+#[test]
+fn a_detached_session_profile_follows_the_global_choice() {
+    let store = BatonStore::memory().unwrap();
+    let unpinned = store
+        .create_thread(NewThread {
+            title: "unpinned".into(),
+            cwd: "/tmp/x".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &unpinned.id,
+            ProviderId::Codex,
+            "codex-work",
+            None,
+            None,
+            Some("work"),
+        )
+        .unwrap();
+    store
+        .clear_profile_references(ProviderId::Codex, "work")
+        .unwrap();
+    let session = store
+        .get_provider_session(&unpinned.id, ProviderId::Codex)
+        .unwrap()
+        .expect("the detached session row stays as a stale marker");
+    assert_eq!(session.profile.as_deref(), Some(""));
+    assert_eq!(
+        store
+            .thread_effective_profile(&unpinned.id, ProviderId::Codex)
+            .unwrap(),
+        None,
+        "a detached session marker is not a pin and falls through to the global choice"
+    );
+
+    let pinned = store
+        .create_thread(NewThread {
+            title: "pinned".into(),
+            cwd: "/tmp/x".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .set_thread_profile(&pinned.id, ProviderId::Codex, "")
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &pinned.id,
+            ProviderId::Codex,
+            "codex-entry",
+            None,
+            None,
+            Some(""),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .thread_effective_profile(&pinned.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some(""),
+        "an explicit provider-entry pin keeps its meaning"
     );
 }
 

@@ -83,6 +83,17 @@ pub fn harnesses(home: &Path, cwd: &Path) -> Value {
 }
 
 pub fn profiles(home: &Path, cwd: &Path, store: &BatonStore) -> Value {
+    profiles_with_codex_home(home, cwd, &crate::paths::codex_global_home(), store)
+}
+
+/// [`profiles`] with an explicit Codex home, so tests do not observe the
+/// developer's own native Codex profiles and model cache.
+pub fn profiles_with_codex_home(
+    home: &Path,
+    cwd: &Path,
+    codex_home: &Path,
+    store: &BatonStore,
+) -> Value {
     let file = config::load_config_file(home).unwrap_or_default();
     let sign_outs = store.list_profile_sign_outs().unwrap_or_default();
     let cooldown_rows = store.list_profile_cooldowns().unwrap_or_default();
@@ -92,7 +103,19 @@ pub fn profiles(home: &Path, cwd: &Path, store: &BatonStore) -> Value {
         .map(|provider| {
             let active = config::active_profile_name(&file, *provider);
             let active_name = active.clone().unwrap_or_else(|| "default".to_string());
-            let cooldowns = crate::profile_cooldown::active(&cooldown_rows, *provider, now);
+            let cooldowns = crate::profile_cooldown::active_with_config(
+                &cooldown_rows,
+                *provider,
+                now,
+                &file,
+                codex_home,
+            );
+            let signed_out = crate::profile_cooldown::sign_out_keys_with_config(
+                &sign_outs,
+                *provider,
+                &file,
+                codex_home,
+            );
             let mut names = vec!["default".to_string()];
             names.extend(config::profile_names(&file, *provider));
             let profiles = names
@@ -104,14 +127,12 @@ pub fn profiles(home: &Path, cwd: &Path, store: &BatonStore) -> Value {
                         home,
                         cwd,
                         None,
-                        None,
+                        Some(codex_home),
                         None,
                         Some(pin),
                     );
                     let key = crate::profile_cooldown::key(&name);
-                    let signed_out = sign_outs
-                        .iter()
-                        .any(|row| row.provider == *provider && row.profile == key);
+                    let signed_out = signed_out.contains(key);
                     let cooling = cooldowns.get(key).copied();
                     let status = if signed_out {
                         "signed_out"
@@ -128,6 +149,7 @@ pub fn profiles(home: &Path, cwd: &Path, store: &BatonStore) -> Value {
                         "mode": auth.mode.as_str(),
                         "description": config::describe_auth_with_profile(&auth),
                         "model": auth.model,
+                        "codex_profile": config::display_codex_profile(auth.codex_profile.as_deref()),
                         "api_key_present": config::api_credentials_present(&auth),
                     })
                 })
@@ -144,9 +166,23 @@ pub fn profiles(home: &Path, cwd: &Path, store: &BatonStore) -> Value {
 }
 
 pub fn models(home: &Path, cwd: &Path, provider: ProviderId) -> Value {
-    let resolved = config::resolve_config(home, cwd);
-    let auth = resolved.for_provider(provider);
-    let cached = models::read_cached_catalog_for(home, provider, auth.profile.as_deref());
+    models_with_codex_home(home, cwd, None, provider)
+}
+
+/// [`models`] with an explicit Codex home for tests.
+pub fn models_with_codex_home(
+    home: &Path,
+    cwd: &Path,
+    codex_home: Option<&Path>,
+    provider: ProviderId,
+) -> Value {
+    let auth = config::resolve_provider_config(provider, home, cwd, None, codex_home, None);
+    let cached = models::read_cached_catalog_tagged(
+        home,
+        provider,
+        auth.profile.as_deref(),
+        auth.model_cache_tag(),
+    );
     json!({
         "provider": provider.as_str(),
         "current": auth.model,
@@ -228,6 +264,138 @@ mod tests {
         assert!(!serde_json::to_string(&value)
             .unwrap()
             .contains("profile-secret"));
+    }
+
+    #[test]
+    fn profiles_report_the_codex_profile_model_description_and_live_state() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model = \"gpt-6.4\"\nmodel_provider = \"litellm\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{
+                "activeProfiles": {"codex": "work"},
+                "profiles": {
+                    "codex": {
+                        "work": {"mode": "subscription", "codexProfile": "litellm-ergo"},
+                        "bad": {"mode": "subscription", "codexProfile": "bad\nname"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let args = config::codex_profile_args(codex_home.path(), "litellm-ergo").unwrap();
+        let digest = config::codex_profile_digest(&args);
+        let store = BatonStore::memory().unwrap();
+        store
+            .set_profile_cooldown_for(
+                ProviderId::Codex,
+                "work",
+                Some("0123456789abcdef"),
+                "2099-01-01T00:00:00Z",
+            )
+            .unwrap();
+        store
+            .mark_profile_signed_out_for(ProviderId::Codex, "work", Some(&digest))
+            .unwrap();
+
+        let value = profiles_with_codex_home(home.path(), home.path(), codex_home.path(), &store);
+        let codex = value["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == "codex")
+            .unwrap();
+        let work = codex["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["name"] == "work")
+            .unwrap();
+        assert_eq!(work["codex_profile"], "litellm-ergo");
+        assert_eq!(work["model"], "gpt-6.4");
+        assert_eq!(
+            work["description"],
+            "subscription (harness login) [profile work] (codex: litellm-ergo)"
+        );
+        assert_eq!(
+            work["status"], "signed_out",
+            "a matching sign-out still applies"
+        );
+        assert!(
+            work["cooldown_until"].is_null(),
+            "a cooldown from another native profile is stale"
+        );
+
+        let bad = codex["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|profile| profile["name"] == "bad")
+            .unwrap();
+        assert!(bad["codex_profile"].is_null());
+        assert!(!bad["description"].as_str().unwrap().contains("codex:"));
+    }
+
+    #[test]
+    fn models_use_the_codex_profile_cache_tag() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model = \"gpt-6.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"litellm-ergo"}}"#,
+        )
+        .unwrap();
+        let digest = config::codex_profile_digest(
+            &config::codex_profile_args(codex_home.path(), "litellm-ergo").unwrap(),
+        );
+        models::write_cached_catalog_tagged(
+            home.path(),
+            ProviderId::Codex,
+            None,
+            Some(&digest),
+            &["gpt-6.4".to_string()],
+        )
+        .unwrap();
+        let value = models_with_codex_home(
+            home.path(),
+            home.path(),
+            Some(codex_home.path()),
+            ProviderId::Codex,
+        );
+        assert!(value["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gpt-6.4")));
+        assert_eq!(value["current"], "gpt-6.4");
+
+        models::write_cached_catalog_tagged(
+            home.path(),
+            ProviderId::Codex,
+            None,
+            Some("0123456789abcdef"),
+            &["other-model".to_string()],
+        )
+        .unwrap();
+        let value = models_with_codex_home(
+            home.path(),
+            home.path(),
+            Some(codex_home.path()),
+            ProviderId::Codex,
+        );
+        assert!(!value["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("other-model")));
     }
 
     #[test]

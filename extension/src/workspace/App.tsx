@@ -86,6 +86,7 @@ import {
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
 import { filterProjects } from "./projects";
+import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
   composerSendState,
@@ -1291,7 +1292,10 @@ export function App() {
       });
       applyProfiles(catalog);
       await refreshHarnesses();
-      setProfileMessage(`${provider} account set to ${profile}`);
+      const codexProfile = catalog.providers
+        .find((entry) => entry.id === provider)
+        ?.profiles.find((entry) => entry.name === profile)?.codex_profile;
+      setProfileMessage(profileSwitchMessage(provider, profile, codexProfile));
     } catch (caught) {
       setProfileMessage(String(caught));
     } finally {
@@ -6429,10 +6433,7 @@ export function App() {
                   >
                     {provider.profiles.map((profile) => (
                       <option key={profile.name} value={profile.name}>
-                        {profile.name}
-                        {profile.status === "ready"
-                          ? ""
-                          : ` (${profile.status === "signed_out" ? "signed out" : "cooling"})`}
+                        {profileOptionLabel(profile)}
                       </option>
                     ))}
                   </select>

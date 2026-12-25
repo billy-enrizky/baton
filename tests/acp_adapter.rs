@@ -4002,6 +4002,7 @@ async fn a_configured_agent_limit_names_its_own_key() {
                 provider,
                 key,
                 info,
+                ..
             } => Some((*provider, key.clone(), info.primary.as_ref())),
             _ => None,
         })

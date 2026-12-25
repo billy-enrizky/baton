@@ -322,7 +322,16 @@ pub fn use_profile(
     let key = crate::profile_cooldown::key(requested);
     let now = chrono::Utc::now().timestamp();
     let cooldowns = store.list_profile_cooldowns().unwrap_or_default();
-    if let Some(until) = crate::profile_cooldown::active(&cooldowns, provider, now).get(key) {
+    let file = config::load_config_file(home).unwrap_or_default();
+    if let Some(until) = crate::profile_cooldown::active_with_config(
+        &cooldowns,
+        provider,
+        now,
+        &file,
+        &crate::paths::codex_global_home(),
+    )
+    .get(key)
+    {
         let reset = chrono::DateTime::from_timestamp(*until, 0)
             .map(|value| value.to_rfc3339())
             .unwrap_or_else(|| until.to_string());
@@ -414,13 +423,10 @@ pub fn create_thread(
                 "thread-create args.model is invalid",
             )
         }
+        // A browser thread without an explicit model inherits the resolved
+        // profile/provider default, so a later profile or config edit applies.
         None => match builtin {
-            Some(provider) => Some(
-                config::resolve_config(home, &cwd)
-                    .for_provider(provider)
-                    .model
-                    .clone(),
-            ),
+            Some(_) => None,
             None => config::configured_agents(home).ok().and_then(|agents| {
                 agents
                     .get(&provider_key)

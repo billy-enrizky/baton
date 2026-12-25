@@ -96,8 +96,31 @@ pub struct ProviderAuthFile {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub api_key_command: Vec<String>,
+    /// Native Codex profile name (`$CODEX_HOME/<name>.config.toml`) bound to
+    /// this entry. Codex only; a non-Codex entry that sets it is a config error.
+    /// Trimmed on deserialize; an empty value means absent.
+    #[serde(
+        default,
+        rename = "codexProfile",
+        alias = "codex_profile",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_codex_profile"
+    )]
+    pub codex_profile: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn deserialize_codex_profile<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty()))
 }
 
 impl std::fmt::Debug for ProviderAuthFile {
@@ -110,6 +133,7 @@ impl std::fmt::Debug for ProviderAuthFile {
             .field("api_base_url", &self.api_base_url)
             .field("api_source", &self.api_source)
             .field("api_env", &redacted_env(&self.api_env))
+            .field("codex_profile", &self.codex_profile)
             .field("extra", &self.extra)
             .finish()
     }
@@ -229,6 +253,584 @@ pub fn is_safe_terminal_agent_id(id: &str) -> bool {
 /// provider entry.
 pub fn is_safe_profile_name(name: &str) -> bool {
     is_safe_terminal_agent_id(name) && name != "default"
+}
+
+/// Native Codex profile names cap at 64 bytes, matching the safe-name shape.
+pub const MAX_CODEX_PROFILE_NAME_BYTES: usize = 64;
+/// Internal marker pair that carries a native Codex profile from
+/// `provider_auth_env` to the Codex spawn and resume builders.
+pub const BATON_INTERNAL_CODEX_PROFILE_ENV: &str = "BATON_INTERNAL_CODEX_PROFILE";
+pub const BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV: &str = "BATON_INTERNAL_CODEX_PROFILE_DIGEST";
+const CODEX_PROFILE_FILE_LIMIT: u64 = 64 * 1024;
+const CODEX_PROFILE_VALUE_LIMIT: usize = 4096;
+const CODEX_PROFILE_ARGV_LIMIT: usize = 16 * 1024;
+
+/// Non-secret Codex settings a native profile may set. Anything else,
+/// including provider tables and secrets, is refused.
+// `approval_policy` and `sandbox_mode` are refused: every `turn/start` sends
+// explicit `approvalPolicy` and `sandboxPolicy` from Baton's permission mode,
+// so a profile value would be accepted and then silently overridden.
+const CODEX_PROFILE_STRING_KEYS: [&str; 9] = [
+    "model",
+    "model_provider",
+    "model_reasoning_effort",
+    "model_reasoning_summary",
+    "model_verbosity",
+    "review_model",
+    "service_tier",
+    "personality",
+    "model_catalog_json",
+];
+const CODEX_PROFILE_INTEGER_KEYS: [&str; 3] = [
+    "model_context_window",
+    "model_auto_compact_token_limit",
+    "project_doc_max_bytes",
+];
+const CODEX_PROFILE_ARRAY_KEYS: [&str; 1] = ["project_doc_fallback_filenames"];
+
+/// The allowlisted native Codex profile settings converted to `-c` arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexProfile {
+    /// The profile's `model`, trimmed and non-empty when present.
+    pub model: Option<String>,
+    /// Sorted `key=value` arguments ready for repeated `-c` flags.
+    pub args: Vec<String>,
+}
+
+/// A single-line, display-safe profile name. Unsafe, empty, or over-long
+/// names return `None` so TUI and host descriptions never paint them.
+pub fn display_codex_profile(name: Option<&str>) -> Option<String> {
+    let name = name?.trim();
+    if name.is_empty() || !is_safe_profile_name(name) || name.len() > MAX_CODEX_PROFILE_NAME_BYTES {
+        return None;
+    }
+    Some(crate::sanitize::sanitize_terminal_text(name).into_owned())
+}
+
+/// True when a Codex `apiEnv` key collides with a name Baton owns. Windows
+/// environment names are case-insensitive, so compare case-insensitively
+/// there. `CODEX_HOME` is reserved only when a native profile is bound.
+pub fn is_reserved_codex_api_env_name(name: &str, codex_profile_set: bool) -> bool {
+    let key = name.trim();
+    let matches = |reserved: &str| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case(reserved)
+        } else {
+            key == reserved
+        }
+    };
+    matches(BATON_INTERNAL_CODEX_PROFILE_ENV)
+        || matches(BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV)
+        || matches(BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV)
+        || (codex_profile_set && matches("CODEX_HOME"))
+}
+
+/// The parent launch snapshot passed to an orchestration child; the child
+/// checks it once and scrubs it before spawning a provider so a nested Baton
+/// turn cannot inherit a stale guard.
+pub const BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV: &str =
+    "BATON_COORDINATOR_CODEX_PROFILE_DIGEST";
+
+fn codex_profile_error_key(key: &str) -> String {
+    let sanitized: String = key
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+                character
+            } else {
+                '?'
+            }
+        })
+        .take(64)
+        .collect();
+    if sanitized.is_empty() {
+        "?".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn codex_profile_toml_error(
+    profile: &str,
+    path: &Path,
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> String {
+    let suffix = match span {
+        Some(span) => {
+            let (line, column) = codex_profile_line_column(text, span.start);
+            format!(" (line {line}, column {column})")
+        }
+        None => String::new(),
+    };
+    format!(
+        "codex profile {profile} at {} is not valid TOML{suffix}",
+        path.display()
+    )
+}
+
+fn codex_profile_line_column(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let column = text[line_start..offset].chars().count() + 1;
+    (line, column)
+}
+
+/// Reads one native Codex profile file and converts its allowlisted settings.
+/// `codex_home` must be absolute and `profile` must be a safe name of at most
+/// 64 bytes before any path is built.
+pub fn codex_profile_values(codex_home: &Path, profile: &str) -> Result<CodexProfile> {
+    if !codex_home.is_absolute() {
+        anyhow::bail!(
+            "codex home {} is not an absolute path",
+            codex_home.display()
+        );
+    }
+    if !is_safe_profile_name(profile) || profile.len() > MAX_CODEX_PROFILE_NAME_BYTES {
+        anyhow::bail!(
+            "codex profile {} is not a safe profile name: use ASCII letters, digits, `_`, and `-`, start with a letter or digit, avoid `default`, and keep it within {} bytes",
+            codex_profile_error_key(profile),
+            MAX_CODEX_PROFILE_NAME_BYTES
+        );
+    }
+    let path = codex_home.join(format!("{profile}.config.toml"));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Refuse a symlink atomically instead of checking and reopening a
+        // different file, and keep a FIFO from blocking the open.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!(
+                "codex profile {profile} at {} does not exist",
+                path.display()
+            )
+        }
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            anyhow::bail!(
+                "codex profile {profile} at {} is not a regular file",
+                path.display()
+            )
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("cannot read codex profile {profile} at {}", path.display())
+            })
+        }
+    };
+    #[cfg(not(unix))]
+    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+        if !metadata.file_type().is_file() {
+            anyhow::bail!(
+                "codex profile {profile} at {} is not a regular file",
+                path.display()
+            );
+        }
+    }
+    let metadata = file.metadata().with_context(|| {
+        format!(
+            "cannot inspect codex profile {profile} at {}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        anyhow::bail!(
+            "codex profile {profile} at {} is not a regular file",
+            path.display()
+        );
+    }
+    if metadata.len() > CODEX_PROFILE_FILE_LIMIT {
+        anyhow::bail!(
+            "codex profile {profile} at {} is larger than 64 KiB",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read as _;
+        file.take(CODEX_PROFILE_FILE_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| {
+                format!("cannot read codex profile {profile} at {}", path.display())
+            })?;
+    }
+    if bytes.len() as u64 > CODEX_PROFILE_FILE_LIMIT {
+        anyhow::bail!(
+            "codex profile {profile} at {} is larger than 64 KiB",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "codex profile {profile} at {} is not valid UTF-8",
+            path.display()
+        )
+    })?;
+    let value: toml::Value = toml::from_str(&text).map_err(|error| {
+        anyhow::anyhow!(
+            "{}",
+            codex_profile_toml_error(profile, &path, &text, error.span())
+        )
+    })?;
+    codex_profile_values_from_value(profile, &path, codex_home, &value)
+}
+
+fn codex_profile_string(
+    profile: &str,
+    path: &Path,
+    key: &str,
+    value: &toml::Value,
+) -> Result<String> {
+    let sanitized = codex_profile_error_key(key);
+    let Some(text) = value.as_str() else {
+        anyhow::bail!(
+            "codex profile {profile} at {} key {sanitized} must be a string",
+            path.display()
+        );
+    };
+    if text.len() > CODEX_PROFILE_VALUE_LIMIT {
+        anyhow::bail!(
+            "codex profile {profile} at {} key {sanitized} is longer than 4 KiB",
+            path.display()
+        );
+    }
+    Ok(text.to_string())
+}
+
+fn codex_profile_values_from_value(
+    profile: &str,
+    path: &Path,
+    codex_home: &Path,
+    value: &toml::Value,
+) -> Result<CodexProfile> {
+    let Some(table) = value.as_table() else {
+        anyhow::bail!(
+            "codex profile {profile} at {} must be a TOML table",
+            path.display()
+        );
+    };
+    let mut args = Vec::new();
+    let mut model = None;
+    for (key, entry) in table {
+        let sanitized = codex_profile_error_key(key);
+        if CODEX_PROFILE_STRING_KEYS.contains(&key.as_str()) {
+            let mut text = codex_profile_string(profile, path, key, entry)?;
+            if key == "model" {
+                let trimmed = text.trim().to_string();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                text = trimmed;
+                model = Some(text.clone());
+            }
+            if key == "model_catalog_json" {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if Path::new(&text).is_relative() {
+                    // A native profile resolves its catalog path against
+                    // CODEX_HOME; CLI overrides resolve against the thread cwd.
+                    text = codex_home.join(&text).to_string_lossy().into_owned();
+                }
+            }
+            args.push(format!("{key}={}", toml::Value::String(text)));
+            continue;
+        }
+        if CODEX_PROFILE_INTEGER_KEYS.contains(&key.as_str()) {
+            let Some(number) = entry.as_integer() else {
+                anyhow::bail!(
+                    "codex profile {profile} at {} key {sanitized} must be an integer",
+                    path.display()
+                );
+            };
+            args.push(format!("{key}={number}"));
+            continue;
+        }
+        if CODEX_PROFILE_ARRAY_KEYS.contains(&key.as_str()) {
+            let Some(items) = entry.as_array() else {
+                anyhow::bail!(
+                    "codex profile {profile} at {} key {sanitized} must be an array of strings",
+                    path.display()
+                );
+            };
+            let mut strings = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    anyhow::bail!(
+                        "codex profile {profile} at {} key {sanitized} must be an array of strings",
+                        path.display()
+                    );
+                };
+                if text.len() > CODEX_PROFILE_VALUE_LIMIT {
+                    anyhow::bail!(
+                        "codex profile {profile} at {} key {sanitized} has an item longer than 4 KiB",
+                        path.display()
+                    );
+                }
+                strings.push(text.to_string());
+            }
+            args.push(format!(
+                "{key}={}",
+                toml::Value::Array(strings.into_iter().map(toml::Value::String).collect())
+            ));
+            continue;
+        }
+        if key == "features" {
+            let Some(features) = entry.as_table() else {
+                anyhow::bail!(
+                    "codex profile {profile} at {} key features must be a table of booleans",
+                    path.display()
+                );
+            };
+            for (feature, flag) in features {
+                let valid = !feature.is_empty()
+                    && feature.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+                    });
+                if !valid {
+                    anyhow::bail!(
+                        "codex profile {profile} at {} has an invalid feature key {}",
+                        path.display(),
+                        codex_profile_error_key(feature)
+                    );
+                }
+                let Some(enabled) = flag.as_bool() else {
+                    anyhow::bail!(
+                        "codex profile {profile} at {} key features.{} must be a boolean",
+                        path.display(),
+                        codex_profile_error_key(feature)
+                    );
+                };
+                args.push(format!("features.{feature}={enabled}"));
+            }
+            continue;
+        }
+        anyhow::bail!(
+            "codex profile {profile} at {} has unsupported key {sanitized}; expected a string, integer, string array, or boolean features table",
+            path.display()
+        );
+    }
+    args.sort();
+    codex_profile_check_arg_budget(profile, &args)?;
+    Ok(CodexProfile { model, args })
+}
+
+fn codex_profile_check_arg_budget(profile: &str, args: &[String]) -> Result<()> {
+    let mut bytes = 0usize;
+    for arg in args {
+        // Each pair is `-c` plus the argument, each with a NUL terminator.
+        bytes += "-c".len() + 1;
+        bytes += arg.len() + 1;
+    }
+    if bytes > CODEX_PROFILE_ARGV_LIMIT {
+        anyhow::bail!(
+            "codex profile {profile} flags use {bytes} bytes, over the 16 KiB profile argv budget"
+        );
+    }
+    Ok(())
+}
+
+/// The sorted `key=value` profile arguments, validated from the file.
+pub fn codex_profile_args(codex_home: &Path, profile: &str) -> Result<Vec<String>> {
+    Ok(codex_profile_values(codex_home, profile)?.args)
+}
+
+/// FNV-1a 64-bit over length-prefixed argument bytes, 16 lowercase hex.
+/// Change detection, not a security boundary: a 64-bit collision is possible.
+pub fn codex_profile_digest(args: &[String]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for arg in args {
+        for byte in (arg.len() as u64).to_be_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        for byte in arg.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// The internal marker pairs for a resolved effective config. Empty when no
+/// native Codex profile is bound.
+pub fn codex_profile_markers(auth: &EffectiveProviderConfig) -> Vec<(String, String)> {
+    match (
+        auth.provider,
+        auth.codex_profile.as_deref(),
+        auth.codex_profile_digest.as_deref(),
+    ) {
+        (ProviderId::Codex, Some(name), Some(digest)) => vec![
+            (
+                BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                name.to_string(),
+            ),
+            (
+                BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                digest.to_string(),
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn codex_profile_marker_value<'a>(
+    auth_env: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a str>> {
+    let mut found: Option<&str> = None;
+    for (key, value) in auth_env {
+        let key = key.trim();
+        let matches = if cfg!(windows) {
+            key.eq_ignore_ascii_case(name)
+        } else {
+            key == name
+        };
+        if !matches {
+            continue;
+        }
+        if found.is_some() {
+            anyhow::bail!("duplicate {name} in the Codex environment");
+        }
+        found = Some(value.as_str());
+    }
+    Ok(found)
+}
+
+/// Expands the internal profile markers into `-c key=value` flags, failing
+/// instead of falling back when the markers are inconsistent or the profile
+/// changed since resolution.
+pub fn codex_profile_spawn_flags_for(
+    codex_home: &Path,
+    auth_env: &[(String, String)],
+) -> Result<Vec<String>> {
+    let profile = codex_profile_marker_value(auth_env, BATON_INTERNAL_CODEX_PROFILE_ENV)?;
+    let digest = codex_profile_marker_value(auth_env, BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV)?;
+    let (profile, digest) = match (profile, digest) {
+        (None, None) => return Ok(Vec::new()),
+        (Some(profile), Some(digest)) => (profile.trim(), digest),
+        _ => anyhow::bail!(
+            "incomplete codex profile markers: {BATON_INTERNAL_CODEX_PROFILE_ENV} and {BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV} must appear together"
+        ),
+    };
+    if profile.is_empty()
+        || !is_safe_profile_name(profile)
+        || profile.len() > MAX_CODEX_PROFILE_NAME_BYTES
+    {
+        anyhow::bail!(
+            "codex profile {} is not a safe profile name",
+            codex_profile_error_key(profile)
+        );
+    }
+    let valid_digest = digest == "invalid"
+        || (digest.len() == 16
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    if !valid_digest {
+        anyhow::bail!("codex profile {profile} has an invalid digest marker");
+    }
+    let values = codex_profile_values(codex_home, profile);
+    if digest == "invalid" {
+        return match values {
+            Err(error) => Err(error),
+            Ok(_) => anyhow::bail!("codex profile {profile} changed after resolution"),
+        };
+    }
+    let values = values?;
+    let actual = codex_profile_digest(&values.args);
+    if actual != digest {
+        anyhow::bail!("codex profile {profile} changed after resolution");
+    }
+    let mut flags = Vec::with_capacity(values.args.len() * 2);
+    for arg in &values.args {
+        flags.push("-c".to_string());
+        flags.push(arg.clone());
+    }
+    codex_profile_check_arg_budget(profile, &values.args)?;
+    Ok(flags)
+}
+
+/// Spawn flags for an already resolved config, without calling
+/// `provider_auth_env` (so `baton resume --print` never runs `apiKeyCommand`).
+pub fn codex_profile_spawn_flags(
+    codex_home: &Path,
+    auth: &EffectiveProviderConfig,
+) -> Result<Vec<String>> {
+    codex_profile_spawn_flags_for(codex_home, &codex_profile_markers(auth))
+}
+
+/// The native Codex profile digest for one entry name (`default` is the
+/// provider entry), or `None` when the entry sets no `codexProfile`. Used to
+/// tag cooldown, sign-out, and rate-limit rows so a binding change makes the
+/// old rows stale.
+pub fn scoped_codex_profile_digest(
+    file: &BatonConfigFile,
+    provider: ProviderId,
+    name: &str,
+    codex_home: &Path,
+) -> Option<String> {
+    if provider != ProviderId::Codex {
+        return None;
+    }
+    let auth = scoped_auth_entry(file, provider, name)?;
+    let profile = auth.codex_profile.as_deref()?.trim();
+    if profile.is_empty() {
+        return None;
+    }
+    Some(match codex_profile_values(codex_home, profile) {
+        Ok(values) => codex_profile_digest(&values.args),
+        Err(_) => "invalid".to_string(),
+    })
+}
+
+/// Orchestration children run under a launch snapshot: the parent passes the
+/// digest it resolved so a profile edit before the child starts fails instead
+/// of pairing an old model with new profile flags. The check runs where the
+/// child resolves its own Codex config, not only at process startup.
+pub fn check_codex_profile_digest_guard(actual: Option<&str>) -> Result<()> {
+    let expected = std::env::var(BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV).ok();
+    check_codex_profile_digest_guard_with(actual, expected.as_deref())
+}
+
+/// The guard value for a base Codex configuration (no native profile). It
+/// cannot collide with a 16-hex digest or `"invalid"`, and it lets a child
+/// reject a base-to-profile edit instead of treating an absent value as "no
+/// guard".
+const CODEX_PROFILE_DIGEST_BASE: &str = "base";
+
+/// The `BATON_COORDINATOR_CODEX_PROFILE_DIGEST` value for a parent snapshot.
+/// A base Codex configuration (`None`) becomes the base sentinel so the child
+/// guards that state too.
+pub fn codex_profile_digest_guard_value(digest: Option<&str>) -> &str {
+    digest.unwrap_or(CODEX_PROFILE_DIGEST_BASE)
+}
+
+fn check_codex_profile_digest_guard_with(
+    actual: Option<&str>,
+    expected: Option<&str>,
+) -> Result<()> {
+    let Some(expected) = expected.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let expected = (expected != CODEX_PROFILE_DIGEST_BASE).then_some(expected);
+    if actual != expected {
+        anyhow::bail!(
+            "the Codex profile changed before the coordinator started; rerun the command"
+        );
+    }
+    Ok(())
 }
 
 /// The active profile entry for a provider. A name that is unsafe or missing
@@ -1029,6 +1631,12 @@ pub struct EffectiveProviderConfig {
     pub model: String,
     pub model_source: ModelSource,
     pub permission_mode: PermissionMode,
+    /// The trimmed raw Codex profile name, kept even when it is unsafe or its
+    /// file is invalid so spawn and resume can report the error.
+    pub codex_profile: Option<String>,
+    /// The profile's args digest, or `"invalid"` when the profile could not be
+    /// loaded. `None` means no native profile (the base Codex configuration).
+    pub codex_profile_digest: Option<String>,
 }
 
 impl std::fmt::Debug for EffectiveProviderConfig {
@@ -1045,7 +1653,21 @@ impl std::fmt::Debug for EffectiveProviderConfig {
             .field("model", &self.model)
             .field("model_source", &self.model_source)
             .field("permission_mode", &self.permission_mode)
+            .field("codex_profile", &self.codex_profile)
+            .field("codex_profile_digest", &self.codex_profile_digest)
             .finish()
+    }
+}
+
+impl EffectiveProviderConfig {
+    /// The cache tag that separates model catalogs belonging to different
+    /// native Codex profiles on the same Baton profile.
+    pub fn model_cache_tag(&self) -> Option<&str> {
+        if self.provider == ProviderId::Codex && self.codex_profile.is_some() {
+            self.codex_profile_digest.as_deref()
+        } else {
+            None
+        }
     }
 }
 
@@ -1259,6 +1881,48 @@ pub fn load_config_file_strict(home: &Path) -> Result<Option<BatonConfigFile>> {
     Ok(Some(file))
 }
 
+fn validate_codex_profile_entry(
+    provider: ProviderId,
+    label: &str,
+    auth: &ProviderAuthFile,
+) -> Result<()> {
+    let codex_profile = auth
+        .codex_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(name) = codex_profile {
+        if provider != ProviderId::Codex {
+            anyhow::bail!(
+                "{label} sets codexProfile, but only Codex supports native Codex profiles"
+            );
+        }
+        if !is_safe_profile_name(name) || name.len() > MAX_CODEX_PROFILE_NAME_BYTES {
+            anyhow::bail!(
+                "{label} codexProfile is not a safe profile name: use ASCII letters, digits, `_`, and `-`, start with a letter or digit, avoid `default`, and keep it within {} bytes",
+                MAX_CODEX_PROFILE_NAME_BYTES
+            );
+        }
+    }
+    if provider == ProviderId::Codex {
+        let codex_profile_set = codex_profile.is_some();
+        let reserved = auth
+            .api_env
+            .keys()
+            .filter(|key| is_reserved_codex_api_env_name(key, codex_profile_set))
+            .map(|key| codex_profile_error_key(key))
+            .collect::<Vec<_>>();
+        if !reserved.is_empty() {
+            let keys = reserved.join(", ");
+            if reserved.len() == 1 {
+                anyhow::bail!("{label} apiEnv sets reserved Codex variable {keys}; remove it");
+            }
+            anyhow::bail!("{label} apiEnv sets reserved Codex variables {keys}; remove them");
+        }
+    }
+    Ok(())
+}
+
 /// Rejects provider overrides the harness cannot honor before a turn starts.
 pub fn validate_provider_overrides(home: &Path) -> Result<()> {
     let Some(file) = load_config_file(home) else {
@@ -1272,6 +1936,7 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
             crate::secret_command::validate(&auth.api_key_command)
                 .with_context(|| format!("{} apiKeyCommand", provider))?;
         }
+        validate_codex_profile_entry(provider, &provider.to_string(), auth)?;
         if auth.api_base_url.is_some() && !crate::models::capabilities(provider).custom_base_url {
             match provider {
                 ProviderId::Cursor => anyhow::bail!(
@@ -1293,6 +1958,11 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
                 crate::secret_command::validate(&auth.api_key_command)
                     .with_context(|| format!("{} profile {profile} apiKeyCommand", provider))?;
             }
+            validate_codex_profile_entry(
+                provider,
+                &format!("{} profile {profile}", provider),
+                auth,
+            )?;
         }
         if crate::models::capabilities(provider).custom_base_url {
             continue;
@@ -1577,25 +2247,52 @@ fn resolve_provider_config_with_source_and_profile(
             .and_then(|file| file.providers.get(provider.as_str()))
             .cloned()
     });
+    let codex_home_path = codex_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::paths::codex_global_home);
+    let codex_profile = if provider == ProviderId::Codex {
+        file_provider
+            .as_ref()
+            .and_then(|auth| auth.codex_profile.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let codex_profile_snapshot = codex_profile
+        .as_deref()
+        .map(|name| codex_profile_values(&codex_home_path, name));
+    let codex_profile_digest = match &codex_profile_snapshot {
+        Some(Ok(values)) => Some(codex_profile_digest(&values.args)),
+        Some(Err(_)) => Some("invalid".to_string()),
+        None => None,
+    };
+    let native_profile_model = codex_profile_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.as_ref().ok())
+        .and_then(|values| values.model.clone());
     let env_key_name = file_provider
         .as_ref()
         .and_then(|auth| auth.api_key_env.clone())
         .filter(|name| !name.trim().is_empty())
         .or_else(|| harness.api_key_env_name.clone())
         .unwrap_or_else(|| crate::models::api_key_env(provider).to_string());
-    let file_model = file.as_ref().and_then(|file| {
-        let models = file.default_models.as_ref()?;
-        let profile_key = active.map(|(name, _)| format!("{}/{}", provider.as_str(), name));
-        let profile_model = profile_key
-            .and_then(|key| models.get(&key).cloned())
-            .filter(|model| !model.trim().is_empty());
-        profile_model.or_else(|| {
-            models
-                .get(provider.as_str())
+    let profile_file_model = active
+        .map(|(name, _)| format!("{}/{}", provider.as_str(), name))
+        .and_then(|key| {
+            file.as_ref()
+                .and_then(|file| file.default_models.as_ref())
+                .and_then(|models| models.get(&key))
                 .cloned()
-                .filter(|model| !model.trim().is_empty())
         })
-    });
+        .filter(|model| !model.trim().is_empty());
+    let provider_file_model = file
+        .as_ref()
+        .and_then(|file| file.default_models.as_ref())
+        .and_then(|models| models.get(provider.as_str()))
+        .cloned()
+        .filter(|model| !model.trim().is_empty());
 
     let ambient_key = std::env::var(&env_key_name)
         .ok()
@@ -1655,7 +2352,13 @@ fn resolve_provider_config_with_source_and_profile(
         _ => crate::models::default_model(provider).to_string(),
     };
 
-    let (model, model_source) = resolve_effective_model(file_model, harness.model, fallback_model);
+    let (model, model_source) = if let Some(model) = profile_file_model {
+        (model, ModelSource::BatonConfig)
+    } else if let Some(model) = native_profile_model {
+        (model.clone(), ModelSource::Harness(model))
+    } else {
+        resolve_effective_model(provider_file_model, harness.model, fallback_model)
+    };
     let effective = EffectiveProviderConfig {
         provider,
         profile: active.map(|(name, _)| name.to_string()),
@@ -1681,6 +2384,8 @@ fn resolve_provider_config_with_source_and_profile(
         model,
         model_source,
         permission_mode: harness.permission_mode.unwrap_or(PermissionMode::Default),
+        codex_profile,
+        codex_profile_digest,
     };
     (effective, key_source)
 }
@@ -1780,65 +2485,195 @@ impl EffectiveConfig {
 }
 
 pub fn provider_auth_env(auth: &EffectiveProviderConfig) -> Vec<(String, String)> {
-    if auth.mode != AuthMode::Api {
-        return Vec::new();
-    }
-    let key = auth
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            std::env::var(&auth.api_key_env_name)
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-        })
-        .or_else(|| {
-            if auth.api_key_command.is_empty() {
-                return None;
-            }
-            crate::secret_command::run_cached(
-                &auth.api_key_command,
-                auth.provider.as_str(),
-                &auth.api_key_env_name,
-            )
-            .ok()
-        });
     let mut env = Vec::new();
-    if let Some(key) = key {
-        // The child expects the harness-native variable even when the key was
-        // read from a provider-neutral one such as CODEX_API_KEY.
-        env.push((
-            crate::models::native_api_key_env(auth.provider).to_string(),
-            key,
-        ));
-    }
-    if let Some(base) = auth
-        .api_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        for name in crate::models::base_url_envs(auth.provider) {
-            env.push((name.to_string(), base.to_string()));
+    if auth.mode == AuthMode::Api {
+        let native = crate::models::native_api_key_env(auth.provider);
+        let key = auth
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var(&auth.api_key_env_name)
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .or_else(|| {
+                if auth.api_key_command.is_empty() {
+                    return None;
+                }
+                crate::secret_command::run_cached(
+                    &auth.api_key_command,
+                    auth.provider.as_str(),
+                    &auth.api_key_env_name,
+                )
+                .ok()
+            });
+        if let Some(key) = key.as_deref() {
+            // The child expects the harness-native variable even when the key
+            // was read from a provider-neutral one such as CODEX_API_KEY.
+            env.push((native.to_string(), key.to_string()));
+        }
+        if let Some(base) = auth
+            .api_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            for name in crate::models::base_url_envs(auth.provider) {
+                env.push((name.to_string(), base.to_string()));
+            }
+        }
+        // A recipe is the most specific override, so it is applied last and
+        // wins a collision with the resolved key or endpoint.
+        for (name, value) in &auth.api_env {
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            if let Some(existing) = env.iter_mut().find(|(existing, _)| existing == name) {
+                existing.1 = value.to_string();
+            } else {
+                env.push((name.to_string(), value.to_string()));
+            }
+        }
+        // A configured key variable distinct from the native one names the
+        // credential variable itself. The resolved key wins there, even over
+        // an `apiEnv` entry of the same name, so every launch and every
+        // coordinator child resolves the same credential.
+        let env_name = auth.api_key_env_name.trim();
+        if let Some(key) = key.as_deref() {
+            if !env_name.is_empty() && env_name != native {
+                match env.iter_mut().find(|(existing, _)| existing == env_name) {
+                    Some(existing) => existing.1 = key.to_string(),
+                    None => env.push((env_name.to_string(), key.to_string())),
+                }
+            }
         }
     }
-    // A recipe is the most specific override, so it is applied last and wins a
-    // collision with the resolved key or endpoint.
-    for (name, value) in &auth.api_env {
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty() || value.is_empty() {
-            continue;
-        }
-        if let Some(existing) = env.iter_mut().find(|(existing, _)| existing == name) {
-            existing.1 = value.to_string();
-        } else {
-            env.push((name.to_string(), value.to_string()));
+    if auth.provider == ProviderId::Codex {
+        // Names Baton owns never come from user `apiEnv`, with or without a
+        // bound profile, so a stale pair cannot impersonate Baton's markers.
+        let codex_profile_set = auth.codex_profile.is_some();
+        env.retain(|(name, _)| !is_reserved_codex_api_env_name(name, codex_profile_set));
+        for (name, value) in codex_profile_markers(auth) {
+            env.retain(|(existing, _)| existing != &name);
+            env.push((name, value));
         }
     }
     env
+}
+
+/// Every inline API key in the config file, across provider entries and every
+/// named profile, trimmed and de-duplicated. A named profile that is not the
+/// global active one still holds a credential a pinned thread can use, so
+/// redaction must include it.
+pub fn configured_api_keys(file: &BatonConfigFile) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for auth in file.providers.values().chain(
+        file.profiles
+            .values()
+            .flat_map(|profiles| profiles.values()),
+    ) {
+        if let Some(key) = auth
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            if !keys.iter().any(|known| known == key) {
+                keys.push(key.to_string());
+            }
+        }
+    }
+    keys
+}
+
+fn same_env_name(left: &str, right: &str) -> bool {
+    let left = left.trim();
+    let right = right.trim();
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+fn looks_like_credential_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper.is_empty() {
+        return false;
+    }
+    [
+        "SECRET",
+        "TOKEN",
+        "PASSWORD",
+        "API_KEY",
+        "APIKEY",
+        "ACCESS_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+        || upper.ends_with("_KEY")
+        || upper == "KEY"
+}
+
+fn push_unique_redaction_key(keys: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() && !keys.iter().any(|known| known == value) {
+        keys.push(value.to_string());
+    }
+}
+
+fn push_api_env_redaction_keys(
+    keys: &mut Vec<String>,
+    api_env: &BTreeMap<String, String>,
+    api_key_env: Option<&str>,
+) {
+    for (name, value) in api_env {
+        let names_configured_key =
+            api_key_env.is_some_and(|configured| same_env_name(name, configured));
+        if names_configured_key || looks_like_credential_env_name(name) {
+            push_unique_redaction_key(keys, value);
+        }
+    }
+}
+
+fn push_auth_redaction_keys(keys: &mut Vec<String>, auth: &ProviderAuthFile) {
+    if let Some(key) = auth.api_key.as_deref() {
+        push_unique_redaction_key(keys, key);
+    }
+    push_api_env_redaction_keys(keys, &auth.api_env, auth.api_key_env.as_deref());
+}
+
+/// The resolved keys and recipe credentials for every provider plus every
+/// inline key and recipe credential in `home/config.json`, for redacting
+/// handoff text and host events. Recipe `apiEnv` values are included only when
+/// the variable names the credential source or looks credential-shaped, so a
+/// base URL or feature flag is not scrubbed from normal prose.
+pub fn redaction_keys(home: &Path, resolved: &EffectiveConfig) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for provider in resolved.providers.values() {
+        if let Some(key) = provider.api_key.as_deref() {
+            push_unique_redaction_key(&mut keys, key);
+        }
+        let key_env = (!provider.api_key_env_name.trim().is_empty())
+            .then_some(provider.api_key_env_name.as_str());
+        push_api_env_redaction_keys(&mut keys, &provider.api_env, key_env);
+    }
+    if let Some(file) = load_config_file(home) {
+        for auth in file.providers.values().chain(
+            file.profiles
+                .values()
+                .flat_map(|profiles| profiles.values()),
+        ) {
+            push_auth_redaction_keys(&mut keys, auth);
+        }
+    }
+    keys
 }
 
 /// The sources the API picker offers, in display order.
@@ -1983,9 +2818,13 @@ pub fn auth_signature(env_additions: &[(String, String)]) -> String {
 
 /// Host-facing description that names the active profile when one applies.
 pub fn describe_auth_with_profile(auth: &EffectiveProviderConfig) -> String {
-    match auth.profile.as_deref() {
+    let base = match auth.profile.as_deref() {
         Some(name) => format!("{} [profile {name}]", describe_auth(auth)),
         None => describe_auth(auth),
+    };
+    match display_codex_profile(auth.codex_profile.as_deref()) {
+        Some(name) => format!("{base} (codex: {name})"),
+        None => base,
     }
 }
 
@@ -3167,6 +4006,8 @@ mod tests {
             model: "gpt-6.1-sol".to_string(),
             model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
         };
         let text = format!("{effective:?}");
         assert!(!text.contains("sk-debug-secret-123456"), "{text}");
@@ -3214,6 +4055,8 @@ mod tests {
             model: "gpt-6.2-sol".to_string(),
             model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
         };
         let env = provider_auth_env(&auth);
         assert!(env.contains(&(
@@ -3235,6 +4078,114 @@ mod tests {
     }
 
     #[test]
+    fn provider_auth_env_keeps_the_resolved_key_under_a_distinct_api_key_env() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("LITELLM_API_KEY".to_string(), "recipe-shadow".to_string());
+        api_env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string(),
+        );
+        let mut auth = codex_auth(AuthMode::Api, api_env, None, None);
+        auth.api_key_env_name = "LITELLM_API_KEY".to_string();
+        let env = provider_auth_env(&auth);
+        assert!(
+            env.contains(&("OPENAI_API_KEY".to_string(), "resolved-key".to_string())),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&("LITELLM_API_KEY".to_string(), "resolved-key".to_string())),
+            "the resolved key stays authoritative for a distinct key variable: {env:?}"
+        );
+        assert_eq!(
+            env.iter()
+                .filter(|(name, _)| name == "LITELLM_API_KEY")
+                .count(),
+            1
+        );
+        assert!(
+            env.contains(&(
+                "OPENAI_BASE_URL".to_string(),
+                "https://gw.test/v1".to_string()
+            )),
+            "other recipe entries still reach the child: {env:?}"
+        );
+        // A recipe still wins when it collides with the native key variable.
+        let mut native_recipe = BTreeMap::new();
+        native_recipe.insert("OPENAI_API_KEY".to_string(), "gateway-key".to_string());
+        let native = provider_auth_env(&codex_auth(AuthMode::Api, native_recipe, None, None));
+        assert!(native.contains(&("OPENAI_API_KEY".to_string(), "gateway-key".to_string())));
+    }
+
+    #[test]
+    fn redaction_keys_include_inactive_named_profiles() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_config_json(
+            home.path(),
+            r#"{"activeProfiles":{"codex":"work","grok":"active"},"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"api","api_key":"personal-secret-key"}},"grok":{"active":{"mode":"api","api_key":"grok-active-key"}}},"grok":{"mode":"api","api_key":"grok-entry-secret-key"}}"#,
+        );
+        let resolved = resolve_config(home.path(), &cwd);
+        let keys = redaction_keys(home.path(), &resolved);
+        assert!(keys.iter().any(|key| key == "grok-active-key"), "{keys:?}");
+        assert!(
+            keys.iter().any(|key| key == "personal-secret-key"),
+            "an inactive named profile key must be redacted: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| key == "grok-entry-secret-key"),
+            "a provider entry shadowed by an active profile must be redacted: {keys:?}"
+        );
+    }
+
+    #[test]
+    fn redaction_keys_include_recipe_api_env_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_config_json(
+            home.path(),
+            r#"{
+                "activeProfiles":{"codex":"active","claude":"work"},
+                "profiles":{
+                    "codex":{
+                        "active":{"mode":"api","apiKeyEnv":"OPENAI_API_KEY","apiEnv":{"OPENAI_API_KEY":"active-openai-secret","OPENAI_BASE_URL":"https://gateway.example/v1"}},
+                        "inactive":{"mode":"api","apiKeyEnv":"CUSTOM_CREDENTIAL","apiEnv":{"LITELLM_API_KEY":"inactive-litellm-secret","CUSTOM_CREDENTIAL":"inactive-custom-secret","FEATURE_FLAG":"non-secret-value-long-enough"}}
+                    },
+                    "claude":{
+                        "work":{"mode":"api","apiEnv":{"ANTHROPIC_AUTH_TOKEN":"claude-auth-token-secret","FEATURE_FLAG":"1"}}
+                    }
+                },
+                "grok":{"mode":"api","apiKeyEnv":"GROK_API_KEY","apiEnv":{"GROK_API_KEY":"entry-grok-secret","GROK_MODELS_BASE_URL":"https://models.example/v1"}}
+            }"#,
+        );
+        let resolved = resolve_config(home.path(), &cwd);
+        let keys = redaction_keys(home.path(), &resolved);
+        for expected in [
+            "active-openai-secret",
+            "inactive-litellm-secret",
+            "inactive-custom-secret",
+            "claude-auth-token-secret",
+            "entry-grok-secret",
+        ] {
+            assert!(
+                keys.iter().any(|key| key == expected),
+                "missing {expected}: {keys:?}"
+            );
+        }
+        for non_secret in [
+            "https://gateway.example/v1",
+            "https://models.example/v1",
+            "non-secret-value-long-enough",
+        ] {
+            assert!(
+                !keys.iter().any(|key| key == non_secret),
+                "non-secret apiEnv value must not be redacted: {keys:?}"
+            );
+        }
+    }
+
+    #[test]
     fn api_env_is_absent_in_subscription_mode() {
         let mut api_env = BTreeMap::new();
         api_env.insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
@@ -3251,6 +4202,8 @@ mod tests {
             model: "claude-sonnet-5-5".to_string(),
             model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
         };
         assert!(provider_auth_env(&auth).is_empty());
     }
@@ -3273,6 +4226,8 @@ mod tests {
             model: "claude-sonnet-5-5".to_string(),
             model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
         };
         assert!(api_credentials_present(&auth));
         assert_eq!(describe_auth(&auth), "api (Amazon Bedrock)");
@@ -3370,6 +4325,8 @@ mod tests {
             model: "gpt-6.2-sol".to_string(),
             model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
         };
         assert!(api_credentials_present(&auth));
         assert_eq!(describe_auth(&auth), "api (third-party endpoint)");
@@ -3392,6 +4349,8 @@ mod tests {
             model: "gpt-6.2-sol".to_string(),
             model_source: ModelSource::Fallback,
             permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
         };
         assert!(api_credentials_present(&auth));
         assert!(!api_endpoint_present_with(&auth, |_| None));
@@ -3836,5 +4795,1326 @@ mod tests {
             file.terminal.working_directory(home.path()).unwrap(),
             home.path().join("sub")
         );
+    }
+
+    fn codex_home_fixture() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    fn write_codex_profile(codex_home: &Path, name: &str, body: &str) {
+        std::fs::write(codex_home.join(format!("{name}.config.toml")), body).unwrap();
+    }
+
+    fn write_config_json(home: &Path, json: &str) {
+        std::fs::write(home.join("config.json"), json).unwrap();
+    }
+
+    fn markers_for(name: &str, digest: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                name.to_string(),
+            ),
+            (
+                BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                digest.to_string(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn codex_profile_normalizes_whitespace_on_deserialize() {
+        let file: BatonConfigFile = serde_json::from_str(
+            r#"{"codex":{"codexProfile":"  litellm-ergo  "},"claude":{"codexProfile":"   "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            file.providers["codex"].codex_profile.as_deref(),
+            Some("litellm-ergo")
+        );
+        assert_eq!(file.providers["claude"].codex_profile, None);
+        let written = serde_json::to_value(&file).unwrap();
+        assert!(written["claude"].get("codexProfile").is_none(), "{written}");
+        assert_eq!(written["codex"]["codexProfile"], "litellm-ergo");
+    }
+
+    #[test]
+    fn codex_profile_absolutizes_a_relative_model_catalog_path() {
+        let codex_home = codex_home_fixture();
+        write_codex_profile(
+            codex_home.path(),
+            "relative",
+            "model_catalog_json = \"catalog.json\"\n",
+        );
+        let values = codex_profile_values(codex_home.path(), "relative").unwrap();
+        let expected = codex_home.path().join("catalog.json");
+        assert_eq!(
+            values.args,
+            vec![format!(
+                "model_catalog_json={}",
+                toml::Value::String(expected.to_string_lossy().into_owned())
+            )]
+        );
+        write_codex_profile(
+            codex_home.path(),
+            "blank-catalog",
+            "model_catalog_json = \"   \"\n",
+        );
+        assert!(codex_profile_values(codex_home.path(), "blank-catalog")
+            .unwrap()
+            .args
+            .is_empty());
+    }
+
+    #[test]
+    fn coordinator_digest_check_rejects_a_changed_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = codex_home_fixture();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_codex_profile(codex_home.path(), "work", "model = \"gpt-6.4\"\n");
+        write_config_json(home.path(), r#"{"codex":{"codexProfile":"work"}}"#);
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        let digest = resolved.codex_profile_digest.clone().unwrap();
+        let actual = resolved.model_cache_tag();
+        assert!(check_codex_profile_digest_guard_with(None, None).is_ok());
+        assert!(check_codex_profile_digest_guard_with(actual, Some(&digest)).is_ok());
+        assert!(check_codex_profile_digest_guard_with(actual, Some("0000000000000000")).is_err());
+        assert!(check_codex_profile_digest_guard_with(None, Some(&digest)).is_err());
+        assert!(check_codex_profile_digest_guard_with(None, Some("base")).is_ok());
+        assert!(check_codex_profile_digest_guard_with(actual, Some("base")).is_err());
+        assert_eq!(codex_profile_digest_guard_value(None), "base");
+        assert_eq!(codex_profile_digest_guard_value(actual), digest);
+    }
+
+    #[test]
+    fn codex_profile_round_trips_with_camel_case_and_alias() {
+        let file: BatonConfigFile = serde_json::from_str(
+            r#"{"codex":{"codexProfile":"litellm-ergo"},"claude":{"codex_profile":"ignored"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            file.providers["codex"].codex_profile.as_deref(),
+            Some("litellm-ergo")
+        );
+        assert_eq!(
+            file.providers["claude"].codex_profile.as_deref(),
+            Some("ignored"),
+            "serde keeps the value; validate_provider_overrides rejects the non-Codex entry"
+        );
+        let written = serde_json::to_string(&file).unwrap();
+        assert!(
+            written.contains("\"codexProfile\":\"litellm-ergo\""),
+            "{written}"
+        );
+        assert!(!written.contains("codex_profile"), "{written}");
+
+        let longest = "a".repeat(MAX_CODEX_PROFILE_NAME_BYTES);
+        let file: BatonConfigFile =
+            serde_json::from_value(serde_json::json!({"codex": {"codexProfile": longest}}))
+                .unwrap();
+        assert_eq!(
+            file.providers["codex"].codex_profile.as_deref(),
+            Some(longest.as_str())
+        );
+
+        let empty: BatonConfigFile = serde_json::from_str("{}").unwrap();
+        let written = serde_json::to_string(&empty).unwrap();
+        assert!(!written.contains("codexProfile"), "{written}");
+    }
+
+    #[test]
+    fn codex_profile_args_cover_every_allowed_key_and_expected_vectors() {
+        let codex_home = codex_home_fixture();
+        write_codex_profile(
+            codex_home.path(),
+            "every",
+            r#"model = "gpt-6.4"
+model_provider = "litellm"
+model_reasoning_effort = "max"
+model_reasoning_summary = "detailed"
+model_verbosity = "high"
+review_model = "gpt-6.1-sol"
+service_tier = "priority"
+personality = "pragmatic"
+model_catalog_json = "/tmp/catalog.json"
+model_context_window = 1048576
+model_auto_compact_token_limit = 950000
+project_doc_max_bytes = 65536
+project_doc_fallback_filenames = ["AGENTS.md", "CLAUDE.md"]
+
+[features]
+multi_agent_v2 = true
+"#,
+        );
+        let values = codex_profile_values(codex_home.path(), "every").unwrap();
+        assert_eq!(values.model.as_deref(), Some("gpt-6.4"));
+        let expected = vec![
+            "features.multi_agent_v2=true".to_string(),
+            "model=\"gpt-6.4\"".to_string(),
+            "model_auto_compact_token_limit=950000".to_string(),
+            "model_catalog_json=\"/tmp/catalog.json\"".to_string(),
+            "model_context_window=1048576".to_string(),
+            "model_provider=\"litellm\"".to_string(),
+            "model_reasoning_effort=\"max\"".to_string(),
+            "model_reasoning_summary=\"detailed\"".to_string(),
+            "model_verbosity=\"high\"".to_string(),
+            "personality=\"pragmatic\"".to_string(),
+            "project_doc_fallback_filenames=[\"AGENTS.md\", \"CLAUDE.md\"]".to_string(),
+            "project_doc_max_bytes=65536".to_string(),
+            "review_model=\"gpt-6.1-sol\"".to_string(),
+            "service_tier=\"priority\"".to_string(),
+        ];
+        assert_eq!(values.args, expected);
+        assert_eq!(
+            codex_profile_args(codex_home.path(), "every").unwrap(),
+            expected
+        );
+        let digest = codex_profile_digest(&values.args);
+        let flags =
+            codex_profile_spawn_flags_for(codex_home.path(), &markers_for("every", &digest))
+                .unwrap();
+        let mut expected_flags = Vec::new();
+        for arg in &expected {
+            expected_flags.push("-c".to_string());
+            expected_flags.push(arg.clone());
+        }
+        assert_eq!(flags, expected_flags);
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode: AuthMode::Subscription,
+            api_key: None,
+            api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_key_command: Vec::new(),
+            api_base_url: None,
+            api_source: None,
+            api_env: Default::default(),
+            model: "gpt-6.4".to_string(),
+            model_source: ModelSource::Harness("gpt-6.4".to_string()),
+            permission_mode: PermissionMode::Default,
+            codex_profile: Some("every".to_string()),
+            codex_profile_digest: Some(digest),
+        };
+        assert_eq!(
+            codex_profile_spawn_flags(codex_home.path(), &auth).unwrap(),
+            expected_flags
+        );
+
+        write_codex_profile(codex_home.path(), "empty", "");
+        let empty = codex_profile_values(codex_home.path(), "empty").unwrap();
+        assert_eq!(empty.model, None);
+        assert!(empty.args.is_empty());
+        assert!(codex_profile_spawn_flags_for(
+            codex_home.path(),
+            &markers_for("empty", &codex_profile_digest(&[]))
+        )
+        .unwrap()
+        .is_empty());
+
+        write_codex_profile(
+            codex_home.path(),
+            "blank-model",
+            "model = \"   \"\nmodel_provider = \"litellm\"\n",
+        );
+        let blank = codex_profile_values(codex_home.path(), "blank-model").unwrap();
+        assert_eq!(blank.model, None);
+        assert_eq!(blank.args, vec!["model_provider=\"litellm\"".to_string()]);
+
+        write_codex_profile(codex_home.path(), "padded-model", "model = \" gpt \"\n");
+        let padded = codex_profile_values(codex_home.path(), "padded-model").unwrap();
+        assert_eq!(padded.model.as_deref(), Some("gpt"));
+        assert_eq!(padded.args, vec!["model=\"gpt\"".to_string()]);
+    }
+
+    #[test]
+    fn codex_profile_refuses_the_turn_override_keys() {
+        let codex_home = codex_home_fixture();
+        for (key, value) in [
+            ("approval_policy", "\"never\""),
+            ("sandbox_mode", "\"danger-full-access\""),
+        ] {
+            write_codex_profile(
+                codex_home.path(),
+                "overridden",
+                &format!("{key} = {value}\n"),
+            );
+            let error = codex_profile_values(codex_home.path(), "overridden")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(key) && error.contains("has unsupported key"),
+                "{key}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_profile_serializes_escaped_values() {
+        let codex_home = codex_home_fixture();
+        write_codex_profile(
+            codex_home.path(),
+            "escaped",
+            "model_review = \"x\"\nservice_tier = 'he said \"hi\" \\\\ caf\u{e9}'\nproject_doc_fallback_filenames = [\"a\\tb\", \"c\nd\", \"caf\u{e9}\"]\n",
+        );
+        // `model_review` is not allowlisted, so use a valid profile below.
+        assert!(codex_profile_values(codex_home.path(), "escaped").is_err());
+
+        write_codex_profile(
+            codex_home.path(),
+            "escaped",
+            "model_verbosity = 'he said \"hi\" \\ caf\u{e9}'\nproject_doc_fallback_filenames = [\"a\\tb\", \"c\\nd\", \"caf\u{e9}\"]\nreview_model = \"quote \\\" and slash \\\\\"\n",
+        );
+        let values = codex_profile_values(codex_home.path(), "escaped").unwrap();
+        // `toml::Value::to_string()` picks literal or multiline quoting where
+        // it can; the serialized inline values stay valid TOML.
+        assert_eq!(
+            values.args,
+            vec![
+                "model_verbosity='he said \"hi\" \\ caf\u{e9}'".to_string(),
+                "project_doc_fallback_filenames=[\"a\\tb\", \"\"\"\nc\nd\"\"\", \"caf\u{e9}\"]"
+                    .to_string(),
+                "review_model='quote \" and slash \\'".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_profile_args_refuse_unsupported_keys_wrong_types_and_secret_tables() {
+        let codex_home = codex_home_fixture();
+        let cases = [
+            (
+                "mcp_servers = { x = \"y\" }\n",
+                "unsupported key mcp_servers",
+            ),
+            (
+                "model_providers = { x = \"y\" }\n",
+                "unsupported key model_providers",
+            ),
+            ("env = { KEY = \"secret\" }\n", "unsupported key env"),
+            (
+                "unknown_key = \"super-secret-sentinel\"\n",
+                "unsupported key unknown_key",
+            ),
+            ("model = 5\n", "must be a string"),
+            ("model_context_window = \"big\"\n", "must be an integer"),
+            (
+                "project_doc_fallback_filenames = \"AGENTS.md\"\n",
+                "must be an array of strings",
+            ),
+            (
+                "project_doc_fallback_filenames = [5]\n",
+                "must be an array of strings",
+            ),
+            ("[features]\n\"bad key\" = true\n", "invalid feature key"),
+            ("features = \"x\"\n", "must be a table of booleans"),
+            (
+                "[features]\nmulti_agent_v2 = \"yes\"\n",
+                "must be a boolean",
+            ),
+            (
+                "[features]\nmulti_agent_v2 = \"super-secret-sentinel\"\n",
+                "must be a boolean",
+            ),
+        ];
+        for (index, (body, expected)) in cases.iter().enumerate() {
+            let name = format!("case-{index}");
+            write_codex_profile(codex_home.path(), &name, body);
+            let error = codex_profile_values(codex_home.path(), &name).unwrap_err();
+            let text = format!("{error:#}");
+            assert!(text.contains(expected), "{body:?} -> {text}");
+            assert!(!text.contains("super-secret-sentinel"), "{text}");
+        }
+
+        write_codex_profile(
+            codex_home.path(),
+            "feature-key-control",
+            "[features]\n\"bad\\tkey\" = true\n",
+        );
+        let error = codex_profile_values(codex_home.path(), "feature-key-control").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("invalid feature key bad?key"), "{text}");
+        assert!(!text.contains("bad\tkey"), "{text}");
+
+        let long_key = format!("{}!", "k".repeat(70));
+        write_codex_profile(
+            codex_home.path(),
+            "feature-key-long",
+            &format!("[features]\n\"{long_key}\" = true\n"),
+        );
+        let error = codex_profile_values(codex_home.path(), "feature-key-long").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(&"k".repeat(64)), "{text}");
+        assert!(!text.contains(&long_key), "{text}");
+
+        let error = codex_profile_values_from_value(
+            "root",
+            Path::new("/tmp/root.config.toml"),
+            Path::new("/tmp/codex-home"),
+            &toml::Value::String("not a table".to_string()),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("must be a TOML table"),
+            "{error:#}"
+        );
+
+        write_codex_profile(
+            codex_home.path(),
+            "malformed-secret",
+            "model = \"super-secret-sentinel\nbroken = [\n",
+        );
+        let error = codex_profile_values(codex_home.path(), "malformed-secret").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("is not valid TOML"), "{text}");
+        assert!(!text.contains("super-secret-sentinel"), "{text}");
+        assert!(!text.contains("broken"), "{text}");
+    }
+
+    #[test]
+    fn codex_profile_args_refuse_symlink_missing_directory_oversized_invalid_utf8_relative_home_unsafe_long_name_and_over_budget(
+    ) {
+        let codex_home = codex_home_fixture();
+        let missing = codex_profile_values(codex_home.path(), "missing").unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("does not exist"),
+            "{missing:#}"
+        );
+
+        let directory = codex_home.path().join("folder.config.toml");
+        std::fs::create_dir_all(&directory).unwrap();
+        let error = codex_profile_values(codex_home.path(), "folder").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo = codex_home.path().join("pipe.config.toml");
+            let fifo_c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+            let created = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+            assert_eq!(
+                created,
+                0,
+                "mkfifo failed: {}",
+                std::io::Error::last_os_error()
+            );
+            let home = codex_home.path().to_path_buf();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = codex_profile_values(&home, "pipe")
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(result);
+            });
+            let error = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("a fifo profile must be refused without blocking")
+                .unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+
+        write_codex_profile(codex_home.path(), "plain", "model = \"gpt-6.4\"\n");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                codex_home.path().join("plain.config.toml"),
+                codex_home.path().join("linked.config.toml"),
+            )
+            .unwrap();
+            let error = codex_profile_values(codex_home.path(), "linked").unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not a regular file"),
+                "{error:#}"
+            );
+        }
+
+        let oversized = format!("{}\n", "#".repeat(CODEX_PROFILE_FILE_LIMIT as usize));
+        write_codex_profile(codex_home.path(), "big", &oversized);
+        let error = codex_profile_values(codex_home.path(), "big").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("larger than 64 KiB"),
+            "{error:#}"
+        );
+
+        // Exactly 64 KiB inclusive is accepted.
+        let header = "model = \"gpt-6.4\"\n";
+        let pad_len = CODEX_PROFILE_FILE_LIMIT as usize - header.len() - 1;
+        let exact = format!("{header}#{pad}\n", pad = "x".repeat(pad_len - 1));
+        assert_eq!(exact.len() as u64, CODEX_PROFILE_FILE_LIMIT);
+        write_codex_profile(codex_home.path(), "exact", &exact);
+        assert!(codex_profile_values(codex_home.path(), "exact").is_ok());
+
+        std::fs::write(
+            codex_home.path().join("binary.config.toml"),
+            [0xff, 0xfe, 0x00],
+        )
+        .unwrap();
+        let error = codex_profile_values(codex_home.path(), "binary").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not valid UTF-8"),
+            "{error:#}"
+        );
+
+        let error = codex_profile_values(Path::new("relative"), "plain").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not an absolute path"),
+            "{error:#}"
+        );
+
+        for unsafe_name in ["default", "../escape", "has space", "with\nnewline"] {
+            let error = codex_profile_values(codex_home.path(), unsafe_name).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("not a safe profile name"),
+                "{unsafe_name:?} -> {error:#}"
+            );
+        }
+        let long_name = "a".repeat(MAX_CODEX_PROFILE_NAME_BYTES + 1);
+        write_codex_profile(codex_home.path(), &long_name, "model = \"gpt-6.4\"\n");
+        let error = codex_profile_values(codex_home.path(), &long_name).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a safe profile name"),
+            "{error:#}"
+        );
+
+        let longest_name = "a".repeat(MAX_CODEX_PROFILE_NAME_BYTES);
+        write_codex_profile(codex_home.path(), &longest_name, "model = \"gpt-6.4\"\n");
+        assert!(codex_profile_values(codex_home.path(), &longest_name).is_ok());
+
+        // 4 KiB inclusive string value accepted, 4 KiB plus one refused.
+        let long_value = "v".repeat(CODEX_PROFILE_VALUE_LIMIT);
+        write_codex_profile(
+            codex_home.path(),
+            "long-value",
+            &format!("model_catalog_json = \"{long_value}\"\n"),
+        );
+        assert!(codex_profile_values(codex_home.path(), "long-value").is_ok());
+        let too_long = "v".repeat(CODEX_PROFILE_VALUE_LIMIT + 1);
+        write_codex_profile(
+            codex_home.path(),
+            "too-long-value",
+            &format!("model_catalog_json = \"{too_long}\"\n"),
+        );
+        let error = codex_profile_values(codex_home.path(), "too-long-value").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("longer than 4 KiB"),
+            "{error:#}"
+        );
+
+        // Argv budget: exact 16 KiB accepted, one byte more refused.
+        let exact_arg_len = CODEX_PROFILE_ARGV_LIMIT - 4;
+        assert!(codex_profile_check_arg_budget("budget", &["a".repeat(exact_arg_len)]).is_ok());
+        let error =
+            codex_profile_check_arg_budget("budget", &["a".repeat(exact_arg_len + 1)]).unwrap_err();
+        assert!(format!("{error:#}").contains("16 KiB"), "{error:#}");
+
+        let item = "i".repeat(CODEX_PROFILE_VALUE_LIMIT);
+        write_codex_profile(
+            codex_home.path(),
+            "over-budget",
+            &format!(
+                "project_doc_fallback_filenames = [\"{item}\", \"{item}\", \"{item}\", \"{item}\"]\n"
+            ),
+        );
+        let error = codex_profile_values(codex_home.path(), "over-budget").unwrap_err();
+        assert!(format!("{error:#}").contains("16 KiB"), "{error:#}");
+    }
+
+    #[test]
+    fn codex_profile_malformed_toml_reports_line_and_column_without_source_text() {
+        let codex_home = codex_home_fixture();
+        write_codex_profile(
+            codex_home.path(),
+            "malformed",
+            "model = \"ok\"\nbroken = [\n",
+        );
+        let error = codex_profile_values(codex_home.path(), "malformed").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("is not valid TOML (line "), "{text}");
+        assert!(text.contains(", column "), "{text}");
+        assert!(!text.contains("broken"), "{text}");
+
+        let path = Path::new("/tmp/root.config.toml");
+        let with_span = codex_profile_toml_error("work", path, "a\nbv\n", Some(2..3));
+        assert_eq!(
+            with_span,
+            "codex profile work at /tmp/root.config.toml is not valid TOML (line 2, column 1)"
+        );
+        let without_span = codex_profile_toml_error("work", path, "", None);
+        assert_eq!(
+            without_span,
+            "codex profile work at /tmp/root.config.toml is not valid TOML"
+        );
+    }
+
+    #[test]
+    fn codex_profile_validation_is_structural_only() {
+        let home = tempfile::tempdir().unwrap();
+        write_config_json(home.path(), r#"{"claude":{"codexProfile":"work"}}"#);
+        let error = validate_provider_overrides(home.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("only Codex"), "{error:#}");
+
+        write_config_json(home.path(), r#"{"codex":{"codexProfile":"default"}}"#);
+        let error = validate_provider_overrides(home.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a safe profile name"),
+            "{error:#}"
+        );
+
+        let long_name = "a".repeat(MAX_CODEX_PROFILE_NAME_BYTES + 1);
+        write_config_json(
+            home.path(),
+            &format!(r#"{{"codex":{{"codexProfile":"{long_name}"}}}}"#),
+        );
+        let error = validate_provider_overrides(home.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a safe profile name"),
+            "{error:#}"
+        );
+
+        // Reserved names in Codex apiEnv: internal markers always, CODEX_HOME
+        // only when a profile is bound.
+        for (json, expected) in [
+            (
+                r#"{"codex":{"apiEnv":{"BATON_INTERNAL_CODEX_PROFILE":"x"}}}"#,
+                BATON_INTERNAL_CODEX_PROFILE_ENV,
+            ),
+            (
+                r#"{"codex":{"apiEnv":{"BATON_INTERNAL_CODEX_PROFILE_DIGEST":"x"}}}"#,
+                BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV,
+            ),
+            (
+                r#"{"codex":{"codexProfile":"work","apiEnv":{"CODEX_HOME":"/tmp/x"}}}"#,
+                "CODEX_HOME",
+            ),
+            (
+                r#"{"profiles":{"codex":{"work":{"codexProfile":"work","apiEnv":{"BATON_INTERNAL_CODEX_PROFILE":"x"}}}}}"#,
+                BATON_INTERNAL_CODEX_PROFILE_ENV,
+            ),
+        ] {
+            write_config_json(home.path(), json);
+            let error = validate_provider_overrides(home.path()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{json} -> {error:#}"
+            );
+        }
+        let json = r#"{"codex":{"apiEnv":{"BATON_INTERNAL_CODEX_PROFILE":"x","BATON_COORDINATOR_CODEX_PROFILE_DIGEST":"y"}}}"#;
+        write_config_json(home.path(), json);
+        let error = format!(
+            "{:#}",
+            validate_provider_overrides(home.path()).unwrap_err()
+        );
+        assert!(error.contains(BATON_INTERNAL_CODEX_PROFILE_ENV), "{error}");
+        assert!(
+            error.contains(BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV),
+            "{error}"
+        );
+
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"apiEnv":{"BATON_CODEX_PROFILE":"work","CODEX_HOME":"/tmp/x"}}}"#,
+        );
+        assert!(validate_provider_overrides(home.path()).is_ok());
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"codexProfile":"   "},"claude":{"codexProfile":""}}"#,
+        );
+        assert!(validate_provider_overrides(home.path()).is_ok());
+
+        // Validation is structural only: a missing or malformed profile file
+        // never blocks startup. Resolution keeps the raw name, records the
+        // invalid digest, and falls back to the base model tiers.
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"codexProfile":"missing"},"profiles":{"codex":{"work":{"codexProfile":"also-missing"}}}}"#,
+        );
+        assert!(validate_provider_overrides(home.path()).is_ok());
+
+        let codex_home = codex_home_fixture();
+        write_codex_profile(codex_home.path(), "broken", "model = [\n");
+        write_config_json(home.path(), r#"{"codex":{"codexProfile":"broken"}}"#);
+        assert!(validate_provider_overrides(home.path()).is_ok());
+        let resolved = resolve_config_in(
+            home.path(),
+            home.path(),
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        let codex = resolved.for_provider(ProviderId::Codex);
+        assert_eq!(codex.codex_profile.as_deref(), Some("broken"));
+        assert_eq!(codex.codex_profile_digest.as_deref(), Some("invalid"));
+        assert_ne!(codex.model, "gpt-6.4");
+    }
+
+    #[test]
+    fn codex_profile_api_env_reserved_names_follow_the_platform() {
+        assert!(is_reserved_codex_api_env_name(
+            BATON_INTERNAL_CODEX_PROFILE_ENV,
+            false
+        ));
+        assert!(is_reserved_codex_api_env_name(
+            " BATON_INTERNAL_CODEX_PROFILE ",
+            false
+        ));
+        assert!(is_reserved_codex_api_env_name(
+            BATON_COORDINATOR_CODEX_PROFILE_DIGEST_ENV,
+            false
+        ));
+        assert!(!is_reserved_codex_api_env_name("CODEX_HOME", false));
+        assert!(is_reserved_codex_api_env_name("CODEX_HOME", true));
+        assert!(!is_reserved_codex_api_env_name("LITELLM_API_KEY", true));
+        let lowercase = "codex_home";
+        assert_eq!(
+            is_reserved_codex_api_env_name(lowercase, true),
+            cfg!(windows),
+            "Windows environment names are case-insensitive"
+        );
+    }
+
+    fn codex_auth(
+        mode: AuthMode,
+        api_env: BTreeMap<String, String>,
+        codex_profile: Option<&str>,
+        digest: Option<&str>,
+    ) -> EffectiveProviderConfig {
+        EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode,
+            api_key: Some("resolved-key".to_string()),
+            api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_key_command: Vec::new(),
+            api_base_url: None,
+            api_source: None,
+            api_env,
+            model: "gpt-6.4".to_string(),
+            model_source: ModelSource::Fallback,
+            permission_mode: PermissionMode::Default,
+            codex_profile: codex_profile.map(str::to_string),
+            codex_profile_digest: digest.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn provider_auth_env_adds_one_marker_pair_in_api_and_subscription_modes() {
+        let digest = "b90a7eabd017798e";
+        let api = provider_auth_env(&codex_auth(
+            AuthMode::Api,
+            BTreeMap::new(),
+            Some("litellm-ergo"),
+            Some(digest),
+        ));
+        assert!(api.contains(&("OPENAI_API_KEY".to_string(), "resolved-key".to_string())));
+        for name in [
+            BATON_INTERNAL_CODEX_PROFILE_ENV,
+            BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV,
+        ] {
+            assert_eq!(
+                api.iter().filter(|(key, _)| key == name).count(),
+                1,
+                "{name} must appear once"
+            );
+        }
+        assert!(api.contains(&(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "litellm-ergo".to_string()
+        )));
+
+        let subscription = provider_auth_env(&codex_auth(
+            AuthMode::Subscription,
+            BTreeMap::new(),
+            Some("litellm-ergo"),
+            Some(digest),
+        ));
+        assert_eq!(
+            subscription,
+            markers_for("litellm-ergo", digest),
+            "subscription mode carries only the profile markers"
+        );
+
+        let base = provider_auth_env(&codex_auth(AuthMode::Api, BTreeMap::new(), None, None));
+        assert!(base
+            .iter()
+            .all(|(key, _)| !key.starts_with("BATON_INTERNAL")));
+    }
+
+    #[test]
+    fn provider_auth_env_preserves_api_env_without_codex_profile() {
+        let codex_home = codex_home_fixture();
+        let mut api_env = BTreeMap::new();
+        api_env.insert(
+            "BATON_CODEX_PROFILE".to_string(),
+            "litellm-ergo".to_string(),
+        );
+        api_env.insert(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "injected".to_string(),
+        );
+        api_env.insert(
+            BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+            "injected".to_string(),
+        );
+        api_env.insert("LITELLM_API_KEY".to_string(), "ambient".to_string());
+        api_env.insert("CODEX_HOME".to_string(), "/tmp/other".to_string());
+        let env = provider_auth_env(&codex_auth(AuthMode::Api, api_env, None, None));
+        assert!(env.contains(&(
+            "BATON_CODEX_PROFILE".to_string(),
+            "litellm-ergo".to_string()
+        )));
+        assert!(env.contains(&("LITELLM_API_KEY".to_string(), "ambient".to_string())));
+        assert!(env.contains(&("CODEX_HOME".to_string(), "/tmp/other".to_string())));
+        assert!(env
+            .iter()
+            .all(|(key, _)| !key.starts_with("BATON_INTERNAL")));
+        assert!(codex_profile_spawn_flags_for(codex_home.path(), &env)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn provider_auth_env_strips_reserved_names_with_codex_profile() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("CODEX_HOME".to_string(), "/tmp/other".to_string());
+        api_env.insert(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "injected".to_string(),
+        );
+        api_env.insert("LITELLM_API_KEY".to_string(), "ambient".to_string());
+        api_env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string(),
+        );
+        let env = provider_auth_env(&codex_auth(
+            AuthMode::Api,
+            api_env,
+            Some("litellm-ergo"),
+            Some("invalid"),
+        ));
+        assert!(env.iter().all(|(key, _)| key != "CODEX_HOME"));
+        assert_eq!(
+            env.iter()
+                .filter(|(key, _)| key == BATON_INTERNAL_CODEX_PROFILE_ENV)
+                .count(),
+            1
+        );
+        assert!(env.contains(&(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "litellm-ergo".to_string()
+        )));
+        assert!(env.contains(&("LITELLM_API_KEY".to_string(), "ambient".to_string())));
+        assert!(env.contains(&(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string()
+        )));
+    }
+
+    #[test]
+    fn codex_profile_digest_has_fixed_vectors_and_changes_with_the_file() {
+        assert_eq!(codex_profile_digest(&[]), "cbf29ce484222325");
+        assert_eq!(
+            codex_profile_digest(&["model_provider=\"litellm\"".to_string()]),
+            "b90a7eabd017798e"
+        );
+        assert_ne!(
+            codex_profile_digest(&["a\nb".to_string(), "c".to_string()]),
+            codex_profile_digest(&["a".to_string(), "b\nc".to_string()]),
+            "argument framing must distinguish newline boundaries"
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = codex_home_fixture();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"mode":"api","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","codexProfile":"work"}}"#,
+        );
+        write_codex_profile(codex_home.path(), "work", "model_provider = \"litellm\"\n");
+        let first = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(
+            first.codex_profile_digest.as_deref(),
+            Some("b90a7eabd017798e")
+        );
+        let first_signature = auth_signature(&provider_auth_env(&first));
+
+        write_codex_profile(
+            codex_home.path(),
+            "work",
+            "model_provider = \"litellm\"\nmodel = \"gpt-6.4\"\n",
+        );
+        let second = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_ne!(first.codex_profile_digest, second.codex_profile_digest);
+        assert_ne!(first_signature, auth_signature(&provider_auth_env(&second)));
+
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"mode":"api","codexProfile":"missing"}}"#,
+        );
+        let missing = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(missing.codex_profile_digest.as_deref(), Some("invalid"));
+        assert_eq!(missing.codex_profile.as_deref(), Some("missing"));
+    }
+
+    #[test]
+    fn codex_profile_model_precedence_covers_named_and_provider_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = codex_home_fixture();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(codex_home.path().join("config.toml")).unwrap();
+        // Start with a base Codex config model.
+        std::fs::remove_dir_all(codex_home.path().join("config.toml")).unwrap();
+        std::fs::write(
+            codex_home.path().join("config.toml"),
+            "model = \"base-codex-model\"\n",
+        )
+        .unwrap();
+        write_codex_profile(codex_home.path(), "work", "model = \"native-model\"\n");
+        write_config_json(
+            home.path(),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex":"baton-default"},"profiles":{"codex":{"work":{"codexProfile":"work"}}}}"#,
+        );
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "native-model");
+        assert_eq!(
+            resolved.model_source,
+            ModelSource::Harness("native-model".to_string())
+        );
+        assert_eq!(resolved.profile.as_deref(), Some("work"));
+        assert_eq!(resolved.codex_profile.as_deref(), Some("work"));
+
+        // Tier 2 wins over the native profile, even when the file is malformed.
+        write_config_json(
+            home.path(),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex":"baton-default","codex/work":"profile-default"},"profiles":{"codex":{"work":{"codexProfile":"work"}}}}"#,
+        );
+        write_codex_profile(codex_home.path(), "work", "model = 5\n");
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "profile-default");
+        assert_eq!(resolved.model_source, ModelSource::BatonConfig);
+        assert_eq!(resolved.codex_profile_digest.as_deref(), Some("invalid"));
+
+        // Without tier 2, an invalid native profile falls through to tier 4.
+        write_config_json(
+            home.path(),
+            r#"{"activeProfiles":{"codex":"work"},"defaultModels":{"codex":"baton-default"},"profiles":{"codex":{"work":{"codexProfile":"work"}}}}"#,
+        );
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "baton-default");
+        assert_eq!(resolved.model_source, ModelSource::BatonConfig);
+
+        // Without tier 4, the base Codex config model wins.
+        write_config_json(
+            home.path(),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"codexProfile":"work"}}}}"#,
+        );
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "base-codex-model");
+        assert_eq!(
+            resolved.model_source,
+            ModelSource::Harness("base-codex-model".to_string())
+        );
+
+        // Without a base config model, the Baton fallback wins.
+        std::fs::remove_file(codex_home.path().join("config.toml")).unwrap();
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(
+            resolved.model,
+            crate::models::default_model(ProviderId::Codex)
+        );
+        assert_eq!(resolved.model_source, ModelSource::Fallback);
+
+        // A provider-entry codexProfile competes directly with defaultModels[codex].
+        write_config_json(
+            home.path(),
+            r#"{"defaultModels":{"codex":"baton-default"},"codex":{"codexProfile":"work"}}"#,
+        );
+        write_codex_profile(codex_home.path(), "work", "model = \"native-model\"\n");
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "native-model");
+        assert_eq!(resolved.profile, None);
+
+        // Error classes skip tier 3 only and keep the raw profile name.
+        type ErrorCase = (&'static str, Box<dyn Fn(&Path)>);
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut error_cases: Vec<ErrorCase> = vec![
+            ("missing", Box::new(|_| {})),
+            (
+                "malformed",
+                Box::new(|home| write_codex_profile(home, "work", "model = [\n")),
+            ),
+            (
+                "invalid-utf8",
+                Box::new(|home| {
+                    std::fs::write(home.join("work.config.toml"), [0xff, 0xfe]).unwrap()
+                }),
+            ),
+            (
+                "directory",
+                Box::new(|home| {
+                    std::fs::create_dir_all(home.join("work.config.toml")).unwrap();
+                }),
+            ),
+            (
+                "unsupported-key",
+                Box::new(|home| write_codex_profile(home, "work", "mcp_servers = { x = 1 }\n")),
+            ),
+            (
+                "wrong-type",
+                Box::new(|home| write_codex_profile(home, "work", "model = 5\n")),
+            ),
+            (
+                "invalid-features",
+                Box::new(|home| write_codex_profile(home, "work", "[features]\nbad key = true\n")),
+            ),
+            (
+                "over-budget",
+                Box::new(|home| {
+                    let item = "i".repeat(CODEX_PROFILE_VALUE_LIMIT);
+                    write_codex_profile(
+                        home,
+                        "work",
+                        &format!(
+                            "project_doc_fallback_filenames = [\"{item}\", \"{item}\", \"{item}\", \"{item}\"]\n"
+                        ),
+                    );
+                }),
+            ),
+        ];
+        #[cfg(unix)]
+        error_cases.push((
+            "symlink",
+            Box::new(|home| {
+                write_codex_profile(home, "target", "model = \"native\"\n");
+                std::os::unix::fs::symlink(
+                    home.join("target.config.toml"),
+                    home.join("work.config.toml"),
+                )
+                .unwrap();
+            }),
+        ));
+        for (label, prepare) in error_cases {
+            let case_home = tempfile::tempdir().unwrap();
+            let case_codex_home = codex_home_fixture();
+            let case_cwd = case_home.path().join("repo");
+            std::fs::create_dir_all(&case_cwd).unwrap();
+            write_config_json(
+                case_home.path(),
+                r#"{"codex":{"codexProfile":"work"},"defaultModels":{"codex":"baton-default"}}"#,
+            );
+            prepare(case_codex_home.path());
+            let resolved = resolve_provider_config(
+                ProviderId::Codex,
+                case_home.path(),
+                &case_cwd,
+                None,
+                Some(case_codex_home.path()),
+                None,
+            );
+            assert_eq!(resolved.model, "baton-default", "{label}");
+            assert_eq!(
+                resolved.codex_profile_digest.as_deref(),
+                Some("invalid"),
+                "{label}"
+            );
+            assert_eq!(
+                resolved.codex_profile.as_deref(),
+                Some("work"),
+                "{label} keeps the raw name for spawn"
+            );
+        }
+
+        // A relative codex home is an error for tier 3 as well.
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(Path::new("relative")),
+            None,
+        );
+        assert_eq!(resolved.codex_profile_digest.as_deref(), Some("invalid"));
+
+        // An unsafe active name keeps the raw value and skips tier 3.
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"codexProfile":"../escape"},"defaultModels":{"codex":"baton-default"}}"#,
+        );
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "baton-default");
+        assert_eq!(resolved.codex_profile.as_deref(), Some("../escape"));
+        assert_eq!(resolved.codex_profile_digest.as_deref(), Some("invalid"));
+
+        let long_name = "a".repeat(MAX_CODEX_PROFILE_NAME_BYTES + 1);
+        write_config_json(
+            home.path(),
+            &format!(
+                r#"{{"codex":{{"codexProfile":"{long_name}"}},"defaultModels":{{"codex":"baton-default"}}}}"#
+            ),
+        );
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "baton-default");
+        assert_eq!(resolved.codex_profile_digest.as_deref(), Some("invalid"));
+        assert_eq!(resolved.codex_profile.as_deref(), Some(long_name.as_str()));
+
+        // A whitespace-only native model is ignored.
+        write_codex_profile(codex_home.path(), "work", "model = \"   \"\n");
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"codexProfile":"work"},"defaultModels":{"codex":"baton-default"}}"#,
+        );
+        let resolved = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(resolved.model, "baton-default");
+    }
+
+    #[test]
+    fn codex_profile_non_openai_provider_key_sources() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("LITELLM_API_KEY".to_string(), "gateway-env".to_string());
+        let mut auth = codex_auth(AuthMode::Api, api_env, Some("work"), Some("invalid"));
+        auth.api_key = None;
+        auth.api_key_env_name = "BATON_TEST_ABSENT_CODEX_KEY".to_string();
+        assert!(
+            !api_credentials_present(&auth),
+            "LITELLM_API_KEY in apiEnv is not a Baton key source"
+        );
+        let env = provider_auth_env(&auth);
+        assert!(env.contains(&("LITELLM_API_KEY".to_string(), "gateway-env".to_string())));
+        assert!(env.contains(&(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "work".to_string()
+        )));
+
+        // An inline/config or apiKeyEnv key exports OPENAI_API_KEY plus the
+        // internal markers in API mode.
+        let inline = codex_auth(
+            AuthMode::Api,
+            BTreeMap::new(),
+            Some("work"),
+            Some("invalid"),
+        );
+        let env = provider_auth_env(&inline);
+        assert!(env.contains(&("OPENAI_API_KEY".to_string(), "resolved-key".to_string())));
+        assert!(env.contains(&(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "work".to_string()
+        )));
+
+        // Subscription mode exports only the marker pair, never a key or a
+        // recipe variable.
+        let mut subscription_env = BTreeMap::new();
+        subscription_env.insert("OPENAI_BASE_URL".to_string(), "https://gateway".to_string());
+        let subscription = codex_auth(
+            AuthMode::Subscription,
+            subscription_env,
+            Some("work"),
+            Some("invalid"),
+        );
+        let env = provider_auth_env(&subscription);
+        assert!(
+            !env.iter()
+                .any(|(name, _)| name == "OPENAI_API_KEY" || name == "OPENAI_BASE_URL"),
+            "{env:?}"
+        );
+        assert!(env.contains(&(
+            BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+            "work".to_string()
+        )));
+
+        let mut recipe = BTreeMap::new();
+        recipe.insert("OPENAI_API_KEY".to_string(), "recipe-key".to_string());
+        let auth = codex_auth(AuthMode::Api, recipe, Some("work"), Some("invalid"));
+        let mut auth = EffectiveProviderConfig {
+            api_key: None,
+            api_key_env_name: "BATON_TEST_ABSENT_CODEX_KEY".to_string(),
+            ..auth
+        };
+        assert!(api_credentials_present(&auth));
+        let env = provider_auth_env(&auth);
+        assert!(env.contains(&("OPENAI_API_KEY".to_string(), "recipe-key".to_string())));
+
+        let mut azure = BTreeMap::new();
+        azure.insert("AZURE_OPENAI_API_KEY".to_string(), "azure-key".to_string());
+        auth.api_env = azure;
+        assert!(api_credentials_present(&auth));
+
+        // The lazy apiKeyCommand source stays supported and carries markers.
+        #[cfg(unix)]
+        {
+            let mut with_command = codex_auth(
+                AuthMode::Api,
+                BTreeMap::new(),
+                Some("work"),
+                Some("invalid"),
+            );
+            with_command.api_key = None;
+            with_command.api_key_env_name =
+                format!("BATON_TEST_ABSENT_COMMAND_KEY_{}", std::process::id());
+            with_command.api_key_command = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf command-key".to_string(),
+            ];
+            let env = provider_auth_env(&with_command);
+            assert!(env.contains(&("OPENAI_API_KEY".to_string(), "command-key".to_string())));
+            assert!(env.contains(&(
+                BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                "work".to_string()
+            )));
+        }
+    }
+
+    #[test]
+    fn describe_auth_with_profile_appends_the_codex_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = codex_home_fixture();
+        let cwd = home.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        write_codex_profile(codex_home.path(), "litellm-ergo", "model = \"gpt-6.4\"\n");
+        write_config_json(
+            home.path(),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"PROFILE_KEY","api_key":"inline-key","codexProfile":"litellm-ergo"}}}}"#,
+        );
+        let named = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(
+            describe_auth_with_profile(&named),
+            "api (PROFILE_KEY) [profile work] (codex: litellm-ergo)"
+        );
+
+        write_config_json(
+            home.path(),
+            r#"{"codex":{"mode":"api","apiKeyEnv":"PROFILE_KEY","api_key":"inline-key","codexProfile":"litellm-ergo"}}"#,
+        );
+        let provider_entry = resolve_provider_config(
+            ProviderId::Codex,
+            home.path(),
+            &cwd,
+            None,
+            Some(codex_home.path()),
+            None,
+        );
+        assert_eq!(
+            describe_auth_with_profile(&provider_entry),
+            "api (PROFILE_KEY) (codex: litellm-ergo)"
+        );
+
+        let mut invalid = provider_entry.clone();
+        invalid.codex_profile = Some("bad\nname".to_string());
+        assert_eq!(
+            describe_auth_with_profile(&invalid),
+            "api (PROFILE_KEY)",
+            "an unsafe name produces no suffix"
+        );
+        invalid.codex_profile = Some("a".repeat(MAX_CODEX_PROFILE_NAME_BYTES + 1));
+        assert_eq!(describe_auth_with_profile(&invalid), "api (PROFILE_KEY)");
+
+        assert_eq!(
+            display_codex_profile(Some("litellm-ergo")).as_deref(),
+            Some("litellm-ergo")
+        );
+        assert_eq!(display_codex_profile(Some("bad\nname")), None);
+        assert_eq!(display_codex_profile(Some("")), None);
+        assert_eq!(display_codex_profile(None), None);
     }
 }

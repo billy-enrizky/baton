@@ -210,7 +210,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         picker = drive.screen()
         for row in [
             "direct API key",
-            "Amazon Bedrock | unavailable",
+            "Amazon Bedrock  unavailable: Bedrock is a Claude deployment only",
             "Vercel AI Gateway",
             "Azure OpenAI",
             "third-party endpoint",
@@ -269,7 +269,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         steps.append("vercel")
 
         drive.write(b"/auth claude api\r", 0.6)
-        if not drive.wait_for("api credentials | claude", timeout):
+        if not drive.wait_for("Credentials: claude,", timeout):
             raise RuntimeError("the claude picker did not open")
         drive.select("Amazon Bedrock")
         drive.write(b"\r", 0.4)
@@ -319,7 +319,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
 
         third_party_endpoint = "https://probe.example.com/v1"
         drive.write(b"/auth grok api\r", 0.6)
-        if not drive.wait_for("api credentials | grok", timeout):
+        if not drive.wait_for("Credentials: grok,", timeout):
             raise RuntimeError("the picker did not reopen for third party")
         drive.select("third-party endpoint")
         drive.write(b"\r", 0.4)
@@ -343,11 +343,20 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         steps.append("third-party")
 
         drive.write(b"/profile codex\r", 0.6)
-        if not drive.wait_for("codex profile", timeout):
+        if not drive.wait_for("Profile: codex,", timeout):
             raise RuntimeError("the profile picker did not open")
-        drive.select("work |")
+        drive.select("work  mode")
         drive.write(b"e", 0.3)
-        drive.write(b"\x1b[A", 0.2)
+        editor = drive.screen()
+        for row in [
+            "key variable | BATON_PROBE_ABSENT_WORK_KEY",
+            "mode | subscription",
+            "codex profile | none",
+        ]:
+            if row not in editor:
+                raise RuntimeError(f"the profile editor is missing row: {row}")
+        for _ in range(3):
+            drive.write(b"\x1b[B", 0.2)
         drive.write(b"\r", 0.3)
         drive.write(b"\x1b[B", 0.2)
         drive.write(b"\r", 0.4)

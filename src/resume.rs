@@ -40,9 +40,7 @@ pub fn ensure_no_open_turn(phase: Option<TurnPhase>, force: bool) -> Result<()> 
     if force {
         return Ok(());
     }
-    if let Some(phase) = phase.filter(|phase| {
-        !phase.is_terminal()
-    }) {
+    if let Some(phase) = phase.filter(|phase| !phase.is_terminal()) {
         anyhow::bail!(
             "thread has an open {} turn; wait for it, use `baton status`, or pass --force to launch the native CLI anyway",
             phase.as_str()
@@ -57,6 +55,20 @@ pub fn ensure_no_open_turn(phase: Option<TurnPhase>, force: bool) -> Result<()> 
 /// when the caller changes directories. Do not replay permission flags: the
 /// native session may have changed them since baton recorded the thread.
 pub fn build(provider: ProviderId, session_id: &str, fork: bool) -> Result<ResumeCommand> {
+    build_with_codex_flags(provider, session_id, fork, &[])
+}
+
+/// Builds the native CLI command with native Codex profile flags inserted
+/// right after the `resume`/`fork` subcommand, ahead of Baton's `-c` pins.
+pub fn build_with_codex_flags(
+    provider: ProviderId,
+    session_id: &str,
+    fork: bool,
+    codex_flags: &[String],
+) -> Result<ResumeCommand> {
+    if provider != ProviderId::Codex && !codex_flags.is_empty() {
+        anyhow::bail!("codex profile flags apply to Codex only, not {provider}");
+    }
     let (program, args) = match provider {
         ProviderId::Claude => {
             let mut args = vec!["--resume".to_string(), session_id.to_string()];
@@ -67,15 +79,12 @@ pub fn build(provider: ProviderId, session_id: &str, fork: bool) -> Result<Resum
         }
         ProviderId::Codex => {
             let subcommand = if fork { "fork" } else { "resume" };
-            (
-                "codex",
-                vec![
-                    subcommand.to_string(),
-                    "-c".to_string(),
-                    "tui.resume_cwd=current".to_string(),
-                    session_id.to_string(),
-                ],
-            )
+            let mut args = vec![subcommand.to_string()];
+            args.extend(codex_flags.iter().cloned());
+            args.push("-c".to_string());
+            args.push("tui.resume_cwd=current".to_string());
+            args.push(session_id.to_string());
+            ("codex", args)
         }
         ProviderId::OpenCode => {
             let mut args = vec!["--session".to_string(), session_id.to_string()];
@@ -95,13 +104,19 @@ pub fn build(provider: ProviderId, session_id: &str, fork: bool) -> Result<Resum
             if fork {
                 anyhow::bail!("cursor-agent does not support forking a session");
             }
-            ("cursor-agent", vec!["--resume".to_string(), session_id.to_string()])
+            (
+                "cursor-agent",
+                vec!["--resume".to_string(), session_id.to_string()],
+            )
         }
         ProviderId::Antigravity => {
             if fork {
                 anyhow::bail!("antigravity does not support forking a conversation");
             }
-            ("antigravity", vec!["--conversation".to_string(), session_id.to_string()])
+            (
+                "antigravity",
+                vec!["--conversation".to_string(), session_id.to_string()],
+            )
         }
     };
     Ok(ResumeCommand {
@@ -145,6 +160,41 @@ mod tests {
             fork.args,
             vec!["fork", "-c", "tui.resume_cwd=current", "s-2"]
         );
+    }
+
+    #[test]
+    fn codex_resume_and_fork_carry_profile_flags() {
+        let flags = vec![
+            "-c".to_string(),
+            "model_provider=\"litellm\"".to_string(),
+            "-c".to_string(),
+            "model=\"gpt-6.4\"".to_string(),
+        ];
+        let resume = build_with_codex_flags(ProviderId::Codex, "s-2", false, &flags).unwrap();
+        assert_eq!(
+            resume.args,
+            vec![
+                "resume",
+                "-c",
+                "model_provider=\"litellm\"",
+                "-c",
+                "model=\"gpt-6.4\"",
+                "-c",
+                "tui.resume_cwd=current",
+                "s-2"
+            ]
+        );
+        let fork = build_with_codex_flags(ProviderId::Codex, "s-2", true, &flags).unwrap();
+        assert_eq!(fork.args[0], "fork");
+        assert_eq!(fork.args[1..5], flags[..]);
+        assert_eq!(fork.args[5..], ["-c", "tui.resume_cwd=current", "s-2"]);
+    }
+
+    #[test]
+    fn non_codex_resume_rejects_codex_flags() {
+        let flags = vec!["-c".to_string(), "model_provider=\"litellm\"".to_string()];
+        let error = build_with_codex_flags(ProviderId::Claude, "s-1", false, &flags).unwrap_err();
+        assert!(error.to_string().contains("Codex only"), "{error}");
     }
 
     #[test]

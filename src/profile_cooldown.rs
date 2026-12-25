@@ -77,8 +77,21 @@ pub fn key(name: &str) -> &str {
 /// Cooldowns for one provider that have not reset yet, keyed by [`key`] with
 /// the reset instant in epoch seconds.
 pub fn active(rows: &[ProfileCooldownRow], provider: ProviderId, now: i64) -> HashMap<String, i64> {
+    active_matching(rows, provider, now, |_| None)
+}
+
+/// Cooldowns whose stored native Codex profile digest matches the caller's
+/// expected digest for that profile key. A row recorded under a different
+/// binding is stale and cannot keep the new backend cooling.
+pub fn active_matching(
+    rows: &[ProfileCooldownRow],
+    provider: ProviderId,
+    now: i64,
+    digest_for: impl Fn(&str) -> Option<String>,
+) -> HashMap<String, i64> {
     rows.iter()
         .filter(|row| row.provider == provider)
+        .filter(|row| row.codex_profile_digest == digest_for(&row.profile))
         .filter_map(|row| {
             chrono::DateTime::parse_from_rfc3339(&row.until)
                 .ok()
@@ -86,6 +99,51 @@ pub fn active(rows: &[ProfileCooldownRow], provider: ProviderId, now: i64) -> Ha
                 .filter(|until| *until > now)
                 .map(|until| (row.profile.clone(), until))
         })
+        .collect()
+}
+
+fn profile_name(key: &str) -> &str {
+    if key.is_empty() {
+        "default"
+    } else {
+        key
+    }
+}
+
+/// [`active_matching`] with the per-profile digests resolved from the current
+/// config file and Codex home.
+pub fn active_with_config(
+    rows: &[ProfileCooldownRow],
+    provider: ProviderId,
+    now: i64,
+    file: &BatonConfigFile,
+    codex_home: &Path,
+) -> HashMap<String, i64> {
+    active_matching(rows, provider, now, |key| {
+        config::scoped_codex_profile_digest(file, provider, profile_name(key), codex_home)
+    })
+}
+
+/// Sign-out keys for one provider whose stored native Codex profile digest
+/// matches the current binding.
+pub fn sign_out_keys_with_config(
+    rows: &[crate::store::ProfileSignOutRow],
+    provider: ProviderId,
+    file: &BatonConfigFile,
+    codex_home: &Path,
+) -> std::collections::HashSet<String> {
+    rows.iter()
+        .filter(|row| row.provider == provider)
+        .filter(|row| {
+            row.codex_profile_digest
+                == config::scoped_codex_profile_digest(
+                    file,
+                    provider,
+                    profile_name(&row.profile),
+                    codex_home,
+                )
+        })
+        .map(|row| row.profile.clone())
         .collect()
 }
 
@@ -116,19 +174,25 @@ pub fn first_usable(
 
 /// Advances the global profile choice for `provider` when the active profile
 /// is cooling. The config write is transactional and refuses a malformed file.
-pub fn advance(
-    home: &Path,
-    store: &BatonStore,
-    provider: ProviderId,
-    signed_out: &std::collections::HashSet<String>,
-) -> Result<Advance> {
+pub fn advance(home: &Path, store: &BatonStore, provider: ProviderId) -> Result<Advance> {
     // Decide under the config lease. A profile chosen by another writer after
     // a lock-free read must not be overwritten by a stale replacement.
     let mut transaction = config::ConfigTransaction::begin(home, true)?;
-    let cooling = active(
+    let codex_home = crate::paths::codex_global_home();
+    // Sign-out rows carry the digest too, so derive the keys from the same
+    // config snapshot as the cooldowns.
+    let signed_out = sign_out_keys_with_config(
+        &store.list_profile_sign_outs()?,
+        provider,
+        transaction.file(),
+        &codex_home,
+    );
+    let cooling = active_with_config(
         &store.list_profile_cooldowns()?,
         provider,
         chrono::Utc::now().timestamp(),
+        transaction.file(),
+        &codex_home,
     );
     let mut unusable: std::collections::HashSet<String> = cooling.keys().cloned().collect();
     unusable.extend(signed_out.iter().cloned());
@@ -178,6 +242,7 @@ mod tests {
             profile: profile.to_string(),
             until,
             updated_at: stamp(0),
+            codex_profile_digest: None,
         }
     }
 
@@ -217,6 +282,60 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_codex_profile_digest_does_not_keep_the_profile_cooling() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"codexProfile":"baton-test-missing-profile"}}"#,
+        )
+        .unwrap();
+        let file = config::load_config_file(home.path()).unwrap_or_default();
+        let codex_home = tempfile::tempdir().unwrap();
+        // The missing profile file makes the current digest "invalid".
+        let now = chrono::Utc::now().timestamp();
+        let mut rows = vec![ProfileCooldownRow {
+            provider: ProviderId::Codex,
+            profile: String::new(),
+            until: stamp(600),
+            updated_at: stamp(0),
+            codex_profile_digest: Some("b90a7eabd017798e".to_string()),
+        }];
+        assert!(
+            active_with_config(&rows, ProviderId::Codex, now, &file, codex_home.path()).is_empty(),
+            "a cooldown recorded under another native profile is stale"
+        );
+        rows[0].codex_profile_digest = Some("invalid".to_string());
+        let expected = chrono::DateTime::parse_from_rfc3339(&rows[0].until)
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            active_with_config(&rows, ProviderId::Codex, now, &file, codex_home.path())
+                .get("")
+                .copied(),
+            Some(expected)
+        );
+
+        let sign_outs = vec![
+            crate::store::ProfileSignOutRow {
+                provider: ProviderId::Codex,
+                profile: String::new(),
+                signed_out_at: stamp(0),
+                codex_profile_digest: Some("b90a7eabd017798e".to_string()),
+            },
+            crate::store::ProfileSignOutRow {
+                provider: ProviderId::Codex,
+                profile: "work".to_string(),
+                signed_out_at: stamp(0),
+                codex_profile_digest: None,
+            },
+        ];
+        let keys =
+            sign_out_keys_with_config(&sign_outs, ProviderId::Codex, &file, codex_home.path());
+        assert!(!keys.contains(""), "a stale sign-out is ignored");
+        assert!(keys.contains("work"), "a base sign-out still matches");
+    }
+
+    #[test]
     fn advance_moves_past_a_cooling_active_profile() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -229,13 +348,7 @@ mod tests {
             .set_profile_cooldown(ProviderId::Codex, "work", &stamp(600))
             .unwrap();
 
-        let outcome = advance(
-            home.path(),
-            &store,
-            ProviderId::Codex,
-            &std::collections::HashSet::new(),
-        )
-        .unwrap();
+        let outcome = advance(home.path(), &store, ProviderId::Codex).unwrap();
 
         assert_eq!(
             outcome,
@@ -263,13 +376,7 @@ mod tests {
         let store = BatonStore::memory().unwrap();
 
         assert_eq!(
-            advance(
-                home.path(),
-                &store,
-                ProviderId::Codex,
-                &std::collections::HashSet::new()
-            )
-            .unwrap(),
+            advance(home.path(), &store, ProviderId::Codex).unwrap(),
             Advance::NotNeeded
         );
         let saved: serde_json::Value = serde_json::from_str(
@@ -296,13 +403,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            advance(
-                home.path(),
-                &store,
-                ProviderId::Codex,
-                &std::collections::HashSet::new()
-            )
-            .unwrap(),
+            advance(home.path(), &store, ProviderId::Codex).unwrap(),
             Advance::AllUnusable {
                 active: "work".to_string()
             }
@@ -315,6 +416,35 @@ mod tests {
     }
 
     #[test]
+    fn advance_ignores_a_sign_out_from_another_digest() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"subscription","codexProfile":"baton-test-missing-profile"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        store
+            .mark_profile_signed_out_for(ProviderId::Codex, "work", Some("b90a7eabd017798e"))
+            .unwrap();
+        assert_eq!(
+            advance(home.path(), &store, ProviderId::Codex).unwrap(),
+            Advance::NotNeeded,
+            "a sign-out recorded under another digest is stale"
+        );
+        store
+            .mark_profile_signed_out_for(ProviderId::Codex, "work", Some("invalid"))
+            .unwrap();
+        assert!(matches!(
+            advance(home.path(), &store, ProviderId::Codex).unwrap(),
+            Advance::Moved {
+                reason: MoveReason::SignedOut,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn advance_moves_past_a_signed_out_active_profile() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -323,9 +453,11 @@ mod tests {
         )
         .unwrap();
         let store = BatonStore::memory().unwrap();
-        let signed_out = std::collections::HashSet::from(["work".to_string()]);
+        store
+            .mark_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
 
-        let outcome = advance(home.path(), &store, ProviderId::Codex, &signed_out).unwrap();
+        let outcome = advance(home.path(), &store, ProviderId::Codex).unwrap();
         assert_eq!(
             outcome,
             Advance::Moved {
@@ -350,9 +482,14 @@ mod tests {
         )
         .unwrap();
         let store = BatonStore::memory().unwrap();
-        let signed_out = std::collections::HashSet::from(["".to_string(), "work".to_string()]);
+        store
+            .mark_profile_signed_out(ProviderId::Codex, "")
+            .unwrap();
+        store
+            .mark_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
         assert_eq!(
-            advance(home.path(), &store, ProviderId::Codex, &signed_out).unwrap(),
+            advance(home.path(), &store, ProviderId::Codex).unwrap(),
             Advance::AllUnusable {
                 active: "work".to_string()
             }

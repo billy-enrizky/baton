@@ -28,6 +28,7 @@ export type HarnessProfile = {
   mode: string;
   description: string;
   model: string;
+  codex_profile: string | null;
   api_key_present: boolean;
 };
 

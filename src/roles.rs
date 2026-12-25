@@ -415,7 +415,9 @@ pub fn load(home: &Path) -> Result<RoleRegistry> {
             effort,
             hook_events: file.hooks.keys().cloned().collect(),
             prompt,
-            config_source: if override_spec.is_some() {
+            // An effort-only override does not pin the provider or model, so
+            // the role still follows the provider/profile model defaults.
+            config_source: if provider_override.is_some() {
                 RoleSource::User
             } else {
                 RoleSource::Default
@@ -489,6 +491,32 @@ mod tests {
             .unwrap();
         assert_eq!(reviewer.prompt, "custom review");
         assert_eq!(reviewer.prompt_source, RoleSource::User);
+    }
+
+    #[test]
+    fn an_effort_only_override_keeps_the_default_model_source() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"roles":{"implementor":{"effort":"high"}}}"#,
+        )
+        .unwrap();
+        let registry = load(home.path()).unwrap();
+        let implementor = registry.get(RoleId::Implementor);
+        assert_eq!(implementor.effort.as_deref(), Some("high"));
+        assert_eq!(implementor.config_source, RoleSource::Default);
+        assert_eq!(implementor.model, "gpt-6.2-sol");
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"roles":{"implementor":{"provider":"codex","model":"custom","effort":"high"}}}"#,
+        )
+        .unwrap();
+        let registry = load(home.path()).unwrap();
+        assert_eq!(
+            registry.get(RoleId::Implementor).config_source,
+            RoleSource::User
+        );
     }
 
     #[test]

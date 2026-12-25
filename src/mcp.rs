@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::config::resolve_config;
 use crate::orchestrate;
 use crate::process;
 use crate::status::{self, ThreadStatus, TurnStatus};
@@ -1488,9 +1487,11 @@ impl McpServer {
                     match result {
                         Ok((forked, _)) => forked,
                         Err(error) => {
-                            if let Some((provider, native_id, _)) = native_session.as_ref() {
+                            if let Some(fork) = native_session.as_ref() {
                                 anyhow::bail!(
-                                    "{provider} native fork {native_id} was created, but the transcript fork failed: {error}"
+                                    "{} native fork {} was created, but the transcript fork failed: {error}",
+                                    fork.provider,
+                                    fork.native_session_id
                                 );
                             }
                             return Err(error);
@@ -1524,18 +1525,11 @@ impl McpServer {
                     transcript_turn = Some(cutoff);
                     forked
                 };
-                if let Some((native_provider, native_id, model)) = native_session.as_ref() {
-                    let profile = self
-                        .store
-                        .get_provider_session(&thread.id, *native_provider)?
-                        .and_then(|session| session.profile);
-                    self.store.upsert_provider_session_with_profile(
+                if let Some(fork) = native_session.as_ref() {
+                    crate::provider_runtime::copy_provider_session_binding(
+                        &self.store,
                         &forked.id,
-                        *native_provider,
-                        native_id,
-                        Some(model.clone()),
-                        None,
-                        profile.as_deref(),
+                        fork,
                     )?;
                 }
                 Ok(json!({
@@ -1550,8 +1544,10 @@ impl McpServer {
                     "native": native,
                     "native_session_provider": native_session
                         .as_ref()
-                        .map(|(provider, _, _)| provider.as_str()),
-                    "native_session_id": native_session.as_ref().map(|(_, id, _)| id),
+                        .map(|fork| fork.provider.as_str()),
+                    "native_session_id": native_session
+                        .as_ref()
+                        .map(|fork| fork.native_session_id.as_str()),
                 }))
             }
             _ => anyhow::bail!("unknown baton tool {name}"),
@@ -1588,11 +1584,8 @@ impl McpServer {
     }
 
     fn status_for(&self, thread: &ThreadRow) -> Result<ThreadStatus> {
-        let resolved = resolve_config(&self.home, Path::new(&thread.cwd));
-        let model = thread
-            .current_model
-            .clone()
-            .unwrap_or_else(|| resolved.for_provider(thread.current_provider).model.clone());
+        let model =
+            crate::provider_runtime::effective_thread_model(&self.store, &self.home, thread)?;
         let turn_records = self.store.list_turn_records(&thread.id)?;
         let turn_count = turn_records.len();
         let latest_turn = turn_records.into_iter().last().map(|turn| TurnStatus {
@@ -5559,6 +5552,67 @@ mod tests {
         let turns = tool_json(&server, "baton_turns", json!({}));
         assert_eq!(turns["count"], 1);
         assert_eq!(turns["turns"][0]["phase"], "completed");
+    }
+
+    #[test]
+    fn status_resolves_the_pinned_profile_model_for_an_inherited_thread() {
+        let server = server();
+        std::fs::create_dir_all(&server.home).unwrap();
+        std::fs::write(
+            server.home.join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"defaultModels":{"codex/work":"work-model","codex/personal":"personal-model"},"profiles":{"codex":{"work":{},"personal":{}}}}"#,
+        )
+        .unwrap();
+        let thread = server
+            .store
+            .create_thread(NewThread {
+                title: "pinned".into(),
+                cwd: server.home.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        server
+            .store
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        assert_eq!(
+            server.status_for(&thread).unwrap().model,
+            "work-model",
+            "a pinned thread reports its profile model, not the global active one"
+        );
+        let unpinned = server
+            .store
+            .create_thread(NewThread {
+                title: "unpinned".into(),
+                cwd: server.home.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        assert_eq!(
+            server.status_for(&unpinned).unwrap().model,
+            "personal-model",
+            "an unpinned thread follows the global active profile"
+        );
+        let status = tool_json(&server, "baton_status", json!({"thread": thread.id}));
+        assert_eq!(status["model"], "work-model", "{status}");
+        let waited = tool_json(
+            &server,
+            "baton_wait",
+            json!({"thread": thread.id, "timeout_seconds": 0.2}),
+        );
+        assert_eq!(waited["status"]["model"], "work-model", "{waited}");
+        let listed = tool_json(&server, "baton_threads", json!({"all": true}));
+        let row = listed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["thread_id"] == thread.id)
+            .expect("the pinned thread is listed");
+        assert_eq!(row["model"], "work-model", "{row}");
     }
 
     #[test]

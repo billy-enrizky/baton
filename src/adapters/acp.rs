@@ -2379,6 +2379,8 @@ fn emit_usage_limit_snapshot(
         provider: provider.unwrap_or(ProviderId::Claude),
         key: key.clone(),
         info: Box::new(info),
+        profile: crate::adapters::TurnProfileSnapshot::Unspecified,
+        codex_profile_digest: None,
     });
 }
 

@@ -91,7 +91,22 @@ To keep more than one account or gateway for the same harness, define named prof
 }
 ```
 
-`/profile` opens a provider picker, `/profile codex` lists `default` and every named profile, `n` in the scoped picker clones the selected row into a new profile, `e` edits the key variable, inline key, or endpoint of the selected row, `r` renames the selected named profile, `d` deletes it after confirmation, and `/profile codex default` clears the choice. The editor also opens on `default`, masks an inline key, rejects a key variable with characters outside ASCII letters, digits, and `_`, or a URL that is not absolute `http` or `https`, and waits for running work to finish. A rename moves the config entry, global choice, profile-specific `defaultModels` entry, matching thread pins, native sessions, and model cache. Deletion moves matching thread pins to the provider entry, clears native sessions opened under that profile, removes its model cache, and drops its profile-specific `defaultModels` entry; `default` cannot be renamed or deleted. Each thread pins the profile it first used for a provider, so changing the global profile affects new threads while an existing thread keeps its account; `/profile` retargets the current thread. A `defaultModels` entry keyed `<provider>/<profile>` overrides the provider default for that profile. The banner and `/status` name the pinned profile. A switch applies to the next turn and waits for running work to finish; it clears the current thread's native session so a session opened under the old account is not resumed. `baton resume`, a native fork, and a native rewind refuse a session from another profile. Profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved for the provider entry.
+`/profile` opens a provider picker, `/profile codex` lists `default` and every named profile, `n` in the scoped picker clones the selected row into a new profile, `e` edits the key variable, inline key, endpoint, billing mode, or (for Codex) the native Codex profile of the selected row, `r` renames the selected named profile, `d` deletes it after confirmation, and `/profile codex default` clears the choice.
+
+For Codex, set `codexProfile` on the provider entry or a named profile to bind a native profile from `~/.codex/<name>.config.toml` (or `$CODEX_HOME/<name>.config.toml`):
+
+```json
+{
+  "profiles": {
+    "codex": {
+      "litellm-ergo": { "mode": "api", "apiKeyEnv": "LITELLM_API_KEY", "codexProfile": "litellm-ergo" }
+    }
+  },
+  "activeProfiles": { "codex": "litellm-ergo" }
+}
+```
+
+Baton converts the profile's allowlisted settings into `codex app-server -c` flags on every spawn, fork, resume, compact, and orchestrated coordinator launch; `mcp_servers`, `model_providers`, and secret-bearing keys stay in the base Codex config and are refused in the profile. A non-OpenAI `model_provider` keeps the provider's `env_key` in the inherited environment (for example `LITELLM_API_KEY`) and uses `apiKeyEnv` so `/auth` and `baton secret check` see it. Editing the binding clears the thread's native Codex session on the next turn, and old cooldowns, sign-outs, rate-limit snapshots, and model cache entries are ignored. The editor also opens on `default`, masks an inline key, rejects a key variable with characters outside ASCII letters, digits, and `_`, or a URL that is not absolute `http` or `https`, and waits for running work to finish. A rename moves the config entry, global choice, profile-specific `defaultModels` entry, matching thread pins, native sessions, and model cache. Deletion moves matching thread pins to the provider entry, detaches native sessions opened under that profile (they are invalidated on the next turn), removes its model cache, and drops its profile-specific `defaultModels` entry; `default` cannot be renamed or deleted. Each thread pins the profile it first used for a provider, so changing the global profile affects new threads while an existing thread keeps its account; `/profile` retargets the current thread. A `defaultModels` entry keyed `<provider>/<profile>` overrides the provider default for that profile. The banner and `/status` name the pinned profile. A switch applies to the next turn and waits for running work to finish; it leaves the current thread's session stale so a session opened under the old account is not resumed and the next turn starts fresh with a handoff. `baton resume`, a native fork, and a native rewind refuse a session from another profile. Profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved for the provider entry.
 
 Baton reads a provider-neutral variable when you set `apiKeyEnv`. The child still receives the harness-native variable:
 

@@ -616,7 +616,19 @@ impl CodexAdapter {
                 let mut writer = runtime.writer.lock().await;
                 let _ = writer.shutdown().await;
             }
-            let (reader, writer) = (self.spawner)(auth_env)?;
+            let (reader, writer) = match (self.spawner)(auth_env) {
+                Ok(halves) => halves,
+                Err(error) => {
+                    // The previous runtime is shut down, so the slot, the
+                    // signature, and the spawned identity must not let a later
+                    // call reuse it. Restoring the previous profile respawns.
+                    *slot = None;
+                    self.notification_receiver = None;
+                    *self.auth_signature.lock().unwrap() = None;
+                    *self.spawned_identity.lock().unwrap() = None;
+                    return Err(error);
+                }
+            };
             let (notification_sender, notification_receiver) =
                 tokio::sync::mpsc::unbounded_channel();
             let runtime = Arc::new(CodexRuntime {
@@ -713,6 +725,8 @@ impl CodexAdapter {
                     provider: ProviderId::Codex,
                     key: ProviderId::Codex.into(),
                     info: Box::new(info),
+                    profile: crate::adapters::TurnProfileSnapshot::Unspecified,
+                    codex_profile_digest: None,
                 });
             }
             return;
@@ -2531,6 +2545,134 @@ mod tests {
             2,
             "the new signature is stable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_spawn_clears_the_runtime_signature() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let peers: Arc<Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let calls_for = calls.clone();
+        let fail_for = fail_next.clone();
+        let peers_for = peers.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let call = calls_for.fetch_add(1, Ordering::SeqCst) + 1;
+            if fail_for.load(Ordering::SeqCst) {
+                anyhow::bail!("spawn failed {call}");
+            }
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            peers_for.lock().unwrap().push((server_read, server_write));
+            Ok(halves)
+        });
+        let mut adapter = CodexAdapter::new(spawner);
+        let first = vec![
+            (
+                "BATON_INTERNAL_CODEX_PROFILE".to_string(),
+                "work".to_string(),
+            ),
+            (
+                "BATON_INTERNAL_CODEX_PROFILE_DIGEST".to_string(),
+                "cbf29ce484222325".to_string(),
+            ),
+        ];
+        let second = vec![
+            (
+                "BATON_INTERNAL_CODEX_PROFILE".to_string(),
+                "other".to_string(),
+            ),
+            (
+                "BATON_INTERNAL_CODEX_PROFILE_DIGEST".to_string(),
+                "b90a7eabd017798e".to_string(),
+            ),
+        ];
+
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        fail_next.store(true, Ordering::SeqCst);
+        let error = adapter
+            .ensure_runtime(&second)
+            .await
+            .err()
+            .expect("spawn fails");
+        assert!(error.to_string().contains("spawn failed"), "{error}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        fail_next.store(false, Ordering::SeqCst);
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "restoring the previous profile respawns instead of reusing the shut-down runtime"
+        );
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the restored runtime is stable"
+        );
+
+        let immediate_failure: HalvesSpawner = Arc::new(|_| anyhow::bail!("no child"));
+        let mut adapter = CodexAdapter::new(immediate_failure);
+        assert!(adapter.ensure_runtime(&first).await.is_err());
+        assert!(
+            adapter.ensure_runtime(&first).await.is_err(),
+            "a failed spawn is never cached as a runtime"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_profile_runtime_respawns_when_the_profile_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let peers: Arc<Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let spawns_for = spawns.clone();
+        let peers_for = peers.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            spawns_for.fetch_add(1, Ordering::SeqCst);
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            peers_for.lock().unwrap().push((server_read, server_write));
+            Ok(halves)
+        });
+        let mut adapter = CodexAdapter::new(spawner);
+        let first = vec![
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                "work".to_string(),
+            ),
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                "b90a7eabd017798e".to_string(),
+            ),
+        ];
+        let second = vec![
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_ENV.to_string(),
+                "work".to_string(),
+            ),
+            (
+                crate::config::BATON_INTERNAL_CODEX_PROFILE_DIGEST_ENV.to_string(),
+                "0123456789abcdef".to_string(),
+            ),
+        ];
+        adapter.ensure_runtime(&first).await.unwrap();
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+        adapter.ensure_runtime(&second).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "a changed profile digest respawns the app server"
+        );
+        adapter.ensure_runtime(&second).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

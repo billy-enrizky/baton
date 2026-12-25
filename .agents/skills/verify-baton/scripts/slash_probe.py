@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Historical deep scenario for slash arguments.
 
-`slash_sweep.py` is the maintained command-coverage check (67 commands, fresh
-or shared store). Several expectations here describe earlier picker headers,
-so a failure in this probe is not a product regression by itself; check the
-sweep and the targeted probes for current evidence. Keep this file for the
-scenario detail and update an expectation before relying on it again.
+`slash_sweep.py` is the maintained command-coverage check (every slash command,
+fresh or shared store). Several expectations here describe earlier picker
+headers, so a failure in this probe is not a product regression by itself; the
+run summary lists every stale expectation and the acceptance record keeps the
+current tally. Check the sweep and the targeted probes for current evidence.
+Keep this file for the scenario detail and update an expectation before relying
+on it again.
 """
 
 from __future__ import annotations
@@ -651,7 +653,7 @@ def main() -> int:
         os.write(master, b"/profile ")
         pump(master, 0.8, transcript)
         profile_completion = screen_text(transcript, args.width, args.height)
-        for value in ["/profile codex", "/profile codex work", "codex profile | default"]:
+        for value in ["/profile codex", "/profile codex work", "use the default profile for codex"]:
             if value not in profile_completion:
                 missing.append(f"profile completion: {value}")
         if profile_completion.count("❯") != 1:
@@ -690,6 +692,8 @@ def main() -> int:
             "key variable | PROBE_PROFILE_KEY",
             "api key | set (inline",
             "endpoint | not supported by codex",
+            "mode | api",
+            "codex profile | none",
             "enter edit",
         ]:
             if value not in profile_edit:
@@ -730,7 +734,7 @@ def main() -> int:
             profile_key_edited + "\n"
         )
 
-        os.write(master, b"\x1b[A")
+        os.write(master, b"\x1b[A\x1b[A")
         pump(master, 0.4, transcript)
         os.write(master, b"\r")
         pump(master, 0.6, transcript)
@@ -860,13 +864,21 @@ def main() -> int:
         os.write(master, b"/profile grok\r")
         pump(master, 0.8, transcript)
         grok_picker = screen_text(transcript, args.width, args.height)
-        if "work | mode api | key PROBE_GROK_KEY" not in grok_picker:
+        if "work  mode api, key PROBE_GROK_KEY" not in grok_picker:
             missing.append("grok profile picker row")
         os.write(master, b"\x1b[Be")
         pump(master, 0.8, transcript)
         grok_edit = screen_text(transcript, args.width, args.height)
-        if "endpoint | none" not in grok_edit:
-            missing.append("grok profile editor endpoint row")
+        for value in [
+            "key variable | PROBE_GROK_KEY",
+            "api key | not set",
+            "endpoint | none",
+            "mode | api",
+        ]:
+            if value not in grok_edit:
+                missing.append(f"grok profile editor: {value}")
+        if "codex profile |" in grok_edit:
+            missing.append("grok profile editor rendered a codex profile row")
         os.write(master, b"\x1b[B\x1b[B\r")
         pump(master, 0.6, transcript)
         os.write(master, b"https://gateway.probe.test/v1\r")

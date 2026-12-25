@@ -119,10 +119,14 @@ import {
 import { harnessPreviewModel } from "./hostHealth";
 import { workedForTurn, workingForLabel } from "./turnStatus";
 import {
+  canMergePr,
   canSaveQueuedEdit,
   canSubmitCommit,
+  canSubmitPrReview,
   checkStatusLabel,
   checkStatusTone,
+  formatGhAuthSummary,
+  formatPushTargetLabel,
   summarizeChecks,
 } from "./checksModel";
 import { freshTurnRejection, turnRejectionNotice } from "./turnRejection";
@@ -158,7 +162,14 @@ import {
   type GrepMatch,
   type GitChecksReport,
   type GitCommitResult,
+  type GitPrCreateResult,
+  type GitPrMergeMethod,
+  type GitPrMergeResult,
+  type GitPrReviewAction,
+  type GitPrReviewResult,
+  type GitPushResult,
   type GitSettings,
+  type GitWorkflowStatus,
   type Harness,
   type LocalImportReport,
   type Message,
@@ -543,6 +554,30 @@ export function App() {
   const [commitBusy, setCommitBusy] = useState(false);
   const [commitNotice, setCommitNotice] = useState<string | null>(null);
   const [commitError, setCommitError] = useState<string | null>(null);
+  const [gitWorkflowStatus, setGitWorkflowStatus] = useState<GitWorkflowStatus | null>(null);
+  const [gitWorkflowLoadedKey, setGitWorkflowLoadedKey] = useState<string | null>(null);
+  const [gitWorkflowBusy, setGitWorkflowBusy] = useState(false);
+  const [pushRemote, setPushRemote] = useState("origin");
+  const [pushConfirmOpen, setPushConfirmOpen] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushNotice, setPushNotice] = useState<string | null>(null);
+  const [pushError, setPushError] = useState<string | null>(null);
+  const [prTitle, setPrTitle] = useState("");
+  const [prCreateConfirmOpen, setPrCreateConfirmOpen] = useState(false);
+  const [prCreateBusy, setPrCreateBusy] = useState(false);
+  const [prCreateResult, setPrCreateResult] = useState<GitPrCreateResult | null>(null);
+  const [prCreateError, setPrCreateError] = useState<string | null>(null);
+  const [prReviewAction, setPrReviewAction] = useState<GitPrReviewAction>("approve");
+  const [prReviewBody, setPrReviewBody] = useState("");
+  const [prReviewConfirmOpen, setPrReviewConfirmOpen] = useState(false);
+  const [prReviewBusy, setPrReviewBusy] = useState(false);
+  const [prReviewNotice, setPrReviewNotice] = useState<string | null>(null);
+  const [prReviewError, setPrReviewError] = useState<string | null>(null);
+  const [prMergeMethod, setPrMergeMethod] = useState<GitPrMergeMethod>("squash");
+  const [prMergeConfirmOpen, setPrMergeConfirmOpen] = useState(false);
+  const [prMergeBusy, setPrMergeBusy] = useState(false);
+  const [prMergeNotice, setPrMergeNotice] = useState<string | null>(null);
+  const [prMergeError, setPrMergeError] = useState<string | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const [queueEditBusy, setQueueEditBusy] = useState(false);
@@ -2139,6 +2174,7 @@ export function App() {
       setLatestDiff(diff);
       setCheckpoints(checkpointPage.checkpoints);
       setReviewNotes(reviewPage.notes);
+      void refreshGitWorkflowStatus();
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -2528,11 +2564,122 @@ export function App() {
       setCommitMessage("");
       setCommitConfirmOpen(false);
       if (thread?.id) void refreshChanges(thread.id);
+      void refreshGitWorkflowStatus();
       if (rightPanelOpen && rightPanelTab === "checks") void refreshChecks();
     } catch (caught) {
       setCommitError(String(caught));
     } finally {
       setCommitBusy(false);
+    }
+  }
+
+  async function refreshGitWorkflowStatus(targetCwd = thread?.cwd ?? cwd) {
+    const cleanCwd = targetCwd.trim();
+    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
+    setGitWorkflowBusy(true);
+    try {
+      const args: Record<string, unknown> = {};
+      if (thread?.id) args.thread = thread.id;
+      else if (cleanCwd) args.cwd = cleanCwd;
+      const status = await request<GitWorkflowStatus>("git-workflow-status", args);
+      setGitWorkflowStatus(status);
+      setGitWorkflowLoadedKey(targetKey);
+      if (
+        status.push_targets.length > 0 &&
+        !status.push_targets.some((entry) => entry.remote === pushRemote)
+      ) {
+        setPushRemote(status.push_targets[0]!.remote);
+      }
+    } catch {
+      setGitWorkflowLoadedKey(targetKey);
+    } finally {
+      setGitWorkflowBusy(false);
+    }
+  }
+
+  async function runGitPush() {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setPushError(null);
+    setPushNotice(null);
+    try {
+      const args: Record<string, unknown> = { remote: pushRemote.trim() || "origin" };
+      if (thread?.id) args.thread = thread.id;
+      else if (cwd.trim()) args.cwd = cwd.trim();
+      const outcome = await request<GitPushResult>("git-push", args);
+      setPushNotice(`Pushed ${outcome.branch} to ${outcome.remote}/${outcome.remote_branch}`);
+      setPushConfirmOpen(false);
+      void refreshGitWorkflowStatus();
+    } catch (caught) {
+      setPushError(String(caught));
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function runGitPrCreate() {
+    if (prCreateBusy) return;
+    setPrCreateBusy(true);
+    setPrCreateError(null);
+    setPrCreateResult(null);
+    try {
+      const args: Record<string, unknown> = {};
+      if (prTitle.trim()) args.title = prTitle.trim();
+      if (thread?.id) args.thread = thread.id;
+      else if (cwd.trim()) args.cwd = cwd.trim();
+      const outcome = await request<GitPrCreateResult>("git-pr-create", args);
+      setPrCreateResult(outcome);
+      setPrTitle("");
+      setPrCreateConfirmOpen(false);
+      void refreshGitWorkflowStatus();
+      void refreshChecks();
+    } catch (caught) {
+      setPrCreateError(String(caught));
+    } finally {
+      setPrCreateBusy(false);
+    }
+  }
+
+  async function runGitPrReview() {
+    if (!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)) return;
+    setPrReviewBusy(true);
+    setPrReviewError(null);
+    setPrReviewNotice(null);
+    try {
+      const args: Record<string, unknown> = { action: prReviewAction };
+      if (prReviewBody.trim()) args.body = prReviewBody.trim();
+      if (thread?.id) args.thread = thread.id;
+      else if (cwd.trim()) args.cwd = cwd.trim();
+      const outcome = await request<GitPrReviewResult>("git-pr-review", args);
+      setPrReviewNotice(`Submitted ${outcome.action} review on #${outcome.number}`);
+      setPrReviewBody("");
+      setPrReviewConfirmOpen(false);
+      void refreshChecks();
+    } catch (caught) {
+      setPrReviewError(String(caught));
+    } finally {
+      setPrReviewBusy(false);
+    }
+  }
+
+  async function runGitPrMerge() {
+    if (!canMergePr(checksReport?.pr ?? null, prMergeBusy)) return;
+    setPrMergeBusy(true);
+    setPrMergeError(null);
+    setPrMergeNotice(null);
+    try {
+      const args: Record<string, unknown> = { method: prMergeMethod };
+      if (thread?.id) args.thread = thread.id;
+      else if (cwd.trim()) args.cwd = cwd.trim();
+      const outcome = await request<GitPrMergeResult>("git-pr-merge", args);
+      setPrMergeNotice(`Merged #${outcome.number} (${outcome.method})`);
+      setPrMergeConfirmOpen(false);
+      void refreshChecks();
+      void refreshGitWorkflowStatus();
+    } catch (caught) {
+      setPrMergeError(String(caught));
+    } finally {
+      setPrMergeBusy(false);
     }
   }
 
@@ -3702,6 +3849,27 @@ export function App() {
   }, [rightPanelOpen, rightPanelTab, thread?.id, thread?.cwd, cwd, checksLoadedKey, checksBusy]);
 
   useEffect(() => {
+    const viewingChanges =
+      (!homeView && workspaceSection === "changes") ||
+      (rightPanelOpen && (rightPanelTab === "changes" || rightPanelTab === "checks"));
+    if (!viewingChanges) return;
+    const cleanCwd = (thread?.cwd ?? cwd).trim();
+    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "default";
+    if (gitWorkflowLoadedKey === targetKey || gitWorkflowBusy) return;
+    void refreshGitWorkflowStatus(cleanCwd);
+  }, [
+    homeView,
+    workspaceSection,
+    rightPanelOpen,
+    rightPanelTab,
+    thread?.id,
+    thread?.cwd,
+    cwd,
+    gitWorkflowLoadedKey,
+    gitWorkflowBusy,
+  ]);
+
+  useEffect(() => {
     if (paletteOpen) return;
     setPaletteQuery("");
     setPaletteFiles([]);
@@ -4535,6 +4703,28 @@ export function App() {
             {changesBusy ? "Refreshing..." : "Refresh"}
           </button>
         </div>
+        {gitWorkflowStatus ? (
+          <div className="git-workflow-bar" data-git-workflow-status>
+            {gitWorkflowStatus.branch ? (
+              <span className="git-workflow-bar__branch">{gitWorkflowStatus.branch}</span>
+            ) : null}
+            {gitWorkflowStatus.is_repo ? (
+              <span className="git-workflow-bar__meta">
+                {gitWorkflowStatus.staged_count +
+                  gitWorkflowStatus.unstaged_count +
+                  gitWorkflowStatus.untracked_count}{" "}
+                changed
+              </span>
+            ) : null}
+            <span
+              className="git-workflow-bar__auth"
+              data-auth={gitWorkflowStatus.gh_auth.authenticated ? "authenticated" : "unauthenticated"}
+              title={gitWorkflowStatus.gh_auth.detail}
+            >
+              {formatGhAuthSummary(gitWorkflowStatus.gh_auth)}
+            </span>
+          </div>
+        ) : null}
         <h3>Latest diff</h3>
         {latestDiff?.diff ? (
           <>
@@ -4669,6 +4859,145 @@ export function App() {
             ) : null}
           </div>
         </details>
+        <details className="commit-box" data-push-pr-section>
+          <summary>Push and Pull Request</summary>
+          <div className="commit-box__body">
+            <label>
+              Remote target
+              <select
+                name="pushRemote"
+                value={pushRemote}
+                onChange={(event) => {
+                  setPushRemote(event.target.value);
+                  setPushConfirmOpen(false);
+                  setPushError(null);
+                }}
+              >
+                {gitWorkflowStatus && gitWorkflowStatus.push_targets.length > 0 ? (
+                  gitWorkflowStatus.push_targets.map((target) => (
+                    <option key={target.remote} value={target.remote}>
+                      {formatPushTargetLabel(target)}
+                    </option>
+                  ))
+                ) : (
+                  <option value="origin">origin</option>
+                )}
+              </select>
+            </label>
+            {pushConfirmOpen ? (
+              <div className="commit-box__confirm" data-push-confirm>
+                <p className="workspace__detail">
+                  Push the current branch to {pushRemote || "origin"}?
+                </p>
+                <div className="commit-box__actions">
+                  <button
+                    type="button"
+                    data-action="confirm-git-push"
+                    onClick={() => void runGitPush()}
+                    disabled={pushBusy}
+                  >
+                    {pushBusy ? "Pushing..." : "Confirm push"}
+                  </button>
+                  <button
+                    type="button"
+                    data-action="cancel-git-push"
+                    onClick={() => setPushConfirmOpen(false)}
+                    disabled={pushBusy}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="commit-box__actions">
+                <button
+                  type="button"
+                  data-action="review-git-push"
+                  onClick={() => setPushConfirmOpen(true)}
+                  disabled={pushBusy}
+                >
+                  Push branch
+                </button>
+              </div>
+            )}
+            {pushNotice ? (
+              <p className="workspace__detail" role="status" data-push-result>
+                {pushNotice}
+              </p>
+            ) : null}
+            {pushError ? (
+              <p className="workspace__error" role="alert" data-push-error>
+                {pushError}
+              </p>
+            ) : null}
+            <hr className="commit-box__divider" />
+            <label>
+              Pull request title (optional)
+              <input
+                type="text"
+                name="prTitle"
+                value={prTitle}
+                onChange={(event) => {
+                  setPrTitle(event.target.value);
+                  setPrCreateConfirmOpen(false);
+                  setPrCreateError(null);
+                }}
+                placeholder="Defaults to latest commit subject"
+              />
+            </label>
+            {prCreateConfirmOpen ? (
+              <div className="commit-box__confirm" data-pr-create-confirm>
+                <p className="workspace__detail">
+                  Open a pull request from the current branch on{" "}
+                  {gitWorkflowStatus?.forge === "gitlab" ? "GitLab" : "GitHub"}?
+                </p>
+                <div className="commit-box__actions">
+                  <button
+                    type="button"
+                    data-action="confirm-git-pr"
+                    onClick={() => void runGitPrCreate()}
+                    disabled={prCreateBusy}
+                  >
+                    {prCreateBusy ? "Creating..." : "Confirm create PR"}
+                  </button>
+                  <button
+                    type="button"
+                    data-action="cancel-git-pr"
+                    onClick={() => setPrCreateConfirmOpen(false)}
+                    disabled={prCreateBusy}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="commit-box__actions">
+                <button
+                  type="button"
+                  data-action="review-git-pr"
+                  onClick={() => setPrCreateConfirmOpen(true)}
+                  disabled={prCreateBusy}
+                >
+                  Create PR
+                </button>
+              </div>
+            )}
+            {prCreateResult ? (
+              <p className="workspace__detail" role="status" data-pr-create-result>
+                Created{" "}
+                <a href={prCreateResult.url} target="_blank" rel="noreferrer">
+                  {prCreateResult.number ? `#${prCreateResult.number}` : prCreateResult.url}
+                </a>{" "}
+                ({prCreateResult.title})
+              </p>
+            ) : null}
+            {prCreateError ? (
+              <p className="workspace__error" role="alert" data-pr-create-error>
+                {prCreateError}
+              </p>
+            ) : null}
+          </div>
+        </details>
       </section>
       <section
         className="checks"
@@ -4759,6 +5088,170 @@ export function App() {
             No checks recorded for this branch.
           </p>
         )}
+        {checksReport?.pr ? (
+          <div className="checks__actions">
+            <details className="commit-box" data-pr-review-section>
+              <summary>Review pull request</summary>
+              <div className="commit-box__body">
+                <label>
+                  Decision
+                  <select
+                    name="prReviewAction"
+                    value={prReviewAction}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setPrReviewAction(
+                        next === "comment" || next === "request-changes"
+                          ? next
+                          : "approve",
+                      );
+                      setPrReviewConfirmOpen(false);
+                      setPrReviewError(null);
+                    }}
+                  >
+                    <option value="approve">Approve</option>
+                    <option value="comment">Comment</option>
+                    <option value="request-changes">Request changes</option>
+                  </select>
+                </label>
+                <label>
+                  Review note{prReviewAction === "approve" ? " (optional)" : ""}
+                  <textarea
+                    name="prReviewBody"
+                    rows={2}
+                    value={prReviewBody}
+                    onChange={(event) => {
+                      setPrReviewBody(event.target.value);
+                      setPrReviewConfirmOpen(false);
+                      setPrReviewError(null);
+                    }}
+                    placeholder={
+                      prReviewAction === "approve"
+                        ? "Optional approval comment"
+                        : "Explain the review feedback"
+                    }
+                  />
+                </label>
+                {prReviewConfirmOpen ? (
+                  <div className="commit-box__confirm" data-pr-review-confirm>
+                    <p className="workspace__detail">
+                      Submit {prReviewAction} review on #{checksReport.pr.number}?
+                    </p>
+                    <div className="commit-box__actions">
+                      <button
+                        type="button"
+                        data-action="confirm-git-pr-review"
+                        onClick={() => void runGitPrReview()}
+                        disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)}
+                      >
+                        {prReviewBusy ? "Submitting..." : "Confirm review"}
+                      </button>
+                      <button
+                        type="button"
+                        data-action="cancel-git-pr-review"
+                        onClick={() => setPrReviewConfirmOpen(false)}
+                        disabled={prReviewBusy}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="commit-box__actions">
+                    <button
+                      type="button"
+                      data-action="review-git-pr-review"
+                      onClick={() => setPrReviewConfirmOpen(true)}
+                      disabled={!canSubmitPrReview(prReviewAction, prReviewBody, prReviewBusy)}
+                    >
+                      Review PR
+                    </button>
+                  </div>
+                )}
+                {prReviewNotice ? (
+                  <p className="workspace__detail" role="status" data-pr-review-result>
+                    {prReviewNotice}
+                  </p>
+                ) : null}
+                {prReviewError ? (
+                  <p className="workspace__error" role="alert" data-pr-review-error>
+                    {prReviewError}
+                  </p>
+                ) : null}
+              </div>
+            </details>
+            <details className="commit-box" data-pr-merge-section>
+              <summary>Merge pull request</summary>
+              <div className="commit-box__body">
+                <label>
+                  Merge method
+                  <select
+                    name="prMergeMethod"
+                    value={prMergeMethod}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setPrMergeMethod(
+                        next === "merge" || next === "rebase" ? next : "squash",
+                      );
+                      setPrMergeConfirmOpen(false);
+                      setPrMergeError(null);
+                    }}
+                  >
+                    <option value="squash">Squash and merge</option>
+                    <option value="merge">Create a merge commit</option>
+                    <option value="rebase">Rebase and merge</option>
+                  </select>
+                </label>
+                {prMergeConfirmOpen ? (
+                  <div className="commit-box__confirm" data-pr-merge-confirm>
+                    <p className="workspace__detail">
+                      Merge #{checksReport.pr.number} with {prMergeMethod}?
+                    </p>
+                    <div className="commit-box__actions">
+                      <button
+                        type="button"
+                        data-action="confirm-git-pr-merge"
+                        onClick={() => void runGitPrMerge()}
+                        disabled={!canMergePr(checksReport.pr, prMergeBusy)}
+                      >
+                        {prMergeBusy ? "Merging..." : "Confirm merge"}
+                      </button>
+                      <button
+                        type="button"
+                        data-action="cancel-git-pr-merge"
+                        onClick={() => setPrMergeConfirmOpen(false)}
+                        disabled={prMergeBusy}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="commit-box__actions">
+                    <button
+                      type="button"
+                      data-action="review-git-pr-merge"
+                      onClick={() => setPrMergeConfirmOpen(true)}
+                      disabled={!canMergePr(checksReport.pr, prMergeBusy)}
+                    >
+                      Merge PR
+                    </button>
+                  </div>
+                )}
+                {prMergeNotice ? (
+                  <p className="workspace__detail" role="status" data-pr-merge-result>
+                    {prMergeNotice}
+                  </p>
+                ) : null}
+                {prMergeError ? (
+                  <p className="workspace__error" role="alert" data-pr-merge-error>
+                    {prMergeError}
+                  </p>
+                ) : null}
+              </div>
+            </details>
+          </div>
+        ) : null}
       </section>
       <section className="worktrees" aria-labelledby="worktrees-heading" data-worktrees data-surface="worktrees">
         <div className="section-header">

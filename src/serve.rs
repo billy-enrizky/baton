@@ -2154,6 +2154,10 @@ fn handle_socket_line_with_pty(
             | "queue-edit"
             | "queue-drain"
             | "git-commit"
+            | "git-push"
+            | "git-pr-create"
+            | "git-pr-review"
+            | "git-pr-merge"
             | "steer"
             | "interrupt"
             | "session-import"
@@ -3511,6 +3515,10 @@ fn handle_socket_line_with_pty(
     if command == "git-settings" {
         return crate::host_commands::git_settings(id, &value);
     }
+    if command == "git-workflow-status" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return crate::host_commands::git_workflow_status(store, grant, id, &value);
+    }
     if command == "git-checks" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         return crate::host_commands::git_checks(store, grant, id, &value);
@@ -3518,6 +3526,22 @@ fn handle_socket_line_with_pty(
     if command == "git-commit" {
         let grant = grant.expect("git-commit requires a verified grant");
         return crate::host_commands::git_commit(store, engine, &grant, id, &value);
+    }
+    if command == "git-push" {
+        let grant = grant.expect("git-push requires a verified grant");
+        return crate::host_commands::git_push(store, engine, &grant, id, &value);
+    }
+    if command == "git-pr-create" {
+        let grant = grant.expect("git-pr-create requires a verified grant");
+        return crate::host_commands::git_pr_create(store, engine, &grant, id, &value);
+    }
+    if command == "git-pr-review" {
+        let grant = grant.expect("git-pr-review requires a verified grant");
+        return crate::host_commands::git_pr_review(store, engine, &grant, id, &value);
+    }
+    if command == "git-pr-merge" {
+        let grant = grant.expect("git-pr-merge requires a verified grant");
+        return crate::host_commands::git_pr_merge(store, engine, &grant, id, &value);
     }
     if command == "git-settings-set" {
         let grant = grant.expect("git-settings-set requires a verified grant");
@@ -15660,5 +15684,40 @@ exit 1
             .unwrap();
         assert_eq!(run.status, "cancelled");
         assert!(store.get_host_claim().unwrap().is_none());
+    }
+
+    #[test]
+    fn git_workflow_mutations_require_operate_scope_and_status_allows_read() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read_only = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = |command: &str, args: Value| {
+            let line = serde_json::to_string(&json!({
+                "v": 1,
+                "kind": "request",
+                "id": 1,
+                "grant_id": read_only.summary.grant_id,
+                "secret": read_only.secret,
+                "command": command,
+                "args": args,
+            }))
+            .unwrap();
+            handle_socket_line(&store, home.path(), &line, None)
+        };
+
+        let status = request("git-workflow-status", json!({"cwd": home.path()}));
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["result"]["is_repo"], false);
+
+        for command in ["git-push", "git-pr-create", "git-pr-review", "git-pr-merge"] {
+            let denied = request(command, json!({"cwd": home.path()}));
+            assert_eq!(denied["ok"], false, "{command}: {denied}");
+            assert_eq!(
+                denied["error"]["code"], "not_permitted",
+                "{command}: {denied}"
+            );
+        }
     }
 }

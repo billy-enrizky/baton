@@ -588,3 +588,72 @@ export type GitCommitResult = {
   message: string;
   branch: string;
 };
+
+export type GitPushTarget = {
+  remote: string;
+  local_branch: string;
+  remote_branch: string;
+  upstream: boolean;
+  ahead: number;
+  behind: number;
+};
+
+export type GhAuthStatus = {
+  installed: boolean;
+  authenticated: boolean;
+  host: string | null;
+  account: string | null;
+  detail: string;
+};
+
+export type GitWorkflowStatus = {
+  cwd: string;
+  is_repo: boolean;
+  branch: string | null;
+  forge: "github" | "gitlab" | null;
+  staged_count: number;
+  unstaged_count: number;
+  untracked_count: number;
+  conflicts: boolean;
+  operation: string | null;
+  push_targets: GitPushTarget[];
+  gh_auth: GhAuthStatus;
+  error: string | null;
+};
+
+export type GitPushResult = {
+  remote: string;
+  branch: string;
+  remote_branch: string;
+  upstream: boolean;
+  head: string;
+};
+
+export type GitPrCreateResult = {
+  url: string;
+  number: number | null;
+  title: string;
+  branch: string;
+  base: string;
+  forge: "github" | "gitlab";
+};
+
+export type GitPrReviewAction = "approve" | "comment" | "request-changes";
+
+export type GitPrReviewResult = {
+  number: number;
+  url: string;
+  title: string;
+  action: GitPrReviewAction;
+  forge: "github" | "gitlab";
+};
+
+export type GitPrMergeMethod = "squash" | "merge" | "rebase";
+
+export type GitPrMergeResult = {
+  number: number;
+  url: string;
+  title: string;
+  method: GitPrMergeMethod;
+  forge: "github" | "gitlab";
+};

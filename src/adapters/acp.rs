@@ -3991,10 +3991,45 @@ impl BatonAdapter for AcpAdapter {
             None => anyhow::bail!("acp notification receiver missing"),
         };
         // ACP carries no turn id. Updates the agent sent after the previous
-        // reply belong to no open prompt, so drop them before writing this
-        // one instead of letting a stale idle settle the turn or a stale
-        // chunk join its transcript.
-        while receiver.try_recv().is_ok() {}
+        // reply belong to no open prompt, so drop the turn content queued
+        // before this prompt instead of letting a stale idle settle the turn
+        // or a stale chunk join its transcript. Session-scoped state the
+        // agent reported between prompts (goal metadata, current mode,
+        // context usage) belongs to no turn and stays applied.
+        while let Ok((method, params)) = receiver.try_recv() {
+            if method != "session/update" {
+                continue;
+            }
+            if params.get("sessionId").and_then(Value::as_str) != Some(session_id.as_str()) {
+                continue;
+            }
+            let update = params.get("update").cloned().unwrap_or(Value::Null);
+            let variant = update
+                .get("sessionUpdate")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match variant {
+                "current_mode_update" => remember_mode(
+                    &self.session_modes,
+                    &session_id,
+                    update.get("currentModeId").and_then(Value::as_str),
+                ),
+                "session_info_update" | "usage_update" => {
+                    let mut stale_text = String::new();
+                    let mut stale_message_id = None;
+                    handle_session_update(
+                        &update,
+                        &self.key,
+                        &emit,
+                        &mut stale_text,
+                        &mut stale_message_id,
+                        None,
+                        &session_id,
+                    );
+                }
+                _ => {}
+            }
+        }
         let write_result = {
             let mut writer = runtime.writer.lock().await;
             writer.write_line(&serialized).await

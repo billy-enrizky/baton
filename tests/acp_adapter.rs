@@ -210,6 +210,26 @@ async fn fake_acp_agent_stale_updates(
                             "params": {
                                 "sessionId": "acp-session-1",
                                 "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "_meta": {
+                                        "opencode/goal": {
+                                            "objective": "ship the stale drain",
+                                            "status": "active"
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
                                     "sessionUpdate": "agent_message_chunk",
                                     "content": { "type": "text", "text": "first reply" }
                                 }
@@ -249,6 +269,37 @@ async fn fake_acp_agent_stale_updates(
                                     "sessionUpdate": "state_update",
                                     "state": "idle",
                                     "stopReason": "end_turn"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "_meta": { "opencode/goal": null }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 1234,
+                                    "size": 200000
                                 }
                             }
                         }),
@@ -1298,6 +1349,14 @@ async fn acp_drops_updates_queued_after_the_previous_reply() {
         )),
         "the first turn completes on its own reply: {first:?}"
     );
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::ThreadGoal { goal: Some(goal), paused: false }
+                if goal == "ship the stale drain"
+        )),
+        "the goal reported during the first turn reaches the thread: {first:?}"
+    );
 
     // The fake sends its trailing updates after the first turn's reply drain.
     tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1345,6 +1404,24 @@ async fn acp_drops_updates_queued_after_the_previous_reply() {
             TurnEvent::TextDelta { text } if text.contains("STALE_AFTER_REPLY")
         )),
         "a trailing chunk from the finished turn does not join the next turn: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ThreadGoal { goal: None, .. })),
+        "a goal clear queued after the previous reply survives the drain: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextUsed { tokens: 1234 })),
+        "a context reading queued after the previous reply survives the drain: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextWindow { tokens: 200000 })),
+        "a context window queued after the previous reply survives the drain: {second:?}"
     );
 }
 

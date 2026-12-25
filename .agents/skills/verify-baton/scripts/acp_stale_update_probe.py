@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Prove a session/update queued after a reply does not join the next turn."""
+"""Prove a session/update queued after a reply does not join the next turn.
+
+The fake agent also reports a goal during turn 1 and clears it in the queued
+batch after the reply: the stored thread goal must keep the turn-1 value and
+clear when the next prompt drains the session-scoped update.
+"""
 
 from __future__ import annotations
 
@@ -76,6 +81,10 @@ for line in sys.stdin:
         mark(count_path, prompts)
         if prompts == 1:
             update({
+                "sessionUpdate": "session_info_update",
+                "_meta": {"opencode/goal": {"objective": "probe goal", "status": "active"}},
+            })
+            update({
                 "sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "first reply"},
             })
@@ -86,6 +95,11 @@ for line in sys.stdin:
                 "content": {"type": "text", "text": "STALE_AFTER_REPLY"},
             })
             update({"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
+            update({
+                "sessionUpdate": "session_info_update",
+                "_meta": {"opencode/goal": None},
+            })
+            update({"sessionUpdate": "usage_update", "used": 1234, "size": 200000})
             mark(sent_path, True)
         else:
             mark(prompt2_path, True)
@@ -172,10 +186,20 @@ def main() -> int:
     turn_two_phase = None
     stale_visible_mid_turn = None
     last_assistant_text = None
+    goal_after_turn_one = None
+    goal_after_turn_two = None
     turn_one_screen_seen = False
     turn_two_screen_seen = False
     final_screen = ""
     exit_code = None
+
+    def thread_goal() -> str | None:
+        connection = sqlite3.connect(home / "baton.sqlite")
+        row = connection.execute(
+            "SELECT goal FROM threads ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        connection.close()
+        return row[0] if row else None
 
     def status_phase() -> str | None:
         status = subprocess.run(
@@ -217,6 +241,7 @@ def main() -> int:
             time.sleep(0.02)
         if not sent_path.exists():
             raise RuntimeError("the fake agent never queued its stale updates")
+        goal_after_turn_one = thread_goal()
         # Let the adapter reader task push the queued frames into the
         # notification channel before the next prompt is written.
         pump(master, 0.2, transcript)
@@ -255,6 +280,7 @@ def main() -> int:
         ).fetchall()
         connection.close()
         last_assistant_text = rows[0][0] if rows else None
+        goal_after_turn_two = thread_goal()
         os.write(master, b"/quit\r")
         pump(master, 0.5, transcript)
     except Exception as caught:  # noqa: BLE001
@@ -278,6 +304,8 @@ def main() -> int:
         "turn 2 shows its own reply": turn_two_screen_seen,
         "last assistant message is turn 2's reply": last_assistant_text == "second reply",
         "stale update is not in the transcript": "STALE_AFTER_REPLY" not in final_screen,
+        "goal reported in turn 1 is stored": goal_after_turn_one == "probe goal",
+        "goal clear queued after the reply is applied": goal_after_turn_two is None,
     }
     summary = {
         "passed": error is None and exit_code == 0 and all(checks.values()),
@@ -285,6 +313,8 @@ def main() -> int:
         "turn_two_phase": turn_two_phase,
         "stale_visible_mid_turn": stale_visible_mid_turn,
         "last_assistant_text": last_assistant_text,
+        "goal_after_turn_one": goal_after_turn_one,
+        "goal_after_turn_two": goal_after_turn_two,
         "binary": binary_identity(binary),
         "error": error,
         "exit_code": exit_code,

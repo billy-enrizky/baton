@@ -2,7 +2,9 @@
 
 ## Sub-features
 - ACP carries no turn id, so the adapter treats `session/update` frames as belonging to the prompt that is open when they are read.
-- Before writing `session/prompt`, `AcpAdapter::start_turn` takes its notification receiver and drains every queued notification. Frames the agent sent after the previous reply belong to no prompt, so a stale `agent_message_chunk` cannot join the new transcript and a stale idle `state_update` cannot settle the new turn early.
+- Before writing `session/prompt`, `AcpAdapter::start_turn` takes its notification receiver and drains the notifications already queued. Turn content the agent sent after the previous reply belongs to no prompt, so a stale `agent_message_chunk` cannot join the new transcript and a stale idle `state_update` cannot settle the new turn early.
+- Session-scoped updates in that queue are applied instead of dropped: `session_info_update` goal metadata reaches `TurnEvent::ThreadGoal`, `current_mode_update` updates the remembered mode, and `usage_update` updates the context reading. They belong to no turn, so a goal clear or context reading reported between prompts survives the drain.
+- The drain only covers notifications already in the channel when it runs. `spawn_reader` can enqueue an old frame after `try_recv()` returns empty, including while `start_turn` waits for the writer; that frame is read as the next turn's because ACP carries no turn id.
 - The drain runs before the write, so the agent's first new-turn frames are kept; a frame that arrives after the write belongs to the new turn.
 
 ## How to get to it (user POV)
@@ -21,4 +23,4 @@ The probe registers a fake configured ACP agent, sends `turn one`, waits for its
 - The fake agent must sleep after sending the first reply before emitting the stale frames, so the first turn's reply drain has already run and the frames are left in the notification channel for the next turn.
 - The probe writes a `prompt2.seen` marker and holds the second reply behind a release file, so an early settle is observed instead of racing the fake's reply.
 - Build after committing so the binary's embedded commit matches `repo_commit`; the probe reports `provenance_match`.
-- The formal contract lives in the local `antigravity-post-settle-state-machine` gate: frames queued before the receiver take and drain never enter the next turn, and the `late_frame_leak` mutant skips the drain.
+- The formal contract lives in the local `antigravity-post-settle-state-machine` gate: turn frames queued before the receiver take and drain never enter the next turn, a goal report queued before the drain stays applied, and the `late_frame_leak` and `goal_drop` mutants skip or discard them.

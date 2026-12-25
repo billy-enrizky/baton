@@ -2094,6 +2094,175 @@ fn render_table(
     Some(lines)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyTarget {
+    Code {
+        language: Option<String>,
+        content: String,
+    },
+    Quote(String),
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn quote_line_body(line: &str) -> Option<&str> {
+    let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = line.get(spaces..)?;
+    rest.strip_prefix('>')
+        .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn fence_open(line: &str) -> Option<(u8, usize, Option<String>)> {
+    let trimmed = line.trim_start();
+    let fence = *trimmed.as_bytes().first()?;
+    if fence != b'`' && fence != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|byte| *byte == fence).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = trimmed.get(count..)?;
+    if fence == b'`' && rest.contains('`') {
+        return None;
+    }
+    let info = rest.trim();
+    let language = info
+        .split([',', ' ', '\t'])
+        .next()
+        .filter(|language| !language.is_empty())
+        .map(str::to_owned);
+    Some((fence, count, language))
+}
+
+fn fence_closes(line: &str, fence: u8, minimum: usize) -> bool {
+    let trimmed = line.trim_start();
+    let count = trimmed.bytes().take_while(|byte| *byte == fence).count();
+    count >= minimum
+        && trimmed
+            .get(count..)
+            .is_some_and(|rest| rest.trim().is_empty())
+}
+
+fn quote_line_has_prose(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && !trimmed.chars().all(|character| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '>' | '#' | '-' | '*' | '_' | '=' | '`' | '~' | '|' | ':' | '.'
+                )
+        })
+}
+
+fn collect_code_body(
+    lines: &[&str],
+    mut index: usize,
+    fence: u8,
+    minimum: usize,
+) -> (String, usize) {
+    let mut content = String::new();
+    while index < lines.len() {
+        let (body, eol) = split_line_ending(lines[index]);
+        index += 1;
+        if fence_closes(body, fence, minimum) {
+            break;
+        }
+        content.push_str(body);
+        content.push_str(eol);
+    }
+    (content, index)
+}
+
+fn collect_quote_targets(lines: &[&str], targets: &mut Vec<CopyTarget>) {
+    let mut quote = String::new();
+    let mut inner = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (body, eol) = split_line_ending(line);
+        let inner_body = quote_line_body(body).unwrap_or(body);
+        quote.push_str(inner_body);
+        quote.push_str(eol);
+        inner.push((inner_body, eol));
+    }
+
+    let mut inner_targets = Vec::new();
+    let mut has_prose = false;
+    let mut index = 0usize;
+    while index < inner.len() {
+        let body = inner[index].0;
+        if let Some((fence, minimum, language)) = fence_open(body) {
+            let mut content = String::new();
+            index += 1;
+            while index < inner.len() {
+                let (body, eol) = inner[index];
+                index += 1;
+                if fence_closes(body, fence, minimum) {
+                    break;
+                }
+                content.push_str(body);
+                content.push_str(eol);
+            }
+            inner_targets.push(CopyTarget::Code { language, content });
+            continue;
+        }
+        if quote_line_has_prose(body) {
+            has_prose = true;
+        }
+        index += 1;
+    }
+
+    if has_prose {
+        targets.push(CopyTarget::Quote(quote));
+    }
+    targets.extend(inner_targets);
+}
+
+/// Extracts copyable response parts in source order: fenced code blocks and
+/// blockquotes that contain prose. Indented code blocks are ignored, fenced
+/// code keeps its exact bytes and line endings, and a quote strips only its
+/// top-level `>` prefix so nested Markdown stays intact.
+pub(crate) fn extract_copy_targets(source: &str) -> Vec<CopyTarget> {
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut targets = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let (body, _) = split_line_ending(lines[index]);
+        if quote_line_body(body).is_some() {
+            let start = index;
+            while index < lines.len() {
+                let (body, _) = split_line_ending(lines[index]);
+                if quote_line_body(body).is_some() {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            collect_quote_targets(&lines[start..index], &mut targets);
+            continue;
+        }
+        if let Some((fence, minimum, language)) = fence_open(body) {
+            let (content, next) = collect_code_body(&lines, index + 1, fence, minimum);
+            targets.push(CopyTarget::Code { language, content });
+            index = next;
+            continue;
+        }
+        index += 1;
+    }
+    targets
+}
+
 /// Renders Markdown into terminal lines. Fence markers are removed, code keeps
 /// its own tinted background, and every returned row is at most `width` cells.
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -2332,6 +2501,75 @@ mod tests {
 
     fn render_with_bidi(text: &str, width: usize, bidi: bool) -> Vec<Line<'static>> {
         render_document_with_bidi(text, width, bidi).lines
+    }
+
+    #[test]
+    fn copy_targets_preserve_fenced_code_language_and_exact_content() {
+        let markdown =
+            "```python title=example\nprint('hi')\n```\n\n    ignored()\n\n~~~\nplain()\n~~~";
+        assert_eq!(
+            extract_copy_targets(markdown),
+            vec![
+                CopyTarget::Code {
+                    language: Some("python".to_string()),
+                    content: "print('hi')\n".to_string(),
+                },
+                CopyTarget::Code {
+                    language: None,
+                    content: "plain()\n".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            extract_copy_targets("```powershell\r\nGet-Item .\r\nWrite-Output ok\r\n```\r\n"),
+            vec![CopyTarget::Code {
+                language: Some("powershell".to_string()),
+                content: "Get-Item .\r\nWrite-Output ok\r\n".to_string(),
+            }]
+        );
+        assert_eq!(
+            extract_copy_targets("```python,title=example\nprint('hi')\n```\n"),
+            vec![CopyTarget::Code {
+                language: Some("python".to_string()),
+                content: "print('hi')\n".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn copy_targets_preserve_nested_quote_markdown_and_source_order() {
+        let markdown = "> outer **bold**\n> > inner *quote*\n> ```sh\n> nested()\n> ```\n";
+        assert_eq!(
+            extract_copy_targets(markdown),
+            vec![
+                CopyTarget::Quote(
+                    "outer **bold**\n> inner *quote*\n```sh\nnested()\n```\n".to_string()
+                ),
+                CopyTarget::Code {
+                    language: Some("sh".to_string()),
+                    content: "nested()\n".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_targets_exclude_blockquotes_without_prose() {
+        let markdown = concat!(
+            "> >\n\n",
+            "> ```sh\n> code()\n> ```\n\n",
+            "> quoted prose\n"
+        );
+        assert_eq!(
+            extract_copy_targets(markdown),
+            vec![
+                CopyTarget::Code {
+                    language: Some("sh".to_string()),
+                    content: "code()\n".to_string(),
+                },
+                CopyTarget::Quote("quoted prose\n".to_string()),
+            ]
+        );
     }
 
     #[test]

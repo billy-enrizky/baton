@@ -5357,6 +5357,133 @@ fn store_search_ranks_title_matches_above_newer_message_hits() {
 }
 
 #[test]
+fn store_search_orders_title_matches_by_thread_last_update() {
+    let store = BatonStore::memory().unwrap();
+    let older_title = store
+        .create_thread(NewThread {
+            title: "login redesign".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(&older_title.id, 1, "assistant", None, None, "nothing here")
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let newer_title_without_messages = store
+        .create_thread(NewThread {
+            title: "login errors".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let newest_title_with_message = store
+        .create_thread(NewThread {
+            title: "login retries".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(
+            &newest_title_with_message.id,
+            1,
+            "assistant",
+            None,
+            None,
+            "login retry",
+        )
+        .unwrap();
+
+    let title_hits = store
+        .search_messages(Some("/tmp/one"), "login", 20)
+        .unwrap();
+    let order: Vec<&str> = title_hits
+        .iter()
+        .map(|result| result.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            newest_title_with_message.id.as_str(),
+            newer_title_without_messages.id.as_str(),
+            older_title.id.as_str()
+        ],
+        "title hits sort by the thread's last update, including title-only threads"
+    );
+
+    let message_only_older = store
+        .create_thread(NewThread {
+            title: "unrelated older".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(
+            &message_only_older.id,
+            1,
+            "assistant",
+            None,
+            None,
+            "login details older",
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let message_only_newer = store
+        .create_thread(NewThread {
+            title: "unrelated newer".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(
+            &message_only_newer.id,
+            1,
+            "assistant",
+            None,
+            None,
+            "login details newer",
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store
+        .rename_thread(&message_only_older.id, "unrelated older renamed")
+        .unwrap();
+
+    let all = store
+        .search_messages(Some("/tmp/one"), "login", 20)
+        .unwrap();
+    let message_only: Vec<&str> = all
+        .iter()
+        .filter(|result| {
+            result.title == "unrelated older renamed" || result.title == "unrelated newer"
+        })
+        .map(|result| result.thread_id.as_str())
+        .collect();
+    assert_eq!(
+        message_only,
+        vec![
+            message_only_newer.id.as_str(),
+            message_only_older.id.as_str()
+        ],
+        "message-only hits keep message-id order even after the older thread is touched"
+    );
+}
+
+#[test]
 fn store_search_returns_a_title_only_thread_without_messages() {
     let store = BatonStore::memory().unwrap();
     let thread = store

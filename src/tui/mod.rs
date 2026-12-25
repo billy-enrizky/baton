@@ -38171,7 +38171,15 @@ fn start_logout(state: &mut TuiState, provider: ProviderId) {
     queue_logout(state, provider);
 }
 
+/// A confirmed sign-out discards every thread's queued turn commands so a
+/// later activation cannot run one after the credentials changed.
+fn clear_pending_turn_commands(state: &mut TuiState) {
+    state.pending_commands.clear();
+    clear_queued_command_notice(state);
+}
+
 fn queue_logout(state: &mut TuiState, provider: ProviderId) {
+    clear_pending_turn_commands(state);
     match crate::cli::logout_command(provider) {
         Some(command) => state.pending_login = Some(PendingLogin::Logout { provider, command }),
         None => state.pending_login = Some(PendingLogin::AntigravityLogout),
@@ -88419,6 +88427,127 @@ exit 1
         assert!(
             !home.path().join("CLAUDE.md").exists(),
             "a confirmed logout drops deferred commands"
+        );
+    }
+
+    #[test]
+    fn logout_acceptance_drops_a_deferred_queue_after_the_turn_settles() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/init");
+        open_thread_by_id(&mut state, &store, &first);
+        state.running = true;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1),
+            "the background queue waits for activation"
+        );
+
+        state.input = "/logout codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: first.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &sender,
+        );
+
+        assert!(state.pending_logout.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(
+            state.pending_commands.is_empty(),
+            "an accepted logout drops every thread's deferred queue"
+        );
+
+        state.pending_login = None;
+        open_thread_by_id(&mut state, &store, &second);
+        assert!(
+            !home.path().join("CLAUDE.md").exists(),
+            "a deferred command must not run after logout completes"
+        );
+    }
+
+    #[test]
+    fn idle_logout_acceptance_drops_a_deferred_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_thread_by_id(&mut state, &store, &second);
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/init");
+        open_thread_by_id(&mut state, &store, &first);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: second.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.pending_commands.get(&second).map(VecDeque::len),
+            Some(1)
+        );
+
+        handle_command(&mut state, &store, &sender, "/logout codex");
+
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Logout { .. })
+        ));
+        assert!(
+            state.pending_commands.is_empty(),
+            "an idle logout drops every thread's deferred queue"
+        );
+        state.pending_login = None;
+        open_thread_by_id(&mut state, &store, &second);
+        assert!(
+            !home.path().join("CLAUDE.md").exists(),
+            "a deferred command must not run after an idle logout"
         );
     }
 

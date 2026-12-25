@@ -6,7 +6,10 @@ then waits on a release file. While the turn is live the probe queues /plan and
 /init, checks neither has acted, releases the turn, and checks the plan overlay
 and CLAUDE.md appear. Turn 2 streams, waits on its own release file, then edits
 a tracked file before completing; /review queued during the live turn must open
-on the recorded turn 2 diff only after the release.
+on the recorded turn 2 diff only after the release. Turn 3 queues /init, opens
+a second thread with /new, releases the background turn (keeping the queue
+deferred), accepts an idle /logout, and confirms the deferred /init never runs
+when the first thread is activated again.
 """
 
 from __future__ import annotations
@@ -43,6 +46,12 @@ import time
 from pathlib import Path
 
 if "app-server" not in sys.argv:
+    if "logout" in sys.argv[1:]:
+        log = Path(os.environ["BATON_QUEUED_SLASH_LOG"])
+        with log.open("a") as handle:
+            handle.write(json.dumps({"method": "cli/logout", "params": sys.argv[1:]}) + "\n")
+        print("fake codex logout")
+        sys.exit(0)
     print("codex 0.0.0")
     sys.exit(0)
 
@@ -153,6 +162,19 @@ for line in sys.stdin:
                 },
             })
             complete("native-t1", turn_id, "LIVE_PLAN_PROBE TURN_ONE_DONE")
+        elif turn == 3:
+            send({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": "native-t1",
+                    "turnId": turn_id,
+                    "itemId": "m-live",
+                    "delta": "LIVE_DEFERRED_PROBE",
+                },
+            })
+            wait_for_release(turn)
+            complete("native-t1", turn_id, "LIVE_DEFERRED_PROBE TURN_THREE_DONE")
         else:
             send({
                 "jsonrpc": "2.0",
@@ -533,9 +555,131 @@ def main() -> int:
         )
         pump(master, 0.3, transcript)
 
+        # Phase 3: a queue deferred on a background thread must not run after
+        # an accepted logout completes.
+        memory_file.unlink(missing_ok=True)
+        for character in "third":
+            os.write(master, character.encode())
+            pump(master, 0.01, transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "turn 3 live delta is visible while gated",
+                wait_for_screen(
+                    master,
+                    "LIVE_DEFERRED_PROBE",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        checks.append(
+            (
+                "fake provider waits on turn 3 release",
+                wait_for_ready(
+                    release_dir, 3, args.timeout, master, transcript, args.width, args.height
+                ),
+            )
+        )
+        os.write(master, b"/init\r")
+        init_again = wait_for_stable_screen(
+            master,
+            ("/init queued; it runs when this turn finishes",),
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks.append(("a third queued /init shows its notice", init_again is not None))
+
+        os.write(master, b"/new\r")
+        checks.append(
+            (
+                "/new opens a draft thread while turn 3 runs",
+                wait_for_screen(
+                    master,
+                    "new thread, unsaved until you send a message",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        (release_dir / "release-3").write_text("go")
+        deferred_notice = wait_for_stable_screen(
+            master,
+            ("1 queued command(s) will run when you switch to that tab",),
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks.append(
+            (
+                "the background settle keeps the queued /init deferred",
+                deferred_notice is not None,
+            )
+        )
+        checks.append(
+            (
+                "the deferred /init has not run while its tab is in the background",
+                not memory_file.exists(),
+            )
+        )
+
+        os.write(master, b"/logout codex\r")
+        checks.append(
+            (
+                "an idle /logout signs out immediately",
+                wait_for_screen(
+                    master,
+                    "codex logout finished",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        after_logout = read_calls(log)
+        checks.append(
+            (
+                "exactly one codex logout command ran",
+                sum(1 for call in after_logout if call.get("method") == "cli/logout") == 1,
+            )
+        )
+
+        os.write(master, b"\x1b[Z")
+        checks.append(
+            (
+                "shift+tab returns to the thread with the deferred queue",
+                wait_for_screen(
+                    master,
+                    "LIVE_REVIEW_PROBE",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        pump(master, 0.5, transcript)
+        checks.append(
+            (
+                "the deferred /init does not run after logout completes",
+                not memory_file.exists(),
+            )
+        )
+        (evidence / "after-logout.txt").write_text(
+            screen_text(transcript, args.width, args.height) + "\n"
+        )
+
         calls = read_calls(log)
         turns = [index for index, call in enumerate(calls) if call["method"] == "turn/start"]
-        checks.append(("exactly two provider turns were started", len(turns) == 2))
+        checks.append(("exactly three provider turns were started", len(turns) == 3))
     except Exception as caught:  # noqa: BLE001
         error = str(caught)
         try:

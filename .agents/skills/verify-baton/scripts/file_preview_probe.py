@@ -75,6 +75,7 @@ def main() -> int:
         os.chdir(workdir)
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
+        env["BATON_TEST_NO_AUTO_IMPORT"] = "1"
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"

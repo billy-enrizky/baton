@@ -64,6 +64,7 @@ def main() -> int:
         os.chdir(project)
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
+        env["BATON_TEST_NO_AUTO_IMPORT"] = "1"
         env["TERM"] = "xterm-256color"
         os.execvpe(str(binary), [str(binary)], env)
 

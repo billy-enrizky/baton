@@ -75403,6 +75403,14 @@ exit 1
         );
         assert_eq!(split_line_target(":12"), (":12".to_string(), None));
         assert_eq!(split_line_target("app\\:12"), ("app:12".to_string(), None));
+        assert_eq!(
+            split_line_target("parser.rs:42:"),
+            ("parser.rs".to_string(), Some(42))
+        );
+        assert_eq!(
+            split_line_target("main.go:12:5:"),
+            ("main.go".to_string(), Some(12))
+        );
         assert_eq!(split_line_target("12:30"), ("12".to_string(), Some(30)));
     }
 

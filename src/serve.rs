@@ -450,6 +450,22 @@ type SteerOutcomes = Arc<Mutex<Vec<SteerOutcomeRecord>>>;
 
 type PendingDrains = Arc<Mutex<std::collections::HashSet<(String, String)>>>;
 
+/// The most recent turn the engine refused before a turn record existed.
+/// `messages` exposes it so a client stops waiting for a turn that will never
+/// produce activity and shows the refusal instead.
+#[derive(Debug, Clone)]
+struct TurnRejectionRecord {
+    seq: u64,
+    reason: String,
+    retry: bool,
+}
+
+type TurnRejections = Arc<Mutex<std::collections::HashMap<String, TurnRejectionRecord>>>;
+
+/// One host-wide counter so a client comparing sequences across projects and
+/// engine links never mistakes a fresh rejection for an older one.
+static NEXT_TURN_REJECTION_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct EngineLink {
     sender: tokio::sync::mpsc::UnboundedSender<crate::runtime::EngineCommand>,
@@ -463,6 +479,7 @@ pub struct EngineLink {
     live_generation: Arc<AtomicU64>,
     steer_outcomes: SteerOutcomes,
     pending_drains: PendingDrains,
+    turn_rejections: TurnRejections,
 }
 
 impl EngineLink {
@@ -504,6 +521,7 @@ impl EngineLink {
             live_generation,
             steer_outcomes: SteerOutcomes::default(),
             pending_drains: PendingDrains::default(),
+            turn_rejections: TurnRejections::default(),
         }
     }
 
@@ -516,6 +534,19 @@ impl EngineLink {
         if let Ok(mut live) = self.live.lock() {
             live.clear(thread);
         }
+    }
+
+    fn clear_turn_rejection(&self, thread: &str) {
+        if let Ok(mut rejections) = self.turn_rejections.lock() {
+            rejections.remove(thread);
+        }
+    }
+
+    fn last_turn_rejection(&self, thread: &str) -> Option<TurnRejectionRecord> {
+        self.turn_rejections
+            .lock()
+            .ok()
+            .and_then(|rejections| rejections.get(thread).cloned())
     }
 
     pub fn list_approvals(&self, thread: Option<&str>) -> Vec<Value> {
@@ -579,6 +610,7 @@ impl EngineLink {
         skip_handoff: bool,
     ) -> bool {
         self.clear_live(thread_id);
+        self.clear_turn_rejection(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
                 display_text: None,
@@ -605,6 +637,7 @@ impl EngineLink {
         skip_handoff: bool,
     ) -> bool {
         self.clear_live(thread_id);
+        self.clear_turn_rejection(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
                 display_text: None,
@@ -678,6 +711,7 @@ impl EngineLink {
         permission_mode: crate::types::PermissionMode,
     ) -> bool {
         self.clear_live(thread_id);
+        self.clear_turn_rejection(thread_id);
         if let Ok(mut pending) = self.pending_drains.lock() {
             pending.insert((thread_id.to_string(), text.to_string()));
         }
@@ -789,6 +823,25 @@ impl EnginePool {
             }
             if let Some(text) = engine.link.live_text(thread) {
                 return Some(text);
+            }
+        }
+        None
+    }
+
+    fn last_turn_rejection(
+        &self,
+        grant: Option<&crate::store::GrantSummary>,
+        thread: &str,
+    ) -> Option<TurnRejectionRecord> {
+        let state = self.inner.lock().ok()?;
+        for (root, engine) in &state.engines {
+            if grant
+                .is_some_and(|grant| !crate::grants::allows_project(&grant.project_allowlist, root))
+            {
+                continue;
+            }
+            if let Some(rejection) = engine.link.last_turn_rejection(thread) {
+                return Some(rejection);
             }
         }
         None
@@ -1123,95 +1176,125 @@ fn start_engine(
         live,
         live_generation,
     );
-    let steer_outcomes = link.steer_outcomes.clone();
-    let pending_drains = link.pending_drains.clone();
-    let event_store = store.clone();
-    let event_home = home.to_path_buf();
+    let sinks = EngineEventSinks {
+        steer_outcomes: link.steer_outcomes.clone(),
+        pending_drains: link.pending_drains.clone(),
+        turn_rejections: link.turn_rejections.clone(),
+        store: store.clone(),
+        home: home.to_path_buf(),
+    };
     // The host has no UI to consume engine events. Turn events are read to
     // keep remote interactions alive and to drop them when their turn ends.
     // Steer verdicts are kept for the request waiting on them. A queued
     // follow-up whose submit is rejected goes back to the queue here, because
     // the store can report the previous turn settled just before the engine
-    // releases its in-memory active-thread claim.
+    // releases its in-memory active-thread claim. A refused direct submit is
+    // kept as the thread's last rejection so `messages` can report it.
     std::thread::spawn(move || {
         for event in engine_event_receiver {
-            match event {
-                crate::runtime::EngineEvent::SteerDelivered { thread_id, text } => {
-                    if let Ok(mut outcomes) = steer_outcomes.lock() {
-                        outcomes.push(SteerOutcomeRecord {
-                            thread_id,
-                            text,
-                            delivered: true,
-                            reason: None,
-                        });
-                        if outcomes.len() > 64 {
-                            let excess = outcomes.len() - 64;
-                            outcomes.drain(0..excess);
-                        }
-                    }
-                }
-                crate::runtime::EngineEvent::SteerRejected {
-                    thread_id,
-                    text,
-                    reason,
-                } => {
-                    if let Ok(mut outcomes) = steer_outcomes.lock() {
-                        outcomes.push(SteerOutcomeRecord {
-                            thread_id,
-                            text,
-                            delivered: false,
-                            reason: Some(reason),
-                        });
-                        if outcomes.len() > 64 {
-                            let excess = outcomes.len() - 64;
-                            outcomes.drain(0..excess);
-                        }
-                    }
-                }
-                crate::runtime::EngineEvent::UserEcho {
-                    thread_id, text, ..
-                } => {
-                    if let Ok(mut pending) = pending_drains.lock() {
-                        pending.remove(&(thread_id, text));
-                    }
-                }
-                crate::runtime::EngineEvent::TurnRejected {
-                    thread_id,
-                    text,
-                    reason,
-                    ..
-                } => {
-                    let was_pending = pending_drains
-                        .lock()
-                        .map(|mut pending| pending.remove(&(thread_id.clone(), text.clone())))
-                        .unwrap_or(false);
-                    if was_pending {
-                        if let Ok(store) = event_store.lock() {
-                            let _ = store.enqueue_message(&thread_id, &text);
-                            let installation = crate::claim::installation_id(&event_home)
-                                .unwrap_or_else(|| "unclaimed".into());
-                            if let Ok(event) = crate::audit::event(
-                                crate::audit::HOST_ENGINE_ACTOR,
-                                &installation,
-                                Some(&thread_id),
-                                Some(&thread_id),
-                                crate::audit::AuditAction::QueueAdd,
-                                &json!({
-                                    "thread_id": thread_id,
-                                    "restored": true,
-                                    "reason": reason,
-                                }),
-                            ) {
-                                let _ = store.append_audit_event(&event);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+            handle_engine_event(&sinks, event);
         }
     });
     (link, thread)
+}
+
+/// The shared sinks the host's engine-event drain updates.
+struct EngineEventSinks {
+    steer_outcomes: SteerOutcomes,
+    pending_drains: PendingDrains,
+    turn_rejections: TurnRejections,
+    store: Arc<Mutex<BatonStore>>,
+    home: PathBuf,
+}
+
+fn push_steer_outcome(outcomes: &SteerOutcomes, record: SteerOutcomeRecord) {
+    if let Ok(mut outcomes) = outcomes.lock() {
+        outcomes.push(record);
+        if outcomes.len() > 64 {
+            let excess = outcomes.len() - 64;
+            outcomes.drain(0..excess);
+        }
+    }
+}
+
+fn handle_engine_event(sinks: &EngineEventSinks, event: crate::runtime::EngineEvent) {
+    match event {
+        crate::runtime::EngineEvent::SteerDelivered { thread_id, text } => {
+            push_steer_outcome(
+                &sinks.steer_outcomes,
+                SteerOutcomeRecord {
+                    thread_id,
+                    text,
+                    delivered: true,
+                    reason: None,
+                },
+            );
+        }
+        crate::runtime::EngineEvent::SteerRejected {
+            thread_id,
+            text,
+            reason,
+        } => {
+            push_steer_outcome(
+                &sinks.steer_outcomes,
+                SteerOutcomeRecord {
+                    thread_id,
+                    text,
+                    delivered: false,
+                    reason: Some(reason),
+                },
+            );
+        }
+        crate::runtime::EngineEvent::UserEcho {
+            thread_id, text, ..
+        } => {
+            if let Ok(mut pending) = sinks.pending_drains.lock() {
+                pending.remove(&(thread_id, text));
+            }
+        }
+        crate::runtime::EngineEvent::TurnRejected {
+            thread_id,
+            text,
+            reason,
+            retry,
+        } => {
+            let was_pending = sinks
+                .pending_drains
+                .lock()
+                .map(|mut pending| pending.remove(&(thread_id.clone(), text.clone())))
+                .unwrap_or(false);
+            if was_pending {
+                if let Ok(store) = sinks.store.lock() {
+                    let _ = store.enqueue_message(&thread_id, &text);
+                    let installation = crate::claim::installation_id(&sinks.home)
+                        .unwrap_or_else(|| "unclaimed".into());
+                    if let Ok(event) = crate::audit::event(
+                        crate::audit::HOST_ENGINE_ACTOR,
+                        &installation,
+                        Some(&thread_id),
+                        Some(&thread_id),
+                        crate::audit::AuditAction::QueueAdd,
+                        &json!({
+                            "thread_id": thread_id,
+                            "restored": true,
+                            "reason": reason,
+                        }),
+                    ) {
+                        let _ = store.append_audit_event(&event);
+                    }
+                }
+            }
+            let recorded = TurnRejectionRecord {
+                seq: NEXT_TURN_REJECTION_SEQ.fetch_add(1, Ordering::SeqCst),
+                reason,
+                retry,
+            };
+            if let Ok(mut rejections) = sinks.turn_rejections.lock() {
+                rejections.insert(thread_id, recorded);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The host's provider engines, one per project.
@@ -7699,6 +7782,15 @@ fn messages(
     let rows = store.list_messages_after(thread, after, limit)?;
     let cursor = rows.last().map(|message| message.id).unwrap_or(after);
     let turn_started_at = store.open_turn_started_at(thread)?;
+    let rejection = engine
+        .and_then(|pool| pool.last_turn_rejection(grant, thread))
+        .map(|rejection| {
+            json!({
+                "seq": rejection.seq,
+                "reason": rejection.reason,
+                "retry": rejection.retry,
+            })
+        });
     let live = engine
         .and_then(|pool| pool.live_text(grant, thread))
         .map(|text| {
@@ -7722,6 +7814,7 @@ fn messages(
             "cursor": cursor,
             "running_turns": store.count_open_turns(Some(thread))?,
             "turn_started_at": turn_started_at,
+            "rejection": rejection,
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
             "live": live,
         }),
@@ -9707,6 +9800,170 @@ mod tests {
         link.live.lock().unwrap().clear(&thread.id);
         let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert!(page["result"]["live"].is_null());
+    }
+
+    #[test]
+    fn a_refused_turn_is_reported_in_messages_until_the_next_submit() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let other = scheduled_thread(&store.lock().unwrap(), work.path());
+        let (pool, link, mut receiver) = fake_pool_with_link(home.path(), work.path());
+        let sinks = EngineEventSinks {
+            steer_outcomes: link.steer_outcomes.clone(),
+            pending_drains: link.pending_drains.clone(),
+            turn_rejections: link.turn_rejections.clone(),
+            store: store.clone(),
+            home: home.path().to_path_buf(),
+        };
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+        let page_for = |thread_id: &str| {
+            let guard = store.lock().unwrap();
+            messages(
+                &guard,
+                Some(&json!({"thread": thread_id})),
+                Some(&grant.summary),
+                Some(&pool),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            page_for(&thread.id)["result"]["rejection"],
+            Value::Null,
+            "a host with no refusal reports the field as null"
+        );
+
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::TurnRejected {
+                thread_id: thread.id.clone(),
+                text: "do the thing".into(),
+                reason: "a turn is already running for this thread".into(),
+                retry: false,
+            },
+        );
+        let refused = page_for(&thread.id);
+        assert_eq!(
+            refused["result"]["rejection"]["reason"],
+            "a turn is already running for this thread"
+        );
+        assert_eq!(refused["result"]["rejection"]["retry"], false);
+        let first_seq = refused["result"]["rejection"]["seq"]
+            .as_u64()
+            .expect("a rejection carries a sequence");
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread.id)
+                .unwrap()
+                .is_empty(),
+            "a refused direct submit stays out of the queue"
+        );
+        assert_eq!(
+            page_for(&other.id)["result"]["rejection"],
+            Value::Null,
+            "the refusal belongs to the refused thread"
+        );
+
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::TurnRejected {
+                thread_id: thread.id.clone(),
+                text: "again".into(),
+                reason: "the thread harness changed while retry was confirming".into(),
+                retry: true,
+            },
+        );
+        let second = page_for(&thread.id);
+        let second_seq = second["result"]["rejection"]["seq"]
+            .as_u64()
+            .expect("a rejection carries a sequence");
+        assert!(second_seq > first_seq, "each refusal gets a fresh sequence");
+        assert_eq!(second["result"]["rejection"]["retry"], true);
+
+        assert!(link.submit_with_handoff(
+            &thread.id,
+            "next",
+            crate::types::PermissionMode::Default,
+            false
+        ));
+        assert!(receiver.try_recv().is_ok(), "the submit reaches the engine");
+        assert_eq!(
+            page_for(&thread.id)["result"]["rejection"],
+            Value::Null,
+            "a new submit clears the previous refusal"
+        );
+    }
+
+    #[test]
+    fn a_refused_queued_drain_returns_to_the_queue_and_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let (pool, link, mut receiver) = fake_pool_with_link(home.path(), work.path());
+        let sinks = EngineEventSinks {
+            steer_outcomes: link.steer_outcomes.clone(),
+            pending_drains: link.pending_drains.clone(),
+            turn_rejections: link.turn_rejections.clone(),
+            store: store.clone(),
+            home: home.path().to_path_buf(),
+        };
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+
+        assert!(link.submit_queued(
+            &thread.id,
+            "queued follow-up",
+            crate::types::PermissionMode::Default
+        ));
+        assert!(receiver.try_recv().is_ok());
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::TurnRejected {
+                thread_id: thread.id.clone(),
+                text: "queued follow-up".into(),
+                reason: "a turn is already running for this thread".into(),
+                retry: false,
+            },
+        );
+
+        let guard = store.lock().unwrap();
+        assert_eq!(
+            guard.list_queued_messages(&thread.id).unwrap(),
+            vec!["queued follow-up".to_string()],
+            "the refused queued follow-up goes back to the queue"
+        );
+        let restored = guard
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.action == "queue.add")
+            .count();
+        assert_eq!(restored, 1, "the restore is audited");
+        let page = messages(
+            &guard,
+            Some(&json!({"thread": thread.id})),
+            Some(&grant.summary),
+            Some(&pool),
+        )
+        .unwrap();
+        assert_eq!(
+            page["result"]["rejection"]["reason"],
+            "a turn is already running for this thread"
+        );
     }
 
     #[test]

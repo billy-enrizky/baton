@@ -3988,6 +3988,51 @@ try {
     });
     if (previous) await workspace.setViewportSize(previous);
   }
+  // A submit the host engine refuses while a turn runs is kept as the
+  // thread's last rejection so a polling client can see it instead of timing
+  // out on a turn that never started.
+  const slowThreadId = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("thread");
+    return (stored.thread as { id?: string } | undefined)?.id ?? "";
+  });
+  if (!slowThreadId) throw new Error("slow turn thread is missing");
+  const rawRefusal = await workspace.evaluate(async (threadId) => {
+    const submit = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9901,
+        command: "submit",
+        args: {
+          thread: threadId,
+          text: "raw submit while running",
+          idempotency_key: "e2e-raw-refusal",
+        },
+      },
+    });
+    if (!submit?.ok || !submit.response?.ok) throw new Error(JSON.stringify(submit));
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      const page = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id: 9902,
+          command: "messages",
+          args: { thread: threadId },
+        },
+      });
+      const rejection = page?.response?.result?.rejection ?? null;
+      if (rejection) return rejection as { seq?: number; reason?: string };
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return null;
+  }, slowThreadId);
+  if (!rawRefusal?.reason?.includes("already running")) {
+    throw new Error(`host did not report the refused submit: ${JSON.stringify(rawRefusal)}`);
+  }
   await workspace.bringToFront();
   await workspace.locator(".xterm").scrollIntoViewIfNeeded();
   const ptyBeforeCrash = await workspace.evaluate(async () => {
@@ -4336,6 +4381,86 @@ try {
   ) {
     throw new Error("inline subagent group children did not settle");
   }
+
+  // A refused turn shows the host's reason and puts the message back in the
+  // prompt instead of waiting out the 15 second "turn did not start" timeout.
+  await waitForSendState(workspace, "ready");
+  const refusedPrompt = "refused before it started";
+  await workspace.locator('textarea[name="prompt"]').fill(refusedPrompt);
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as {
+      sendMessage: (...args: unknown[]) => Promise<unknown>;
+    };
+    const original = runtime.sendMessage.bind(chrome.runtime);
+    (window as unknown as { __batonOriginalSendMessage?: typeof original }).__batonOriginalSendMessage =
+      original;
+    runtime.sendMessage = (async (message: unknown) => {
+      const request = (
+        message as { request?: { command?: string; args?: { thread?: string } } }
+      ).request;
+      if (request?.command === "submit") {
+        return {
+          ok: true,
+          response: {
+            ok: true,
+            result: { thread_id: request.args?.thread ?? "", accepted: true },
+          },
+        };
+      }
+      if (request?.command === "messages") {
+        const reply = (await original(message)) as {
+          ok?: boolean;
+          response?: { ok?: boolean; result?: Record<string, unknown> };
+        };
+        if (reply?.ok && reply.response?.ok && reply.response.result) {
+          reply.response.result = {
+            ...reply.response.result,
+            rejection: {
+              seq: 987654321,
+              reason: "a turn is already running for this thread",
+              retry: false,
+            },
+          };
+        }
+        return reply;
+      }
+      return original(message);
+    }) as typeof runtime.sendMessage;
+  });
+  const refusedAt = Date.now();
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.locator(".workspace__error").waitFor({ timeout: 5000 });
+  const refusedElapsed = Date.now() - refusedAt;
+  const refusedText = (
+    await workspace.locator(".workspace__error").textContent()
+  )?.trim();
+  if (
+    !refusedText?.includes(
+      "Turn not started: a turn is already running for this thread",
+    )
+  ) {
+    throw new Error(`refusal notice is wrong: ${refusedText}`);
+  }
+  if (!refusedText.includes("The message is back in the prompt")) {
+    throw new Error(`refusal notice did not name the restored prompt: ${refusedText}`);
+  }
+  if (refusedElapsed >= 5000) {
+    throw new Error(`refusal surfaced after ${refusedElapsed} ms`);
+  }
+  const restoredPrompt = await workspace
+    .locator('textarea[name="prompt"]')
+    .inputValue();
+  if (restoredPrompt !== refusedPrompt) {
+    throw new Error(`prompt was not restored: ${restoredPrompt}`);
+  }
+  await workspace.evaluate(() => {
+    const runtime = chrome.runtime as unknown as { sendMessage: unknown };
+    const saved = (
+      window as unknown as { __batonOriginalSendMessage?: unknown }
+    ).__batonOriginalSendMessage;
+    if (saved) runtime.sendMessage = saved;
+  });
+  await workspace.locator('textarea[name="prompt"]').fill("");
 
   // Settings: theme, notifications, and default directory persist.
   await workspace.locator('[data-rail="settings"]').click();

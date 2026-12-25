@@ -112,6 +112,7 @@ import {
   type McpSyncHarnessId,
 } from "./skills";
 import { workedForTurn, workingForLabel } from "./turnStatus";
+import { freshTurnRejection, turnRejectionNotice } from "./turnRejection";
 import { WorkerDock } from "./WorkerDock";
 import { mergeSubagentRoster, subagentKey } from "./workerDockModel";
 import { SubagentRun } from "./SubagentRun";
@@ -702,6 +703,9 @@ export function App() {
   const harnessLoad = useRef(0);
   const draining = useRef(false);
   const drainGraceUntil = useRef(0);
+  const rejectionSeq = useRef(0);
+  const pendingSubmit = useRef<{ threadId: string; text: string } | null>(null);
+  const promptLatest = useRef("");
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
@@ -1157,6 +1161,39 @@ export function App() {
           limit: 200,
         });
         if (!active) return;
+        const rejection = freshTurnRejection(page.rejection, rejectionSeq.current);
+        if (page.rejection && Number.isFinite(page.rejection.seq)) {
+          rejectionSeq.current = Math.max(rejectionSeq.current, page.rejection.seq);
+        }
+        const activity =
+          page.messages.length > 0 || page.running_turns > 0 || Boolean(page.live);
+        const pending = pendingSubmit.current;
+        if (activity && pending?.threadId === thread.id) {
+          pendingSubmit.current = null;
+        }
+        if (
+          rejection &&
+          !activity &&
+          pending &&
+          pending.threadId === thread.id
+        ) {
+          pendingSubmit.current = null;
+          setTurnRunning(false);
+          setTurnStartedAt(null);
+          setPolling(false);
+          setLive("");
+          const restored = !promptLatest.current.trim() && pending.text !== "";
+          if (restored) {
+            promptLatest.current = pending.text;
+            setPrompt(pending.text);
+            setComposerExpanded(true);
+            saveDraft(thread.id, pending.text);
+          }
+          setError(turnRejectionNotice(rejection, restored));
+          void refreshThreads();
+          void refreshRetryable(thread.id);
+          return;
+        }
         if (page.messages.length > 0) {
           sawActivity = true;
           setMessages((current) => [...current, ...page.messages]);
@@ -1235,6 +1272,10 @@ export function App() {
     const timer = window.setInterval(() => setTurnClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [turnRunning, turnStartedAt]);
+
+  useEffect(() => {
+    promptLatest.current = prompt;
+  }, [prompt]);
 
   useEffect(() => {
     if (homeView || workspaceSection !== "automations") return;
@@ -2265,6 +2306,7 @@ export function App() {
         turn,
         idempotency_key: crypto.randomUUID(),
       });
+      pendingSubmit.current = { threadId: thread.id, text: "" };
       setRetryable([]);
       setTurnRunning(true);
       setPolling(true);
@@ -2425,6 +2467,8 @@ export function App() {
 
   function resetThread() {
     clearSubagentRoster();
+    rejectionSeq.current = 0;
+    pendingSubmit.current = null;
     setThread(null);
     setDraftPermission("default");
     setAttachments([]);
@@ -2764,6 +2808,8 @@ export function App() {
       permission_mode: summary.permission_mode ?? "default",
     };
     cursor.current = 0;
+    rejectionSeq.current = 0;
+    pendingSubmit.current = null;
     setMessages([]);
     setLive("");
     setQueue([]);
@@ -3295,6 +3341,7 @@ export function App() {
         skip_handoff: skipHandoff,
         idempotency_key: crypto.randomUUID(),
       });
+      pendingSubmit.current = { threadId: target.id, text };
       setPrompt("");
       setComposerExpanded(false);
       setTurnRunning(true);

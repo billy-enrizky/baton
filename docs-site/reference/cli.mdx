@@ -128,7 +128,7 @@ Baton refuses a second host with exit code 3 and names the owning process. While
 | `ping` | `{"pong":true}` |
 | `claim-info` | The live claim row, or `null`. |
 | `status` | `{"scope":"host" or "thread","threads":n,"running_turns":n}` |
-| `messages` | `{"thread_id":"...","cursor":n,"running_turns":n,"messages":[{"id":n,"turn":n,"role":"...","provider":"...","model":"...","text":"...","created_at":"..."}]}` |
+| `messages` | `{"thread_id":"...","cursor":n,"running_turns":n,"rejection":null,"messages":[{"id":n,"turn":n,"role":"...","provider":"...","model":"...","text":"...","created_at":"..."}]}`. After the engine refuses a submit before a turn record exists, `rejection` is `{"seq":n,"reason":"...","retry":false}` until that thread's next submit clears it; `seq` is host-wide so a polling client can tell a fresh refusal from one it already handled. |
 | `submit` | `{"thread_id":"...","accepted":true}` on the first request. A repeat with the same `args.idempotency_key` returns the stored body with `"replayed":true`. Requires the `operate` scope, a thread whose project directory exists, a non-bypass thread, and a key of 1 to 128 characters. |
 | `approvals` | `{"approvals":[{"request_id":"...","thread_id":"...","kind":"...","summary":"...","choices":[{"id":"...","label":"...","kind":"..."}]}]}`. Requires the `read` scope and accepts an optional `args.thread` filter. |
 | `respond` | `{"request_id":"...","thread_id":"...","choice":"...","decision":"...","answered":true}`. Requires the `approve` scope and `args.idempotency_key`. A wrong or already answered request answers `not_found`. A repeat returns the stored body with `"replayed":true`. |

@@ -1396,6 +1396,62 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  // Templates: the four starters plus Add new fill or clear the form without
+  // replacing the chosen thread.
+  const templatePanel = workspace.locator("[data-automation-templates]");
+  await templatePanel.waitFor({ timeout: 15000 });
+  if (
+    (await templatePanel.locator('[data-action="automation-template"]').count()) !== 5
+  ) {
+    throw new Error("automation templates did not list four starters and Add new");
+  }
+  const automationThread = workspace.locator('select[name="automationThread"]');
+  const chosenThread = await automationThread.inputValue();
+  const automationTemplates = [
+    ["repo-health-weekday", "0 9 * * 1-5", "Review the repository health"],
+    ["release-prep-weekly", "0 14 * * 4", "Prepare a release readiness summary"],
+    ["recurring-review-daily", "30 16 * * *", "Review recent changes in this workspace"],
+    ["maintenance-hourly", "15 * * * *", "Check for stuck work"],
+  ] as const;
+  for (const [id, cron, prompt] of automationTemplates) {
+    const button = workspace.locator(
+      `[data-action="automation-template"][data-template="${id}"]`,
+    );
+    await button.click();
+    if (
+      (await workspace.locator('input[name="automationCron"]').inputValue()) !==
+        cron ||
+      !(await workspace
+        .locator('textarea[name="automationPrompt"]')
+        .inputValue())?.includes(prompt) ||
+      (await button.getAttribute("aria-pressed")) !== "true" ||
+      (await automationThread.inputValue()) !== chosenThread
+    ) {
+      throw new Error(`automation template ${id} did not fill the form`);
+    }
+  }
+  await workspace
+    .locator('[data-action="automation-template"][data-template="repo-health-weekday"]')
+    .click();
+  if (process.env.BATON_E2E_AUTOMATION_TEMPLATES_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.mouse.move(0, 0);
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_AUTOMATION_TEMPLATES_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace
+    .locator('[data-automation-templates] [data-template="new"]')
+    .click();
+  if (
+    (await workspace.locator('input[name="automationCron"]').inputValue()) !== "" ||
+    (await workspace.locator('textarea[name="automationPrompt"]').inputValue()) !== ""
+  ) {
+    throw new Error("Add new did not clear the automation form");
+  }
   await workspace.locator('input[name="automationCron"]').fill("*/15 * * * *");
   await workspace
     .locator('textarea[name="automationPrompt"]')

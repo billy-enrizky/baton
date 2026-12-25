@@ -741,25 +741,43 @@ jobs:
                   echo "focused plan has no lib filter"
                   exit 0
                 fi
-                if [ '${{ matrix.shard }}' != "lib-1" ]; then
-                  echo "focused lib plan runs on lib-1"
-                  exit 0
-                fi
                 lib_test_binary
                 mark build
                 list="$RUNNER_TEMP/focused-lib-tests.txt"
                 "$test_bin" "$filter" --list >"$list"
                 mark list
-                count=$(awk '/: test$/ { n += 1 } END { print n + 0 }' "$list")
-                echo "focused lib plan runs $count tests on lib-1"
-                run_binary "$filter"
+                total=$(awk '/: test$/ { n += 1 } END { print n + 0 }' "$list")
+                if [ "$total" -eq 0 ]; then
+                  echo "focused lib plan matched no tests" >&2
+                  exit 1
+                fi
+                shard=${partition%%/*}
+                of=${partition##*/}
+                timings=()
+                if [ -f "ci/test-timings-lib.tsv" ]; then
+                  timings=(--timings "ci/test-timings-lib.tsv")
+                fi
+                "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
+                  --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/focused-skips.txt"
+                mark shard
+                skips=$(wc -l <"$RUNNER_TEMP/focused-skips.txt")
+                skips=$((skips + 0))
+                count=$((total - skips))
+                echo "focused lib plan runs $count of $total tests on lib-$shard/$of"
+                harness_args=()
+                while IFS= read -r name; do
+                  harness_args+=(--skip "$name")
+                done <"$RUNNER_TEMP/focused-skips.txt"
+                run_binary "$filter" "${harness_args[@]}"
                 mark run
                 ran=$(awk '/^running [0-9]+ tests?$/ { print $2; exit }' "$log")
                 if [ "$ran" != "$count" ]; then
-                  echo "focused lib plan listed $count tests but ran ${ran:-none}" >&2
+                  echo "focused lib plan listed $total tests, skipped $skips, but ran ${ran:-none}" >&2
                   exit 1
                 fi
-                require_tests
+                if [ "$count" -gt 0 ]; then
+                  require_tests
+                fi
                 exit 0
                 ;;
               *)

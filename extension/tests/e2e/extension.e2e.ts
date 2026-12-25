@@ -496,6 +496,7 @@ const forwardedEnv = {
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
   BATON_DEMO_SLOW_SECONDS: "14",
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
+  BATON_DEMO_WORKER_SECONDS: "10",
   BATON_NATIVE_HOST_NO_AUTOSTART: autoStart ? "0" : "1",
   PATH: `${fakeBin}:/usr/bin:/bin`,
 };
@@ -3980,6 +3981,114 @@ try {
   if (ptyAfterCrash !== ptyBeforeCrash) {
     throw new Error("PTY session did not survive the service worker crash");
   }
+
+  // Worker dock: a running subagent shows an Orca-style count pill above the
+  // composer, expands to a row with an advancing elapsed value, opens the
+  // subagent sheet, survives a reload from host state, and settles in place.
+  await waitForSendState(workspace, "ready");
+  await workspace.locator('textarea[name="prompt"]').fill("worker dock");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.locator("[data-worker-dock-pill]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-worker-dock-pill]")?.textContent?.includes(
+        "1 running",
+      ) === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-worker-dock-pill]").click();
+  const dockRow = workspace.locator(
+    '[data-worker-dock-row][data-worker-dock-state="running"]',
+  );
+  await dockRow.waitFor({ timeout: 15000 });
+  const dockText = await dockRow.textContent();
+  if (!dockText?.includes("Explore")) {
+    throw new Error(`worker dock row missing its title: ${dockText}`);
+  }
+  await workspace.waitForFunction(
+    () =>
+      /^\d+s$/.test(
+        document
+          .querySelector('[data-worker-dock-row][data-worker-dock-state="running"] .worker-dock__row-time')
+          ?.textContent?.trim() ?? "",
+      ) === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const firstDockTime = (
+    await dockRow.locator(".worker-dock__row-time").textContent()
+  )?.trim();
+  await workspace.waitForFunction(
+    (previous) => {
+      const time =
+        document
+          .querySelector('[data-worker-dock-row][data-worker-dock-state="running"] .worker-dock__row-time')
+          ?.textContent?.trim() ?? "";
+      return time !== previous && /^\d+s$/.test(time);
+    },
+    firstDockTime,
+    { timeout: 5000 },
+  );
+  if (process.env.BATON_E2E_WORKER_DOCK_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator("[data-worker-dock]").scrollIntoViewIfNeeded();
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_WORKER_DOCK_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await dockRow.click();
+  await workspace.locator("[data-subagent-sheet]").waitFor({ timeout: 15000 });
+  const dockSheetText = await workspace
+    .locator("[data-subagent-sheet]")
+    .textContent();
+  if (
+    !dockSheetText?.includes("Explore") ||
+    !dockSheetText.includes("running")
+  ) {
+    throw new Error(`subagent sheet missing live state: ${dockSheetText}`);
+  }
+  await workspace.locator('[data-action="close-subagent"]').click();
+  await workspace
+    .locator("[data-subagent-sheet]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
+  await workspace.reload();
+  await workspace.waitForLoadState("domcontentloaded");
+  await workspace.bringToFront();
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator("[data-worker-dock-pill]").waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-worker-dock-pill]")?.textContent?.includes(
+        "1 running",
+      ) === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-worker-dock-pill]").click();
+  await workspace
+    .locator('[data-worker-dock-row][data-worker-dock-state="running"]')
+    .waitFor({ timeout: 15000 });
+  await waitForSendState(workspace, "ready");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(
+        '[data-worker-dock-row][data-worker-dock-state="done"]',
+      ) !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-worker-dock-pill]")?.textContent?.includes(
+        "1 subagent",
+      ) === true,
+    undefined,
+    { timeout: 15000 },
+  );
 
   // Settings: theme, notifications, and default directory persist.
   await workspace.locator('[data-rail="settings"]').click();

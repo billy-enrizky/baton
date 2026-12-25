@@ -110,6 +110,8 @@ import {
   type McpSyncHarnessId,
 } from "./skills";
 import { workedForTurn, workingForLabel } from "./turnStatus";
+import { WorkerDock } from "./WorkerDock";
+import { mergeSubagentRoster, subagentKey } from "./workerDockModel";
 import {
   AUTOMATION_TEMPLATES,
   applyAutomationTemplate,
@@ -562,6 +564,7 @@ export function App() {
   const [projectSaved, setProjectSaved] = useState(false);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
   const [selectedSubagent, setSelectedSubagent] = useState<Subagent | null>(null);
+  const subagentRequestSeq = useRef(0);
   const [quickLabel, setQuickLabel] = useState("");
   const [quickCommand, setQuickCommand] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(false);
@@ -1036,6 +1039,7 @@ export function App() {
             .catch((caught) => {
               if (active) setError(String(caught));
             });
+          void refreshSubagents(savedThread.id);
         }
         type BridgeReply = {
           ok?: boolean;
@@ -1148,7 +1152,10 @@ export function App() {
         const running = page.running_turns > 0 || Boolean(page.live);
         setTurnRunning(running);
         setTurnStartedAt(running ? (page.turn_started_at ?? null) : null);
-        if (running) sawActivity = true;
+        if (running) {
+          sawActivity = true;
+          void refreshSubagents(thread.id);
+        }
         setLive(page.live?.text ?? "");
         const inDrainGrace = Date.now() < drainGraceUntil.current;
         if (!running && (sawActivity || inDrainGrace)) {
@@ -1174,6 +1181,7 @@ export function App() {
               void refreshChanges(thread.id);
               void refreshUsage(thread.id);
               void refreshWorktrees(thread.id);
+              void refreshSubagents(thread.id);
               return;
             }
           } else if (sawActivity) {
@@ -1183,6 +1191,7 @@ export function App() {
             void refreshChanges(thread.id);
             void refreshUsage(thread.id);
             void refreshWorktrees(thread.id);
+            void refreshSubagents(thread.id);
             return;
           }
         }
@@ -2074,8 +2083,43 @@ export function App() {
     }
   }
 
+  function applySubagents(next: Subagent[]) {
+    setSubagents((current) => mergeSubagentRoster(current, next));
+    setSelectedSubagent((current) =>
+      current
+        ? (next.find((entry) => subagentKey(entry) === subagentKey(current)) ??
+          current)
+        : null,
+    );
+  }
+
+  function clearSubagentRoster() {
+    subagentRequestSeq.current += 1;
+    setSubagents([]);
+    setSelectedSubagent(null);
+  }
+
+  // A live turn's roster comes from the host's persisted subagent rows, so a
+  // reload and the Activity page read the same state. A failed background
+  // read keeps the last roster; the turn poll and Activity own visible errors.
+  // Only the newest read applies: a poll that started before a row settled
+  // must not overwrite the settle read.
+  async function refreshSubagents(threadId: string) {
+    const seq = ++subagentRequestSeq.current;
+    try {
+      const page = await request<{ subagents: Subagent[] }>("subagents", {
+        thread: threadId,
+      });
+      if (seq !== subagentRequestSeq.current) return;
+      applySubagents(page.subagents);
+    } catch {
+      // Keep the last roster on screen.
+    }
+  }
+
   async function refreshActivity() {
     setActivityBusy(true);
+    const seq = ++subagentRequestSeq.current;
     try {
       const threadArgs = thread ? { thread: thread.id } : {};
       const [subagentPage, runPage, auditPage] = await Promise.all([
@@ -2083,7 +2127,9 @@ export function App() {
         request<{ runs: OrchestrationRun[] }>("orchestration-runs", { limit: 10 }),
         request<{ events: AuditEvent[] }>("audit", { limit: 50, ...threadArgs }),
       ]);
-      setSubagents(subagentPage.subagents);
+      if (seq === subagentRequestSeq.current) {
+        applySubagents(subagentPage.subagents);
+      }
       setRuns(runPage.runs);
       setAuditEvents(auditPage.events);
     } catch (caught) {
@@ -2357,6 +2403,7 @@ export function App() {
   }
 
   function resetThread() {
+    clearSubagentRoster();
     setThread(null);
     setDraftPermission("default");
     setAttachments([]);
@@ -2704,10 +2751,12 @@ export function App() {
     setTurnRunning(summary.running_turns > 0);
     setTurnStartedAt(null);
     setTurnNotice(null);
+    clearSubagentRoster();
     setThread(next);
     setPolling(true);
     void chrome.storage.local.set({ thread: next });
     void refreshQueue(summary.id);
+    void refreshSubagents(summary.id);
     void refreshRetryable(summary.id);
     void refreshInteractions(summary.id);
     void refreshChanges(summary.id);
@@ -3197,6 +3246,7 @@ export function App() {
       cursor.current = 0;
       setMessages([]);
       setLive("");
+      clearSubagentRoster();
       setThread(target);
       void chrome.storage.local.set({ thread: target });
       clearDraft("new");
@@ -4142,7 +4192,7 @@ export function App() {
         ) : (
           <ul className="grant-list" data-subagents>
             {subagents.map((subagent) => (
-              <li key={`${subagent.thread_id}:${subagent.turn}:${subagent.name}`}>
+              <li key={subagentKey(subagent)}>
                 <button
                   type="button"
                   className="thread-row"
@@ -7290,6 +7340,16 @@ export function App() {
               </li>
             ))}
           </ul>
+        ) : null}
+        {!homeView && thread ? (
+          <WorkerDock
+            key={thread.id}
+            subagents={subagents}
+            threadId={thread.id}
+            nowMs={turnClock}
+            selectedKey={selectedSubagent ? subagentKey(selectedSubagent) : null}
+            onOpen={(subagent) => setSelectedSubagent(subagent)}
+          />
         ) : null}
         <label className="composer__prompt">
           <span className="sr-only">Prompt</span>

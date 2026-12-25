@@ -50,6 +50,24 @@ def wait_for_response(target_id, timeout=10):
     return None
 
 
+def subagent_activity(agent_id, name, kind):
+    send({
+        "jsonrpc": "2.0",
+        "method": "item/completed",
+        "params": {
+            "threadId": "demo-thread",
+            "item": {
+                "type": "subAgentActivity",
+                "agentThreadId": agent_id,
+                "agentPath": name,
+                "model": "gpt-6.2-sol",
+                "reasoningEffort": "high",
+                "kind": kind,
+            },
+        },
+    })
+
+
 def steer_window(seconds):
     """Answers steer and interrupt requests while the turn stays open."""
     deadline = time.time() + seconds
@@ -179,6 +197,10 @@ for line in sys.stdin:
                 },
             })
             continue
+        if "worker dock" in prompt_text:
+            subagent_activity("demo-worker-1", "Explore", "started")
+            time.sleep(float(os.environ.get("BATON_DEMO_WORKER_SECONDS", "10")))
+            subagent_activity("demo-worker-1", "Explore", "completed")
         edit()
         if os.environ.get("BATON_DEMO_STREAM"):
             send({

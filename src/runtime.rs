@@ -738,6 +738,7 @@ fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
     }
 }
 
+#[derive(Clone)]
 struct SubagentRecord {
     call_id: Option<String>,
     name: String,
@@ -752,7 +753,9 @@ fn subagent_stamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
+/// Records one subagent event and returns the index of the affected row so
+/// the caller can persist exactly the row that changed.
+fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) -> usize {
     match event {
         TurnEvent::SubagentStarted {
             id,
@@ -761,15 +764,16 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
             effort,
         } => {
             if let Some(id) = id.as_deref() {
-                if let Some(record) = records.iter_mut().rev().find(|record| {
+                if let Some(index) = records.iter().rposition(|record| {
                     record.status == "running" && record.call_id.as_deref() == Some(id)
                 }) {
+                    let record = &mut records[index];
                     record.name = name.clone();
                     record.detail = detail.clone();
                     if effort.is_some() {
                         record.effort = effort.clone();
                     }
-                    return;
+                    return index;
                 }
             }
             records.push(SubagentRecord {
@@ -781,6 +785,7 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
                 started_at: subagent_stamp(),
                 finished_at: None,
             });
+            records.len() - 1
         }
         TurnEvent::SubagentFinished {
             id,
@@ -790,16 +795,16 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
             effort,
         } => {
             let matched = match id.as_deref() {
-                Some(id) => records.iter_mut().rev().find(|record| {
+                Some(id) => records.iter().rposition(|record| {
                     record.status == "running" && record.call_id.as_deref() == Some(id)
                 }),
                 None => records
-                    .iter_mut()
-                    .rev()
-                    .find(|record| record.status == "running" && record.name == *name),
+                    .iter()
+                    .rposition(|record| record.status == "running" && record.name == *name),
             };
             match matched {
-                Some(record) => {
+                Some(index) => {
+                    let record = &mut records[index];
                     record.status = status.clone();
                     record.finished_at = Some(subagent_stamp());
                     if detail.is_some() {
@@ -808,6 +813,7 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
                     if effort.is_some() {
                         record.effort = effort.clone();
                     }
+                    index
                 }
                 None => {
                     let now = subagent_stamp();
@@ -820,11 +826,41 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
                         started_at: now.clone(),
                         finished_at: Some(now),
                     });
+                    records.len() - 1
                 }
             }
         }
-        _ => {}
+        _ => records.len().saturating_sub(1),
     }
+}
+
+fn write_subagent_record(
+    store: &BatonStore,
+    thread_id: &str,
+    turn: i64,
+    provider: crate::types::ProviderKey,
+    record: &SubagentRecord,
+    settle: bool,
+) -> Result<()> {
+    // A turn that ends with a child still running leaves an honest
+    // `unknown` row instead of a stale `running` that never updates.
+    let status = if settle && record.status == "running" {
+        "unknown"
+    } else {
+        record.status.as_str()
+    };
+    store.upsert_subagent(
+        thread_id,
+        turn,
+        provider.as_str(),
+        record.call_id.as_deref(),
+        &record.name,
+        record.detail.as_deref(),
+        record.effort.as_deref(),
+        status,
+        &record.started_at,
+        record.finished_at.as_deref(),
+    )
 }
 
 fn persist_subagent_records(
@@ -835,25 +871,7 @@ fn persist_subagent_records(
     records: &[SubagentRecord],
 ) -> Result<()> {
     for record in records {
-        // A turn that ends with a child still running leaves an honest
-        // `unknown` row instead of a stale `running` that never updates.
-        let status = if record.status == "running" {
-            "unknown"
-        } else {
-            record.status.as_str()
-        };
-        store.add_subagent(
-            thread_id,
-            turn,
-            provider.as_str(),
-            record.call_id.as_deref(),
-            &record.name,
-            record.detail.as_deref(),
-            record.effort.as_deref(),
-            status,
-            &record.started_at,
-            record.finished_at.as_deref(),
-        )?;
+        write_subagent_record(store, thread_id, turn, provider.clone(), record, true)?;
     }
     Ok(())
 }
@@ -2813,7 +2831,21 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     break;
                 }
                 TurnEvent::SubagentStarted { .. } | TurnEvent::SubagentFinished { .. } => {
-                    record_subagent_event(&mut subagents_for_thread.lock().unwrap(), &event);
+                    let record = {
+                        let mut records = subagents_for_thread.lock().unwrap();
+                        let index = record_subagent_event(&mut records, &event);
+                        records[index].clone()
+                    };
+                    if let Ok(store) = store_for_forwarder.lock() {
+                        let _ = write_subagent_record(
+                            &store,
+                            &event_thread_id,
+                            turn,
+                            key_for_forwarder.clone(),
+                            &record,
+                            false,
+                        );
+                    }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::TextDelta { text } => {
@@ -6654,6 +6686,56 @@ mod tests {
         }) as Box<dyn BatonAdapter>))
     }
 
+    struct LiveSubagentAdapter {
+        started: tokio::sync::mpsc::UnboundedSender<String>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for LiveSubagentAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn start_turn(
+            &mut self,
+            input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            let _ = emit.send(TurnEvent::SubagentStarted {
+                id: Some("s1".into()),
+                name: "Explore".into(),
+                detail: Some("parser".into()),
+                effort: Some("medium".into()),
+            });
+            let _ = self.started.send(input.thread_id.clone());
+            self.release.notified().await;
+            let _ = emit.send(TurnEvent::SubagentFinished {
+                id: Some("s1".into()),
+                name: "Explore".into(),
+                status: "done".into(),
+                detail: Some("found the parser".into()),
+                effort: Some("xhigh".into()),
+            });
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "delegated".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     async fn next_started(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
         tokio::time::timeout(std::time::Duration::from_secs(3), receiver.recv())
             .await
@@ -9106,6 +9188,100 @@ mod tests {
             1,
             "one accepted turn writes one row: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn live_subagent_rows_are_persisted_while_the_turn_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "live subagents".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let (started_sender, mut started_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            LiveSubagentAdapter {
+                started: started_sender,
+                release: release.clone(),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let home_path = home.path().to_path_buf();
+        let thread_id = thread.id.clone();
+        let turn_store = store.clone();
+        let turn = tokio::spawn(async move {
+            execute_turn(ExecuteTurn {
+                store: &turn_store,
+                home: &home_path,
+                adapters: &adapters,
+                adapter_indices: &adapter_indices,
+                provider_claims: &provider_claims,
+                cancel_receiver,
+                thread_id: &thread_id,
+                text: "delegate",
+                display_text: None,
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                handoff_declined: false,
+                expected_provider: None,
+                drain_queued: false,
+                engine_event_sender: &engine_sender,
+                turn_event_sender: &turn_sender,
+            })
+            .await
+        });
+        let started = tokio::time::timeout(Duration::from_secs(3), started_receiver.recv())
+            .await
+            .expect("adapter starts")
+            .expect("started channel");
+        assert_eq!(started, thread.id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let live = loop {
+            let rows = store.lock().unwrap().list_subagents(&thread.id).unwrap();
+            if !rows.is_empty() {
+                break rows;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the live subagent row never appeared"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].status, "running");
+        assert_eq!(live[0].call_id.as_deref(), Some("s1"));
+        assert_eq!(live[0].detail.as_deref(), Some("parser"));
+        assert_eq!(live[0].effort.as_deref(), Some("medium"));
+        assert!(live[0].finished_at.is_none());
+
+        release.notify_one();
+        turn.await
+            .expect("turn task joins")
+            .expect("turn completes");
+        let rows = store.lock().unwrap().list_subagents(&thread.id).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "live persistence and the turn-end pass share one row"
+        );
+        assert_eq!(rows[0].status, "done");
+        assert_eq!(rows[0].detail.as_deref(), Some("found the parser"));
+        assert_eq!(rows[0].effort.as_deref(), Some("xhigh"));
+        assert!(rows[0].finished_at.is_some());
     }
 
     #[tokio::test]

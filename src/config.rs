@@ -2147,8 +2147,16 @@ pub fn resolve_provider_config_pinned(
 }
 
 pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> ProviderSecret {
-    let (config, key_source) =
-        resolve_provider_config_with_source(provider, home, cwd, None, None, None);
+    provider_secret_with_homes(provider, home, cwd, HarnessConfigHomes::default())
+}
+
+fn provider_secret_with_homes(
+    provider: ProviderId,
+    home: &Path,
+    cwd: &Path,
+    homes: HarnessConfigHomes<'_>,
+) -> ProviderSecret {
+    let (config, key_source) = resolve_provider_config_with_homes(provider, home, cwd, homes, None);
     let env_key_present = api_env_key_present(provider, &config.api_env);
     let env_endpoint_present = api_endpoint_present(&config);
     let eager_key = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
@@ -2222,17 +2230,29 @@ fn resolve_provider_config_with_source_and_profile(
     opencode_dir: Option<&Path>,
     profile_override: Option<&str>,
 ) -> (EffectiveProviderConfig, ApiKeySource) {
-    let file = load_config_file(home);
-    let harness = read_harness_config(
+    resolve_provider_config_with_homes(
         provider,
-        Some(cwd),
+        home,
+        cwd,
         HarnessConfigHomes {
             claude: claude_dir,
             codex: codex_home,
             opencode: opencode_dir,
             ..HarnessConfigHomes::default()
         },
-    );
+        profile_override,
+    )
+}
+
+fn resolve_provider_config_with_homes(
+    provider: ProviderId,
+    home: &Path,
+    cwd: &Path,
+    homes: HarnessConfigHomes<'_>,
+    profile_override: Option<&str>,
+) -> (EffectiveProviderConfig, ApiKeySource) {
+    let file = load_config_file(home);
+    let harness = read_harness_config(provider, Some(cwd), homes);
     let active = match profile_override {
         Some("") => None,
         Some(name) => file
@@ -2247,7 +2267,8 @@ fn resolve_provider_config_with_source_and_profile(
             .and_then(|file| file.providers.get(provider.as_str()))
             .cloned()
     });
-    let codex_home_path = codex_home
+    let codex_home_path = homes
+        .codex
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::paths::codex_global_home);
     let codex_profile = if provider == ProviderId::Codex {
@@ -2854,6 +2875,56 @@ pub fn describe_auth(auth: &EffectiveProviderConfig) -> String {
 mod tests {
     use super::*;
 
+    struct IsolatedHomes {
+        claude: PathBuf,
+        codex: PathBuf,
+        opencode: PathBuf,
+        cursor: PathBuf,
+        grok: PathBuf,
+        gemini: PathBuf,
+    }
+
+    impl IsolatedHomes {
+        fn new(root: &Path) -> Self {
+            let base = root.join("isolated-harness-homes");
+            let homes = Self {
+                claude: base.join("claude"),
+                codex: base.join("codex"),
+                opencode: base.join("opencode"),
+                cursor: base.join("cursor"),
+                grok: base.join("grok"),
+                gemini: base.join("gemini"),
+            };
+            for path in [
+                &homes.claude,
+                &homes.codex,
+                &homes.opencode,
+                &homes.cursor,
+                &homes.grok,
+                &homes.gemini,
+            ] {
+                std::fs::create_dir_all(path).unwrap();
+            }
+            homes
+        }
+
+        fn borrow(&self) -> HarnessConfigHomes<'_> {
+            HarnessConfigHomes {
+                claude: Some(&self.claude),
+                codex: Some(&self.codex),
+                opencode: Some(&self.opencode),
+                cursor: Some(&self.cursor),
+                grok: Some(&self.grok),
+                gemini: Some(&self.gemini),
+            }
+        }
+    }
+
+    fn provider_secret_isolated(provider: ProviderId, home: &Path, cwd: &Path) -> ProviderSecret {
+        let homes = IsolatedHomes::new(home);
+        provider_secret_with_homes(provider, home, cwd, homes.borrow())
+    }
+
     #[test]
     fn an_opencode_harness_model_is_the_first_turn_model() {
         let home = tempfile::tempdir().unwrap();
@@ -3270,7 +3341,7 @@ mod tests {
         )
         .unwrap();
 
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::ConfigFile);
         assert_eq!(secret.profile, None);
         assert!(secret.key_present);
@@ -3283,14 +3354,14 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("BATON_TEST_SECRET_SOURCE_KEY", "environment-secret-value");
-        let secret = provider_secret(ProviderId::Cursor, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Cursor, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Environment);
         assert!(secret.key_present);
         assert_eq!(secret.key_variable, "BATON_TEST_SECRET_SOURCE_KEY");
         assert!(!format!("{secret:?}").contains("environment-secret-value"));
 
         std::env::remove_var("BATON_TEST_SECRET_SOURCE_KEY");
-        let secret = provider_secret(ProviderId::Cursor, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Cursor, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Missing);
         assert!(!secret.key_present);
     }
@@ -3316,14 +3387,14 @@ mod tests {
         .unwrap();
         std::env::remove_var("BATON_TEST_ENV_FILE_KEY");
 
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::EnvFile);
         assert!(secret.key_present);
         assert!(secret.env_file_warning.is_none());
         assert!(!format!("{secret:?}").contains("file-secret-value"));
 
         std::env::set_var("BATON_TEST_ENV_FILE_KEY", "environment-secret-value");
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Environment);
         assert!(!format!("{secret:?}").contains("environment-secret-value"));
         std::env::remove_var("BATON_TEST_ENV_FILE_KEY");
@@ -3350,7 +3421,7 @@ mod tests {
         .unwrap();
         std::env::remove_var("BATON_TEST_ENV_FILE_BAD_KEY");
 
-        let secret = provider_secret(ProviderId::Grok, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Grok, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Missing);
         assert!(!secret.key_present);
         let warning = secret.env_file_warning.unwrap_or_default();
@@ -3385,7 +3456,7 @@ mod tests {
         )
         .unwrap();
         std::env::remove_var("BATON_TEST_COMMAND_KEY");
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Command);
         assert!(secret.key_present);
         assert!(secret.command_warning.is_none());
@@ -3417,7 +3488,7 @@ mod tests {
         )
         .unwrap();
         std::env::remove_var("BATON_TEST_COMMAND_BAD_KEY");
-        let secret = provider_secret(ProviderId::Grok, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Grok, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Missing);
         assert!(!secret.key_present);
         let warning = secret.command_warning.unwrap_or_default();
@@ -3439,7 +3510,7 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("BATON_TEST_COMMAND_SKIP_KEY", "environment-value");
-        let secret = provider_secret(ProviderId::Cursor, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Cursor, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Environment);
         assert!(
             !log.exists(),
@@ -3476,7 +3547,7 @@ mod tests {
         )
         .unwrap();
 
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Keychain);
         assert!(secret.key_present);
         assert!(!format!("{secret:?}").contains("keychain-secret-value"));
@@ -3497,7 +3568,7 @@ mod tests {
         )
         .unwrap();
 
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Missing);
         assert!(!secret.key_present);
         crate::keychain::forget_for_test(account);
@@ -3633,9 +3704,7 @@ mod tests {
     #[test]
     fn antigravity_defaults_follow_the_auth_mode_catalog() {
         let home = tempfile::tempdir().unwrap();
-        for name in ["claude-empty", "codex-empty", "opencode-empty"] {
-            std::fs::create_dir_all(home.path().join(name)).unwrap();
-        }
+        let homes = IsolatedHomes::new(home.path());
         std::fs::write(
             config_path(home.path()),
             r#"{
@@ -3647,15 +3716,14 @@ mod tests {
         )
         .unwrap();
         let resolve = |profile: Option<&str>| {
-            resolve_provider_config_pinned(
+            resolve_provider_config_with_homes(
                 ProviderId::Antigravity,
                 home.path(),
                 home.path(),
-                Some(&home.path().join("claude-empty")),
-                Some(&home.path().join("codex-empty")),
-                Some(&home.path().join("opencode-empty")),
+                homes.borrow(),
                 profile,
             )
+            .0
         };
 
         assert_eq!(
@@ -3682,6 +3750,52 @@ mod tests {
         .unwrap();
         assert_eq!(resolve(None).model, "chosen-family");
         assert_eq!(resolve(Some("api")).model, "chosen-family");
+    }
+
+    #[test]
+    fn explicit_harness_homes_do_not_read_another_gemini_home() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"antigravity":{"mode":"subscription"}}"#,
+        )
+        .unwrap();
+        let developer_gemini = home.path().join("developer-gemini");
+        std::fs::create_dir_all(developer_gemini.join("antigravity-cli")).unwrap();
+        std::fs::write(
+            developer_gemini.join("antigravity-cli/settings.json"),
+            r#"{"model":"Claude Opus 5.5"}"#,
+        )
+        .unwrap();
+        let isolated = IsolatedHomes::new(home.path());
+
+        let hidden = resolve_provider_config_with_homes(
+            ProviderId::Antigravity,
+            home.path(),
+            home.path(),
+            isolated.borrow(),
+            None,
+        )
+        .0;
+        assert_eq!(hidden.model, "gemini-4-neon");
+        assert_eq!(hidden.model_source, ModelSource::Fallback);
+
+        let exposed = resolve_provider_config_with_homes(
+            ProviderId::Antigravity,
+            home.path(),
+            home.path(),
+            HarnessConfigHomes {
+                gemini: Some(&developer_gemini),
+                ..isolated.borrow()
+            },
+            None,
+        )
+        .0;
+        assert_eq!(exposed.model, "claude-opus-5-5");
+        assert_eq!(
+            exposed.model_source,
+            ModelSource::Harness("claude-opus-5-5".to_string())
+        );
     }
 
     #[test]
@@ -4254,7 +4368,7 @@ mod tests {
             r#"{"codex":{"mode":"api","api_key":"inline-key","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","apiEnv":{"OPENAI_API_KEY":"recipe-key"}}}"#,
         )
         .unwrap();
-        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let secret = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Recipe);
         assert!(secret.key_present);
         let config = resolve_provider_config_pinned(
@@ -4286,7 +4400,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let claude = provider_secret(ProviderId::Claude, home.path(), home.path());
+        let claude = provider_secret_isolated(ProviderId::Claude, home.path(), home.path());
         assert!(!claude.key_present);
         if std::env::var("ANTHROPIC_BASE_URL")
             .map(|value| value.trim().is_empty())
@@ -4296,7 +4410,7 @@ mod tests {
         }
         assert_eq!(claude.recipe, Some(ApiSource::Bedrock));
         assert!(claude.recipe_ready);
-        let codex = provider_secret(ProviderId::Codex, home.path(), home.path());
+        let codex = provider_secret_isolated(ProviderId::Codex, home.path(), home.path());
         assert!(codex.key_present);
         assert!(codex.base_url_present);
         assert_eq!(codex.key_source, ApiKeySource::Recipe);

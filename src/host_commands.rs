@@ -33,6 +33,23 @@ pub fn thread_json(thread: &ThreadRow) -> Value {
     })
 }
 
+pub(crate) fn requested_effort(
+    provider_key: &ProviderKey,
+    raw: Option<&str>,
+    scope: &str,
+) -> Result<Option<String>, String> {
+    match raw {
+        Some(effort) if crate::types::is_effort_clear(effort) => Ok(None),
+        Some(effort) if crate::types::effort_values(provider_key).contains(&effort) => {
+            Ok(Some(effort.to_string()))
+        }
+        Some(_) => Err(format!(
+            "{scope} args.effort is not offered by this harness"
+        )),
+        None => Ok(None),
+    }
+}
+
 pub fn set_api_key(
     home: &Path,
     store: &BatonStore,
@@ -438,18 +455,13 @@ pub fn create_thread(
             }),
         },
     };
-    let effort = match args.get("effort").and_then(Value::as_str) {
-        Some(effort) if crate::types::effort_values(&provider_key).contains(&effort) => {
-            Some(effort.to_string())
-        }
-        Some(_) => {
-            return crate::serve::error_response(
-                id,
-                "malformed_line",
-                "thread-create args.effort is not offered by this harness",
-            )
-        }
-        None => None,
+    let effort = match requested_effort(
+        &provider_key,
+        args.get("effort").and_then(Value::as_str),
+        "thread-create",
+    ) {
+        Ok(effort) => effort,
+        Err(message) => return crate::serve::error_response(id, "malformed_line", message),
     };
     let permission_mode = match args.get("permission_mode") {
         Some(Value::String(mode)) => match crate::types::PermissionMode::parse(mode) {
@@ -1223,6 +1235,28 @@ pub fn git_pr_merge(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn requested_effort_clears_ui_sentinels_and_rejects_unknown_levels() {
+        let codex = ProviderKey::parse("codex").unwrap();
+        assert_eq!(requested_effort(&codex, None, "thread-create"), Ok(None));
+        assert_eq!(
+            requested_effort(&codex, Some("default"), "thread-create"),
+            Ok(None)
+        );
+        assert_eq!(
+            requested_effort(&codex, Some("off"), "thread-create"),
+            Ok(None)
+        );
+        assert_eq!(
+            requested_effort(&codex, Some("high"), "thread-create"),
+            Ok(Some("high".to_string()))
+        );
+        assert_eq!(
+            requested_effort(&codex, Some("ultra"), "thread-create"),
+            Err("thread-create args.effort is not offered by this harness".to_string())
+        );
+    }
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")

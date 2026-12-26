@@ -2306,6 +2306,7 @@ fn effective_reasoning_effort(
     effort: Option<String>,
     model_source: &crate::config::ModelSource,
 ) -> Option<String> {
+    let effort = effort.filter(|value| !crate::types::is_effort_clear(value));
     if provider != ProviderId::Antigravity {
         return effort;
     }
@@ -3278,6 +3279,25 @@ mod tests {
         );
         assert_eq!(
             super::effective_reasoning_effort(ProviderId::Codex, "gpt-6.3-astra", None, &source),
+            None
+        );
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Codex,
+                "gpt-6.3-astra",
+                Some("default".to_string()),
+                &source
+            ),
+            None,
+            "the UI clear sentinel never reaches the provider"
+        );
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Codex,
+                "gpt-6.3-astra",
+                Some("off".to_string()),
+                &source
+            ),
             None
         );
     }

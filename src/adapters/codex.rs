@@ -1795,7 +1795,11 @@ impl BatonAdapter for CodexAdapter {
             "approvalsReviewer": "user",
             "summary": "detailed"
         });
-        if let Some(effort) = input.effort.as_deref() {
+        if let Some(effort) = input
+            .effort
+            .as_deref()
+            .filter(|effort| !crate::types::is_effort_clear(effort))
+        {
             turn_params["effort"] = json!(effort);
         }
         let started = match self.request(&runtime, "turn/start", turn_params).await {

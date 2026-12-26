@@ -100,6 +100,14 @@ export function composerTriggerLabel(input: {
   };
 }
 
+/// The composer keeps `default` as a UI clear row. Provider CLIs reject that
+/// literal, so the wire value is omitted and the harness applies its default.
+export function requestedEffort(effort: string | null | undefined) {
+  const value = (effort ?? "").trim();
+  if (!value || value === "default") return undefined;
+  return value;
+}
+
 export type FileMentionToken = {
   start: number;
   end: number;

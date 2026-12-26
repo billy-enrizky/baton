@@ -104,6 +104,7 @@ import {
   composerSendState,
   effortsForModel,
   pickComposerValue,
+  requestedEffort,
   resolveComposerSelection,
   shouldQueueSubmit,
   type ComposerCatalog,
@@ -3915,7 +3916,7 @@ export function App() {
         cwd: cwd || undefined,
         provider: selected,
         model: model || undefined,
-        effort: effort || undefined,
+        effort: requestedEffort(effort),
         permission_mode: draftPermission,
         title: "Browser thread",
       });

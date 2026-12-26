@@ -4723,18 +4723,13 @@ fn task_start_request(
                     .and_then(|agent| agent.model.clone())
             }),
     };
-    let effort = match args.get("effort").and_then(Value::as_str) {
-        Some(effort) if crate::types::effort_values(&provider_key).contains(&effort) => {
-            Some(effort.to_string())
-        }
-        Some(_) => {
-            return error_response(
-                id,
-                "malformed_line",
-                "task-start args.effort is not offered by this harness",
-            )
-        }
-        None => None,
+    let effort = match crate::host_commands::requested_effort(
+        &provider_key,
+        args.get("effort").and_then(Value::as_str),
+        "task-start",
+    ) {
+        Ok(effort) => effort,
+        Err(message) => return error_response(id, "malformed_line", message),
     };
     let thread = match store.create_thread(crate::store::NewThread {
         title: title.clone(),
@@ -12158,6 +12153,72 @@ exit 1
                 && event.actor == operate.summary.grant_id
                 && event.thread_id.as_deref() == Some(&thread.id)
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_create_clears_default_effort_and_keeps_explicit_effort() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |id: u64, effort: &str| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "thread-create",
+                    "grant_id": &operate.summary.grant_id,
+                    "secret": &operate.secret,
+                    "args": {
+                        "cwd": work.path().to_string_lossy(),
+                        "provider": "codex",
+                        "effort": effort,
+                    },
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let cleared = request(1, "default");
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert!(cleared["result"]["thread"]["effort"].is_null(), "{cleared}");
+        let cleared_id = cleared["result"]["thread"]["id"].as_str().unwrap();
+        assert_eq!(
+            store
+                .get_thread(cleared_id)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort,
+            None
+        );
+
+        let explicit = request(2, "high");
+        assert_eq!(explicit["ok"], true, "{explicit}");
+        assert_eq!(explicit["result"]["thread"]["effort"], "high");
+        let explicit_id = explicit["result"]["thread"]["id"].as_str().unwrap();
+        assert_eq!(
+            store
+                .get_thread(explicit_id)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("high")
+        );
     }
 
     #[cfg(unix)]

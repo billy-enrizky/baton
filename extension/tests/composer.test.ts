@@ -9,6 +9,7 @@ import {
   effortsForModel,
   filterModelOptions,
   pickComposerValue,
+  requestedEffort,
   resolveComposerSelection,
   shouldQueueSubmit,
 } from "../src/workspace/composer";
@@ -27,6 +28,15 @@ describe("composer selection", () => {
     ]);
     expect(selection.model).toBe("custom-gateway-model");
     expect(selection.effort).toBe("default");
+  });
+
+  test("omits the default sentinel from the wire while keeping explicit efforts", () => {
+    expect(requestedEffort("default")).toBeUndefined();
+    expect(requestedEffort("  default ")).toBeUndefined();
+    expect(requestedEffort("")).toBeUndefined();
+    expect(requestedEffort(null)).toBeUndefined();
+    expect(requestedEffort("max")).toBe("max");
+    expect(requestedEffort(" high ")).toBe("high");
   });
 
   test("prefers a remembered model and effort when both are offered", () => {

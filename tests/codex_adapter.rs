@@ -3163,4 +3163,10 @@ async fn a_turn_start_payload_matches_the_codex_profile_model() {
         turn_start.get("effort").is_none(),
         "effort is omitted when the thread stores none: {turn_start}"
     );
+
+    let (_, turn_start) = recorded_start_params(Some("default")).await;
+    assert!(
+        turn_start.get("effort").is_none(),
+        "the UI clear sentinel is omitted on the wire: {turn_start}"
+    );
 }

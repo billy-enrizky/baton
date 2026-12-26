@@ -3268,7 +3268,8 @@ fn precreate_worker_thread(
     let _ = profiles.store_on_thread(&store, &thread_id);
     // A worker belongs to the run's goal. Persisting it means the worker tab,
     // a follow-up, and `exec -t` all carry the same goal as the dispatcher.
-    let _ = store.set_thread_goal(&thread_id, Some(goal), false);
+    let worker_goal = crate::store::single_line_goal(goal);
+    let _ = store.set_thread_goal(&thread_id, Some(&worker_goal), false);
     Some(thread_id)
 }
 
@@ -7629,6 +7630,44 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(thread.current_model.as_deref(), Some("claude-test"));
         assert_eq!(thread.goal.as_deref(), Some("ship the fix"));
         assert!(!thread.goal_paused);
+    }
+
+    #[test]
+    fn precreate_worker_thread_folds_a_multiline_goal_to_one_line() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = home.path().join("worker");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let task = PlanTask {
+            title: "worker".to_string(),
+            provider: "codex".to_string(),
+            model: None,
+            effort: None,
+            prompt: "do the work".to_string(),
+            id: None,
+            depends_on: Vec::new(),
+        };
+        drop(BatonStore::open(&home.path().join("baton.sqlite")).unwrap());
+        let thread_id = precreate_worker_thread(
+            home.path(),
+            None,
+            &task,
+            &ProviderId::Codex.into(),
+            None,
+            "ship the fix\nrun tests",
+            &worktree,
+            &SourceProfiles::default(),
+        )
+        .expect("worker thread");
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        assert_eq!(
+            store
+                .get_thread(&thread_id)
+                .unwrap()
+                .unwrap()
+                .goal
+                .as_deref(),
+            Some("ship the fix run tests")
+        );
     }
 
     #[test]

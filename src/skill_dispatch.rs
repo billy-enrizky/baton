@@ -133,10 +133,27 @@ pub fn prompt_for_provider(provider: ProviderId, prompt: &str) -> String {
     prompt_for_provider_from(provider, prompt, None)
 }
 
+/// Builds the one-line goal prefix the TUI, browser submit, queue drain, and
+/// schedule triggers put ahead of a prompt. A goal saved before single-line
+/// validation may contain newlines; folding them to spaces keeps the `]\n`
+/// boundary at the end of the whole prefix so no goal text reads as message.
+pub fn goal_prefix(goal: &str) -> String {
+    let folded: String = goal
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    format!("[goal: {folded}]\n")
+}
+
+/// The message a prompt carries once a goal prefix is removed. A prefix counts
+/// only when its goal text is a single line, so literal user text that happens
+/// to start with `[goal: ` and spans lines keeps its mentions.
 pub fn current_message(prompt: &str) -> &str {
     prompt
         .strip_prefix("[goal: ")
-        .and_then(|rest| rest.split_once("]\n").map(|(_, message)| message))
+        .and_then(|rest| rest.split_once("]\n"))
+        .filter(|(goal, _)| !goal.contains(['\r', '\n']))
+        .map(|(_, message)| message)
         .unwrap_or(prompt)
 }
 
@@ -234,23 +251,34 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_multiline_goal_prefix_is_stripped_whole() {
-        let prompt = "[goal: Ship release\nuse $review later]\ncontinue";
-        assert_eq!(current_message(prompt), "continue");
-        let current_start = prompt.find(current_message(prompt)).unwrap();
+    fn a_legacy_multiline_goal_is_folded_into_the_one_line_prefix() {
+        let prompt = format!("{}continue", goal_prefix("Ship release\nuse $review later"));
+        assert_eq!(current_message(&prompt), "continue");
+        let current_start = prompt.find(current_message(&prompt)).unwrap();
         assert_eq!(
-            rewrite_claude_prompt_from(prompt, &["review".to_string()], current_start),
+            rewrite_claude_prompt_from(&prompt, &["review".to_string()], current_start),
             prompt
         );
     }
 
     #[test]
-    fn goal_text_mentions_are_not_current_message_mentions() {
-        let prompt = "[goal: use $review when ready]\ncontinue";
-        assert_eq!(current_message(prompt), "continue");
+    fn literal_goal_like_user_text_keeps_its_mentions() {
+        let prompt = "[goal: example\nplease $review this]\ncontinue";
+        assert_eq!(current_message(prompt), prompt);
         let current_start = prompt.find(current_message(prompt)).unwrap();
+        assert!(
+            rewrite_claude_prompt_from(prompt, &["review".to_string()], current_start)
+                .starts_with("/review ")
+        );
+    }
+
+    #[test]
+    fn goal_text_mentions_are_not_current_message_mentions() {
+        let prompt = format!("{}continue", goal_prefix("use $review when ready"));
+        assert_eq!(current_message(&prompt), "continue");
+        let current_start = prompt.find(current_message(&prompt)).unwrap();
         assert_eq!(
-            rewrite_claude_prompt_from(prompt, &["review".to_string()], current_start),
+            rewrite_claude_prompt_from(&prompt, &["review".to_string()], current_start),
             prompt
         );
     }

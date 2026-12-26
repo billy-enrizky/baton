@@ -5134,7 +5134,7 @@ fn thread_goal_request(
 /// schedule triggers do. A paused goal is not injected.
 fn goal_prefixed_text(thread: &crate::store::ThreadRow, text: &str) -> String {
     match (&thread.goal, thread.goal_paused) {
-        (Some(goal), false) => format!("[goal: {goal}]\n{text}"),
+        (Some(goal), false) => format!("{}{text}", crate::skill_dispatch::goal_prefix(goal)),
         _ => text.to_string(),
     }
 }

@@ -981,6 +981,12 @@ fn validate_goal(goal: Option<&str>) -> Result<Option<&str>> {
     Ok(goal)
 }
 
+/// Folds newlines to spaces so an objective supplied by an external source (an
+/// ACP goal frame, an orchestration prompt) fits the single-line goal field.
+pub fn single_line_goal(goal: &str) -> String {
+    goal.replace(['\r', '\n'], " ")
+}
+
 fn goal_clock_transition(
     current_goal: Option<&str>,
     current_paused: bool,

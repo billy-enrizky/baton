@@ -121,7 +121,13 @@ export function GoalChip({
     place();
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
+    // Dragging the textarea resize handle changes the menu height without
+    // resizing the window, so re-place on any menu size change.
+    const observer =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(place);
+    if (menuRef.current) observer?.observe(menuRef.current);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };

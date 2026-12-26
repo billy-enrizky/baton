@@ -526,6 +526,7 @@ export function App() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState("");
   const [polling, setPolling] = useState(false);
+  const [transcriptGeneration, setTranscriptGeneration] = useState(0);
   const [turnRunning, setTurnRunning] = useState(false);
   const [turnStartedAt, setTurnStartedAt] = useState<string | null>(null);
   const [turnClock, setTurnClock] = useState(() => Date.now());
@@ -1397,7 +1398,7 @@ export function App() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [polling, pollThreadId]);
+  }, [polling, pollThreadId, transcriptGeneration]);
 
   useEffect(() => {
     if (!turnRunning) return;
@@ -3344,6 +3345,9 @@ export function App() {
     cursor.current = 0;
     rejectionSeq.current = 0;
     pendingSubmit.current = null;
+    // Reopening the same thread rewinds the cursor, so a poll already in flight
+    // must not append its old tail on top of the cleared transcript.
+    setTranscriptGeneration((generation) => generation + 1);
     setMessages([]);
     setLive("");
     setQueue([]);

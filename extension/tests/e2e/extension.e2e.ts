@@ -2030,6 +2030,18 @@ try {
   if (!goalEffortNext) {
     throw new Error(`composer picker has no alternate effort: ${goalEffortOptions}`);
   }
+  // Record every thread write after the effort pick so the first write carrying
+  // goalEffortNext is the thread-config response merge, before any thread-list
+  // reconciliation can restore goal fields on its own.
+  await workspace.evaluate(() => {
+    const probe = window as unknown as { __goalConfigWrites?: unknown[] };
+    probe.__goalConfigWrites = [];
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      const next = changes.thread?.newValue as { effort?: string } | undefined;
+      if (next) probe.__goalConfigWrites?.push(next);
+    });
+  });
   await workspace.locator(`[data-picker-effort="${goalEffortNext}"]`).click();
   await workspace.keyboard.press("Escape");
   await workspace.waitForFunction(
@@ -2040,6 +2052,37 @@ try {
     goalEffortNext,
     { timeout: 15000 },
   );
+  // waitForFunction does not await an async predicate, so poll the storage
+  // write the onChanged listener captured instead of reading storage here.
+  await workspace.waitForFunction(
+    (expected) => {
+      const writes =
+        (window as unknown as { __goalConfigWrites?: Array<Record<string, unknown>> })
+          .__goalConfigWrites ?? [];
+      return writes.some((entry) => entry?.effort === expected);
+    },
+    goalEffortNext,
+    { timeout: 15000 },
+  );
+  const configWrites = await workspace.evaluate((expected) => {
+    const writes =
+      (window as unknown as { __goalConfigWrites?: Array<Record<string, unknown>> })
+        .__goalConfigWrites ?? [];
+    return {
+      count: writes.length,
+      efforts: writes.map((entry) => entry?.effort ?? null),
+      match: writes.find((entry) => entry?.effort === expected) ?? null,
+    };
+  }, goalEffortNext);
+  const configWrite = configWrites.match;
+  if (
+    configWrite?.goal !== "Ship the Orca goal banner" ||
+    configWrite?.permission_mode !== "default"
+  ) {
+    throw new Error(
+      `thread-config response dropped goal or permission state: ${JSON.stringify(configWrites)}`,
+    );
+  }
   const goalAfterConfig = await workspace.locator("[data-goal-objective]").textContent();
   if (goalAfterConfig?.trim() !== "Ship the Orca goal banner") {
     throw new Error(`thread-config dropped the goal banner: ${goalAfterConfig}`);
@@ -2052,14 +2095,16 @@ try {
     return (stored.thread ?? null) as {
       goal?: string | null;
       permission_mode?: string;
+      effort?: string;
     } | null;
   });
   if (
     storedGoalThread?.goal !== "Ship the Orca goal banner" ||
-    storedGoalThread?.permission_mode !== "default"
+    storedGoalThread?.permission_mode !== "default" ||
+    storedGoalThread?.effort !== goalEffortNext
   ) {
     throw new Error(
-      `thread-config dropped stored goal or permission state: ${JSON.stringify(storedGoalThread)}`,
+      `thread-config dropped stored goal, permission, or effort state: ${JSON.stringify(storedGoalThread)}`,
     );
   }
   await workspace.locator('[data-goal-banner] [data-goal-action="pause"]').click();

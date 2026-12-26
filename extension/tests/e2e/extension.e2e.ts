@@ -2129,45 +2129,53 @@ try {
   if (compactRows !== "1") {
     throw new Error(`composer should collapse to one row, got ${compactRows}`);
   }
-  // The prompt is its own bordered text box inside the composer card rather
-  // than a borderless line sharing the card edge.
+  // The prompt sits inside one unified, bordered composer card without a nested
+  // inner frame, and its card border highlights on focus while the input grows.
   const compactField = await workspace.evaluate(() => {
-    const composer = document.querySelector(".composer")?.getBoundingClientRect();
+    const card = document.querySelector("[data-composer-card]");
     const field = document.querySelector("[data-composer-input]");
-    if (!composer || !field) return null;
-    const rect = field.getBoundingClientRect();
-    const style = getComputedStyle(field);
+    if (!card || !field) return null;
+    const cardRect = card.getBoundingClientRect();
+    const fieldRect = field.getBoundingClientRect();
+    const cardStyle = getComputedStyle(card);
+    const fieldStyle = getComputedStyle(field);
     return {
-      borderTopWidth: style.borderTopWidth,
-      borderTopStyle: style.borderTopStyle,
-      borderTopColor: style.borderTopColor,
-      backgroundColor: style.backgroundColor,
-      height: rect.height,
-      left: rect.left,
-      right: rect.right,
-      top: rect.top,
-      composerLeft: composer.left,
-      composerRight: composer.right,
-      composerTop: composer.top,
+      cardBorderTopWidth: cardStyle.borderTopWidth,
+      cardBorderTopStyle: cardStyle.borderTopStyle,
+      cardBorderTopColor: cardStyle.borderTopColor,
+      cardBackgroundColor: cardStyle.backgroundColor,
+      fieldBorderTopWidth: fieldStyle.borderTopWidth,
+      height: fieldRect.height,
+      left: fieldRect.left,
+      right: fieldRect.right,
+      top: fieldRect.top,
+      cardLeft: cardRect.left,
+      cardRight: cardRect.right,
+      cardTop: cardRect.top,
     };
   });
-  if (!compactField) throw new Error("composer field is missing");
+  if (!compactField) throw new Error("composer card or field is missing");
   if (
-    parseFloat(compactField.borderTopWidth) < 1 ||
-    compactField.borderTopStyle !== "solid"
+    parseFloat(compactField.cardBorderTopWidth) < 1 ||
+    compactField.cardBorderTopStyle !== "solid"
   ) {
-    throw new Error(`composer field has no border: ${JSON.stringify(compactField)}`);
+    throw new Error(`composer card has no border: ${JSON.stringify(compactField)}`);
   }
-  if (compactField.backgroundColor === "rgba(0, 0, 0, 0)") {
-    throw new Error(`composer field has no background: ${JSON.stringify(compactField)}`);
+  if (compactField.cardBackgroundColor === "rgba(0, 0, 0, 0)") {
+    throw new Error(`composer card has no background: ${JSON.stringify(compactField)}`);
+  }
+  if (parseFloat(compactField.fieldBorderTopWidth) > 0) {
+    throw new Error(
+      `composer field should not draw a nested inner border inside the card: ${JSON.stringify(compactField)}`,
+    );
   }
   if (
-    compactField.left < compactField.composerLeft + 4 ||
-    compactField.right > compactField.composerRight - 4 ||
-    compactField.top < compactField.composerTop
+    compactField.left < compactField.cardLeft + 4 ||
+    compactField.right > compactField.cardRight - 4 ||
+    compactField.top < compactField.cardTop
   ) {
     throw new Error(
-      `composer field is not a separate box inside the card: ${JSON.stringify(compactField)}`,
+      `composer field is not contained inside the composer card: ${JSON.stringify(compactField)}`,
     );
   }
   await promptInput.click();
@@ -2185,10 +2193,10 @@ try {
   }
   await workspace.waitForFunction(
     (idleColor) => {
-      const field = document.querySelector("[data-composer-input]");
-      return field ? getComputedStyle(field).borderTopColor !== idleColor : false;
+      const card = document.querySelector("[data-composer-card]");
+      return card ? getComputedStyle(card).borderTopColor !== idleColor : false;
     },
-    compactField.borderTopColor,
+    compactField.cardBorderTopColor,
     { timeout: 5000 },
   );
   const expandedHeight = await workspace.evaluate(
@@ -3391,6 +3399,80 @@ try {
   if (await workspace.locator('.right-panel [data-surface="activity"]').isVisible()) {
     throw new Error("inactive right-panel surface is visible");
   }
+  const rightHeaderGeometry = await workspace.evaluate(() => {
+    const header = document.querySelector(".right-panel__header")?.getBoundingClientRect();
+    const topbar = document.querySelector(".workspace__header")?.getBoundingClientRect();
+    const tabsBox = document.querySelector(".right-panel__tabs")?.getBoundingClientRect();
+    const actionsBox = document.querySelector(".right-panel__actions")?.getBoundingClientRect();
+    const tabs = Array.from(document.querySelectorAll<HTMLElement>("[data-right-tab]")).map(
+      (tab) => {
+        const rect = tab.getBoundingClientRect();
+        return {
+          id: tab.getAttribute("data-right-tab"),
+          selected: tab.getAttribute("aria-selected"),
+          top: Math.round(rect.top),
+          height: Math.round(rect.height),
+          width: Math.round(rect.width),
+        };
+      },
+    );
+    return header && topbar && tabsBox && actionsBox
+      ? {
+          headerHeight: Math.round(header.height),
+          topbarHeight: Math.round(topbar.height),
+          headerTop: Math.round(header.top),
+          topbarTop: Math.round(topbar.top),
+          tabsRight: Math.round(tabsBox.right),
+          actionsLeft: Math.round(actionsBox.left),
+          tabs,
+        }
+      : null;
+  });
+  if (!rightHeaderGeometry) {
+    throw new Error("right-panel header geometry missing");
+  }
+  if (
+    rightHeaderGeometry.headerHeight > 52 ||
+    Math.abs(rightHeaderGeometry.headerHeight - rightHeaderGeometry.topbarHeight) > 2 ||
+    Math.abs(rightHeaderGeometry.headerTop - rightHeaderGeometry.topbarTop) > 2
+  ) {
+    throw new Error(
+      `right-panel header is not flush single-row with topbar: ${JSON.stringify(rightHeaderGeometry)}`,
+    );
+  }
+  const firstTabTop = rightHeaderGeometry.tabs[0]?.top ?? 0;
+  for (const tab of rightHeaderGeometry.tabs) {
+    if (Math.abs(tab.top - firstTabTop) > 2) {
+      throw new Error(
+        `right-panel tab wrapped onto a second row: ${JSON.stringify(rightHeaderGeometry)}`,
+      );
+    }
+  }
+  if (rightHeaderGeometry.tabsRight > rightHeaderGeometry.actionsLeft + 1) {
+    throw new Error(
+      `right-panel tabs overlap actions: ${JSON.stringify(rightHeaderGeometry)}`,
+    );
+  }
+  const disclosureHeights = await workspace.evaluate(() => {
+    const selectors = [
+      "[data-local-details] > summary",
+      "[data-quick-commands] > summary",
+      "[data-session-settings] > summary",
+    ];
+    return selectors
+      .map((selector) => {
+        const el = document.querySelector<HTMLElement>(selector);
+        if (!el) return null;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 ? { selector, height: Math.round(rect.height) } : null;
+      })
+      .filter((entry): entry is { selector: string; height: number } => entry !== null);
+  });
+  for (const entry of disclosureHeights) {
+    if (entry.height > 36) {
+      throw new Error(`disclosure summary wrapped onto two lines: ${JSON.stringify(entry)}`);
+    }
+  }
   const storedPanel = await workspace.evaluate(async () => {
     const stored = await chrome.storage.local.get(["rightPanelOpen", "rightPanelTab"]);
     return { open: stored.rightPanelOpen, tab: stored.rightPanelTab };
@@ -3410,6 +3492,7 @@ try {
   for (const expected of [
     "files",
     "changes",
+    "checks",
     "terminal",
     "worktrees",
     "usage",
@@ -5607,6 +5690,22 @@ try {
   await workspace.locator("[data-check-rows]").getByText("CI / Build").waitFor({
     timeout: 15000,
   });
+  await workspace.locator('[data-right-tab="checks"] [data-checks-dot]').waitFor({
+    timeout: 10000,
+  });
+  if (process.env.BATON_E2E_RIGHT_PANEL_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.locator('[data-right-tab="changes"]').click();
+    await workspace.locator('.right-panel [data-surface="changes"]').waitFor({ timeout: 10000 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_RIGHT_PANEL_SCREENSHOT,
+    });
+    await workspace.locator('[data-right-tab="checks"]').click();
+    await workspace.locator("[data-checks]").waitFor({ timeout: 10000 });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   const prReviewSection = workspace.locator("[data-pr-review-section]");
   await prReviewSection.locator("summary").click();
   await prReviewSection.locator('[data-action="review-git-pr-review"]').click();

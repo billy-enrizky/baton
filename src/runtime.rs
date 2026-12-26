@@ -2976,7 +2976,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     } else {
                         &harness_diff_for_thread
                     };
-                    append_harness_diff(&mut slot.lock().unwrap(), &text);
+                    append_harness_diff(&mut slot.lock().unwrap(), text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::ToolStarted { .. } => {

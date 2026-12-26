@@ -1953,6 +1953,7 @@ try {
     { timeout: 15000 },
   );
   await openComposerPicker(workspace);
+  await workspace.locator("[data-picker-model]").first().waitFor({ timeout: 15000 });
   const codexModels = await workspace
     .locator("[data-picker-model]")
     .evaluateAll((options) =>
@@ -2049,6 +2050,7 @@ try {
     { timeout: 15000 },
   );
   await openComposerPicker(workspace);
+  await workspace.locator("[data-picker-model]").first().waitFor({ timeout: 15000 });
   const modelCount = await workspace.locator("[data-picker-model]").count();
   if (modelCount < 1) throw new Error("no models loaded for codex");
   // Prove the 4-step cascade inside one open popover:

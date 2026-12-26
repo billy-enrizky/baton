@@ -17,6 +17,32 @@ pub fn checkpoint_start_ref(thread_id: &str, turn: i64) -> String {
     format!("refs/baton/checkpoints/{thread_id}/{turn}.start")
 }
 
+/// Removes every checkpoint ref a deleted thread captured in `cwd`. Listing
+/// the whole checkpoint namespace and matching in Rust avoids treating a
+/// thread id as a `for-each-ref` glob. Best effort by design: the thread row
+/// is already gone, so a missing repository or checkout is a no-op.
+pub fn remove_thread_checkpoint_refs(cwd: &Path, thread_id: &str) {
+    let prefix = format!("refs/baton/checkpoints/{thread_id}/");
+    let Ok(output) = git(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/baton/checkpoints/",
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    for reference in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(&prefix))
+    {
+        let _ = git(cwd, &["update-ref", "-d", reference], &[]);
+    }
+}
+
 // Compare the objects Baton wrote, not a repository's replacement refs.
 fn git(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let mut command = Command::new("git");

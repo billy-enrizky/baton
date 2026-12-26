@@ -66,6 +66,7 @@ pub enum AuditAction {
     ThreadPermission,
     ThreadArchive,
     ThreadUnarchive,
+    ThreadDelete,
     TaskStart,
     WorkerKeepOpen,
     ReviewNoteAdd,
@@ -142,6 +143,7 @@ impl AuditAction {
             AuditAction::ThreadPermission => "thread.permission",
             AuditAction::ThreadArchive => "thread.archive",
             AuditAction::ThreadUnarchive => "thread.unarchive",
+            AuditAction::ThreadDelete => "thread.delete",
             AuditAction::TaskStart => "task.start",
             AuditAction::WorkerKeepOpen => "worker.keep_open",
             AuditAction::ReviewNoteAdd => "review.note.add",
@@ -236,6 +238,7 @@ impl AuditAction {
             | AuditAction::ThreadPermission
             | AuditAction::ThreadArchive
             | AuditAction::ThreadUnarchive
+            | AuditAction::ThreadDelete
             | AuditAction::TaskStart
             | AuditAction::WorkerKeepOpen
             | AuditAction::ReviewNoteAdd

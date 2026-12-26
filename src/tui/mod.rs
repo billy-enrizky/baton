@@ -260,6 +260,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "hide a thread from the default lists and the inbox: /archive [id or title]",
     ),
     ("/unarchive", "restore an archived thread: /unarchive [id or title]"),
+    (
+        "/delete",
+        "permanently delete this session: /delete [this | thread id or title]",
+    ),
     ("/inbox", "all threads that need attention"),
     (
         "/questions",
@@ -2093,6 +2097,11 @@ enum Overlay {
         provider: ProviderId,
         selected: usize,
     },
+    DeleteConfirm {
+        thread_id: String,
+        title: String,
+        selected: usize,
+    },
     AuthSourcePicker {
         provider: ProviderId,
         target: AuthTarget,
@@ -2745,6 +2754,15 @@ struct PendingLogout {
     thread_id: Option<String>,
 }
 
+/// A delete confirmed while the thread's turn was still running. The
+/// interrupted turn must settle before the store may delete the thread; only
+/// that thread's own settle event consumes the pending delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingDelete {
+    thread_id: String,
+    title: String,
+}
+
 /// One thread's secondary pane and split percentage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PaneLayout {
@@ -2978,6 +2996,9 @@ pub struct TuiState {
     /// Whether the last drawn merge confirmation showed its full warning.
     /// Enter is refused until a frame proves the whole warning fits.
     merge_confirm_fits: std::cell::Cell<bool>,
+    /// Whether the last drawn delete confirmation showed its full warning.
+    /// Enter is refused until a frame proves the whole warning fits.
+    delete_confirm_fits: std::cell::Cell<bool>,
     /// Whether the transcript area can show a secondary pane.
     secondary_pane_fits: std::cell::Cell<bool>,
     /// The last drawn edge between the primary and secondary panes.
@@ -3258,6 +3279,9 @@ pub struct TuiState {
     /// A sign-out confirmed during a running turn. It waits for the
     /// interrupted turn to settle so credentials never change under a stream.
     pending_logout: Option<PendingLogout>,
+    /// A delete confirmed during a running turn. It waits for the interrupted
+    /// turn to settle before the store removes the thread and its rows.
+    pending_delete: Option<PendingDelete>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
     grep_picker_receiver: std::sync::mpsc::Receiver<GrepPickerEvent>,
     grep_picker_request: u64,
@@ -3560,6 +3584,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         terminal_area: std::cell::Cell::new((0, 0)),
         help_max_scroll: std::cell::Cell::new(0),
         merge_confirm_fits: std::cell::Cell::new(false),
+        delete_confirm_fits: std::cell::Cell::new(false),
         secondary_pane_fits: std::cell::Cell::new(false),
         secondary_divider: std::cell::Cell::new(None),
         nested_divider: std::cell::Cell::new(None),
@@ -3749,6 +3774,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         pending_editor_open: None,
         pending_login: None,
         pending_logout: None,
+        pending_delete: None,
         grep_picker_sender,
         grep_picker_receiver,
         grep_picker_request: 0,
@@ -5868,13 +5894,9 @@ fn apply_engine_event(
                     .iter()
                     .find(|tab| tab.id() == thread_id)
                     .map(|tab| tab.title().to_string());
-                let queued_compact = state.pending_compacts.remove(&thread_id);
-                if let Some(title) = title {
-                    let queued_command_count = state
-                        .pending_commands
-                        .get(&thread_id)
-                        .map_or(0, VecDeque::len);
-                    let run = state.background_runs.entry(thread_id.clone()).or_default();
+                // A refused delete keeps the thread, so its finished turn must
+                // not stay marked as running in the background.
+                if let Some(run) = state.background_runs.get_mut(&thread_id) {
                     run.running = false;
                     run.provider_finished = false;
                     run.submit_pending = false;
@@ -5883,6 +5905,16 @@ fn apply_engine_event(
                     run.pre_tool_blocks.clear();
                     run.tool_lines.clear();
                     run.live_subagents.clear();
+                }
+                let queued_compact = state.pending_compacts.remove(&thread_id);
+                if settle_pending_delete(state, store, &thread_id) {
+                    return;
+                }
+                if let Some(title) = title {
+                    let queued_command_count = state
+                        .pending_commands
+                        .get(&thread_id)
+                        .map_or(0, VecDeque::len);
                     if state.secondary_tab.as_deref() == Some(thread_id.as_str()) {
                         state.secondary_history = store
                             .lock()
@@ -5997,6 +6029,9 @@ fn apply_engine_event(
                 }
             }
             state.scroll_offset = 0;
+            if settle_pending_delete(state, store, &active_thread) {
+                return;
+            }
             if !ok {
                 let detail = error.unwrap_or_else(|| "unknown error".into());
                 state.notice = Some(match phase {
@@ -6340,6 +6375,9 @@ fn apply_engine_event(
                     state.pre_tool_blocks.clear();
                     state.tool_lines.clear();
                 }
+                if settle_pending_delete(state, store, &thread_id) {
+                    return;
+                }
                 let logout_in_flight = state.pending_logout.is_some();
                 let settled_logout = settle_pending_logout(state, &thread_id, true);
                 let logout_barrier = logout_in_flight || settled_logout.is_some();
@@ -6384,6 +6422,9 @@ fn apply_engine_event(
                     run.streaming_text.clear();
                     run.pre_tool_blocks.clear();
                     run.tool_lines.clear();
+                }
+                if settle_pending_delete(state, store, &thread_id) {
+                    return;
                 }
                 let title = state
                     .open_tabs
@@ -10427,6 +10468,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/limits", _) => Some("limits [provider] (no argument refreshes this thread's harness)"),
         ("/archive", _) => Some("archive [thread id or title]"),
         ("/unarchive", _) => Some("unarchive [thread id or title]"),
+        ("/delete", _) => Some("delete [this | thread id or title]"),
         ("/threads", "all") => Some("threads all"),
         ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|antigravity|opencode]"),
         ("/import", _) => Some(
@@ -11355,6 +11397,24 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 );
             }
         }
+        "/delete" => {
+            push_suggestion(&mut suggestions, command, "this", "delete this session");
+            let threads = state
+                .store
+                .lock()
+                .unwrap()
+                .list_threads_for_path_display_all(std::path::Path::new(&state.thread.cwd))
+                .unwrap_or_default();
+            for thread in &threads {
+                let id = thread.id[..8.min(thread.id.len())].to_string();
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    &id,
+                    format!("delete {}", thread.title),
+                );
+            }
+        }
         "/projects" => {
             push_suggestion(
                 &mut suggestions,
@@ -12030,6 +12090,409 @@ fn apply_archive_command(
             state.notice = Some("thread not found".into());
         }
     }
+}
+
+const DELETE_RUNNING_WARNING: &str =
+    "Stops the current turn and deletes this session, subagents and saved side chats. Cannot be undone.";
+const DELETE_IDLE_WARNING: &str = "Also deletes subagents and saved side chats. Cannot be undone.";
+const DELETE_CHOICES: [(&str, &str); 2] = [
+    ("No, keep this session", "Return to the current session"),
+    (
+        "Yes, delete this session",
+        "Permanently delete this session now",
+    ),
+];
+const DELETE_CONFIRM_ROWS: u16 = 9;
+const DELETE_FOOTER: &str = "↑↓ select, enter confirm, esc cancel";
+
+/// The resolved target, so a delete opened for another session or by id
+/// prefix names the thread it will actually remove.
+fn delete_identity_line(thread_id: &str, title: &str) -> String {
+    let short = &thread_id[..8.min(thread_id.len())];
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        format!("session {short}")
+    } else {
+        format!("{title} ({short})")
+    }
+}
+
+fn delete_confirmation_width(running: bool, thread_id: &str, title: &str) -> usize {
+    let warning = if running {
+        DELETE_RUNNING_WARNING
+    } else {
+        DELETE_IDLE_WARNING
+    };
+    let choice = DELETE_CHOICES
+        .iter()
+        .map(|(label, detail)| 2 + label.chars().count() + 2 + detail.chars().count())
+        .max()
+        .unwrap_or(0);
+    delete_identity_line(thread_id, title)
+        .chars()
+        .count()
+        .max("Delete this session?".chars().count())
+        .max(warning.chars().count())
+        .max(choice)
+        .max(DELETE_FOOTER.chars().count())
+}
+
+/// A running shell command writes its result under the thread that started
+/// it. Deleting that thread, or a source whose saved side chats include it,
+/// would leave those rows behind. The check runs before confirmation and
+/// again at the store call, in case a shell starts while a delete waits.
+fn shell_blocks_delete(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    target_id: &str,
+) -> bool {
+    if !state.shell_running {
+        return false;
+    }
+    let Some(shell_thread) = state.shell_thread_id.as_deref() else {
+        return false;
+    };
+    if shell_thread == target_id {
+        return true;
+    }
+    store
+        .lock()
+        .unwrap()
+        .thread_tree(target_id)
+        .map(|ids| ids.iter().any(|id| id == shell_thread))
+        .unwrap_or(true)
+}
+
+fn delete_open_work_detail(work: crate::store::ThreadOpenWork) -> &'static str {
+    use crate::store::ThreadOpenWork;
+    match work {
+        ThreadOpenWork::Turn => "a turn is running",
+        ThreadOpenWork::Queue => "queued messages are pending",
+        ThreadOpenWork::NativeRewind => "a native rewind is pending",
+        ThreadOpenWork::Orchestration => "an orchestration is running",
+    }
+}
+
+/// Opens the explicit confirmation Codex requires before a session is
+/// deleted. Bare `/delete` and `/delete this` name the active session; any
+/// other word resolves a project thread by id prefix or title.
+fn open_delete_confirm(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    reference: Option<&str>,
+) {
+    if logout_barrier_active(state) {
+        state.notice = Some("a sign-out is already pending".into());
+        return;
+    }
+    if state.pending_delete.is_some() {
+        state.notice = Some("a delete is already waiting for a turn to stop".into());
+        return;
+    }
+    let current_id = state.thread.id.clone();
+    let target = match reference {
+        None | Some("this") => {
+            let guard = store.lock().unwrap();
+            match guard.get_thread(&current_id) {
+                Ok(Some(thread)) => thread,
+                Ok(None) => {
+                    state.notice = Some("send a message before deleting this thread".into());
+                    return;
+                }
+                Err(error) => {
+                    state.notice = Some(format!("cannot inspect thread: {error}"));
+                    return;
+                }
+            }
+        }
+        Some(reference) => {
+            let guard = store.lock().unwrap();
+            match resolve_project_thread_matching(&guard, &state.thread.cwd, reference, true) {
+                Ok(thread) => thread,
+                Err(notice) => {
+                    state.notice = Some(notice);
+                    return;
+                }
+            }
+        }
+    };
+    if shell_blocks_delete(state, store, &target.id) {
+        state.notice = Some(format!(
+            "wait for the running shell command before deleting {}",
+            target.title
+        ));
+        return;
+    }
+    let active = target.id == current_id;
+    if active {
+        if state.orchestration_pending {
+            state.notice = Some(format!(
+                "wait for the orchestration to finish before deleting {}",
+                target.title
+            ));
+            return;
+        }
+        if state.native_rewind_running {
+            state.notice = Some(format!(
+                "wait for the native rewind to finish before deleting {}",
+                target.title
+            ));
+            return;
+        }
+        if state.compact_running {
+            state.notice = Some(format!(
+                "wait for the native compaction to finish before deleting {}",
+                target.title
+            ));
+            return;
+        }
+    } else {
+        if state
+            .background_runs
+            .get(&target.id)
+            .is_some_and(|run| run.running || run.submit_pending)
+        {
+            state.notice = Some(format!(
+                "wait for the turn to finish before deleting {}",
+                target.title
+            ));
+            return;
+        }
+        if let Ok(Some(work)) = store.lock().unwrap().thread_open_work(&target.id) {
+            if work != crate::store::ThreadOpenWork::Queue {
+                state.notice = Some(format!(
+                    "cannot delete {}: {}",
+                    target.title,
+                    delete_open_work_detail(work)
+                ));
+                return;
+            }
+        }
+    }
+    state.overlay = Overlay::DeleteConfirm {
+        thread_id: target.id,
+        title: target.title,
+        selected: 0,
+    };
+}
+
+/// A confirmed delete. A running turn is interrupted first and the delete
+/// waits for that turn's settle event; an idle thread is deleted now.
+fn confirm_delete(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    target_id: &str,
+    title: &str,
+) {
+    if state.pending_delete.is_some() {
+        state.notice = Some("a delete is already waiting for a turn to stop".into());
+        return;
+    }
+    if state.thread.id == target_id && turn_in_flight(state) {
+        state.interrupted_threads.insert(target_id.to_string());
+        let _ = engine_command_sender.send(EngineCommand::Interrupt {
+            thread_id: target_id.to_string(),
+        });
+        state.pending_delete = Some(PendingDelete {
+            thread_id: target_id.to_string(),
+            title: title.to_string(),
+        });
+        state.pending_commands.remove(target_id);
+        state.pending_compacts.remove(target_id);
+        state.notice = Some(format!("stopping the turn before deleting {title}"));
+        return;
+    }
+    if state.thread.id != target_id
+        && state
+            .background_runs
+            .get(target_id)
+            .is_some_and(|run| run.running || run.submit_pending)
+    {
+        state.notice = Some(format!("cannot delete {title} while a turn is running"));
+        return;
+    }
+    perform_delete_thread(state, store, target_id, title, false);
+}
+
+/// Drops every session-local trace of a thread the store no longer has. The
+/// tab strip, run state, drafts, caches, and pending work all key by thread
+/// id; a leftover key would resurrect deleted text or a spinner later.
+fn forget_deleted_thread(state: &mut TuiState, thread_id: &str) {
+    forget_open_tab(state, thread_id);
+    state.thread_image_drafts.remove(thread_id);
+    state.thread_file_drafts.remove(thread_id);
+    state.retry_by_thread.remove(thread_id);
+    state.context_windows.remove(thread_id);
+    state.context_used.remove(thread_id);
+    state.background_tasks_by_thread.remove(thread_id);
+    state
+        .pending_resumes
+        .retain(|resume| resume.thread_id != thread_id);
+    state.fired_resumes.retain(|(id, _)| id != thread_id);
+    state.interrupted_threads.remove(thread_id);
+    state.delivered_steers.remove(thread_id);
+    state.steer_pending.retain(|(id, _)| id != thread_id);
+    state.follow_up_questions.retain(|(id, _)| id != thread_id);
+    state.parallel_turns.remove(thread_id);
+    state
+        .approvals
+        .retain(|approval| approval.thread_id != thread_id);
+    state
+        .questions
+        .retain(|question| question.thread_id != thread_id);
+    state.plans.remove(thread_id);
+    state.remote_pages.retain(|(_, id), _| id != thread_id);
+    if state.shell_thread_id.as_deref() == Some(thread_id) && !state.shell_running {
+        state.shell_thread_id = None;
+        state.shell_command = None;
+    }
+    if let Some(multi) = state.multi.as_mut() {
+        multi.children.retain(|child| child.thread_id != thread_id);
+    }
+}
+
+/// Removes the deleted threads from every session-local map. When the active
+/// thread was deleted, the nearby tab, the worker source tab, or a fresh
+/// draft becomes active. Returns true when a new draft was started.
+fn leave_deleted_threads(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    ids: &[String],
+) -> bool {
+    let active_id = state.thread.id.clone();
+    if !ids.iter().any(|id| id == &active_id) {
+        for id in ids {
+            forget_deleted_thread(state, id);
+        }
+        return false;
+    }
+    let index = state.open_tabs.iter().position(|tab| tab.id() == active_id);
+    let worker_source = index
+        .and_then(|index| state.open_tabs.get(index))
+        .and_then(|tab| tab.worker_slot.as_ref())
+        .map(|slot| slot.source.clone());
+    let cwd = state.thread.cwd.clone();
+    // The deleted thread's composer text must not be stashed for an id that
+    // no longer exists; clearing it first keeps the next draft clean.
+    state.set_input(String::new());
+    state.pending_images.clear();
+    state.pending_files.clear();
+    state.side_chat_of = None;
+    for id in ids {
+        forget_deleted_thread(state, id);
+    }
+    let started_fresh = state.open_tabs.is_empty();
+    if started_fresh {
+        start_draft_thread(state, store, "New thread".to_string(), cwd);
+    } else {
+        let target = worker_source
+            .and_then(|source| {
+                state
+                    .open_tabs
+                    .iter()
+                    .position(|tab| tab.id() == source.as_str())
+            })
+            .unwrap_or_else(|| index.unwrap_or(0).min(state.open_tabs.len() - 1));
+        switch_open_tab(state, store, target);
+    }
+    for id in ids {
+        forget_deleted_thread(state, id);
+    }
+    started_fresh
+}
+
+/// Deletes the thread through the store, which owns the open-work gate, the
+/// recursive side-chat cleanup, the audit row, and checkpoint ref cleanup.
+fn perform_delete_thread(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    target_id: &str,
+    title: &str,
+    interrupted: bool,
+) {
+    if state
+        .pending_delete
+        .as_ref()
+        .is_some_and(|pending| pending.thread_id == target_id)
+    {
+        state.pending_delete = None;
+    }
+    state.interrupted_threads.remove(target_id);
+    if shell_blocks_delete(state, store, target_id) {
+        state.notice = Some(format!(
+            "wait for the running shell command before deleting {title}"
+        ));
+        return;
+    }
+    let event = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(target_id),
+        Some(target_id),
+        crate::audit::AuditAction::ThreadDelete,
+        &serde_json::json!({"title": title, "interrupted": interrupted}),
+    );
+    let outcome = {
+        let guard = store.lock().unwrap();
+        match event {
+            Ok(event) => guard.delete_thread_with_audit(target_id, &event),
+            Err(_) => guard.delete_thread(target_id),
+        }
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            state.notice = Some(format!("cannot delete thread: {error}"));
+            return;
+        }
+    };
+    match outcome {
+        crate::store::DeleteOutcome::Deleted { ids } => {
+            let active = ids.iter().any(|id| id == &state.thread.id);
+            let started_fresh = leave_deleted_threads(state, store, &ids);
+            state.notice = Some(if active && started_fresh {
+                format!("deleted {title}. Started a new thread.")
+            } else {
+                format!("deleted {title}")
+            });
+        }
+        crate::store::DeleteOutcome::NotFound => {
+            let active = state.thread.id == target_id;
+            let started_fresh =
+                leave_deleted_threads(state, store, &[target_id.to_string()]);
+            state.notice = Some(if active && started_fresh {
+                format!("{title} was already gone. Started a new thread.")
+            } else {
+                format!("{title} was already gone")
+            });
+        }
+        crate::store::DeleteOutcome::OpenWork(work) => {
+            state.notice = Some(format!(
+                "cannot delete {title}: {}",
+                delete_open_work_detail(work)
+            ));
+        }
+    }
+}
+
+/// Consumes a pending delete only when its own thread settles, so an
+/// unrelated background turn can never delete another session.
+fn settle_pending_delete(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    thread_id: &str,
+) -> bool {
+    let Some(pending) = state.pending_delete.clone() else {
+        return false;
+    };
+    if pending.thread_id != thread_id {
+        return false;
+    }
+    state.pending_delete = None;
+    state.interrupted_threads.remove(thread_id);
+    perform_delete_thread(state, store, &pending.thread_id, &pending.title, true);
+    true
 }
 
 fn apply_snooze_command(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, value: Option<&str>) {
@@ -13719,6 +14182,11 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         ("Usage", "token and cache totals", "/usage"),
         ("Plan", "show the harness plan", "/plan"),
         ("Threads", "list threads", "/threads"),
+        (
+            "Delete thread",
+            "permanently delete this session",
+            "/delete",
+        ),
         ("Sessions", "browse and resume sessions", "/sessions"),
         ("Help", "keyboard and command help", "/help"),
         ("Quit", "exit baton", "/quit"),
@@ -19382,6 +19850,52 @@ fn handle_key(
                 state.overlay = Overlay::LogoutConfirm { provider, selected };
             }
         },
+        Overlay::DeleteConfirm {
+            thread_id,
+            title,
+            mut selected,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!("{title} kept"));
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Tab
+            | KeyCode::BackTab => {
+                selected = 1 - selected.min(1);
+                state.overlay = Overlay::DeleteConfirm {
+                    thread_id,
+                    title,
+                    selected,
+                };
+            }
+            KeyCode::Enter if !state.delete_confirm_fits.get() => {
+                state.notice = Some("resize to review the full delete confirmation".into());
+                state.overlay = Overlay::DeleteConfirm {
+                    thread_id,
+                    title,
+                    selected,
+                };
+            }
+            KeyCode::Enter if selected == 1 => {
+                state.overlay = Overlay::None;
+                confirm_delete(state, store, engine_command_sender, &thread_id, &title);
+            }
+            KeyCode::Enter => {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!("{title} kept"));
+            }
+            _ => {
+                state.overlay = Overlay::DeleteConfirm {
+                    thread_id,
+                    title,
+                    selected,
+                };
+            }
+        },
         Overlay::AuthSourcePicker {
             provider,
             target,
@@ -22323,7 +22837,7 @@ fn logout_barrier_active(state: &TuiState) -> bool {
 }
 
 fn run_deferred_commands_on_activation(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
-    if turn_in_flight(state) {
+    if turn_in_flight(state) || state.pending_delete.is_some() {
         return;
     }
     let Some(commands) = state.pending_commands.remove(&state.thread.id) else {
@@ -26639,6 +27153,7 @@ fn fire_due_limit_resume(
     if state.client_refusal.is_some()
         || state.pending_login.is_some()
         || state.pending_logout.is_some()
+        || state.pending_delete.is_some()
         || !matches!(state.overlay, Overlay::None)
     {
         return false;
@@ -30309,6 +30824,14 @@ fn handle_command(
                 (!reference.is_empty()).then_some(reference.as_str()),
             );
         }
+        "/delete" => {
+            let reference = args.join(" ");
+            open_delete_confirm(
+                state,
+                store,
+                (!reference.is_empty()).then_some(reference.as_str()),
+            );
+        }
         "/snooze" => {
             if args.len() > 1 {
                 state.notice = Some("use /snooze 1h, 4h, tomorrow, week, forever, or off".into());
@@ -32210,6 +32733,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 5,
             Overlay::LogoutPicker { .. } => PROVIDERS.len() + 5,
             Overlay::LogoutConfirm { .. } => 8,
+            Overlay::DeleteConfirm { .. } => DELETE_CONFIRM_ROWS as usize,
             Overlay::AuthSourcePicker {
                 provider, target, ..
             } => auth_source_rows(state, *provider, target).len() + 5,
@@ -32813,6 +33337,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::LogoutConfirm { provider, selected } => {
                 draw_logout_confirm(frame, chunks[2], *provider, *selected)
             }
+            Overlay::DeleteConfirm {
+                thread_id,
+                title,
+                selected,
+            } => draw_delete_confirm(frame, chunks[2], state, thread_id, title, *selected),
             Overlay::AuthSourcePicker {
                 provider,
                 target,
@@ -38231,6 +38760,10 @@ fn start_login(state: &mut TuiState, provider: ProviderId) {
 /// isolated token files itself.
 fn start_logout(state: &mut TuiState, provider: ProviderId) {
     state.overlay = Overlay::None;
+    if state.pending_delete.is_some() {
+        state.notice = Some("a delete is waiting for a turn to stop".into());
+        return;
+    }
     if let Some(pending) = &state.pending_logout {
         state.notice = Some(format!(
             "{} sign-out is already waiting for a turn to stop",
@@ -39943,6 +40476,83 @@ fn draw_logout_confirm(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_delete_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    thread_id: &str,
+    title: &str,
+    selected: usize,
+) {
+    let running = state.thread.id == thread_id && turn_in_flight(state);
+    let needed_width = delete_confirmation_width(running, thread_id, title);
+    let fits =
+        area.height >= DELETE_CONFIRM_ROWS && area.width.saturating_sub(2) as usize >= needed_width;
+    state.delete_confirm_fits.set(fits);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if fits { COLORS.border } else { COLORS.warning }));
+    if !fits {
+        let lines = vec![
+            Line::styled(
+                "Resize to review",
+                Style::default()
+                    .fg(COLORS.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!(
+                    "need {} columns and {} rows | esc cancels",
+                    needed_width + 2,
+                    DELETE_CONFIRM_ROWS
+                ),
+                Style::default().fg(COLORS.muted),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let warning = if running {
+        DELETE_RUNNING_WARNING
+    } else {
+        DELETE_IDLE_WARNING
+    };
+    let choice = |index: usize| -> Line<'static> {
+        let (label, detail) = DELETE_CHOICES[index];
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        Line::styled(format!("{cursor} {label}  {detail}"), style)
+    };
+    let footer = fit_picker_header(&[DELETE_FOOTER, "↑↓, enter, esc"], inner_width);
+    let lines = vec![
+        Line::styled(
+            "Delete this session?",
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            delete_identity_line(thread_id, title),
+            Style::default()
+                .fg(COLORS.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(warning.to_string(), Style::default().fg(COLORS.text)),
+        Line::raw(""),
+        choice(0),
+        choice(1),
+        Line::styled(footer, Style::default().fg(COLORS.muted)),
+    ];
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -50466,6 +51076,7 @@ mod tests {
             terminal_area: std::cell::Cell::new((0, 0)),
             help_max_scroll: std::cell::Cell::new(0),
             merge_confirm_fits: std::cell::Cell::new(false),
+            delete_confirm_fits: std::cell::Cell::new(false),
             secondary_pane_fits: std::cell::Cell::new(true),
             secondary_divider: std::cell::Cell::new(None),
             nested_divider: std::cell::Cell::new(None),
@@ -50648,6 +51259,7 @@ mod tests {
             pending_editor_open: None,
             pending_login: None,
             pending_logout: None,
+            pending_delete: None,
             grep_picker_sender,
             grep_picker_receiver,
             grep_picker_request: 0,
@@ -75276,6 +75888,1035 @@ exit 1
             "{:?}",
             state.notice
         );
+    }
+
+    fn open_delete_confirmation(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    ) {
+        handle_command(state, store, engine_command_sender, "/delete");
+        let _ = buffer_lines(&render_state(state, 120, 30));
+    }
+
+    fn confirm_delete_choice(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    ) {
+        handle_key(state, store, engine_command_sender, key(KeyCode::Down));
+        handle_key(state, store, engine_command_sender, key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn delete_command_opens_confirmation_with_default_no() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        match &state.overlay {
+            Overlay::DeleteConfirm {
+                thread_id: target,
+                title,
+                selected,
+            } => {
+                assert_eq!(target, &thread_id);
+                assert_eq!(title, "test");
+                assert_eq!(*selected, 0);
+            }
+            _ => panic!("expected the delete confirmation"),
+        }
+        let screen = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(screen.contains("Delete this session?"), "{screen}");
+        let short = &thread_id[..8.min(thread_id.len())];
+        assert!(screen.contains(&format!("test ({short})")), "{screen}");
+        assert!(
+            screen.contains("Also deletes subagents and saved side chats. Cannot be undone."),
+            "{screen}"
+        );
+        assert!(screen.contains("❯ No, keep this session"), "{screen}");
+        assert!(screen.contains("Yes, delete this session"), "{screen}");
+        assert!(state.delete_confirm_fits.get());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn delete_confirmation_default_enter_escape_and_typed_y_keep_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.notice.as_deref(), Some("test kept"));
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_some());
+
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.notice.as_deref(), Some("test kept"));
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_some());
+
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('y')),
+        );
+        assert!(
+            matches!(state.overlay, Overlay::DeleteConfirm { selected: 0, .. }),
+            "typed text cannot bypass the highlighted row"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_some());
+        assert!(receiver.try_recv().is_err(), "no interrupt is sent");
+    }
+
+    #[test]
+    fn confirming_idle_delete_removes_thread_and_opens_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_ne!(state.thread.id, thread_id);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("deleted test. Started a new thread.")
+        );
+        assert!(state.open_tabs.iter().all(|tab| tab.id() != thread_id));
+        assert!(state
+            .open_tabs
+            .iter()
+            .any(|tab| tab.id() == state.thread.id));
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "thread.delete");
+        assert_eq!(events[0].scope, "operate");
+        assert_eq!(events[0].actor, crate::audit::TUI_ACTOR);
+        assert_eq!(events[0].target.as_deref(), Some(thread_id.as_str()));
+    }
+
+    #[test]
+    fn confirming_delete_with_another_tab_selects_the_neighbor() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let deleted_id = state.thread.id.clone();
+        let neighbor = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "neighbor".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        remember_open_thread(&mut state, &neighbor);
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert_eq!(state.thread.id, neighbor.id);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&deleted_id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&neighbor.id)
+            .unwrap()
+            .is_some());
+        assert_eq!(state.notice.as_deref(), Some("deleted test"));
+        assert_eq!(state.open_tabs.len(), 1);
+    }
+
+    #[test]
+    fn delete_target_by_id_removes_an_inactive_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let active_id = state.thread.id.clone();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let prefix = other.id[..8].to_string();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/delete {prefix}"),
+        );
+        match &state.overlay {
+            Overlay::DeleteConfirm {
+                thread_id: target,
+                title,
+                ..
+            } => {
+                assert_eq!(target, &other.id);
+                assert_eq!(title, "other");
+            }
+            _ => panic!("expected the delete confirmation"),
+        }
+        let screen = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            screen.contains("Also deletes subagents and saved side chats. Cannot be undone."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("other ({prefix})")),
+            "the dialog names the resolved target: {screen}"
+        );
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert_eq!(state.thread.id, active_id);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&other.id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&active_id)
+            .unwrap()
+            .is_some());
+        assert_eq!(state.notice.as_deref(), Some("deleted other"));
+    }
+
+    #[test]
+    fn delete_refuses_a_draft_and_unresolved_references() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let stored_id = state.thread.id.clone();
+        let cwd = state.thread.cwd.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.thread = store.lock().unwrap().draft_thread(NewThread {
+            title: "draft".into(),
+            cwd: cwd.clone(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        });
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("send a message before deleting this thread")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        state.thread = store
+            .lock()
+            .unwrap()
+            .get_thread(&stored_id)
+            .unwrap()
+            .unwrap();
+        handle_command(&mut state, &store, &engine_command_sender, "/delete nope");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("no thread in this project matches \"nope\"")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        for title in ["Fix the Parser", "Fix the Renderer"] {
+            store
+                .lock()
+                .unwrap()
+                .create_thread(NewThread {
+                    title: title.into(),
+                    cwd: cwd.clone(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+        }
+        handle_command(&mut state, &store, &engine_command_sender, "/delete fix");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("\"fix\" matches 2 threads; use more characters")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn confirming_delete_during_a_running_turn_interrupts_then_deletes_on_settle() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.running = true;
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        let screen = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            screen.contains(
+                "Stops the current turn and deletes this session, subagents and saved side chats. Cannot be undone."
+            ),
+            "{screen}"
+        );
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("stopping the turn before deleting test")
+        );
+        assert_eq!(
+            state.pending_delete,
+            Some(PendingDelete {
+                thread_id: thread_id.clone(),
+                title: "test".into(),
+            })
+        );
+        assert!(state.interrupted_threads.contains(&thread_id));
+        match receiver.try_recv().expect("an interrupt is sent") {
+            EngineCommand::Interrupt { thread_id: id } => assert_eq!(id, thread_id),
+            _ => panic!("expected an interrupt command"),
+        }
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_some());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &engine_command_sender,
+        );
+        assert!(state.pending_delete.is_none());
+        assert!(!state.running);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_none());
+        assert_ne!(state.thread.id, thread_id);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("deleted test. Started a new thread.")
+        );
+    }
+
+    #[test]
+    fn confirming_delete_during_a_pending_submit_deletes_on_rejection() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.running = true;
+        state.submit_pending = true;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(state.pending_delete.is_some());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id: thread_id.clone(),
+                text: "hello".into(),
+                reason: "rejected".into(),
+                retry: false,
+            },
+            &engine_command_sender,
+        );
+        assert!(state.pending_delete.is_none());
+        assert!(!state.running);
+        assert!(
+            state.queued_messages.is_empty(),
+            "the rejected prompt is not queued for a deleted session"
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_none());
+        assert_ne!(state.thread.id, thread_id);
+    }
+
+    #[test]
+    fn another_background_turn_does_not_consume_a_pending_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let deleted_id = state.thread.id.clone();
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "second".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let third = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "third".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        remember_open_thread(&mut state, &second);
+        remember_open_thread(&mut state, &third);
+        state.pending_delete = Some(PendingDelete {
+            thread_id: deleted_id.clone(),
+            title: "test".into(),
+        });
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for thread_id in [&second.id, &third.id] {
+            apply_engine_event(
+                &mut state,
+                &store,
+                EngineEvent::TurnFinished {
+                    thread_id: thread_id.clone(),
+                    ok: true,
+                    error: None,
+                    phase: TurnPhase::Completed,
+                },
+                &engine_command_sender,
+            );
+            assert_eq!(
+                state.pending_delete,
+                Some(PendingDelete {
+                    thread_id: deleted_id.clone(),
+                    title: "test".into(),
+                })
+            );
+            assert!(store
+                .lock()
+                .unwrap()
+                .get_thread(&deleted_id)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn pending_delete_survives_tab_switch_and_settles_in_background() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let deleted_id = state.thread.id.clone();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        remember_open_thread(&mut state, &other);
+        state.running = true;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(state.pending_delete.is_some());
+        switch_open_tab(&mut state, &store, 1);
+        assert_eq!(state.thread.id, other.id);
+        assert!(!state.running);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: deleted_id.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &engine_command_sender,
+        );
+        assert!(state.pending_delete.is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&deleted_id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&other.id)
+            .unwrap()
+            .is_some());
+        assert_eq!(state.thread.id, other.id);
+        assert_eq!(state.notice.as_deref(), Some("deleted test"));
+        assert!(state.open_tabs.iter().all(|tab| tab.id() != deleted_id));
+    }
+
+    #[test]
+    fn delete_confirmation_refuses_enter_until_the_full_warning_fits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.overlay = Overlay::DeleteConfirm {
+            thread_id: thread_id.clone(),
+            title: "test".into(),
+            selected: 0,
+        };
+        let narrow = buffer_lines(&render_state(&state, 50, 20)).join("\n");
+        assert!(narrow.contains("Resize to review"), "{narrow}");
+        assert!(!state.delete_confirm_fits.get());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::DeleteConfirm { .. }));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("resize to review"),
+            "{:?}",
+            state.notice
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_some());
+
+        let wide = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(state.delete_confirm_fits.get());
+        assert!(wide.contains("Delete this session?"), "{wide}");
+        assert!(wide.contains("test ("), "{wide}");
+
+        state.overlay = Overlay::DeleteConfirm {
+            thread_id: thread_id.clone(),
+            title: "a very long thread title ".repeat(8),
+            selected: 0,
+        };
+        let _ = buffer_lines(&render_state(&state, 120, 30));
+        assert!(
+            !state.delete_confirm_fits.get(),
+            "the resolved target identity is part of the fit check"
+        );
+        let _ = buffer_lines(&render_state(&state, 220, 30));
+        assert!(state.delete_confirm_fits.get());
+        state.overlay = Overlay::DeleteConfirm {
+            thread_id: thread_id.clone(),
+            title: "test".into(),
+            selected: 0,
+        };
+        let _ = buffer_lines(&render_state(&state, 120, 30));
+
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn delete_removes_saved_side_chat_tabs_and_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let parent_id = state.thread.id.clone();
+        let child = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "side".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .mark_side_chat(&child.id, &parent_id)
+            .unwrap();
+        remember_open_thread(&mut state, &child);
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&parent_id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&child.id)
+            .unwrap()
+            .is_none());
+        assert!(state
+            .open_tabs
+            .iter()
+            .all(|tab| tab.id() != parent_id && tab.id() != child.id));
+        assert!(!state.open_tabs.is_empty());
+        assert_ne!(state.thread.id, parent_id);
+        assert_ne!(state.thread.id, child.id);
+    }
+
+    #[test]
+    fn refused_background_delete_clears_the_finished_run_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        let side = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "side".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .mark_side_chat(&side.id, &source_id)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .start_turn_record(&side.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        remember_open_thread(&mut state, &other);
+        state.running = true;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        open_delete_confirmation(&mut state, &store, &engine_command_sender);
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(state.pending_delete.is_some());
+        let other_index = state
+            .open_tabs
+            .iter()
+            .position(|tab| tab.id() == other.id)
+            .unwrap();
+        switch_open_tab(&mut state, &store, other_index);
+        assert!(
+            state
+                .background_runs
+                .get(&source_id)
+                .is_some_and(|run| run.running),
+            "the source keeps its background run state while another tab is active"
+        );
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: source_id.clone(),
+                ok: false,
+                error: Some("interrupted".into()),
+                phase: TurnPhase::Interrupted,
+            },
+            &engine_command_sender,
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&source_id)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("cannot delete test: a turn is running")
+        );
+        assert!(
+            state
+                .background_runs
+                .get(&source_id)
+                .is_none_or(|run| !run.running && !run.submit_pending),
+            "a refused background delete clears the finished run flags"
+        );
+
+        let source_index = state
+            .open_tabs
+            .iter()
+            .position(|tab| tab.id() == source_id)
+            .unwrap();
+        switch_open_tab(&mut state, &store, source_index);
+        assert_eq!(state.thread.id, source_id);
+        assert!(
+            !state.running && !state.submit_pending,
+            "the finished source does not restore as running"
+        );
+    }
+
+    #[test]
+    fn delete_refuses_a_running_shell_for_inactive_and_side_chat_targets() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let active_id = state.thread.id.clone();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let side = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "side".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .mark_side_chat(&side.id, &other.id)
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let other_prefix = &other.id[..8];
+
+        state.shell_running = true;
+        state.shell_thread_id = Some(active_id.clone());
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the running shell command before deleting test")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        state.shell_thread_id = Some(other.id.clone());
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/delete {other_prefix}"),
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the running shell command before deleting other")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        state.shell_thread_id = Some(side.id.clone());
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/delete {other_prefix}"),
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the running shell command before deleting other")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+
+        state.shell_thread_id = Some(other.id.clone());
+        perform_delete_thread(&mut state, &store, &other.id, "other", false);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the running shell command before deleting other")
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&other.id)
+            .unwrap()
+            .is_some());
+
+        state.shell_running = false;
+        state.shell_thread_id = None;
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/delete {other_prefix}"),
+        );
+        assert!(matches!(state.overlay, Overlay::DeleteConfirm { .. }));
+    }
+
+    #[test]
+    fn deleting_a_source_while_its_side_chat_is_active_leaves_a_live_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        let side = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "side".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .mark_side_chat(&side.id, &source_id)
+            .unwrap();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        remember_open_thread(&mut state, &side);
+        remember_open_thread(&mut state, &other);
+        let side_index = state
+            .open_tabs
+            .iter()
+            .position(|tab| tab.id() == side.id)
+            .unwrap();
+        switch_open_tab(&mut state, &store, side_index);
+        assert_eq!(state.thread.id, side.id);
+        state.set_input("unsent side chat draft".into());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/delete {}", &source_id[..8]),
+        );
+        assert!(matches!(state.overlay, Overlay::DeleteConfirm { .. }));
+        let _ = buffer_lines(&render_state(&state, 120, 30));
+        assert!(state.delete_confirm_fits.get());
+        confirm_delete_choice(&mut state, &store, &engine_command_sender);
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&source_id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&side.id)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&other.id)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state.thread.id, other.id,
+            "the surviving tab becomes active instead of a deleted side chat"
+        );
+        assert_eq!(state.open_tabs.len(), 1);
+        assert_eq!(state.open_tabs[0].id(), other.id);
+        assert!(
+            state.input.is_empty(),
+            "the deleted side chat's unsent draft is cleared"
+        );
+        assert_eq!(state.notice.as_deref(), Some("deleted test"));
+    }
+
+    #[test]
+    fn delete_waits_for_orchestration_rewind_compaction_and_sign_out() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.orchestration_pending = true;
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the orchestration to finish before deleting test")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        state.orchestration_pending = false;
+
+        state.native_rewind_running = true;
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the native rewind to finish before deleting test")
+        );
+        state.native_rewind_running = false;
+
+        state.compact_running = true;
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("wait for the native compaction to finish before deleting test")
+        );
+        state.compact_running = false;
+
+        state.pending_logout = Some(PendingLogout {
+            provider: ProviderId::Codex,
+            thread_id: None,
+        });
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("a sign-out is already pending")
+        );
+        state.pending_logout = None;
+
+        state.pending_delete = Some(PendingDelete {
+            thread_id: thread_id.clone(),
+            title: "test".into(),
+        });
+        handle_command(&mut state, &store, &engine_command_sender, "/delete");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("a delete is already waiting for a turn to stop")
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/logout codex");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("a delete is waiting for a turn to stop")
+        );
+    }
+
+    #[test]
+    fn delete_completions_offer_this_and_project_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.input = "/delete ".to_string();
+        state.input_cursor = state.input.chars().count();
+        let suggestions = suggestions_for(&state);
+        let inserts: Vec<String> = suggestions
+            .iter()
+            .map(|suggestion| suggestion.insert.clone())
+            .collect();
+        assert!(inserts.contains(&"/delete this".to_string()), "{inserts:?}");
+        assert!(
+            inserts.contains(&format!("/delete {}", &other.id[..8])),
+            "{inserts:?}"
+        );
+        assert!(suggestions
+            .iter()
+            .all(|suggestion| !suggestion.description.contains('|')
+                && !suggestion.description.contains('·')));
     }
 
     #[test]

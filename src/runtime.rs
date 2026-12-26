@@ -2940,8 +2940,10 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             persist_tool_records(&store, thread_id, turn, key.clone(), &tool_records)
         };
         if let Err(error) = result {
-            turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
+            // Keep the turn nonterminal until its checkpoint lands, so a
+            // concurrent delete can never remove the thread in between.
             let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+            turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
             return Err(error);
         }
     }
@@ -2953,15 +2955,15 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             persist_subagent_records(&store, thread_id, turn, key.clone(), &subagent_records)
         };
         if let Err(error) = result {
-            turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
             let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+            turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
             return Err(error);
         }
     }
 
     if let Some(reason) = interrupted_slot.lock().unwrap().take() {
-        turn_ledger.settle(TurnPhase::Interrupted, Some(&reason));
         let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+        turn_ledger.settle(TurnPhase::Interrupted, Some(&reason));
         return Err(anyhow::anyhow!(reason));
     }
 
@@ -2975,8 +2977,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 &error,
             );
         }
-        turn_ledger.settle(phase_for_error(&error), Some(&error));
         let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+        turn_ledger.settle(phase_for_error(&error), Some(&error));
         return Err(anyhow::anyhow!("{error}"));
     }
 
@@ -3002,8 +3004,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     &message,
                 );
             }
-            turn_ledger.settle(phase, Some(&message));
             let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+            turn_ledger.settle(phase, Some(&message));
             return Err(anyhow::anyhow!(message));
         }
     };
@@ -4060,6 +4062,7 @@ mod tests {
         Complete,
         Fail,
         FailAfterEdit,
+        InterruptAfterEdit,
         Interrupt,
         Slow,
         Panic,
@@ -4117,6 +4120,16 @@ mod tests {
                     .unwrap();
                     let _ = emit.send(TurnEvent::TurnFailed {
                         error: "provider died after edits".into(),
+                    });
+                }
+                AdapterMode::InterruptAfterEdit => {
+                    std::fs::write(
+                        std::path::Path::new(&input.cwd).join("partial.txt"),
+                        "partial work\n",
+                    )
+                    .unwrap();
+                    let _ = emit.send(TurnEvent::TurnInterrupted {
+                        reason: Some("stopped by user".into()),
                     });
                 }
                 AdapterMode::Interrupt => {
@@ -9425,6 +9438,124 @@ mod tests {
             .map(|message| message.text)
             .unwrap_or_default();
         assert!(diff.contains("partial.txt"), "{diff}");
+    }
+
+    async fn checkpoint_phase_shows_the_turn_still_open(
+        mode: AdapterMode,
+        expected: TurnPhase,
+    ) {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "checkpoint@example.com"]);
+        git(&["config", "user.name", "checkpoint"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("README.md"), "# repo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let db_path = home.path().join("baton.sqlite");
+        let store: SharedStore =
+            Arc::new(Mutex::new(BatonStore::open(&db_path).unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "checkpoint ordering".into(),
+                cwd: repo.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE phase_at_diff (phase TEXT);
+                 CREATE TRIGGER capture_phase_before_diff BEFORE INSERT ON messages
+                 WHEN NEW.role = 'diff'
+                 BEGIN
+                   INSERT INTO phase_at_diff (phase)
+                   SELECT phase FROM turns WHERE thread_id = NEW.thread_id AND turn = NEW.turn;
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ScriptAdapter { mode },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let result = execute_turn(ExecuteTurn {
+            store: &store,
+            home: home.path(),
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id: &thread.id,
+            text: "hello",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            handoff_declined: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: &turn_sender,
+        })
+        .await;
+        assert!(result.is_err(), "the scripted turn ends in error");
+
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let phases: Vec<String> = db
+            .prepare("SELECT phase FROM phase_at_diff ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            phases,
+            vec!["running".to_string()],
+            "the thread stays deletable only after its checkpoint lands"
+        );
+        let record = store
+            .lock()
+            .unwrap()
+            .get_turn_record(&thread.id, 1)
+            .unwrap()
+            .expect("turn record");
+        assert_eq!(record.phase, expected);
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_records_its_checkpoint_before_settling() {
+        checkpoint_phase_shows_the_turn_still_open(AdapterMode::FailAfterEdit, TurnPhase::Failed)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_turn_records_its_checkpoint_before_settling() {
+        checkpoint_phase_shows_the_turn_still_open(
+            AdapterMode::InterruptAfterEdit,
+            TurnPhase::Interrupted,
+        )
+        .await;
     }
 
     #[test]

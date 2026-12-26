@@ -97,7 +97,10 @@ import {
   activeFileMention,
   applyFileMention,
   composerFieldRows,
+  composerSelectionKey,
   composerSendState,
+  effortsForModel,
+  pickComposerValue,
   resolveComposerSelection,
   shouldQueueSubmit,
   type ComposerCatalog,
@@ -173,6 +176,7 @@ import {
   type GitSettings,
   type GitWorkflowStatus,
   type Harness,
+  type HarnessProfile,
   type LocalImportReport,
   type Message,
   type MessagesPage,
@@ -479,8 +483,10 @@ export function App() {
   const [harnesses, setHarnesses] = useState<Harness[]>([]);
   const [selected, setSelected] = useState("");
   const [models, setModels] = useState<string[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
   const [model, setModel] = useState("");
-  const [efforts, setEfforts] = useState<string[]>([]);
+  const [providerEfforts, setProviderEfforts] = useState<string[]>([]);
+  const [modelEfforts, setModelEfforts] = useState<Record<string, string[]>>({});
   const [effort, setEffort] = useState("default");
   const [apiKey, setApiKey] = useState("");
   const [cwd, setCwd] = useState("");
@@ -818,6 +824,27 @@ export function App() {
   const activeProviderProfiles = profileCatalog?.providers.find(
     (entry) => entry.id === selected,
   );
+  const activeProfile =
+    activeProviderProfiles?.active ?? selectedHarness?.profile ?? "default";
+  const selectedProfiles: HarnessProfile[] =
+    activeProviderProfiles?.profiles && activeProviderProfiles.profiles.length > 0
+      ? activeProviderProfiles.profiles
+      : selectedHarness
+        ? [
+            {
+              name: activeProfile,
+              active: true,
+              status: "ready",
+              cooldown_until: null,
+              mode: selectedHarness.auth.mode,
+              description: selectedHarness.auth.description,
+              model: selectedHarness.model ?? "",
+              codex_profile: null,
+              api_key_present: selectedHarness.auth.api_key_present,
+            },
+          ]
+        : [];
+  const efforts = effortsForModel(model, providerEfforts, modelEfforts);
   const authNotice = harnessAuthNotice(selectedHarness, activeProviderProfiles);
   const activeCwd = (thread?.cwd ?? cwd).trim();
   const taskCwd = (
@@ -1195,11 +1222,19 @@ export function App() {
             : undefined) ?? catalog.harnesses[0];
         if (initialHarness) {
           setSelected(initialHarness.id);
-          const remembered = savedSelections[initialHarness.id];
-          await loadHarness(initialHarness, {
-            model: storedThread?.model ?? remembered?.model,
-            effort: storedThread?.effort ?? remembered?.effort,
-          });
+          const initialKey = composerSelectionKey(
+            initialHarness.id,
+            initialHarness.profile,
+          );
+          const remembered = savedSelections[initialKey];
+          await loadHarness(
+            initialHarness,
+            {
+              model: storedThread?.model ?? remembered?.model,
+              effort: storedThread?.effort ?? remembered?.effort,
+            },
+            initialHarness.profile,
+          );
         }
         void request<LocalImportReport>("local-import", {})
           .then(async (report) => {
@@ -1421,26 +1456,74 @@ export function App() {
     );
   }
 
-  async function useProfile(provider: string) {
-    const profile = profileForms[provider] ?? "default";
+  async function refreshProfiles() {
+    try {
+      const catalog = await request<ProfileCatalog>("profiles", {
+        cwd: cwd || undefined,
+      });
+      applyProfiles(catalog);
+      return catalog;
+    } catch {
+      return null;
+    }
+  }
+
+  async function switchProfile(provider: string, profile: string) {
     setProfileBusy(provider);
     setProfileMessage(null);
+    const isCurrentHarness = provider === selected;
+    if (isCurrentHarness) {
+      setModelsLoading(true);
+      setModels([]);
+    }
     try {
       const catalog = await request<ProfileCatalog>("profile-use", {
         provider,
         profile,
+        cwd: cwd || undefined,
       });
       applyProfiles(catalog);
-      await refreshHarnesses();
-      const codexProfile = catalog.providers
+      const updatedHarnesses = await refreshHarnesses();
+      const targetHarness =
+        updatedHarnesses.find((entry) => entry.id === provider) ??
+        harnesses.find((entry) => entry.id === provider);
+      const selectedProfileRow = catalog.providers
         .find((entry) => entry.id === provider)
-        ?.profiles.find((entry) => entry.name === profile)?.codex_profile;
+        ?.profiles.find((entry) => entry.name === profile);
+      if (isCurrentHarness && targetHarness) {
+        const key = composerSelectionKey(provider, profile);
+        const remembered = harnessSelections.current[key];
+        const preview =
+          remembered?.model?.trim() ||
+          selectedProfileRow?.model?.trim() ||
+          targetHarness.model?.trim() ||
+          "";
+        if (preview) setModel(preview);
+        const selection = await loadHarness(targetHarness, remembered, profile);
+        if (selection) {
+          rememberHarnessSelection(key, selection.model, selection.effort);
+          if (thread) {
+            await persistThreadConfig({
+              provider,
+              model: selection.model,
+              effort: selection.effort,
+            });
+          }
+        }
+      }
+      const codexProfile = selectedProfileRow?.codex_profile;
       setProfileMessage(profileSwitchMessage(provider, profile, codexProfile));
     } catch (caught) {
       setProfileMessage(String(caught));
+      if (isCurrentHarness) setModelsLoading(false);
     } finally {
       setProfileBusy(null);
     }
+  }
+
+  async function useProfile(provider: string) {
+    const profile = profileForms[provider] ?? "default";
+    await switchProfile(provider, profile);
   }
 
   useEffect(() => {
@@ -2805,17 +2888,26 @@ export function App() {
         ? launchDefaults.harness
         : selected;
     const harness = harnesses.find((entry) => entry.id === harnessId);
-    const remembered = harnessSelections.current[harnessId];
+    const harnessProfile =
+      profileCatalog?.providers.find((entry) => entry.id === harnessId)?.active ??
+      harness?.profile ??
+      "default";
+    const remembered =
+      harnessSelections.current[composerSelectionKey(harnessId, harnessProfile)];
     const preferredModel =
       settings?.model || launchDefaults.model || remembered?.model || "";
     const preferredEffort =
       settings?.effort || launchDefaults.effort || remembered?.effort || "";
     if (harness) {
       setSelected(harness.id);
-      void loadHarness(harness, {
-        model: preferredModel,
-        effort: preferredEffort,
-      });
+      void loadHarness(
+        harness,
+        {
+          model: preferredModel,
+          effort: preferredEffort,
+        },
+        harnessProfile,
+      );
     } else {
       if (preferredModel) setModel(preferredModel);
       if (preferredEffort) setEffort(preferredEffort);
@@ -3210,11 +3302,20 @@ export function App() {
     const harness = harnesses.find((entry) => entry.id === summary.provider);
     if (!harness) return;
     setSelected(harness.id);
-    const remembered = harnessSelections.current[harness.id];
-    await loadHarness(harness, {
-      model: summary.model ?? remembered?.model,
-      effort: summary.effort ?? remembered?.effort,
-    });
+    const harnessProfile =
+      profileCatalog?.providers.find((entry) => entry.id === harness.id)?.active ??
+      harness.profile ??
+      "default";
+    const remembered =
+      harnessSelections.current[composerSelectionKey(harness.id, harnessProfile)];
+    await loadHarness(
+      harness,
+      {
+        model: summary.model ?? remembered?.model,
+        effort: summary.effort ?? remembered?.effort,
+      },
+      harnessProfile,
+    );
   }
 
   async function openThreadById(threadId: string, recordHistory: boolean) {
@@ -3281,11 +3382,14 @@ export function App() {
   async function loadHarness(
     harness: Harness,
     preferred: { model?: string | null; effort?: string | null } = {},
+    profileOverride?: string,
   ) {
     setError(null);
+    setModelsLoading(true);
     const token = ++harnessLoad.current;
     try {
       let catalog: ComposerCatalog;
+      let nextModelEfforts: Record<string, string[]> = {};
       if (harness.kind === "configured") {
         catalog = {
           models: harness.model ? [harness.model] : [],
@@ -3293,25 +3397,40 @@ export function App() {
           efforts: harness.effort.values,
         };
       } else {
+        const requestedProfile =
+          profileOverride ??
+          profileCatalog?.providers.find((entry) => entry.id === harness.id)?.active ??
+          harness.profile;
         const [modelCatalog, effortCatalog] = await Promise.all([
-          request<ModelCatalog>("models", { provider: harness.id }),
+          request<ModelCatalog>("models", {
+            provider: harness.id,
+            cwd: cwd || undefined,
+            profile: requestedProfile || undefined,
+          }),
           request<EffortCatalog>("efforts", { provider: harness.id }),
         ]);
+        nextModelEfforts = modelCatalog.model_efforts ?? {};
         catalog = {
           models: modelCatalog.models,
           current: modelCatalog.current,
           efforts: effortCatalog.effort.values,
+          modelEfforts: nextModelEfforts,
         };
       }
       if (token !== harnessLoad.current) return null;
       const selection = resolveComposerSelection(catalog, preferred);
       setModels(selection.models);
       setModel(selection.model);
-      setEfforts(selection.efforts);
+      setProviderEfforts(catalog.efforts);
+      setModelEfforts(nextModelEfforts);
       setEffort(selection.effort);
+      setModelsLoading(false);
       return selection;
     } catch (caught) {
-      if (token === harnessLoad.current) setError(String(caught));
+      if (token === harnessLoad.current) {
+        setError(String(caught));
+        setModelsLoading(false);
+      }
       return null;
     }
   }
@@ -3413,13 +3532,18 @@ export function App() {
 
   async function switchHarness(harness: Harness) {
     setSelected(harness.id);
-    const remembered = harnessSelections.current[harness.id];
+    const harnessProfile =
+      profileCatalog?.providers.find((entry) => entry.id === harness.id)?.active ??
+      harness.profile ??
+      "default";
+    const selectionKey = composerSelectionKey(harness.id, harnessProfile);
+    const remembered = harnessSelections.current[selectionKey];
     const previewModel = harnessPreviewModel(harness, remembered);
     setModel(previewModel);
     if (remembered?.effort) setEffort(remembered.effort);
-    const selection = await loadHarness(harness, remembered);
+    const selection = await loadHarness(harness, remembered, harnessProfile);
     if (!selection) return;
-    rememberHarnessSelection(harness.id, selection.model, selection.effort);
+    rememberHarnessSelection(selectionKey, selection.model, selection.effort);
     if (thread) {
       await persistThreadConfig({
         provider: harness.id,
@@ -3430,14 +3554,25 @@ export function App() {
   }
 
   function changeModel(nextModel: string) {
+    const nextEfforts = effortsForModel(nextModel, providerEfforts, modelEfforts);
+    const nextEffort = pickComposerValue(nextEfforts, effort);
+    const selectionKey = composerSelectionKey(selected, activeProfile);
     setModel(nextModel);
-    rememberHarnessSelection(selected, nextModel, effort);
-    if (thread) void persistThreadConfig({ model: nextModel });
+    if (nextEffort !== effort) setEffort(nextEffort);
+    rememberHarnessSelection(selectionKey, nextModel, nextEffort);
+    if (thread) {
+      void persistThreadConfig(
+        nextEffort !== effort
+          ? { model: nextModel, effort: nextEffort }
+          : { model: nextModel },
+      );
+    }
   }
 
   function changeEffort(nextEffort: string) {
+    const selectionKey = composerSelectionKey(selected, activeProfile);
     setEffort(nextEffort);
-    rememberHarnessSelection(selected, model, nextEffort);
+    rememberHarnessSelection(selectionKey, model, nextEffort);
     if (thread) void persistThreadConfig({ effort: nextEffort });
   }
 
@@ -8902,12 +9037,20 @@ export function App() {
                   <ComposerPicker
                     harnesses={harnesses}
                     harness={selected}
+                    profiles={selectedProfiles}
+                    profile={activeProfile}
+                    profileBusy={profileBusy === selected}
                     model={model}
                     models={models}
+                    modelsLoading={modelsLoading}
                     effort={effort}
                     efforts={efforts}
                     effortSupported={selectedHarness?.effort.supported ?? true}
+                    onOpen={() => {
+                      void refreshProfiles();
+                    }}
                     onHarness={(harness) => void switchHarness(harness)}
+                    onProfile={(nextProfile) => void switchProfile(selected, nextProfile)}
                     onModel={changeModel}
                     onEffort={changeEffort}
                   />

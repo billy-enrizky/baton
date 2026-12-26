@@ -293,6 +293,8 @@ const CODEX_PROFILE_ARRAY_KEYS: [&str; 1] = ["project_doc_fallback_filenames"];
 pub struct CodexProfile {
     /// The profile's `model`, trimmed and non-empty when present.
     pub model: Option<String>,
+    /// Resolved `model_catalog_json` path when the profile declares one.
+    pub model_catalog_json: Option<PathBuf>,
     /// Sorted `key=value` arguments ready for repeated `-c` flags.
     pub args: Vec<String>,
 }
@@ -522,6 +524,7 @@ fn codex_profile_values_from_value(
     };
     let mut args = Vec::new();
     let mut model = None;
+    let mut model_catalog_json = None;
     for (key, entry) in table {
         let sanitized = codex_profile_error_key(key);
         if CODEX_PROFILE_STRING_KEYS.contains(&key.as_str()) {
@@ -535,14 +538,19 @@ fn codex_profile_values_from_value(
                 model = Some(text.clone());
             }
             if key == "model_catalog_json" {
-                if text.trim().is_empty() {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
-                if Path::new(&text).is_relative() {
+                let resolved = if Path::new(trimmed).is_relative() {
                     // A native profile resolves its catalog path against
                     // CODEX_HOME; CLI overrides resolve against the thread cwd.
-                    text = codex_home.join(&text).to_string_lossy().into_owned();
-                }
+                    codex_home.join(trimmed)
+                } else {
+                    PathBuf::from(trimmed)
+                };
+                text = resolved.to_string_lossy().into_owned();
+                model_catalog_json = Some(resolved);
             }
             args.push(format!("{key}={}", toml::Value::String(text)));
             continue;
@@ -623,7 +631,43 @@ fn codex_profile_values_from_value(
     }
     args.sort();
     codex_profile_check_arg_budget(profile, &args)?;
-    Ok(CodexProfile { model, args })
+    Ok(CodexProfile {
+        model,
+        model_catalog_json,
+        args,
+    })
+}
+
+/// Resolves `model_catalog_json` for either a named native Codex profile or
+/// the default `~/.codex/config.toml`. Returns `None` when absent, unreadable,
+/// or unsafe.
+pub fn codex_model_catalog_path(codex_home: &Path, codex_profile: Option<&str>) -> Option<PathBuf> {
+    if let Some(profile) = codex_profile {
+        return codex_profile_values(codex_home, profile)
+            .ok()?
+            .model_catalog_json;
+    }
+    let path = codex_home.join("config.toml");
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > 256 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let value: toml::Value = toml::from_str(&text).ok()?;
+    let raw = value
+        .as_table()?
+        .get("model_catalog_json")?
+        .as_str()?
+        .trim();
+    if raw.is_empty() || raw.len() > CODEX_PROFILE_VALUE_LIMIT {
+        return None;
+    }
+    let candidate = Path::new(raw);
+    Some(if candidate.is_relative() {
+        codex_home.join(candidate)
+    } else {
+        candidate.to_path_buf()
+    })
 }
 
 fn codex_profile_check_arg_budget(profile: &str, args: &[String]) -> Result<()> {

@@ -205,6 +205,7 @@ writeFileSync(
     profiles: {
       codex: {
         work: { mode: "subscription", codexProfile: "litellm-ergo" },
+        ergo: { mode: "subscription", codexProfile: "ergo-catalog" },
         personal: { mode: "api", apiKeyEnv: "BATON_PROFILE_TEST_KEY" },
       },
     },
@@ -277,6 +278,30 @@ writeFileSync(
 writeFileSync(
   join(codexHome, "litellm-ergo.config.toml"),
   'model_provider = "litellm"\nmodel = "gpt-fixture-native"\n',
+);
+const ergoCatalogPath = join(codexHome, "ergo-catalog.json");
+writeFileSync(
+  ergoCatalogPath,
+  JSON.stringify({
+    models: [
+      {
+        slug: "rits/ergo-fixture",
+        supported_reasoning_levels: [
+          { effort: "low" },
+          { effort: "high" },
+          { effort: "max" },
+        ],
+      },
+      {
+        slug: "rits/flash-fixture",
+        supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }],
+      },
+    ],
+  }),
+);
+writeFileSync(
+  join(codexHome, "ergo-catalog.config.toml"),
+  `model_provider = "litellm"\nmodel = "rits/ergo-fixture"\nmodel_catalog_json = ${JSON.stringify(ergoCatalogPath)}\n`,
 );
 const codexSessionDir = join(codexHome, "sessions", "2026", "12", "23");
 mkdirSync(codexSessionDir, { recursive: true });
@@ -737,7 +762,7 @@ async function openComposerPicker(page: import("playwright").Page) {
 
 async function composerTrigger(
   page: import("playwright").Page,
-  attr: "harness" | "model" | "effort",
+  attr: "harness" | "profile" | "model" | "effort",
 ) {
   const value = await page
     .locator('[data-action="open-composer-picker"]')
@@ -774,6 +799,13 @@ async function selectModel(page: import("playwright").Page, model: string) {
     model,
     { timeout: 15000 },
   );
+  if (
+    (await page
+      .locator('[data-action="open-composer-picker"]')
+      .getAttribute("aria-expanded")) === "true"
+  ) {
+    await page.keyboard.press("Escape");
+  }
 }
 
 async function openSessionSettings(page: import("playwright").Page) {
@@ -1921,6 +1953,7 @@ try {
     { timeout: 15000 },
   );
   await openComposerPicker(workspace);
+  await workspace.locator("[data-picker-model]").first().waitFor({ timeout: 15000 });
   const codexModels = await workspace
     .locator("[data-picker-model]")
     .evaluateAll((options) =>
@@ -1933,6 +1966,14 @@ try {
     throw new Error(`codex model catalog is missing models: ${codexModels}`);
   }
   if (process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT) {
+    await workspace.waitForFunction(
+      () =>
+        !document
+          .querySelector(".composer-picker__profiles")
+          ?.textContent?.includes("Switching..."),
+      undefined,
+      { timeout: 15000 },
+    );
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await workspace.evaluate(() => window.scrollTo(0, 0));
@@ -2009,12 +2050,122 @@ try {
     { timeout: 15000 },
   );
   await openComposerPicker(workspace);
+  await workspace.locator("[data-picker-model]").first().waitFor({ timeout: 15000 });
   const modelCount = await workspace.locator("[data-picker-model]").count();
+  if (modelCount < 1) throw new Error("no models loaded for codex");
+  // Prove the 4-step cascade inside one open popover:
+  // Harness (codex) -> Profile (ergo) -> Model (rits/flash-fixture) -> Effort (medium).
+  await workspace.locator('[data-picker-profile="ergo"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-picker-profile="ergo"]').click();
+  await workspace.waitForFunction(
+    () => {
+      const models = Array.from(
+        document.querySelectorAll("[data-picker-model]"),
+        (el) => el.getAttribute("data-picker-model") ?? "",
+      );
+      return (
+        models.length === 2 &&
+        models.includes("rits/ergo-fixture") &&
+        models.includes("rits/flash-fixture") &&
+        !models.includes("gpt-6.3-astra")
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  const ergoEfforts = await workspace
+    .locator("[data-picker-effort]")
+    .evaluateAll((options) =>
+      options.map((option) => option.getAttribute("data-picker-effort") ?? ""),
+    );
+  if (!ergoEfforts.includes("max") || !ergoEfforts.includes("high")) {
+    throw new Error(`ergo model missing per-model efforts: ${ergoEfforts}`);
+  }
+  if (process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT) {
+    await workspace.waitForFunction(
+      () =>
+        !document
+          .querySelector(".composer-picker__profiles")
+          ?.textContent?.includes("Switching..."),
+      undefined,
+      { timeout: 15000 },
+    );
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.evaluate(() => window.scrollTo(0, 0));
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.locator('[data-picker-model="rits/flash-fixture"]').click();
+  // Popover stays open after model selection so effort can be chosen next,
+  // and efforts narrow strictly to rits/flash-fixture's supported levels.
+  await workspace.waitForFunction(
+    () => {
+      const efforts = Array.from(
+        document.querySelectorAll("[data-picker-effort]"),
+        (el) => el.getAttribute("data-picker-effort") ?? "",
+      );
+      return (
+        efforts.includes("medium") &&
+        efforts.includes("low") &&
+        !efforts.includes("max") &&
+        !efforts.includes("high")
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-picker-effort="medium"]').click();
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  if (
+    (await composerTrigger(workspace, "harness")) !== "codex" ||
+    (await composerTrigger(workspace, "profile")) !== "ergo" ||
+    (await composerTrigger(workspace, "model")) !== "rits/flash-fixture" ||
+    (await composerTrigger(workspace, "effort")) !== "medium"
+  ) {
+    throw new Error(
+      `4-step cascade trigger mismatch: ${JSON.stringify({
+        harness: await composerTrigger(workspace, "harness"),
+        profile: await composerTrigger(workspace, "profile"),
+        model: await composerTrigger(workspace, "model"),
+        effort: await composerTrigger(workspace, "effort"),
+      })}`,
+    );
+  }
+  const triggerProfilePill = (
+    await workspace.locator("[data-picker-trigger-profile]").textContent()
+  )?.trim();
+  if (triggerProfilePill !== "ergo") {
+    throw new Error(`expected trigger profile badge 'ergo', got ${triggerProfilePill}`);
+  }
+  const cascadeConfig = JSON.parse(
+    readFileSync(join(batonHome, "config.json"), "utf8"),
+  );
+  if (cascadeConfig.activeProfiles?.codex !== "ergo") {
+    throw new Error(
+      `composer profile cascade did not persist activeProfiles.codex: ${JSON.stringify(cascadeConfig)}`,
+    );
+  }
+  // Switch back to the default profile inside the picker so downstream tests start on default.
+  await openComposerPicker(workspace);
+  await workspace.locator('[data-picker-profile="default"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-profile") === "default" &&
+      document.querySelector('[data-picker-model="gpt-6.3-astra"]') !== null,
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.keyboard.press("Escape");
   await workspace
     .locator("[data-composer-picker]")
     .waitFor({ state: "detached", timeout: 15000 });
-  if (modelCount < 1) throw new Error("no models loaded for codex");
   await openSessionSettings(workspace);
   await workspace.locator('input[name="apiKey"]').fill("test-key");
   await workspace.locator('[data-action="save-api-key"]').click();

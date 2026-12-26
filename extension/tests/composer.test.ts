@@ -3,8 +3,10 @@ import {
   activeFileMention,
   applyFileMention,
   composerFieldRows,
+  composerSelectionKey,
   composerSendState,
   composerTriggerLabel,
+  effortsForModel,
   filterModelOptions,
   pickComposerValue,
   resolveComposerSelection,
@@ -68,13 +70,64 @@ describe("composer selection", () => {
     expect(filterModelOptions(models, "missing")).toEqual([]);
   });
 
+  test("narrows efforts to per-model reasoning levels and scopes remembered keys per profile", () => {
+    const modelEfforts = {
+      "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017": ["default", "low", "high", "max", "persistent"],
+      "rits/Amazon-FMR/Ergo": ["default", "low", "medium", "persistent"],
+    };
+    const selection = resolveComposerSelection(
+      {
+        models: [
+          "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "rits/Amazon-FMR/Ergo",
+        ],
+        current: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        efforts: ["default", "low", "medium", "high"],
+        modelEfforts,
+      },
+      { model: "rits/Amazon-FMR/Ergo", effort: "max" },
+    );
+    expect(selection.model).toBe("rits/Amazon-FMR/Ergo");
+    expect(selection.efforts).toEqual(["default", "low", "medium", "persistent"]);
+    expect(selection.effort).toBe("default");
+    expect(
+      effortsForModel("unknown-model", ["default", "high"], modelEfforts),
+    ).toEqual(["default", "high"]);
+    expect(composerSelectionKey("codex", "default")).toBe("codex");
+    expect(composerSelectionKey("codex", null)).toBe("codex");
+    expect(composerSelectionKey("codex", "litellm-ergo")).toBe("codex/litellm-ergo");
+  });
+
   test("formats the picker trigger labels", () => {
     expect(
-      composerTriggerLabel({ harness: "Codex", model: "gpt-6.3-astra", effort: "high" }),
-    ).toEqual({ harness: "Codex", model: "gpt-6.3-astra", effort: "high" });
+      composerTriggerLabel({
+        harness: "Codex",
+        profile: "litellm-ergo",
+        model: "gpt-6.3-astra",
+        effort: "high",
+      }),
+    ).toEqual({
+      harness: "Codex",
+      profile: "litellm-ergo",
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
+    expect(
+      composerTriggerLabel({
+        harness: "Codex",
+        profile: "default",
+        model: "gpt-6.3-astra",
+        effort: "high",
+      }),
+    ).toEqual({
+      harness: "Codex",
+      profile: "",
+      model: "gpt-6.3-astra",
+      effort: "high",
+    });
     expect(
       composerTriggerLabel({ harness: "", model: "", effort: "default" }),
-    ).toEqual({ harness: "Harness", model: "Default model", effort: "" });
+    ).toEqual({ harness: "Harness", profile: "", model: "Default model", effort: "" });
   });
 
   test("resolves the primary send state and label", () => {

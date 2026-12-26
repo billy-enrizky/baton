@@ -326,6 +326,80 @@ pub fn read_cached_catalog_tagged(
     cleaned_models(models)
 }
 
+/// Reads a Codex `model_catalog_json` file (`{ "models": [{ "slug" | "id",
+/// "supported_reasoning_levels": [{ "effort" }] }] }`) into bounded
+/// [`ModelListing`] entries. Rejects symlinks, non-files, and oversized files.
+pub fn read_codex_model_catalog(path: &Path) -> Vec<ModelListing> {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !metadata.file_type().is_file() || metadata.len() > MAX_MODEL_CACHE_BYTES {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(entries) = value
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| value.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut listings: Vec<ModelListing> = Vec::new();
+    for entry in entries {
+        let (raw_id, raw_efforts) = if let Some(id) = entry.as_str() {
+            (id, Vec::new())
+        } else if let Some(obj) = entry.as_object() {
+            let Some(id) = obj
+                .get("slug")
+                .or_else(|| obj.get("id"))
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let efforts = obj
+                .get("supported_reasoning_levels")
+                .and_then(serde_json::Value::as_array)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|level| {
+                            level
+                                .as_str()
+                                .or_else(|| {
+                                    level.get("effort").and_then(serde_json::Value::as_str)
+                                })
+                                .and_then(crate::types::normalize_reasoning_effort)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (id, efforts)
+        } else {
+            continue;
+        };
+        let id = raw_id.trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            continue;
+        }
+        if listings.iter().any(|existing| existing.id == id) {
+            continue;
+        }
+        listings.push(ModelListing {
+            id: id.to_string(),
+            efforts: raw_efforts,
+        });
+        if listings.len() == MAX_CACHED_MODELS {
+            break;
+        }
+    }
+    listings
+}
+
 /// The age of the last written cache, or `None` for a missing, old-format, or
 /// unreadable file. A missing timestamp is not guessed.
 pub fn read_cached_catalog_age_for(

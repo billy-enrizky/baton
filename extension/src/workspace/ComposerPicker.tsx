@@ -1,30 +1,52 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { CheckIcon, CubeIcon, MagnifyingGlassIcon } from "@radix-ui/react-icons";
-import type { Harness } from "./catalog";
+import type { Harness, HarnessProfile } from "./catalog";
 import { composerTriggerLabel, filterModelOptions } from "./composer";
 
 type ComposerPickerProps = {
   harnesses: Harness[];
   harness: string;
+  profiles: HarnessProfile[];
+  profile: string;
+  profileBusy?: boolean;
   model: string;
   models: string[];
+  modelsLoading?: boolean;
   effort: string;
   efforts: string[];
   effortSupported: boolean;
+  onOpen?: () => void;
   onHarness: (harness: Harness) => void;
+  onProfile: (profile: string) => void;
   onModel: (model: string) => void;
   onEffort: (effort: string) => void;
 };
 
+function profileSubtext(entry: HarnessProfile): string {
+  const parts: string[] = [];
+  if (entry.codex_profile && entry.codex_profile !== entry.name) {
+    parts.push(`codex: ${entry.codex_profile}`);
+  }
+  if (entry.status === "signed_out") parts.push("signed out");
+  else if (entry.status === "cooling") parts.push("cooling");
+  return parts.join(" · ");
+}
+
 export function ComposerPicker({
   harnesses,
   harness,
+  profiles,
+  profile,
+  profileBusy = false,
   model,
   models,
+  modelsLoading = false,
   effort,
   efforts,
   effortSupported,
+  onOpen,
   onHarness,
+  onProfile,
   onModel,
   onEffort,
 }: ComposerPickerProps) {
@@ -34,13 +56,22 @@ export function ComposerPicker({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = onOpen;
 
   const harnessLabel = harnesses.find((entry) => entry.id === harness)?.name ?? harness;
-  const labels = composerTriggerLabel({ harness: harnessLabel, model, effort });
+  const activeProfile = profile || "default";
+  const labels = composerTriggerLabel({
+    harness: harnessLabel,
+    profile: activeProfile,
+    model,
+    effort,
+  });
   const visibleModels = useMemo(() => filterModelOptions(models, query), [models, query]);
 
   useEffect(() => {
     if (!open) return;
+    onOpenRef.current?.();
     searchRef.current?.focus();
   }, [open]);
 
@@ -50,10 +81,24 @@ export function ComposerPicker({
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
         setOpen(false);
         setQuery("");
+        setActiveIndex(0);
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+        setQuery("");
+        setActiveIndex(0);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointer);
-    return () => document.removeEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [open]);
 
   function close() {
@@ -65,7 +110,9 @@ export function ComposerPicker({
 
   function chooseModel(next: string) {
     onModel(next);
-    close();
+    if (!effortSupported) {
+      close();
+    }
   }
 
   function chooseEffort(next: string) {
@@ -100,6 +147,13 @@ export function ComposerPicker({
     }
   }
 
+  const ariaSummary = [
+    `Harness ${labels.harness}`,
+    labels.profile ? `profile ${labels.profile}` : "profile default",
+    `model ${labels.model}`,
+    `effort ${labels.effort || "default"}`,
+  ].join(", ");
+
   return (
     <div className="composer-picker" ref={rootRef} data-composer-picker-root>
       <button
@@ -108,15 +162,21 @@ export function ComposerPicker({
         className="composer-picker__trigger"
         data-action="open-composer-picker"
         data-harness={harness}
+        data-profile={activeProfile}
         data-model={model}
         data-effort={effort}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={`Harness ${labels.harness}, model ${labels.model}, effort ${labels.effort || "default"}`}
+        aria-label={ariaSummary}
         onClick={() => setOpen((value) => !value)}
       >
         <CubeIcon aria-hidden width={12} height={12} />
         <span className="composer-picker__trigger-harness">{labels.harness}</span>
+        {labels.profile ? (
+          <span className="composer-picker__trigger-profile" data-picker-trigger-profile>
+            {labels.profile}
+          </span>
+        ) : null}
         <span className="composer-picker__trigger-model">{labels.model}</span>
         {labels.effort ? (
           <span className="composer-picker__trigger-effort">{labels.effort}</span>
@@ -126,7 +186,7 @@ export function ComposerPicker({
         <div
           className="composer-picker__popover"
           role="dialog"
-          aria-label="Harness, model, and effort"
+          aria-label="Harness, profile, model, and effort"
           data-composer-picker
           onKeyDown={(event) => {
             if (event.key === "Escape") {
@@ -135,37 +195,93 @@ export function ComposerPicker({
             }
           }}
         >
-          <div
-            className="composer-picker__column composer-picker__harnesses"
-            role="listbox"
-            aria-label="Harness"
-          >
-            {harnesses.length === 0 ? (
-              <p className="composer-picker__empty">Loading harnesses...</p>
-            ) : (
-              harnesses.map((entry) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  role="option"
-                  aria-selected={entry.id === harness}
-                  data-picker-harness={entry.id}
-                  className="composer-picker__row"
-                  onClick={() => {
-                    onHarness(entry);
-                    setQuery("");
-                    setActiveIndex(0);
-                  }}
-                >
-                  <span className="composer-picker__row-label">{entry.name}</span>
-                  {entry.id === harness ? (
-                    <CheckIcon aria-hidden width={12} height={12} />
-                  ) : null}
-                </button>
-              ))
-            )}
+          <div className="composer-picker__column composer-picker__harnesses">
+            <div className="composer-picker__col-head">
+              <span>Harness</span>
+            </div>
+            <div className="composer-picker__list" role="listbox" aria-label="Harness">
+              {harnesses.length === 0 ? (
+                <p className="composer-picker__empty">Loading harnesses...</p>
+              ) : (
+                harnesses.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    role="option"
+                    aria-selected={entry.id === harness}
+                    data-picker-harness={entry.id}
+                    className="composer-picker__row"
+                    onClick={() => {
+                      onHarness(entry);
+                      setQuery("");
+                      setActiveIndex(0);
+                    }}
+                  >
+                    <span className="composer-picker__row-label">{entry.name}</span>
+                    {entry.id === harness ? (
+                      <CheckIcon aria-hidden width={12} height={12} />
+                    ) : null}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+          <div className="composer-picker__column composer-picker__profiles">
+            <div className="composer-picker__col-head">
+              <span>Profile</span>
+              {profileBusy ? (
+                <span className="composer-picker__col-meta">Switching...</span>
+              ) : null}
+            </div>
+            <div className="composer-picker__list" role="listbox" aria-label="Profile">
+              {profiles.length === 0 ? (
+                <p className="composer-picker__empty">Default profile</p>
+              ) : (
+                profiles.map((entry) => {
+                  const selected = entry.name === activeProfile;
+                  const subtext = profileSubtext(entry);
+                  const cooling = entry.status === "cooling";
+                  const blocked = profileBusy || cooling;
+                  return (
+                    <button
+                      key={entry.name}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      aria-disabled={blocked ? "true" : undefined}
+                      data-picker-profile={entry.name}
+                      data-profile-status={entry.status}
+                      disabled={cooling}
+                      title={entry.description || entry.name}
+                      className="composer-picker__row composer-picker__row--profile"
+                      onClick={() => {
+                        if (selected || blocked) return;
+                        onProfile(entry.name);
+                        setQuery("");
+                        setActiveIndex(0);
+                        searchRef.current?.focus();
+                      }}
+                    >
+                      <span className="composer-picker__row-stack">
+                        <span className="composer-picker__row-label">{entry.name}</span>
+                        {subtext ? (
+                          <span className="composer-picker__row-sub">{subtext}</span>
+                        ) : null}
+                      </span>
+                      {selected ? (
+                        <CheckIcon aria-hidden width={12} height={12} />
+                      ) : null}
+                    </button>
+                  );
+                })
+              )}
+            </div>
           </div>
           <div className="composer-picker__column composer-picker__models">
+            <div className="composer-picker__col-head">
+              <span>Model</span>
+              <span className="composer-picker__col-meta">{activeProfile}</span>
+            </div>
             <label className="composer-picker__search">
               <MagnifyingGlassIcon aria-hidden width={13} height={13} />
               <input
@@ -182,7 +298,7 @@ export function ComposerPicker({
                 onKeyDown={onSearchKeyDown}
               />
             </label>
-            {models.length === 0 ? (
+            {modelsLoading || models.length === 0 ? (
               <p className="composer-picker__empty">Loading models...</p>
             ) : visibleModels.length === 0 ? (
               <p className="composer-picker__empty">No models match this search.</p>
@@ -211,9 +327,11 @@ export function ComposerPicker({
             )}
           </div>
           <div className="composer-picker__column composer-picker__efforts">
-            <div className="composer-picker__effort-head">
+            <div className="composer-picker__col-head">
               <span>Effort</span>
-              <span className="composer-picker__effort-model">{model || "default"}</span>
+              <span className="composer-picker__col-meta" title={model || "default"}>
+                {model || "default"}
+              </span>
             </div>
             {effortSupported ? (
               <div

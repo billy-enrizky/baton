@@ -3,6 +3,7 @@ export type Harness = {
   name: string;
   kind: "builtin" | "configured";
   binary: string;
+  profile?: string;
   model: string | null;
   auth: {
     mode: string;
@@ -45,8 +46,10 @@ export type ProfileCatalog = {
 
 export type ModelCatalog = {
   provider: string;
+  profile?: string;
   current: string;
   models: string[];
+  model_efforts?: Record<string, string[]>;
 };
 
 export type EffortCatalog = {

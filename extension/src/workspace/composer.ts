@@ -2,6 +2,7 @@ export type ComposerCatalog = {
   models: string[];
   current: string;
   efforts: string[];
+  modelEfforts?: Record<string, string[]>;
 };
 
 export type ComposerSelection = {
@@ -10,6 +11,25 @@ export type ComposerSelection = {
   efforts: string[];
   effort: string;
 };
+
+export function composerSelectionKey(
+  harnessId: string,
+  profile?: string | null,
+): string {
+  const trimmed = (profile ?? "").trim();
+  if (!trimmed || trimmed === "default") return harnessId;
+  return `${harnessId}/${trimmed}`;
+}
+
+export function effortsForModel(
+  model: string,
+  defaultEfforts: string[],
+  modelEfforts?: Record<string, string[]>,
+): string[] {
+  const specific = modelEfforts?.[model];
+  if (specific && specific.length > 0) return [...specific];
+  return [...defaultEfforts];
+}
 
 export function pickComposerValue(
   values: string[],
@@ -20,10 +40,11 @@ export function pickComposerValue(
   return values[0] ?? value;
 }
 
-/// Resolves the model and effort lists after a harness, thread, or catalog
-/// change. The configured current model stays selectable even when the host
-/// catalog does not list it, and a remembered or thread-stored choice wins
-/// when it is still offered.
+/// Resolves the model and effort lists after a harness, profile, thread, or
+/// catalog change. The configured current model stays selectable even when the
+/// host catalog omits it, and a remembered or thread-stored choice wins when
+/// it is still offered. Per-model effort levels narrow the effort picker when
+/// the host reports them.
 export function resolveComposerSelection(
   catalog: ComposerCatalog,
   preferred: { model?: string | null; effort?: string | null } = {},
@@ -39,11 +60,12 @@ export function resolveComposerSelection(
     : models.includes(current)
       ? current
       : (models[0] ?? remembered);
+  const efforts = effortsForModel(model, catalog.efforts, catalog.modelEfforts);
   return {
     models,
     model,
-    efforts: [...catalog.efforts],
-    effort: pickComposerValue(catalog.efforts, preferred.effort),
+    efforts,
+    effort: pickComposerValue(efforts, preferred.effort),
   };
 }
 
@@ -64,11 +86,14 @@ export function filterModelOptions(models: string[], query: string) {
 
 export function composerTriggerLabel(input: {
   harness: string;
+  profile?: string | null;
   model: string;
   effort: string;
 }) {
+  const profile = (input.profile ?? "").trim();
   return {
     harness: input.harness || "Harness",
+    profile: profile && profile !== "default" ? profile : "",
     model: input.model || "Default model",
     effort:
       input.effort && input.effort !== "default" ? input.effort : "",

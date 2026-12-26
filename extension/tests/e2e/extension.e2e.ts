@@ -1922,6 +1922,158 @@ try {
     { timeout: 15000 },
   );
 
+  // Thread goal: the composer chip sets an objective through the host, the
+  // Orca-style banner shows it above the composer with a live clock, and
+  // pause, resume, expand, clear, and the /goal command round-trip with
+  // thread.goal audit rows.
+  const goalTrigger = workspace.locator('[data-action="open-goal-menu"]');
+  await goalTrigger.waitFor({ timeout: 15000 });
+  if ((await goalTrigger.getAttribute("data-goal")) !== "none") {
+    throw new Error(
+      `unexpected starting goal state: ${await goalTrigger.getAttribute("data-goal")}`,
+    );
+  }
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-goal-input]").fill("Ship the Orca goal banner");
+  if (process.env.BATON_E2E_GOAL_MENU_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_GOAL_MENU_SCREENSHOT });
+  }
+  await workspace.locator('[data-goal-menu] [data-goal-action="set"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-goal-banner]")
+        ?.getAttribute("data-goal-state") === "active" &&
+      document
+        .querySelector('[data-action="open-goal-menu"]')
+        ?.getAttribute("data-goal") === "active",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  if (process.env.BATON_E2E_GOAL_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_GOAL_SCREENSHOT });
+  }
+  const goalObjective = await workspace.locator("[data-goal-objective]").textContent();
+  if (goalObjective?.trim() !== "Ship the Orca goal banner") {
+    throw new Error(`unexpected goal objective: ${goalObjective}`);
+  }
+  const elapsedBefore =
+    (await workspace.locator("[data-goal-elapsed]").textContent())?.trim() ?? "";
+  if (!/^•\s*\d+[smh]/.test(elapsedBefore)) {
+    throw new Error(`unexpected goal elapsed: ${elapsedBefore}`);
+  }
+  await workspace.locator('[data-goal-banner] [data-goal-action="pause"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-goal-banner]")
+        ?.getAttribute("data-goal-state") === "paused" &&
+      document
+        .querySelector('[data-action="open-goal-menu"]')
+        ?.getAttribute("data-goal") === "paused",
+    undefined,
+    { timeout: 15000 },
+  );
+  const pausedLabel = (await workspace.locator(".goal-banner__label").textContent())?.trim();
+  if (pausedLabel !== "Goal paused") {
+    throw new Error(`unexpected paused goal label: ${pausedLabel}`);
+  }
+  if (process.env.BATON_E2E_GOAL_PAUSED_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_GOAL_PAUSED_SCREENSHOT });
+  }
+  const pausedElapsed =
+    (await workspace.locator("[data-goal-elapsed]").textContent())?.trim() ?? "";
+  await workspace.waitForTimeout(1200);
+  const pausedElapsedAfter =
+    (await workspace.locator("[data-goal-elapsed]").textContent())?.trim() ?? "";
+  if (pausedElapsedAfter !== pausedElapsed) {
+    throw new Error(`paused goal clock moved: ${pausedElapsed} -> ${pausedElapsedAfter}`);
+  }
+  await workspace.locator('[data-goal-banner] [data-goal-action="resume"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-goal-banner]")
+        ?.getAttribute("data-goal-state") === "active",
+    undefined,
+    { timeout: 15000 },
+  );
+  const goalExpand = workspace.locator('[data-goal-banner] [data-goal-action="expand"]');
+  await goalExpand.click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-goal-banner] [data-goal-action="expand"]')
+        ?.getAttribute("aria-expanded") === "true",
+    undefined,
+    { timeout: 15000 },
+  );
+  await goalExpand.click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-goal-banner] [data-goal-action="expand"]')
+        ?.getAttribute("aria-expanded") === "false",
+    undefined,
+    { timeout: 15000 },
+  );
+  // `/goal` in the composer opens the same goal popover.
+  await workspace.locator('textarea[name="prompt"]').fill("/g");
+  await workspace
+    .locator('[data-suggestions] [data-command="goal"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').press("ArrowDown");
+  await workspace.keyboard.press("Enter");
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Escape");
+  await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  // A slash command leaves the composer expanded after the prompt clears;
+  // focus and blur an empty composer so it collapses back to one row.
+  const goalPromptField = workspace.locator('textarea[name="prompt"]');
+  await goalPromptField.focus();
+  await goalPromptField.blur();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-composer-input]")
+        ?.getAttribute("data-expanded") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
+  // The open popover clears the goal through the host and the banner disappears.
+  await goalTrigger.click();
+  await workspace.locator('[data-goal-menu] [data-goal-action="clear"]').click();
+  await workspace
+    .locator("[data-goal-banner]")
+    .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-goal-menu"]')
+        ?.getAttribute("data-goal") === "none",
+    undefined,
+    { timeout: 15000 },
+  );
+  const goalAudit = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9913,
+        command: "audit",
+        args: { limit: 200 },
+      },
+    });
+    return (reply?.response?.result?.events ?? []) as { action: string }[];
+  });
+  const goalAuditRows = goalAudit.filter((event) => event.action === "thread.goal").length;
+  if (goalAuditRows < 4) {
+    throw new Error(`expected at least 4 thread.goal audit rows, got ${goalAuditRows}`);
+  }
+
   // Brand/home returns the workspace to the top without changing the thread.
   await workspace.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await workspace.locator('[data-action="home"]').click();

@@ -25,6 +25,10 @@ pub fn thread_json(thread: &ThreadRow) -> Value {
         "model": thread.current_model,
         "effort": thread.reasoning_effort,
         "permission_mode": thread.permission_mode.as_str(),
+        "goal": thread.goal,
+        "goal_paused": thread.goal_paused,
+        "goal_started_at": thread.goal_started_at,
+        "goal_paused_at": thread.goal_paused_at,
         "running_turns": 0,
     })
 }

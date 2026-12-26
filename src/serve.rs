@@ -2165,6 +2165,7 @@ fn handle_socket_line_with_pty(
             | "thread-create"
             | "thread-config"
             | "thread-permission"
+            | "thread-goal"
             | "thread-archive"
             | "thread-unarchive"
             | "task-start"
@@ -2695,10 +2696,7 @@ fn handle_socket_line_with_pty(
                 )
             }
         };
-        let text = match (&thread.goal, thread.goal_paused) {
-            (Some(goal), false) => format!("[goal: {goal}]\n{}", row.prompt),
-            _ => row.prompt.clone(),
-        };
+        let text = goal_prefixed_text(&thread, &row.prompt);
         let accepted = link.submit(&thread.id, &text, thread.permission_mode);
         let _ = store.clear_live_reply(&thread.id);
         if !accepted {
@@ -3640,6 +3638,10 @@ fn handle_socket_line_with_pty(
     if command == "thread-permission" {
         let grant = grant.expect("thread-permission requires a verified grant");
         return thread_permission_request(store, engine, &grant, id, &value);
+    }
+    if command == "thread-goal" {
+        let grant = grant.expect("thread-goal requires a verified grant");
+        return thread_goal_request(store, engine, &grant, id, &value);
     }
     if command == "thread-archive" || command == "thread-unarchive" {
         let grant = grant.expect("thread archive requires a verified grant");
@@ -4885,6 +4887,164 @@ fn thread_permission_request(
     )
 }
 
+const MAX_GOAL_CHARS: usize = 2000;
+
+/// Sets, pauses, resumes, or clears one thread's goal. Mirrors the TUI `/goal`
+/// store rules: a new objective starts the clock, pause freezes it, resume
+/// shifts the start forward by the paused span, and clear drops both instants.
+fn thread_goal_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match value.get("args") {
+        Some(Value::Object(args)) => args,
+        _ => return error_response(id, "malformed_line", "thread-goal args must be an object"),
+    };
+    let Some(thread_id) = args
+        .get("thread")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|thread| !thread.is_empty())
+    else {
+        return error_response(
+            id,
+            "malformed_line",
+            "thread-goal args.thread must be a non-empty string",
+        );
+    };
+    let Some(action) = args.get("action").and_then(Value::as_str) else {
+        return error_response(
+            id,
+            "malformed_line",
+            "thread-goal args.action must be set, pause, resume, or clear",
+        );
+    };
+    if !matches!(action, "set" | "pause" | "resume" | "clear") {
+        return error_response(
+            id,
+            "malformed_line",
+            "thread-goal args.action must be set, pause, resume, or clear",
+        );
+    }
+    let objective = if action == "set" {
+        let Some(goal) = args.get("goal").and_then(Value::as_str).map(str::trim) else {
+            return error_response(
+                id,
+                "malformed_line",
+                "thread-goal args.goal must be a non-empty string",
+            );
+        };
+        if goal.is_empty() {
+            return error_response(
+                id,
+                "malformed_line",
+                "thread-goal args.goal must be a non-empty string",
+            );
+        }
+        if goal.chars().count() > MAX_GOAL_CHARS {
+            return error_response(
+                id,
+                "malformed_line",
+                format!("thread-goal args.goal must be at most {MAX_GOAL_CHARS} characters"),
+            );
+        }
+        Some(goal.to_string())
+    } else {
+        None
+    };
+    let thread = match store.get_thread(thread_id) {
+        Ok(Some(thread)) => thread,
+        Ok(None) => {
+            return error_response(id, "not_found", format!("no thread matches {thread_id}"))
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    let (next_goal, next_paused) = match action {
+        "set" => (objective, false),
+        "pause" => match thread.goal.clone() {
+            Some(goal) => (Some(goal), true),
+            None => {
+                return error_response(
+                    id,
+                    "conflict",
+                    "no goal to pause; set one with action set first",
+                )
+            }
+        },
+        "resume" => match thread.goal.clone() {
+            Some(goal) => (Some(goal), false),
+            None => {
+                return error_response(
+                    id,
+                    "conflict",
+                    "no goal to resume; set one with action set first",
+                )
+            }
+        },
+        _ => (None, false),
+    };
+    let changed = thread.goal != next_goal || thread.goal_paused != next_paused;
+    let clock = match store.set_thread_goal(&thread.id, next_goal.as_deref(), next_paused) {
+        Ok(clock) => clock,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    if changed {
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::ThreadGoal,
+            &json!({
+                "thread_id": thread.id,
+                "action": action,
+                "previous_goal": thread.goal,
+                "previous_paused": thread.goal_paused,
+                "goal": next_goal,
+                "paused": next_paused,
+            }),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+    }
+    response(
+        id,
+        json!({
+            "thread": {
+                "id": thread.id,
+                "goal": next_goal,
+                "goal_paused": next_paused,
+                "goal_started_at": clock.started_at,
+                "goal_paused_at": clock.paused_at,
+            },
+            "changed": changed,
+        }),
+    )
+}
+
+/// Prefixes a prompt with the thread's active goal the way the TUI and
+/// schedule triggers do. A paused goal is not injected.
+fn goal_prefixed_text(thread: &crate::store::ThreadRow, text: &str) -> String {
+    match (&thread.goal, thread.goal_paused) {
+        (Some(goal), false) => format!("[goal: {goal}]\n{text}"),
+        _ => text.to_string(),
+    }
+}
+
 fn submit_request(
     store: &BatonStore,
     engine: Option<&EnginePool>,
@@ -5115,6 +5275,8 @@ fn submit_request(
         Ok(None) => {}
         Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
     }
+    let goal_prefix = thread.goal.is_some() && !thread.goal_paused;
+    let text = goal_prefixed_text(&thread, text);
     let audit = match crate::audit::grant_event(
         &grant.grant_id,
         &engine.environment(),
@@ -5124,6 +5286,7 @@ fn submit_request(
         &json!({
             "thread_id": thread_id,
             "text_len": text.chars().count(),
+            "goal": goal_prefix,
             "skip_handoff": skip_handoff,
         }),
     ) {
@@ -5138,7 +5301,7 @@ fn submit_request(
         return error_response(id, "internal", error.to_string());
     }
     let accepted =
-        engine.submit_with_handoff(thread_id, text, thread.permission_mode, skip_handoff);
+        engine.submit_with_handoff(thread_id, &text, thread.permission_mode, skip_handoff);
     // The submit bumped the live generation before this clear, so a
     // publication captured earlier cannot restore the row.
     let _ = store.clear_live_reply(thread_id);
@@ -8227,6 +8390,10 @@ fn threads(
             "model": model,
             "effort": row.reasoning_effort,
             "permission_mode": row.permission_mode.as_str(),
+            "goal": row.goal,
+            "goal_paused": row.goal_paused,
+            "goal_started_at": row.goal_started_at,
+            "goal_paused_at": row.goal_paused_at,
             "running_turns": store.count_open_turns(Some(&row.id))?,
             "archived": row.archived_at.is_some(),
             "updated_at": row.updated_at,
@@ -8653,10 +8820,7 @@ fn fire_due_schedules_at(
                 continue;
             }
         };
-        let text = match (&thread.goal, thread.goal_paused) {
-            (Some(goal), false) => format!("[goal: {goal}]\n{}", row.prompt),
-            _ => row.prompt.clone(),
-        };
+        let text = goal_prefixed_text(&thread, &row.prompt);
         let accepted = link.submit(&thread.id, &text, thread.permission_mode);
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !accepted {
@@ -10814,6 +10978,250 @@ mod tests {
             accepted["result"]["thread"]["permission_mode"],
             "acceptEdits"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_goal_sets_pauses_resumes_and_clears_with_clock_and_audit() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+        let stamp = |value: &Value| {
+            chrono::DateTime::parse_from_rfc3339(value.as_str().expect("timestamp"))
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+
+        let denied = request(
+            &read,
+            1,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "set", "goal": "ship it"}),
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted");
+        let missing = request(&operate, 2, "thread-goal", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+        let bad_action = request(
+            &operate,
+            3,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "reset", "goal": "ship it"}),
+        );
+        assert_eq!(bad_action["error"]["code"], "malformed_line");
+        let missing_goal = request(
+            &operate,
+            4,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "set"}),
+        );
+        assert_eq!(missing_goal["error"]["code"], "malformed_line");
+        let blank_goal = request(
+            &operate,
+            5,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "set", "goal": "   "}),
+        );
+        assert_eq!(blank_goal["error"]["code"], "malformed_line");
+        let long_goal = request(
+            &operate,
+            6,
+            "thread-goal",
+            json!({
+                "thread": &thread.id,
+                "action": "set",
+                "goal": "x".repeat(super::MAX_GOAL_CHARS + 1),
+            }),
+        );
+        assert_eq!(long_goal["error"]["code"], "malformed_line");
+        let unknown = request(
+            &operate,
+            7,
+            "thread-goal",
+            json!({"thread": "missing", "action": "set", "goal": "ship it"}),
+        );
+        assert_eq!(unknown["error"]["code"], "not_found");
+        let pause_empty = request(
+            &operate,
+            8,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "pause"}),
+        );
+        assert_eq!(pause_empty["error"]["code"], "conflict");
+        let resume_empty = request(
+            &operate,
+            9,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "resume"}),
+        );
+        assert_eq!(resume_empty["error"]["code"], "conflict");
+
+        let set = request(
+            &operate,
+            10,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "set", "goal": "  ship the release  "}),
+        );
+        assert_eq!(set["ok"], true, "{set}");
+        assert_eq!(set["result"]["thread"]["goal"], "ship the release");
+        assert_eq!(set["result"]["thread"]["goal_paused"], false);
+        assert_eq!(set["result"]["changed"], true);
+        let started = stamp(&set["result"]["thread"]["goal_started_at"]);
+        assert!(set["result"]["thread"]["goal_paused_at"].is_null());
+
+        let unchanged = request(
+            &operate,
+            11,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "set", "goal": "ship the release"}),
+        );
+        assert_eq!(unchanged["result"]["changed"], false);
+        assert_eq!(
+            unchanged["result"]["thread"]["goal_started_at"],
+            set["result"]["thread"]["goal_started_at"]
+        );
+
+        let listed = request(&operate, 12, "threads", json!({}));
+        let row = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == thread.id.as_str())
+            .expect("thread row");
+        assert_eq!(row["goal"], "ship the release");
+        assert_eq!(row["goal_paused"], false);
+        assert_eq!(
+            row["goal_started_at"],
+            set["result"]["thread"]["goal_started_at"]
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let paused = request(
+            &operate,
+            13,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "pause"}),
+        );
+        assert_eq!(paused["ok"], true, "{paused}");
+        assert_eq!(paused["result"]["thread"]["goal_paused"], true);
+        assert_eq!(paused["result"]["changed"], true);
+        let paused_at = stamp(&paused["result"]["thread"]["goal_paused_at"]);
+        assert!(paused_at > started);
+        assert_eq!(
+            paused["result"]["thread"]["goal_started_at"],
+            set["result"]["thread"]["goal_started_at"]
+        );
+        let paused_again = request(
+            &operate,
+            14,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "pause"}),
+        );
+        assert_eq!(paused_again["result"]["changed"], false);
+        assert_eq!(
+            paused_again["result"]["thread"]["goal_paused_at"],
+            paused["result"]["thread"]["goal_paused_at"]
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let resumed = request(
+            &operate,
+            15,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "resume"}),
+        );
+        assert_eq!(resumed["ok"], true, "{resumed}");
+        assert_eq!(resumed["result"]["thread"]["goal_paused"], false);
+        assert_eq!(resumed["result"]["changed"], true);
+        let shifted = stamp(&resumed["result"]["thread"]["goal_started_at"]);
+        assert!(shifted > started, "{shifted} {started}");
+        assert!(resumed["result"]["thread"]["goal_paused_at"].is_null());
+        let resumed_again = request(
+            &operate,
+            16,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "resume"}),
+        );
+        assert_eq!(resumed_again["result"]["changed"], false);
+        assert_eq!(
+            resumed_again["result"]["thread"]["goal_started_at"],
+            resumed["result"]["thread"]["goal_started_at"]
+        );
+
+        let cleared = request(
+            &operate,
+            17,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "clear"}),
+        );
+        assert_eq!(cleared["ok"], true, "{cleared}");
+        assert!(cleared["result"]["thread"]["goal"].is_null());
+        assert!(cleared["result"]["thread"]["goal_started_at"].is_null());
+        assert!(cleared["result"]["thread"]["goal_paused_at"].is_null());
+        assert_eq!(cleared["result"]["changed"], true);
+        let cleared_again = request(
+            &operate,
+            18,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "clear"}),
+        );
+        assert_eq!(cleared_again["result"]["changed"], false);
+
+        let audit = store.list_audit_events(40).unwrap();
+        let goal_events: Vec<_> = audit
+            .iter()
+            .filter(|event| event.action == "thread.goal")
+            .collect();
+        assert_eq!(goal_events.len(), 4, "{goal_events:?}");
+        assert!(goal_events
+            .iter()
+            .all(|event| event.thread_id.as_deref() == Some(&thread.id)));
+    }
+
+    #[test]
+    fn browser_submit_prefixes_an_active_goal_and_skips_a_paused_goal() {
+        let (_dir, store) = claimed_store();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        assert_eq!(goal_prefixed_text(&thread, "next"), "next");
+        store
+            .set_thread_goal(&thread.id, Some("ship it"), false)
+            .unwrap();
+        let active = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(goal_prefixed_text(&active, "next"), "[goal: ship it]\nnext");
+        store
+            .set_thread_goal(&thread.id, Some("ship it"), true)
+            .unwrap();
+        let paused = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(goal_prefixed_text(&paused, "next"), "next");
     }
 
     #[cfg(unix)]

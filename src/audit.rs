@@ -64,6 +64,7 @@ pub enum AuditAction {
     ThreadCreate,
     ThreadConfig,
     ThreadPermission,
+    ThreadGoal,
     ThreadArchive,
     ThreadUnarchive,
     ThreadDelete,
@@ -141,6 +142,7 @@ impl AuditAction {
             AuditAction::ThreadCreate => "thread.create",
             AuditAction::ThreadConfig => "thread.config",
             AuditAction::ThreadPermission => "thread.permission",
+            AuditAction::ThreadGoal => "thread.goal",
             AuditAction::ThreadArchive => "thread.archive",
             AuditAction::ThreadUnarchive => "thread.unarchive",
             AuditAction::ThreadDelete => "thread.delete",
@@ -236,6 +238,7 @@ impl AuditAction {
             AuditAction::ThreadCreate
             | AuditAction::ThreadConfig
             | AuditAction::ThreadPermission
+            | AuditAction::ThreadGoal
             | AuditAction::ThreadArchive
             | AuditAction::ThreadUnarchive
             | AuditAction::ThreadDelete

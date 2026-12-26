@@ -69,6 +69,10 @@ export type Thread = {
   model: string | null;
   effort: string | null;
   permission_mode?: string;
+  goal?: string | null;
+  goal_paused?: boolean;
+  goal_started_at?: string | null;
+  goal_paused_at?: string | null;
 };
 
 export type ThreadSummary = {
@@ -79,6 +83,10 @@ export type ThreadSummary = {
   model?: string | null;
   effort?: string | null;
   permission_mode?: string;
+  goal?: string | null;
+  goal_paused?: boolean;
+  goal_started_at?: string | null;
+  goal_paused_at?: string | null;
   running_turns: number;
   archived: boolean;
   updated_at?: string;

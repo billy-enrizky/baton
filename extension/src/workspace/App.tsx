@@ -73,6 +73,9 @@ import { MessageBody } from "./MessageBody";
 import { ComposerPicker } from "./ComposerPicker";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
+import { GoalBanner } from "./GoalBanner";
+import { GoalChip } from "./GoalChip";
+import { goalBannerModel, goalStateFromThread, type GoalAction } from "./goalModel";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { parseRailHidden, toggleRailHidden } from "./rail";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
@@ -508,6 +511,9 @@ export function App() {
   const [tasksLoadedCwd, setTasksLoadedCwd] = useState("");
   const [grantCeiling, setGrantCeiling] = useState("default");
   const [permissionBusy, setPermissionBusy] = useState(false);
+  const [goalBusy, setGoalBusy] = useState(false);
+  const [goalMenuOpen, setGoalMenuOpen] = useState(false);
+  const [goalClock, setGoalClock] = useState(() => Date.now());
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
   const [thread, setThread] = useState<Thread | null>(null);
@@ -1393,6 +1399,13 @@ export function App() {
   }, [turnRunning, turnStartedAt]);
 
   useEffect(() => {
+    if (!thread?.goal || thread.goal_paused) return;
+    setGoalClock(Date.now());
+    const timer = window.setInterval(() => setGoalClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [thread?.goal, thread?.goal_paused, thread?.goal_started_at]);
+
+  useEffect(() => {
     promptLatest.current = prompt;
   }, [prompt]);
 
@@ -1598,6 +1611,32 @@ export function App() {
       const listed = await request<{ threads: ThreadSummary[] }>("threads", { include_archived: true });
       setThreads(listed.threads);
       setThreadsError(null);
+      setThread((current) => {
+        if (!current) return current;
+        const summary = listed.threads.find((entry) => entry.id === current.id);
+        if (!summary) return current;
+        const goal = summary.goal ?? null;
+        const paused = summary.goal_paused ?? false;
+        const startedAt = summary.goal_started_at ?? null;
+        const pausedAt = summary.goal_paused_at ?? null;
+        if (
+          (current.goal ?? null) === goal &&
+          Boolean(current.goal_paused) === paused &&
+          (current.goal_started_at ?? null) === startedAt &&
+          (current.goal_paused_at ?? null) === pausedAt
+        ) {
+          return current;
+        }
+        const next = {
+          ...current,
+          goal,
+          goal_paused: paused,
+          goal_started_at: startedAt,
+          goal_paused_at: pausedAt,
+        };
+        void chrome.storage.local.set({ thread: next });
+        return next;
+      });
     } catch (caught) {
       setThreadsError(String(caught));
     } finally {
@@ -3267,6 +3306,10 @@ export function App() {
       model: summary.model ?? null,
       effort: summary.effort ?? null,
       permission_mode: summary.permission_mode ?? "default",
+      goal: summary.goal ?? null,
+      goal_paused: summary.goal_paused ?? false,
+      goal_started_at: summary.goal_started_at ?? null,
+      goal_paused_at: summary.goal_paused_at ?? null,
     };
     cursor.current = 0;
     rejectionSeq.current = 0;
@@ -3277,6 +3320,7 @@ export function App() {
     setEditingQueueId(null);
     setEditingQueueText("");
     setHandoff(null);
+    setGoalMenuOpen(false);
     setPrompt(drafts[summary.id] ?? "");
     setTurnRunning(summary.running_turns > 0);
     setTurnStartedAt(null);
@@ -3528,6 +3572,63 @@ export function App() {
     } finally {
       setPermissionBusy(false);
     }
+  }
+
+  async function changeGoal(action: GoalAction, objective?: string) {
+    if (!thread) {
+      setError("Choose or start a thread before changing a goal");
+      return false;
+    }
+    setGoalBusy(true);
+    setError(null);
+    try {
+      const result = await request<{
+        thread: {
+          id: string;
+          goal: string | null;
+          goal_paused: boolean;
+          goal_started_at: string | null;
+          goal_paused_at: string | null;
+        };
+        changed: boolean;
+      }>("thread-goal", {
+        thread: thread.id,
+        action,
+        ...(objective === undefined ? {} : { goal: objective }),
+      });
+      setThread((current) => {
+        if (!current || current.id !== result.thread.id) return current;
+        const next = {
+          ...current,
+          goal: result.thread.goal,
+          goal_paused: result.thread.goal_paused,
+          goal_started_at: result.thread.goal_started_at,
+          goal_paused_at: result.thread.goal_paused_at,
+        };
+        void chrome.storage.local.set({ thread: next });
+        return next;
+      });
+      setGoalClock(Date.now());
+      void refreshThreads();
+      return true;
+    } catch (caught) {
+      setError(String(caught));
+      return false;
+    } finally {
+      setGoalBusy(false);
+    }
+  }
+
+  function runGoalAction(action: GoalAction, closeMenu = true) {
+    void changeGoal(action).then((ok) => {
+      if (ok && closeMenu) setGoalMenuOpen(false);
+    });
+  }
+
+  function setGoal(objective: string) {
+    void changeGoal("set", objective).then((ok) => {
+      if (ok) setGoalMenuOpen(false);
+    });
   }
 
   async function switchHarness(harness: Harness) {
@@ -4246,6 +4347,17 @@ export function App() {
       action: () => revealWorkspace("settings", "settings-heading"),
     },
     {
+      id: "goal",
+      label: "/goal",
+      action: () => {
+        if (!thread) {
+          setError("Choose or start a thread before setting a goal");
+          return;
+        }
+        setGoalMenuOpen(true);
+      },
+    },
+    {
       id: "find",
       label: "/find",
       action: () => {
@@ -4354,6 +4466,9 @@ export function App() {
     setComposerExpanded(true);
     void stageAttachments(event.dataTransfer.files);
   }
+  const goalState = goalStateFromThread(thread);
+  const goalBanner = goalBannerModel(thread, goalClock);
+
   const sendControl = composerSendState({
     prompt,
     sending,
@@ -5640,55 +5755,55 @@ export function App() {
       id: "activity",
       label: "Activity",
       icon: <ActivityLogIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("activity"),
+      onClick: () => revealWorkspace("activity", "activity-heading"),
     },
     {
       id: "changes",
       label: "Changes",
       icon: <CodeIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("changes"),
+      onClick: () => revealWorkspace("changes", "changes-heading"),
     },
     {
       id: "files",
       label: "Files",
       icon: <FileIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("files"),
+      onClick: () => revealWorkspace("files", "files-heading"),
     },
     {
       id: "skills",
       label: "Skills and MCP",
       icon: <CubeIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("skills"),
+      onClick: () => revealWorkspace("skills", "skills-mcp-heading"),
     },
     {
       id: "automations",
       label: "Automations",
       icon: <ClockIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("automations"),
+      onClick: () => revealWorkspace("automations", "automations-heading"),
     },
     {
       id: "tasks",
       label: "Tasks",
       icon: <CheckboxIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("tasks"),
+      onClick: () => revealWorkspace("tasks", "tasks-heading"),
     },
     {
       id: "usage",
       label: "Usage",
       icon: <ReaderIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("usage"),
+      onClick: () => revealWorkspace("usage", "usage-heading"),
     },
     {
       id: "browser",
       label: "Browser",
       icon: <GlobeIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("browser"),
+      onClick: () => revealWorkspace("browser", "tabs-heading"),
     },
     {
       id: "openbrowser",
       label: "OpenBrowser",
       icon: <RocketIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("openbrowser"),
+      onClick: () => revealWorkspace("openbrowser", "openbrowser-heading"),
     },
   ];
 
@@ -5804,7 +5919,7 @@ export function App() {
               aria-current={workspaceSection === "settings" ? "page" : undefined}
               aria-label="Settings"
               title="Settings"
-              onClick={() => revealWorkspace("settings")}
+              onClick={() => revealWorkspace("settings", "settings-heading")}
             >
               <GearIcon aria-hidden width={16} height={16} />
               <span className="rail-label">Settings</span>
@@ -8765,6 +8880,15 @@ export function App() {
               </button>
             </div>
           ) : null}
+          {goalBanner ? (
+            <GoalBanner
+              model={goalBanner}
+              busy={goalBusy}
+              onPause={() => runGoalAction("pause", false)}
+              onResume={() => runGoalAction("resume", false)}
+              onClear={() => runGoalAction("clear", false)}
+            />
+          ) : null}
           {retryFirst && !turnRunning ? (
             <div className="composer__retry" role="alert">
               <ExclamationTriangleIcon
@@ -9029,6 +9153,18 @@ export function App() {
                     ceiling={grantCeiling}
                     busy={permissionBusy}
                     onSelect={(mode) => void changePermission(mode)}
+                  />
+                ) : null}
+                {!homeView && thread ? (
+                  <GoalChip
+                    goal={goalState}
+                    busy={goalBusy}
+                    open={goalMenuOpen}
+                    onOpenChange={setGoalMenuOpen}
+                    onSet={setGoal}
+                    onPause={() => runGoalAction("pause")}
+                    onResume={() => runGoalAction("resume")}
+                    onClear={() => runGoalAction("clear")}
                   />
                 ) : null}
               </div>

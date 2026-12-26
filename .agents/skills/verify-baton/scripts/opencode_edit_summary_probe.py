@@ -85,8 +85,22 @@ class Handler(BaseHTTPRequestHandler):
             def send(frame):
                 self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
                 self.wfile.flush()
-            send({"type": "session.next.tool.called", "data": {"sessionID": "ses_probe", "callID": "call_1", "tool": "edit", "input": {"filePath": "src/a.rs"}}})
-            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_1", "name": "edit", "metadata": {"files": [{"filePath": "src/a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n", "additions": 3, "deletions": 2, "status": "modified"}]}}})
+            def called(call_id, tool, tool_input):
+                send({"type": "session.next.tool.called", "data": {"sessionID": "ses_probe", "callID": call_id, "tool": tool, "input": tool_input}})
+            called("call_1", "edit", {"filePath": "src/a.rs"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_1", "metadata": {"files": [{"filePath": "src/a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n", "additions": 3, "deletions": 2, "status": "modified"}]}}})
+            called("call_2", "write", {"filePath": "src/new.rs", "content": "hello\n"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_2", "provider": {"executed": True, "metadata": {"filepath": "/repo/src/new.rs", "exists": False}}}})
+            called("call_3", "write", {"filePath": "src/old.rs", "content": "hello\n"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_3", "provider": {"executed": True, "metadata": {"filepath": "/repo/src/old.rs", "exists": True}}}})
+            called("call_4", "edit", {"filePath": "src/b.rs", "oldString": "old", "newString": "new"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_4", "provider": {"executed": True, "metadata": {"diff": "@@ -1 +1 @@\n-old\n+new\n", "filediff": {"file": "src/b.rs", "patch": "@@ -1 +1 @@\n-old\n+new\n", "additions": 1, "deletions": 1}}}}})
+            called("call_5", "edit", {"filePath": "src/c.rs", "oldString": "old", "newString": "new"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_5", "provider": {"executed": True}}})
+            called("call_6", "edit", {"filePath": "src/unknown.rs", "oldString": "", "newString": "new"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_6", "provider": {"executed": True}}})
+            called("call_7", "write", {"filePath": "src/prec.rs", "content": "hello\n"})
+            send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_7", "metadata": {"output": "written"}, "provider": {"executed": True, "metadata": {"filepath": "/repo/src/prec.rs", "exists": False}}}})
             send({"type": "session.next.text.ended", "data": {"sessionID": "ses_probe", "text": "EDIT_DONE"}})
             send({"type": "session.next.step.ended", "data": {"sessionID": "ses_probe", "finish": "stop", "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}}})
             time.sleep(5)
@@ -113,6 +127,10 @@ def wait_for_screen(master, needle, timeout, transcript, width, height):
         if needle in screen_text(transcript, width, height):
             return True
     return False
+
+
+def line_contains(screen, needle):
+    return any(needle in " ".join(line.split()) for line in screen.splitlines())
 
 
 def type_keys(master, keys, transcript):
@@ -176,31 +194,63 @@ def main() -> int:
             )
         )
         type_keys(master, "hi", transcript)
+        started = time.monotonic()
         os.write(master, b"\r")
+        expected = [
+            ("edit line counts visible", "edit updated src/a.rs +3 -2"),
+            ("write create summary", "write created src/new.rs"),
+            ("write update summary", "write updated src/old.rs"),
+            ("filediff edit summary", "edit updated src/b.rs +1 -1"),
+            ("patchless edit summary", "edit updated src/c.rs"),
+            ("unknown edit stays plain", "edit src/unknown.rs"),
+            ("write ignores unrelated top-level metadata", "write created src/prec.rs"),
+        ]
+        seen: dict[str, float] = {}
+        screen = ""
+        done_at = None
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            pump(master, 0.05, transcript)
+            screen = screen_text(transcript, args.width, args.height)
+            now_ms = round((time.monotonic() - started) * 1000, 1)
+            for name, needle in expected:
+                if name not in seen and line_contains(screen, needle):
+                    seen[name] = now_ms
+            if done_at is None and "EDIT_DONE" in screen:
+                done_at = now_ms
+            if len(seen) == len(expected) and done_at is not None:
+                break
+        checks.extend((name, name in seen) for name, _ in expected)
+        checks.append(("turn text visible", done_at is not None))
         checks.append(
             (
-                "edit line counts visible",
-                wait_for_screen(master, "updated src/a.rs +3 -2", args.timeout, transcript, args.width, args.height),
+                "unknown edit is not summarized",
+                "updated src/unknown.rs" not in screen,
             )
         )
-        pump(master, 0.5, transcript)
-        screen = screen_text(transcript, args.width, args.height)
         (evidence / "screen.txt").write_text(screen + "\n")
-        compact = "".join(screen.split())
-        checks.append(("line counts stay together", "updatedsrc/a.rs+3-2" in compact))
-        checks.append(("turn text visible", "EDIT_DONE" in screen))
         type_keys(master, "/review", transcript)
         os.write(master, b"\r")
+        review_expected = ["src/a.rs:1 + b", "src/b.rs:1 + new"]
+        review = ""
+        found_review: set[str] = set()
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            pump(master, 0.05, transcript)
+            review = screen_text(transcript, args.width, args.height)
+            found_review = {needle for needle in review_expected if needle in review}
+            if len(found_review) == len(review_expected):
+                break
+        (evidence / "review.txt").write_text(review + "\n")
+        checks.append(("review shows the first patch", "src/a.rs:1 + b" in found_review))
+        checks.append(("review shows the filediff patch", "src/b.rs:1 + new" in found_review))
         checks.append(
             (
-                "review shows the patch",
-                wait_for_screen(master, "src/a.rs:1 + b", args.timeout, transcript, args.width, args.height),
+                "review names both files",
+                all(name in review for name in ["src/a.rs", "src/b.rs"]),
             )
         )
-        pump(master, 0.3, transcript)
-        review = screen_text(transcript, args.width, args.height)
-        (evidence / "review.txt").write_text(review + "\n")
-        checks.append(("review names the file", "src/a.rs" in review))
+        pump(master, 0.2, transcript)
     finally:
         try:
             os.write(master, b"/quit\r")
@@ -213,6 +263,12 @@ def main() -> int:
         "passed": passed,
         "binary": binary_identity(binary),
         "checks": [{"name": name, "passed": ok} for name, ok in checks],
+        "timings_ms": {
+            "first_row": min(seen.values()) if seen else None,
+            "all_rows": max(seen.values()) if len(seen) == len(expected) else None,
+            "turn_done": done_at,
+        },
+        "model_tokens": 0,
         "evidence": str(evidence),
     }
     (evidence / "transcript.raw").write_bytes(bytes(transcript))

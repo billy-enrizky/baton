@@ -28616,7 +28616,7 @@ fn handle_command(
                 state.notice = Some("usage: /find <text>".into());
                 return;
             }
-            let query_lower = query.to_lowercase();
+            let folded_query = crate::search::fold_search_text(&query);
             let all = store
                 .lock()
                 .unwrap()
@@ -28624,25 +28624,19 @@ fn handle_command(
                 .unwrap_or_default();
             let matches: Vec<(i64, String)> = all
                 .iter()
-                .filter(|message| message.text.to_lowercase().contains(&query_lower))
-                .map(|message| {
+                .filter_map(|message| {
+                    let found = crate::search::matching_line(&message.text, &folded_query)?;
                     let speaker = if message.role == "user" {
                         "you"
                     } else {
                         "agent"
                     };
-                    let context = message
-                        .text
-                        .lines()
-                        .find(|line| line.to_lowercase().contains(&query_lower))
-                        .unwrap_or("");
-                    let start = context.to_lowercase().find(&query_lower).unwrap_or(0);
-                    let begin = start.saturating_sub(30);
-                    let end = (start + query_lower.len() + 50).min(context.len());
-                    (
+                    let (begin, end) =
+                        crate::search::context_window(found.line, found.start, found.end, 30, 50);
+                    Some((
                         message.id,
-                        format!("[{speaker}] ...{}...", &context[begin..end]),
-                    )
+                        format!("[{speaker}] ...{}...", &found.line[begin..end]),
+                    ))
                 })
                 .collect();
             if matches.is_empty() {
@@ -90978,6 +90972,63 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("no matches for \"absent\""));
+    }
+
+    #[test]
+    fn find_folds_accents_and_keeps_multibyte_snippets_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let long_prefixed = format!("{} needle", "é".repeat(40));
+        let texts = [
+            "Café résumé".to_string(),
+            "re\u{0301}sume\u{0301} decomposed".to_string(),
+            "ท\u{0E4D}\u{0E32} am".to_string(),
+            "ක්‍ය conjunct".to_string(),
+            long_prefixed,
+            "ΟΔΟΣ final sigma".to_string(),
+            "STRASSE".to_string(),
+        ];
+        let mut messages = Vec::new();
+        for (index, text) in texts.into_iter().enumerate() {
+            let mut message = history_message(&thread_id, index);
+            message.text = text;
+            messages.push(message);
+        }
+        seed_messages(&store, &messages);
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _ = render_state(&state, 100, 20);
+
+        let mut find = |query: &str| {
+            handle_command(&mut state, &store, &engine_command_sender, query);
+            let Overlay::FindPicker { matches, .. } = &state.overlay else {
+                panic!("expected the find picker for {query}");
+            };
+            let excerpts = matches
+                .iter()
+                .map(|(_, excerpt)| excerpt.clone())
+                .collect::<Vec<_>>();
+            state.overlay = Overlay::None;
+            excerpts
+        };
+
+        let excerpts = find("/find cafe");
+        assert_eq!(excerpts.len(), 1, "{excerpts:?}");
+        assert!(excerpts[0].contains("Café"), "{excerpts:?}");
+
+        let excerpts = find("/find résumé");
+        assert_eq!(excerpts.len(), 2, "{excerpts:?}");
+
+        assert_eq!(find("/find ทำ").len(), 1, "composed Thai finds decomposed text");
+        assert_eq!(find("/find ක්‍ය").len(), 1, "Sinhala conjunct");
+        assert_eq!(find("/find οδοσ").len(), 1, "Greek final sigma folds");
+        assert_eq!(find("/find straße").len(), 1, "sharp s expands");
+
+        let excerpts = find("/find needle");
+        assert_eq!(excerpts.len(), 1, "{excerpts:?}");
+        assert!(excerpts[0].contains("needle"), "{excerpts:?}");
     }
 
     #[test]

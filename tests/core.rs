@@ -5508,6 +5508,145 @@ fn store_search_returns_a_title_only_thread_without_messages() {
 }
 
 #[test]
+fn store_search_folds_accents_case_and_unicode_scripts() {
+    let store = BatonStore::memory().unwrap();
+    let accented = store
+        .create_thread(NewThread {
+            title: "Café Planning".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let sharp = store
+        .create_thread(NewThread {
+            title: "Straße".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let thai = store
+        .create_thread(NewThread {
+            title: "Thai ทำ".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let greek = store
+        .create_thread(NewThread {
+            title: "Greek ΟΔΟΣ".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(&accented.id, 1, "assistant", None, None, "café résumé")
+        .unwrap();
+    store
+        .add_message(
+            &accented.id,
+            2,
+            "assistant",
+            None,
+            None,
+            "re\u{0301}sume\u{0301} decomposed",
+        )
+        .unwrap();
+    store
+        .add_message(&sharp.id, 1, "assistant", None, None, "STRASSE detail")
+        .unwrap();
+    store
+        .add_message(
+            &thai.id,
+            1,
+            "assistant",
+            None,
+            None,
+            "ท\u{0E4D}\u{0E32} note",
+        )
+        .unwrap();
+    store
+        .add_message(&greek.id, 1, "assistant", None, None, "οδος detail")
+        .unwrap();
+
+    for (query, expected_thread) in [
+        ("cafe", accented.id.as_str()),
+        ("CAFÉ", accented.id.as_str()),
+        ("straße", sharp.id.as_str()),
+        ("STRASSE", sharp.id.as_str()),
+        ("ทำ", thai.id.as_str()),
+        ("ท\u{0E4D}\u{0E32}", thai.id.as_str()),
+        ("οδοσ", greek.id.as_str()),
+        ("ΟΔΟΣ", greek.id.as_str()),
+    ] {
+        let results = store.search_messages(Some("/tmp/one"), query, 20).unwrap();
+        assert!(
+            results.iter().any(|row| row.thread_id == expected_thread),
+            "query {query:?} should match {expected_thread}: {results:?}"
+        );
+    }
+
+    let decomposed = store
+        .search_messages(Some("/tmp/one"), "resume", 20)
+        .unwrap();
+    assert_eq!(
+        decomposed.len(),
+        2,
+        "precomposed and decomposed spellings both match"
+    );
+    let title_hits = store.search_messages(None, "cafe", 20).unwrap();
+    assert_eq!(title_hits.len(), 2, "a title hit returns each message");
+    assert!(title_hits.iter().all(|row| row.title == "Café Planning"));
+}
+
+#[test]
+fn store_search_fold_function_exists_on_file_client_and_read_only_stores() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("baton.sqlite");
+    let thread_id = {
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "Café".into(),
+                cwd: "/tmp/one".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(&thread.id, 1, "assistant", None, None, "résumé détaillé")
+            .unwrap();
+        thread.id
+    };
+    for query in ["cafe", "resume"] {
+        let open = BatonStore::open(&path).unwrap();
+        let hits = open.search_messages(Some("/tmp/one"), query, 20).unwrap();
+        assert_eq!(hits.len(), 1, "open store for {query}");
+        assert_eq!(hits[0].thread_id, thread_id);
+
+        let client = BatonStore::open_client(&path, None).unwrap();
+        let hits = client.search_messages(Some("/tmp/one"), query, 20).unwrap();
+        assert_eq!(hits.len(), 1, "client store for {query}");
+        assert_eq!(hits[0].thread_id, thread_id);
+
+        let read_only = BatonStore::open_read_only(&path).unwrap();
+        let hits = read_only
+            .search_messages(Some("/tmp/one"), query, 20)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "read-only store for {query}");
+        assert_eq!(hits[0].thread_id, thread_id);
+    }
+}
+
+#[test]
 fn store_review_notes_track_sent_state_and_rewind() {
     let store = BatonStore::memory().unwrap();
     let thread = store

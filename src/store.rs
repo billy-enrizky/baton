@@ -1,8 +1,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{
-    params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction,
-    TransactionBehavior,
+    functions::FunctionFlags, params, params_from_iter, types::ValueRef, Connection, OpenFlags,
+    OptionalExtension, Transaction, TransactionBehavior,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -2286,6 +2286,28 @@ fn trust_request_row(connection: &Connection, id: i64) -> Result<TrustRequestRow
         .ok_or_else(|| anyhow::anyhow!("trust request {id} not found"))
 }
 
+fn register_search_functions(db: &Connection) -> Result<()> {
+    db.create_scalar_function(
+        "baton_search_contains",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let haystack = match context.get_raw(0) {
+                ValueRef::Text(bytes) => std::str::from_utf8(bytes).unwrap_or(""),
+                _ => "",
+            };
+            let query = match context.get_raw(1) {
+                ValueRef::Text(bytes) => std::str::from_utf8(bytes).unwrap_or(""),
+                _ => "",
+            };
+            Ok(i64::from(
+                !query.is_empty() && crate::search::contains_folded(haystack, query),
+            ))
+        },
+    )?;
+    Ok(())
+}
+
 impl BatonStore {
     pub fn open(path: &Path) -> Result<BatonStore> {
         if let Some(parent) = path.parent() {
@@ -2305,6 +2327,7 @@ impl BatonStore {
         }
         db.pragma_update(None, "journal_mode", "WAL")?;
         apply_schema(&db)?;
+        register_search_functions(&db)?;
         Ok(BatonStore {
             db,
             home: store_home(path),
@@ -2373,6 +2396,7 @@ impl BatonStore {
             }
             db.pragma_update(None, "journal_mode", "WAL")?;
             apply_schema(&db)?;
+            register_search_functions(&db)?;
             Ok(BatonStore {
                 db,
                 home: store_home(path),
@@ -2399,6 +2423,7 @@ impl BatonStore {
             return Err(schema_too_new(version));
         }
         db.pragma_update(None, "query_only", true)?;
+        register_search_functions(&db)?;
         Ok(BatonStore {
             db,
             home: store_home(path),
@@ -2409,6 +2434,7 @@ impl BatonStore {
     pub fn memory() -> Result<BatonStore> {
         let db = Connection::open_in_memory()?;
         apply_schema(&db)?;
+        register_search_functions(&db)?;
         Ok(BatonStore {
             db,
             home: None,
@@ -8166,8 +8192,8 @@ impl BatonStore {
         Ok(rows)
     }
 
-    /// Substring search across conversation text and thread titles. A cwd
-    /// limits results to one project; None searches every durable thread.
+    /// Substring search across folded conversation text and thread titles. A
+    /// cwd limits results to one project; None searches every durable thread.
     pub fn search_messages(
         &self,
         cwd: Option<&str>,
@@ -8178,55 +8204,46 @@ impl BatonStore {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = query
-            .to_lowercase()
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        let folded_query = crate::search::fold_search_text(query);
+        if folded_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = limit.clamp(1, 500) as i64;
-        let mut statement = match cwd {
-            Some(_) => self.db.prepare(
-                "SELECT message_id, thread_id, title, turn, role, provider, model, text, created_at, title_hit
-                 FROM (
-                   SELECT m.id AS message_id, m.thread_id AS thread_id, t.title AS title, m.turn AS turn,
-                          m.role AS role, m.provider AS provider, m.model AS model, m.text AS text,
-                          m.created_at AS created_at, (lower(t.title) LIKE ? ESCAPE '\\') AS title_hit,
-                          t.updated_at AS thread_updated_at
-                   FROM messages m JOIN threads t ON t.id = m.thread_id
-                   WHERE t.cwd = ? AND (lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\')
-                   UNION ALL
-                   SELECT 0, t.id, t.title, 0, 'thread', NULL, NULL, '', t.created_at, 1, t.updated_at
-                   FROM threads t
-                   WHERE t.cwd = ? AND lower(t.title) LIKE ? ESCAPE '\\'
-                     AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id)
-                 )
-                 ORDER BY title_hit DESC,
-                          CASE WHEN title_hit = 1 THEN thread_updated_at END DESC,
-                          message_id DESC
-                 LIMIT ?",
-            )?,
-            None => self.db.prepare(
-                "SELECT message_id, thread_id, title, turn, role, provider, model, text, created_at, title_hit
-                 FROM (
-                   SELECT m.id AS message_id, m.thread_id AS thread_id, t.title AS title, m.turn AS turn,
-                          m.role AS role, m.provider AS provider, m.model AS model, m.text AS text,
-                          m.created_at AS created_at, (lower(t.title) LIKE ? ESCAPE '\\') AS title_hit,
-                          t.updated_at AS thread_updated_at
-                   FROM messages m JOIN threads t ON t.id = m.thread_id
-                   WHERE lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\'
-                   UNION ALL
-                   SELECT 0, t.id, t.title, 0, 'thread', NULL, NULL, '', t.created_at, 1, t.updated_at
-                   FROM threads t
-                   WHERE lower(t.title) LIKE ? ESCAPE '\\'
-                     AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id)
-                 )
-                 ORDER BY title_hit DESC,
-                          CASE WHEN title_hit = 1 THEN thread_updated_at END DESC,
-                          message_id DESC
-                 LIMIT ?",
-            )?,
-        };
+        let mut statement = self.db.prepare(
+            "WITH filtered_threads AS MATERIALIZED (
+               SELECT id, title, updated_at, created_at,
+                      CASE WHEN ?4 = 1 AND length(CAST(title AS BLOB)) = length(title)
+                           THEN instr(lower(title), ?1) > 0
+                           ELSE baton_search_contains(title, ?1) > 0
+                      END AS title_hit
+               FROM threads
+               WHERE ?2 IS NULL OR cwd = ?2
+             )
+             SELECT message_id, thread_id, title, turn, role, provider, model, text, created_at, title_hit
+             FROM (
+               SELECT m.id AS message_id, m.thread_id AS thread_id, t.title AS title, m.turn AS turn,
+                      m.role AS role, m.provider AS provider, m.model AS model, m.text AS text,
+                      m.created_at AS created_at, t.title_hit AS title_hit,
+                      CASE WHEN t.title_hit = 1 THEN 1
+                           WHEN ?4 = 1 AND length(CAST(m.text AS BLOB)) = length(m.text)
+                           THEN instr(lower(m.text), ?1) > 0
+                           ELSE baton_search_contains(m.text, ?1) > 0
+                      END AS text_hit,
+                      t.updated_at AS thread_updated_at
+               FROM messages m JOIN filtered_threads t ON t.id = m.thread_id
+               UNION ALL
+               SELECT 0, t.id, t.title, 0, 'thread', NULL, NULL, '', t.created_at,
+                      t.title_hit, 0, t.updated_at
+               FROM filtered_threads t
+               WHERE t.title_hit = 1
+                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id)
+             )
+             WHERE title_hit = 1 OR text_hit = 1
+             ORDER BY title_hit DESC,
+                      CASE WHEN title_hit = 1 THEN thread_updated_at END DESC,
+                      message_id DESC
+             LIMIT ?3",
+        )?;
         let map = |row: &rusqlite::Row| {
             Ok(MessageSearchRow {
                 message_id: row.get(0)?,
@@ -8240,17 +8257,9 @@ impl BatonStore {
                 created_at: row.get(8)?,
             })
         };
-        let rows = match cwd {
-            Some(cwd) => statement
-                .query_map(
-                    params![pattern, cwd, pattern, pattern, cwd, pattern, limit],
-                    map,
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-            None => statement
-                .query_map(params![pattern, pattern, pattern, pattern, limit], map)?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        };
+        let rows = statement
+            .query_map(params![folded_query, cwd, limit, folded_query.is_ascii()], map)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 

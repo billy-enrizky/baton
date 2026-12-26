@@ -8,6 +8,7 @@ import {
   checkStatusTone,
   formatGhAuthSummary,
   formatPushTargetLabel,
+  overallChecksTone,
   summarizeChecks,
 } from "../src/workspace/checksModel";
 
@@ -34,6 +35,26 @@ describe("checks model", () => {
       { name: "docs", bucket: "skipping", state: "SKIPPED", description: null, link: null },
     ]);
     expect(summary).toEqual({ total: 4, passed: 1, failed: 1, pending: 1 });
+    expect(overallChecksTone(undefined)).toBeNull();
+    expect(overallChecksTone([])).toBeNull();
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+      ]),
+    ).toBe("pass");
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+        { name: "e2e", bucket: "pending", state: "QUEUED", description: null, link: null },
+      ]),
+    ).toBe("pending");
+    expect(
+      overallChecksTone([
+        { name: "lint", bucket: "pass", state: "SUCCESS", description: null, link: null },
+        { name: "e2e", bucket: "pending", state: "QUEUED", description: null, link: null },
+        { name: "unit", bucket: "fail", state: "FAILURE", description: null, link: null },
+      ]),
+    ).toBe("fail");
   });
 
   it("gates queued follow-up edits and commit messages", () => {

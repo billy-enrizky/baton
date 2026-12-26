@@ -21973,6 +21973,26 @@ fn turn_in_flight(state: &TuiState) -> bool {
     state.running || state.submit_pending
 }
 
+/// Session commands the composer holds while a submit is pending. Codex keeps
+/// the draft for session-switching commands until dispatch can validate them;
+/// Baton leaves the text in the composer so a later Enter runs it once the
+/// turn starts instead of switching threads under a pending submit.
+fn session_command_held_by_pending_submit(command: &str) -> bool {
+    matches!(
+        command,
+        "/new" | "/resume" | "/sessions" | "/clear" | "/fork"
+    )
+}
+
+/// The session command still in the composer while a submit is pending.
+fn pending_submit_held_command(state: &TuiState) -> Option<String> {
+    if !state.submit_pending {
+        return None;
+    }
+    let command = state.input.split_whitespace().next()?;
+    session_command_held_by_pending_submit(command).then(|| command.to_string())
+}
+
 fn queue_compact(state: &mut TuiState, choice: PendingCompact) {
     state
         .pending_compacts
@@ -25552,6 +25572,15 @@ fn handle_composer_key_inner(
         state.set_input(String::new());
         handle_command(state, store, engine_command_sender, &typed);
         return;
+    }
+
+    if key.code == KeyCode::Enter {
+        if let Some(command) = pending_submit_held_command(state) {
+            state.notice = Some(format!(
+                "wait for the turn to start before using {command}; the command stays in the composer"
+            ));
+            return;
+        }
     }
 
     if let Some(action) = crate::keymap::composer_action(&key) {
@@ -64418,6 +64447,148 @@ mod tests {
         }
         assert!(!state.local_import_pending);
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn session_commands_typed_during_a_pending_submit_stay_in_the_composer() {
+        for command in [
+            "/new",
+            "/new named",
+            "/resume",
+            "/resume codex",
+            "/sessions",
+            "/clear",
+            "/fork",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+            let mut state = test_state(home.path(), &store, Vec::new());
+            let source_id = state.thread.id.clone();
+            {
+                let guard = store.lock().unwrap();
+                guard
+                    .add_message(&source_id, 1, "user", Some("claude"), None, "prompt")
+                    .unwrap();
+                guard
+                    .add_message(&source_id, 1, "assistant", Some("claude"), None, "answer")
+                    .unwrap();
+                guard
+                    .start_turn_record(&source_id, 1, ProviderId::Claude, None)
+                    .unwrap();
+                guard
+                    .finish_turn_record(&source_id, 1, TurnPhase::Completed, None)
+                    .unwrap();
+            }
+            let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let name = command.split_whitespace().next().unwrap();
+            let expected = format!(
+                "wait for the turn to start before using {name}; the command stays in the composer"
+            );
+            state.running = true;
+            state.submit_pending = true;
+            state.set_input(command.to_string());
+
+            handle_key(
+                &mut state,
+                &store,
+                &sender,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            assert_eq!(state.input, command, "{command}");
+            assert_eq!(state.thread.id, source_id, "{command}");
+            assert_eq!(
+                state.notice.as_deref(),
+                Some(expected.as_str()),
+                "{command}"
+            );
+            assert!(matches!(state.overlay, Overlay::None), "{command}");
+            assert_eq!(
+                store.lock().unwrap().list_threads(None).unwrap().len(),
+                1,
+                "{command}"
+            );
+
+            // TurnStarted clears submit_pending while the turn keeps running
+            // and the held text stays in the composer for the next Enter. The
+            // engine records the open turn before it admits it.
+            state.submit_pending = false;
+            store
+                .lock()
+                .unwrap()
+                .start_turn_record(&source_id, 2, ProviderId::Claude, None)
+                .unwrap();
+            handle_key(
+                &mut state,
+                &store,
+                &sender,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            assert_eq!(state.input, "", "{command}");
+            match command {
+                "/new" | "/new named" => {
+                    assert_ne!(state.thread.id, source_id, "{command}");
+                    assert!(
+                        store
+                            .lock()
+                            .unwrap()
+                            .get_thread(&state.thread.id)
+                            .unwrap()
+                            .is_none(),
+                        "{command}"
+                    );
+                }
+                "/clear" => {
+                    assert_eq!(state.thread.id, source_id, "{command}");
+                    assert_eq!(state.notice, None, "{command}");
+                }
+                "/resume" | "/resume codex" | "/sessions" => {
+                    assert_eq!(state.thread.id, source_id, "{command}");
+                    assert!(
+                        state
+                            .notice
+                            .as_deref()
+                            .is_some_and(|notice| notice.starts_with("wait for the current turn")),
+                        "{command}: {:?}",
+                        state.notice
+                    );
+                    assert!(matches!(state.overlay, Overlay::None), "{command}");
+                }
+                "/fork" => {
+                    assert_eq!(state.thread.id, source_id, "{command}");
+                    assert_eq!(
+                        state.notice.as_deref(),
+                        Some("cannot fork: cannot fork while a turn is open"),
+                        "{command}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_submit_without_running_still_holds_the_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.submit_pending = true;
+        state.set_input("/fork named fork".to_string());
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "/fork named fork");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some(
+                "wait for the turn to start before using /fork; the command stays in the composer"
+            )
+        );
+        assert_eq!(store.lock().unwrap().list_threads(None).unwrap().len(), 1);
     }
 
     #[test]

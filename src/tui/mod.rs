@@ -28847,11 +28847,18 @@ fn handle_command(
                 run_init_command(state);
             }
         }
-        "/memory" => match args.as_slice() {
-            [] => open_memory_picker(state, 0),
-            [flag] if flag == "--settings" => open_memory_settings(state),
-            _ => state.notice = Some("usage: /memory [--settings]".into()),
-        },
+        "/memory" => {
+            if turn_in_flight(state) {
+                state.notice =
+                    Some("wait for the current turn to finish before editing memory".into());
+                return;
+            }
+            match args.as_slice() {
+                [] => open_memory_picker(state, 0),
+                [flag] if flag == "--settings" => open_memory_settings(state),
+                _ => state.notice = Some("usage: /memory [--settings]".into()),
+            }
+        }
         "/export" => {
             let lines = export_sections(state);
             if lines.is_empty() {
@@ -64304,6 +64311,17 @@ mod tests {
         );
         assert!(matches!(state.overlay, Overlay::None));
 
+        for command in ["/memory", "/memory --settings"] {
+            state.notice = Some("sentinel".into());
+            handle_command(&mut state, &store, &sender, command);
+            assert_eq!(
+                state.notice.as_deref(),
+                Some("wait for the current turn to finish before editing memory"),
+                "{command}"
+            );
+            assert!(matches!(state.overlay, Overlay::None), "{command}");
+        }
+
         handle_command(&mut state, &store, &sender, "/worktree title");
         assert_eq!(
             state.notice.as_deref(),
@@ -64323,6 +64341,7 @@ mod tests {
         );
 
         for command in ["/task 7", "/task bogus", "/task linear ENG-1"] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert_eq!(
                 state.notice.as_deref(),
@@ -64330,7 +64349,13 @@ mod tests {
                 "{command}"
             );
         }
-        for command in ["/import extra", "/sessions bogus", "/resume bogus"] {
+        for command in [
+            "/import extra",
+            "/sessions bogus",
+            "/resume bogus",
+            "/memory --bogus",
+        ] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert!(
                 state
@@ -64378,7 +64403,16 @@ mod tests {
                 "/task 7",
                 "wait for the current turn to finish before starting a task",
             ),
+            (
+                "/memory",
+                "wait for the current turn to finish before editing memory",
+            ),
+            (
+                "/memory --settings",
+                "wait for the current turn to finish before editing memory",
+            ),
         ] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert_eq!(state.notice.as_deref(), Some(notice), "{command}");
         }

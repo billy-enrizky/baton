@@ -10,6 +10,7 @@
 - Local, then project, then user settings decide the effective enabled state. The user settings file relocates the whole directory, and a valid Cowork override wins over it; `CLAUDE_CODE_REMOTE_MEMORY_DIR` replaces the memory base and `CLAUDE_CODE_PROJECT_DIR_NAME` replaces the project segment.
 - A managed policy can supply or lock auto memory. A locked value wins over the stored and environment sources, makes the toggle read-only, and reaches Claude turns Baton starts through `CLAUDE_CODE_DISABLE_AUTO_MEMORY`. An unlocked value applies only when no user, project, local, or environment setting decided the value, and unreadable settings keep the toggle read-only instead of receiving that default. A Claude session started outside Baton is not covered.
 - `/memories` is not a slash command. Baton's older governed-memory CLI remains available for compatibility but is not part of this TUI surface.
+- While a turn is running or a submit is pending, `/memory` and `/memory --settings` refuse with `wait for the current turn to finish before editing memory` before argument parsing, so no memory picker opens and a malformed argument cannot bypass the guard; idle `/memory` and `/memory --settings` behave as before.
 
 ## Problem statement
 

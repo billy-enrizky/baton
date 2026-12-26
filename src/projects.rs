@@ -115,6 +115,92 @@ pub fn clone_destination(url: &str, cwd: &Path) -> Result<PathBuf> {
     Ok(cwd.join(clone_name(url)?))
 }
 
+/// A folder typed or picked in the browser choose-project form after `~` and
+/// relative-name resolution. `will_create` means the folder does not exist yet
+/// and the create step should make it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub path: PathBuf,
+    pub name: String,
+    pub exists: bool,
+    pub will_create: bool,
+    pub is_git: bool,
+}
+
+/// Resolves the choose-project input. A bare name resolves under
+/// `~/Projects`; `~` and `~/...` expand to the home directory; anything else
+/// is an absolute path. `..` segments, the filesystem root, and a file in the
+/// way are refused with a message the browser can show as typed.
+pub fn resolve_choice(home: &Path, input: &str) -> Result<ProjectChoice, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("Enter a project folder path".to_string());
+    }
+    if input.chars().any(char::is_control) {
+        return Err("Project folder cannot contain control characters".to_string());
+    }
+    if input == "." || input == ".." {
+        return Err("Enter a project folder path or name".to_string());
+    }
+    let raw = Path::new(input);
+    if raw
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("Project folder cannot contain ..".to_string());
+    }
+    let path = if input == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = input.strip_prefix("~/") {
+        home.join(rest)
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        home.join("Projects").join(raw)
+    };
+    if path.parent().is_none() {
+        return Err("Choose a folder below the filesystem root".to_string());
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "Choose a folder with a name".to_string())?;
+    if path.exists() {
+        if !path.is_dir() {
+            return Err(format!("{} is a file, not a folder", path.display()));
+        }
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+        let is_git = canonical.join(".git").exists();
+        return Ok(ProjectChoice {
+            path: canonical,
+            name,
+            exists: true,
+            will_create: false,
+            is_git,
+        });
+    }
+    let mut ancestor = path.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.exists() {
+            if !candidate.is_dir() {
+                return Err(format!("{} is a file, not a folder", candidate.display()));
+            }
+            break;
+        }
+        ancestor = candidate.parent();
+    }
+    Ok(ProjectChoice {
+        path,
+        name,
+        exists: false,
+        will_create: true,
+        is_git: false,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectConfigSummary {
     Missing,
@@ -494,5 +580,50 @@ mod tests {
     fn an_empty_store_returns_no_projects() {
         let store = BatonStore::memory().unwrap();
         assert!(list(&store, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn choose_project_resolves_names_home_paths_and_refuses_traversal() {
+        let home = tempfile::tempdir().unwrap();
+        let existing = home.path().join("Projects").join("existing");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::create_dir_all(existing.join(".git")).unwrap();
+
+        let named = resolve_choice(home.path(), "existing").unwrap();
+        assert_eq!(named.path, existing.canonicalize().unwrap());
+        assert!(named.exists);
+        assert!(!named.will_create);
+        assert!(named.is_git);
+        assert_eq!(named.name, "existing");
+
+        let fresh = resolve_choice(home.path(), "fresh-app").unwrap();
+        assert_eq!(fresh.path, home.path().join("Projects").join("fresh-app"));
+        assert!(!fresh.exists);
+        assert!(fresh.will_create);
+        assert_eq!(fresh.name, "fresh-app");
+
+        let absolute = home.path().join("elsewhere");
+        let typed = resolve_choice(home.path(), absolute.to_str().unwrap()).unwrap();
+        assert_eq!(typed.path, absolute);
+        assert!(typed.will_create);
+
+        let tilde = resolve_choice(home.path(), "~/Projects/existing").unwrap();
+        assert_eq!(tilde.path, existing.canonicalize().unwrap());
+        assert!(tilde.exists);
+
+        let home_tilde = resolve_choice(home.path(), "~").unwrap();
+        assert_eq!(home_tilde.path, home.path().canonicalize().unwrap());
+        assert!(home_tilde.exists);
+
+        let file = home.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(resolve_choice(home.path(), file.to_str().unwrap())
+            .unwrap_err()
+            .contains("is a file, not a folder"));
+        assert!(resolve_choice(home.path(), "../escape")
+            .unwrap_err()
+            .contains(".."));
+        assert!(resolve_choice(home.path(), "/").unwrap_err().contains("root"));
+        assert!(resolve_choice(home.path(), "  ").unwrap_err().contains("Enter"));
     }
 }

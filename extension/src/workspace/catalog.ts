@@ -522,6 +522,52 @@ export type OpenBrowserInstallResult = {
   status: OpenBrowserStatus;
 };
 
+export type OpenBrowserEnsureResult = {
+  ok: boolean;
+  cli: { action: string; ok: boolean; installed: boolean; output: string | null };
+  mcp: {
+    target: string;
+    action: string;
+    ok: boolean;
+    path?: string | null;
+    message?: string;
+  }[];
+  status: OpenBrowserStatus;
+};
+
+export type ProjectChoice = {
+  path: string;
+  name: string;
+  exists: boolean;
+  will_create: boolean;
+  is_git: boolean;
+};
+
+export type ProjectListRow = {
+  root: string;
+  name: string;
+  threads: number;
+  last_active: string;
+  latest_thread: string | null;
+  latest_title: string | null;
+  trusted: boolean;
+};
+
+export type ProjectCreateResult = {
+  path: string;
+  name: string;
+  created: boolean;
+  registered: boolean;
+};
+
+export type FolderPickStart = { pick_id: string };
+
+export type FolderPickStatus =
+  | { state: "pending" }
+  | { state: "done"; path: string }
+  | { state: "cancelled" }
+  | { state: "error"; message?: string };
+
 export type McpSyncHarnessResult = {
   harness: string;
   path: string;

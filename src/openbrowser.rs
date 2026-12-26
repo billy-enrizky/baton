@@ -33,8 +33,14 @@ fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).find_map(|dir| executable_in(&dir, name))
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path).find_map(|dir| executable_in(&dir, name)) {
+            return Some(found);
+        }
+    }
+    // The official installer puts openbrowser-ai in ~/.local/bin, which a
+    // native host launched by Chrome often does not have on PATH.
+    executable_in(&crate::paths::user_home().join(".local/bin"), name)
 }
 
 fn command_version(path: &Path) -> Option<String> {
@@ -250,11 +256,19 @@ fn openbrowser_mcp_server() -> McpServerConfig {
     server
 }
 
+fn global_mcp_key(target: &str) -> &str {
+    if target == "claude_global" {
+        "claude"
+    } else {
+        target
+    }
+}
+
 pub fn install_mcp(cwd: &Path, target: &str) -> anyhow::Result<Value> {
     let server = openbrowser_mcp_server();
     let global_configured = sync::harness_mcp_server_present("openbrowser")
         .into_iter()
-        .find(|(candidate, _)| *candidate == target)
+        .find(|(candidate, _)| *candidate == global_mcp_key(target))
         .map(|(_, configured)| configured)
         .unwrap_or(false);
     let mut path = None;
@@ -269,6 +283,9 @@ pub fn install_mcp(cwd: &Path, target: &str) -> anyhow::Result<Value> {
     } else {
         if !global_configured {
             match target {
+                "claude_global" => {
+                    path = Some(sync::upsert_claude_mcp_server("openbrowser", &server)?);
+                }
                 "codex" => {
                     let mut registry = sync::BatonMcpRegistry::default();
                     registry.servers.insert("openbrowser".to_string(), server);
@@ -290,6 +307,75 @@ pub fn install_mcp(cwd: &Path, target: &str) -> anyhow::Result<Value> {
         "already_configured": already,
         "status": status(cwd),
     }))
+}
+
+/// MCP configs that belong to a harness rather than one project folder.
+pub const ENSURE_TARGETS: [&str; 3] = ["claude_global", "codex", "opencode"];
+
+/// Makes sure the CLI and the harness MCP entries exist, installing only what
+/// is missing. Runs on extension open so the setup path needs no manual step;
+/// every install still lands in the audit log from the socket handler.
+pub fn ensure(cwd: &Path, targets: &[String]) -> Value {
+    let before = status(cwd);
+    let mut cli_action = "present";
+    let mut cli_ok = true;
+    let mut cli_output: Option<String> = None;
+    let mut cli_installed = before["cli"]["installed"].as_bool().unwrap_or(false);
+    if !cli_installed {
+        match install_cli(cwd) {
+            Ok(value) => {
+                cli_installed = value["ok"].as_bool().unwrap_or(false);
+                cli_ok = cli_installed;
+                cli_action = if cli_installed { "installed" } else { "failed" };
+                cli_output = value["output"].as_str().map(str::to_string);
+            }
+            Err(error) => {
+                cli_ok = false;
+                cli_action = "failed";
+                cli_output = Some(error.to_string());
+            }
+        }
+    }
+    let chosen: Vec<String> = if targets.is_empty() {
+        ENSURE_TARGETS.iter().map(|target| target.to_string()).collect()
+    } else {
+        targets.to_vec()
+    };
+    let mut mcp = Vec::new();
+    let mut mcp_ok = true;
+    for target in chosen {
+        match install_mcp(cwd, &target) {
+            Ok(value) => {
+                let already = value["already_configured"].as_bool().unwrap_or(false);
+                mcp.push(json!({
+                    "target": target,
+                    "action": if already { "present" } else { "configured" },
+                    "ok": true,
+                    "path": value["path"],
+                }));
+            }
+            Err(error) => {
+                mcp_ok = false;
+                mcp.push(json!({
+                    "target": target,
+                    "action": "failed",
+                    "ok": false,
+                    "message": error.to_string(),
+                }));
+            }
+        }
+    }
+    json!({
+        "ok": cli_ok && mcp_ok,
+        "cli": {
+            "action": cli_action,
+            "ok": cli_ok,
+            "installed": cli_installed,
+            "output": cli_output,
+        },
+        "mcp": mcp,
+        "status": status(cwd),
+    })
 }
 
 pub fn install_skills(cwd: &Path) -> anyhow::Result<Value> {

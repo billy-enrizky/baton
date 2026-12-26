@@ -23,6 +23,7 @@ pub mod env_file;
 pub mod exec_events;
 pub mod file_links;
 pub mod files;
+pub mod folder_picker;
 pub mod frontmatter;
 pub mod git_workflow;
 pub mod grants;

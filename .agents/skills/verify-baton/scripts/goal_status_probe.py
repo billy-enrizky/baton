@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -183,6 +183,7 @@ class Session:
             os.environ["BATON_HOME"] = str(home)
             os.environ["TERM"] = "xterm-256color"
             os.environ["NO_COLOR"] = "1"
+            os.environ["BATON_TEST_NO_AUTO_IMPORT"] = "1"
             os.execvpe(
                 str(binary),
                 [str(binary), "--yolo", "--mode", "single", "-p", "goalstatus"],
@@ -312,7 +313,8 @@ def main() -> int:
     def thread_id() -> str | None:
         connection = sqlite3.connect(home / "baton.sqlite")
         row = connection.execute(
-            "SELECT id FROM threads ORDER BY created_at DESC LIMIT 1"
+            "SELECT id FROM threads WHERE cwd IN (?, ?) ORDER BY created_at DESC LIMIT 1",
+            (str(repo), os.path.realpath(str(repo))),
         ).fetchone()
         connection.close()
         return row[0] if row else None
@@ -394,7 +396,7 @@ def main() -> int:
         checks.append(("active clock started", row is not None and bool(row[3]) and row[4] is None))
         started_active = row[3] if row else None
 
-        session.pump(1.2)
+        session.pump(1.5)
         emit_status("blocked", "blocked", BLOCKED)
         row = thread_row()
         blocked_elapsed = BLOCKED.search(status_row(session.text()))
@@ -445,15 +447,25 @@ def main() -> int:
         checks.append(("paused keeps frozen instant", row is not None and row[4] == frozen_instant))
 
         emit_status("active", "active", ACTIVE)
+        resumed_at = datetime.now(timezone.utc)
         row = thread_row()
         resumed = row is not None and row[1] == "active"
         checks.append(("resumed status stored", resumed))
         checks.append(("resume clears paused flag and instant", row is not None and row[2] == 0 and row[4] is None))
-        if row is not None and row[3] and started_active:
+        if row is not None and row[3] and started_active and frozen_instant:
             shift = (parse_instant(row[3]) - parse_instant(started_active)).total_seconds()
+            frozen_span = (resumed_at - parse_instant(frozen_instant)).total_seconds()
+            active_before = (parse_instant(frozen_instant) - parse_instant(started_active)).total_seconds()
             checks.append(("resume shifts start past the frozen span", shift >= 1.0))
+            checks.append(
+                (
+                    "resume preserves accumulated active time",
+                    active_before >= 1.0 and abs(shift - frozen_span) <= 0.6,
+                )
+            )
         else:
             checks.append(("resume shifts start past the frozen span", False))
+            checks.append(("resume preserves accumulated active time", False))
 
         session.pump(1.1)
         emit_status("complete", "complete", None, expect_hidden=True)
@@ -536,6 +548,10 @@ def main() -> int:
         final_screen = session.text()
     except Exception as caught:  # noqa: BLE001
         error = str(caught)
+        try:
+            final_screen = session.text()
+        except Exception:  # noqa: BLE001
+            pass
     finally:
         session.quit()
         shutil.rmtree(root, ignore_errors=True)

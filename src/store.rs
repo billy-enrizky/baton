@@ -1835,26 +1835,18 @@ fn ensure_thread_columns(db: &Connection) -> Result<()> {
     ensure_column(db, "threads", "reasoning_effort", "TEXT")?;
     ensure_column(db, "threads", "goal", "TEXT")?;
     ensure_column(db, "threads", "goal_paused", "INTEGER NOT NULL DEFAULT 0")?;
-    let had_goal_status = db
-        .query_row(
-            "SELECT 1 FROM pragma_table_info('threads') WHERE name = 'goal_status'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
     ensure_column(
         db,
         "threads",
         "goal_status",
         "TEXT NOT NULL DEFAULT 'active'",
     )?;
-    if !had_goal_status {
-        db.execute(
-            "UPDATE threads SET goal_status = 'paused' WHERE goal_paused != 0",
-            [],
-        )?;
-    }
+    // Not guarded on the column being new: an upgrade interrupted between the
+    // ALTER and this repair leaves goal_paused set over the active default.
+    db.execute(
+        "UPDATE threads SET goal_status = 'paused' WHERE goal_paused != 0 AND goal_status = 'active'",
+        [],
+    )?;
     ensure_column(db, "threads", "goal_started_at", "TEXT")?;
     ensure_column(db, "threads", "goal_paused_at", "TEXT")?;
     ensure_column(
@@ -16103,6 +16095,40 @@ CREATE TABLE audit_events (
             .find(|row| row.title == "active")
             .unwrap();
         assert_eq!(active.goal_status, GoalStatus::Active);
+    }
+
+    #[test]
+    fn an_interrupted_goal_status_upgrade_repairs_paused_rows_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let thread_id = {
+            let store = BatonStore::open(&path).unwrap();
+            let thread = store
+                .create_thread(NewThread {
+                    title: "interrupted".into(),
+                    cwd: "/tmp/interrupted".into(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            store
+                .set_thread_goal(&thread.id, Some("paused goal"), true)
+                .unwrap();
+            // What a crash between the ALTER and the backfill leaves behind:
+            // the column exists with the active default and goal_paused is set.
+            store
+                .db
+                .execute_batch(
+                    "UPDATE threads SET goal_status = 'active'; PRAGMA user_version = 38;",
+                )
+                .unwrap();
+            thread.id
+        };
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store.get_thread(&thread_id).unwrap().unwrap();
+        assert_eq!(thread.goal_status, GoalStatus::Paused);
+        assert!(thread.goal_paused);
     }
 
     #[test]

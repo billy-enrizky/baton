@@ -305,6 +305,23 @@ async fn fake_acp_agent_stale_updates(
                         }),
                     )
                     .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "goal_updated",
+                                    "goal_id": "goal-1",
+                                    "objective": "ship it",
+                                    "status": "complete"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
                 } else {
                     second_prompt_seen.notify_one();
                     release_second_reply.notified().await;
@@ -1424,6 +1441,14 @@ async fn acp_drops_updates_queued_after_the_previous_reply() {
             .iter()
             .any(|event| matches!(event, TurnEvent::ContextWindow { tokens: 200000 })),
         "a context window queued after the previous reply survives the drain: {second:?}"
+    );
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            TurnEvent::ThreadGoal { goal: Some(goal), status: GoalStatus::Complete }
+                if goal == "ship it"
+        )),
+        "a goal update queued after the previous reply survives the drain: {second:?}"
     );
 }
 

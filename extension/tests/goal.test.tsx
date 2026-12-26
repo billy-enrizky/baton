@@ -262,6 +262,21 @@ describe("thread-config merge", () => {
     expect(cleared.goal).toBeNull();
     expect(cleared.goal_started_at).toBeNull();
   });
+
+  test("a host that omits goal_status still updates the status from goal_paused", () => {
+    const active = mergeThreadConfigResponse(
+      { ...current, goal_paused: false, goal_status: "active" },
+      { id: "thread-1", goal_paused: true },
+    );
+    expect(active.goal_paused).toBe(true);
+    expect(active.goal_status).toBe("paused");
+    const paused = mergeThreadConfigResponse(
+      { ...current, goal_paused: true, goal_status: "paused" },
+      { id: "thread-1", goal_paused: false },
+    );
+    expect(paused.goal_paused).toBe(false);
+    expect(paused.goal_status).toBe("active");
+  });
 });
 
 describe("goal banner markup", () => {

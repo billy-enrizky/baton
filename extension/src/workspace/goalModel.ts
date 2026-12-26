@@ -42,13 +42,20 @@ export function mergeThreadConfigResponse(
   current: Thread,
   configured: ThreadConfigResponse,
 ): Thread {
+  const goalStatus =
+    configured.goal_status ??
+    (configured.goal_paused !== undefined
+      ? configured.goal_paused
+        ? "paused"
+        : "active"
+      : current.goal_status);
   return {
     ...current,
     ...configured,
     permission_mode: configured.permission_mode ?? current.permission_mode,
     goal: configured.goal !== undefined ? configured.goal : current.goal,
     goal_paused: configured.goal_paused ?? current.goal_paused,
-    goal_status: configured.goal_status ?? current.goal_status,
+    goal_status: goalStatus,
     goal_started_at:
       configured.goal_started_at !== undefined
         ? configured.goal_started_at

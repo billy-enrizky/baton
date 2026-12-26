@@ -2818,6 +2818,17 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
+                TurnEvent::ThreadGoal { goal, status } => {
+                    let folded = goal.as_deref().map(crate::store::single_line_goal);
+                    if let Ok(store) = store_for_forwarder.lock() {
+                        let _ = store.set_thread_goal_status(
+                            &event_thread_id,
+                            folded.as_deref(),
+                            *status,
+                        );
+                    }
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
                 TurnEvent::TurnCompleted {
                     final_text,
                     usage,

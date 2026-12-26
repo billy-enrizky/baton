@@ -4051,7 +4051,7 @@ impl BatonAdapter for AcpAdapter {
                     &session_id,
                     update.get("currentModeId").and_then(Value::as_str),
                 ),
-                "session_info_update" | "usage_update" => {
+                "session_info_update" | "usage_update" | "goal_updated" => {
                     let mut stale_text = String::new();
                     let mut stale_message_id = None;
                     handle_session_update(

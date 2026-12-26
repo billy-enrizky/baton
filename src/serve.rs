@@ -11502,6 +11502,119 @@ mod tests {
         assert_eq!(configured["result"]["thread"]["goal_status"], "active");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn headless_engine_persists_a_provider_goal_status() {
+        use crate::types::{GoalStatus, ProviderKey};
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let server = work.path().join("fake-acp.py");
+        std::fs::write(
+            &server,
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = frame.get("method")
+    ident = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": 2, "authMethods": []}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"sessionId": "goal-session"}})
+    elif method in ("session/resume", "session/load", "session/set_model", "session/set_mode", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": ident, "result": {}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "goal-session",
+            "update": {"sessionUpdate": "goal_updated", "goal_id": "goal-1",
+                       "objective": "ship it", "status": "complete"}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "goal-session",
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "done"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "goal-session",
+            "update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}}})
+        send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            format!(
+                r#"{{"agents":{{"goal-agent":{{"command":"{}","model":"fake-1"}}}}}}"#,
+                server.display()
+            ),
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(
+            BatonStore::open(&home.path().join("baton.sqlite")).unwrap(),
+        ));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "headless goal".into(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: Some(ProviderKey::from_stored("goal-agent")),
+                current_provider: ProviderId::Codex,
+                current_model: Some("fake-1".into()),
+            })
+            .unwrap();
+        let (link, engine) = start_engine(store.clone(), home.path(), work.path());
+        assert!(link
+            .sender
+            .send(crate::runtime::EngineCommand::Submit {
+                thread_id: thread.id.clone(),
+                text: "hello".into(),
+                display_text: None,
+                permission_mode: crate::types::PermissionMode::Default,
+                skip_handoff: false,
+                handoff_declined: false,
+                expected_provider: None,
+                retry: false,
+                drain_queued: false,
+            })
+            .is_ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut persisted = None;
+        while std::time::Instant::now() < deadline {
+            let row = store
+                .lock()
+                .unwrap()
+                .get_thread(&thread.id)
+                .unwrap()
+                .unwrap();
+            if row.goal_status == GoalStatus::Complete {
+                persisted = Some(row);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = link.sender.send(crate::runtime::EngineCommand::Quit);
+        let _ = engine.join();
+        let row = persisted.expect("the headless host persists a provider goal status");
+        assert_eq!(row.goal.as_deref(), Some("ship it"));
+        assert!(!row.goal_paused);
+        assert!(
+            row.goal_paused_at.is_some(),
+            "complete freezes the goal clock"
+        );
+        assert_eq!(goal_prefixed_text(&row, "next"), "next");
+    }
+
     #[test]
     fn browser_submit_prefixes_an_active_goal_and_skips_a_paused_goal() {
         use crate::types::GoalStatus;

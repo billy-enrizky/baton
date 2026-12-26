@@ -901,6 +901,7 @@ impl McpServer {
                     let settled = latest.map(|turn| turn.phase.is_terminal()).unwrap_or(true);
                     let remaining = timeout.saturating_sub(started.elapsed());
                     if settled || remaining.is_zero() {
+                        let thread = self.store.get_thread(&thread.id)?.unwrap_or(thread);
                         let status = self.status_for(&thread)?;
                         return Ok(json!({
                             "schema_version": status::SCHEMA_VERSION,
@@ -1106,6 +1107,7 @@ impl McpServer {
                         let settled = !still_queued && !running;
                         let remaining = timeout.saturating_sub(started.elapsed());
                         if settled || remaining.is_zero() {
+                            let thread = self.store.get_thread(&thread.id)?.unwrap_or(thread);
                             let status = self.status_for(&thread)?;
                             return Ok(json!({
                                 "schema_version": status::SCHEMA_VERSION,
@@ -1611,7 +1613,7 @@ impl McpServer {
             permission_mode: thread.permission_mode,
             session_mode: thread.session_mode,
             goal: thread.goal.clone(),
-            goal_paused: thread.goal_paused,
+            goal_status: thread.goal_status,
             latest_turn,
             turn_count,
             queued: self.store.list_queued_messages(&thread.id)?,
@@ -5893,6 +5895,117 @@ mod tests {
         assert_eq!(value["settled"], true, "{value}");
         assert_eq!(value["timed_out"], false, "{value}");
         assert!(value["waited_ms"].as_u64().unwrap_or(0) >= 100, "{value}");
+    }
+
+    #[test]
+    fn baton_wait_reloads_the_goal_status_after_waiting() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let db = home.join("baton.sqlite");
+        let store = BatonStore::open(&db).unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "wait goal".into(),
+                cwd: cwd.display().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_goal(&thread.id, Some("ship it"), false)
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        let server = McpServer::new(store, home.clone(), cwd);
+        let thread_id = thread.id.clone();
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let store = BatonStore::open(&worker_db).unwrap();
+            store
+                .set_thread_goal_status(
+                    &thread_id,
+                    Some("ship it"),
+                    crate::types::GoalStatus::Complete,
+                )
+                .unwrap();
+            store
+                .finish_turn_record(&thread_id, 1, crate::types::TurnPhase::Completed, None)
+                .unwrap();
+        });
+        let waited = tool_json(
+            &server,
+            "baton_wait",
+            json!({ "thread": thread.id, "timeout_seconds": 5 }),
+        );
+        worker.join().unwrap();
+        assert_eq!(waited["settled"], true, "{waited}");
+        assert_eq!(waited["status"]["goal_status"], "complete", "{waited}");
+    }
+
+    #[test]
+    fn baton_send_wait_reloads_the_goal_status_after_waiting() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let db = home.join("baton.sqlite");
+        let store = BatonStore::open(&db).unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "send goal".into(),
+                cwd: cwd.display().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_goal(&thread.id, Some("ship it"), false)
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        let server = McpServer::new(store, home.clone(), cwd);
+        let thread_id = thread.id.clone();
+        let worker_db = db.clone();
+        let worker = std::thread::spawn(move || {
+            let store = BatonStore::open(&worker_db).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let queued = store.list_queued_messages(&thread_id).unwrap();
+                if queued.iter().any(|message| message == "wait for the goal") {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            store
+                .set_thread_goal_status(
+                    &thread_id,
+                    Some("ship it"),
+                    crate::types::GoalStatus::Complete,
+                )
+                .unwrap();
+            store.pop_queued_message(&thread_id).unwrap();
+            store
+                .finish_turn_record(&thread_id, 1, crate::types::TurnPhase::Completed, None)
+                .unwrap();
+        });
+        let (error, value) = tool_result(
+            &server,
+            "baton_send",
+            json!({ "text": "wait for the goal", "wait": true, "timeout_seconds": 5 }),
+        );
+        worker.join().unwrap();
+        assert!(!error, "{value}");
+        assert_eq!(value["settled"], true, "{value}");
+        assert_eq!(value["status"]["goal_status"], "complete", "{value}");
     }
 
     #[test]

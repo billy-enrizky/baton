@@ -15,8 +15,8 @@ use crate::adapters::{
 };
 use crate::config::auth_signature;
 use crate::types::{
-    ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer, QuestionOption,
-    QuestionPrompt, TurnUsage,
+    ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
+    QuestionOption, QuestionPrompt, TurnUsage,
 };
 
 struct CodexRuntime {
@@ -144,6 +144,18 @@ enum ApprovalKind {
 fn steer_debug(message: &str) {
     if std::env::var_os("BATON_DEBUG_STEER").is_some() {
         eprintln!("baton steer: {message}");
+    }
+}
+
+fn codex_goal_status(status: &str) -> Option<GoalStatus> {
+    match status {
+        "active" => Some(GoalStatus::Active),
+        "paused" => Some(GoalStatus::Paused),
+        "blocked" => Some(GoalStatus::Blocked),
+        "usageLimited" | "usage_limited" | "limited" => Some(GoalStatus::UsageLimited),
+        "budgetLimited" | "budget_limited" => Some(GoalStatus::BudgetLimited),
+        "complete" => Some(GoalStatus::Complete),
+        _ => None,
     }
 }
 
@@ -760,6 +772,38 @@ impl CodexAdapter {
             return;
         }
         if thread_id != context.active_thread {
+            return;
+        }
+        if method == "thread/goal/updated" || method == "thread/goal/cleared" {
+            if method == "thread/goal/cleared" {
+                let _ = emit.send(TurnEvent::ThreadGoal {
+                    goal: None,
+                    status: GoalStatus::Active,
+                });
+                return;
+            }
+            let Some(goal) = params.get("goal") else {
+                return;
+            };
+            let Some(objective) = goal
+                .get("objective")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|objective| !objective.is_empty())
+            else {
+                return;
+            };
+            let Some(status) = goal
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(codex_goal_status)
+            else {
+                return;
+            };
+            let _ = emit.send(TurnEvent::ThreadGoal {
+                goal: Some(objective.to_string()),
+                status,
+            });
             return;
         }
         if method == "item/mcpToolCall/progress" {

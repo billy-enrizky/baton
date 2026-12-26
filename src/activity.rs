@@ -271,6 +271,7 @@ mod tests {
             permission_mode: crate::types::PermissionMode::Default,
             goal: None,
             goal_paused: false,
+            goal_status: crate::types::GoalStatus::Active,
             goal_started_at: None,
             goal_paused_at: None,
             session_mode: crate::types::SessionMode::Single,

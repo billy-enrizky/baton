@@ -2,6 +2,18 @@ import type { Thread } from "./catalog";
 
 export type GoalAction = "set" | "pause" | "resume" | "clear";
 
+/**
+ * Goal lifecycle from the host: local `/goal` produces active and paused, a
+ * provider goal frame can also report blocked, limited, or complete.
+ */
+export type GoalStatus =
+  | "active"
+  | "paused"
+  | "blocked"
+  | "usage_limited"
+  | "budget_limited"
+  | "complete";
+
 /** Matches the host's `MAX_GOAL_CHARS` limit. */
 export const GOAL_OBJECTIVE_MAX_CHARS = 2000;
 
@@ -30,12 +42,20 @@ export function mergeThreadConfigResponse(
   current: Thread,
   configured: ThreadConfigResponse,
 ): Thread {
+  const goalStatus =
+    configured.goal_status ??
+    (configured.goal_paused !== undefined
+      ? configured.goal_paused
+        ? "paused"
+        : "active"
+      : current.goal_status);
   return {
     ...current,
     ...configured,
     permission_mode: configured.permission_mode ?? current.permission_mode,
     goal: configured.goal !== undefined ? configured.goal : current.goal,
     goal_paused: configured.goal_paused ?? current.goal_paused,
+    goal_status: goalStatus,
     goal_started_at:
       configured.goal_started_at !== undefined
         ? configured.goal_started_at
@@ -49,7 +69,7 @@ export function mergeThreadConfigResponse(
 
 export type GoalState = {
   objective: string;
-  paused: boolean;
+  status: GoalStatus;
   startedAt: string | null;
   pausedAt: string | null;
 };
@@ -58,13 +78,43 @@ export type GoalBannerModel = {
   label: string;
   objective: string;
   elapsed: string | null;
-  paused: boolean;
+  status: GoalStatus;
 };
 
 type GoalSource = Pick<
   Thread,
-  "goal" | "goal_paused" | "goal_started_at" | "goal_paused_at"
+  "goal" | "goal_paused" | "goal_status" | "goal_started_at" | "goal_paused_at"
 >;
+
+/** Accepts the host spelling plus the provider spellings a host may pass through. */
+export function parseGoalStatus(value: unknown): GoalStatus {
+  switch (typeof value === "string" ? value.trim() : "") {
+    case "paused":
+      return "paused";
+    case "blocked":
+      return "blocked";
+    case "usageLimited":
+    case "usage_limited":
+    case "limited":
+      return "usage_limited";
+    case "budgetLimited":
+    case "budget_limited":
+      return "budget_limited";
+    case "complete":
+    case "completed":
+      return "complete";
+    default:
+      return "active";
+  }
+}
+
+/** Reads the lifecycle from a thread, falling back to the legacy boolean. */
+export function goalStatusFromThread(
+  thread: GoalSource | null | undefined,
+): GoalStatus {
+  if (thread?.goal_status) return parseGoalStatus(thread.goal_status);
+  return thread?.goal_paused ? "paused" : "active";
+}
 
 export function goalStateFromThread(
   thread: GoalSource | null | undefined,
@@ -73,7 +123,7 @@ export function goalStateFromThread(
   if (!objective) return null;
   return {
     objective,
-    paused: Boolean(thread?.goal_paused),
+    status: goalStatusFromThread(thread),
     startedAt: thread?.goal_started_at ?? null,
     pausedAt: thread?.goal_paused_at ?? null,
   };
@@ -107,8 +157,41 @@ export function goalElapsedSeconds(
   return Math.max(0, Math.floor((end - started) / 1000));
 }
 
-export function goalStatusLabel(paused: boolean): string {
-  return paused ? "Goal paused" : "Goal";
+/** Orca `nativeChatThreadGoalStatusLabel`: a completed goal hides its banner. */
+export function goalStatusLabel(status: GoalStatus): string | null {
+  switch (status) {
+    case "active":
+      return "Goal";
+    case "paused":
+      return "Goal paused";
+    case "blocked":
+      return "Goal blocked";
+    case "usage_limited":
+    case "budget_limited":
+      return "Goal limited";
+    case "complete":
+      return null;
+  }
+}
+
+/**
+ * Orca `agentSessionThreadGoalStatusChange`: paused, blocked, and usage-limited
+ * goals resume; a spent budget or a completed goal only clears or is replaced.
+ */
+export function goalStatusChange(
+  status: GoalStatus,
+): "pause" | "resume" | null {
+  switch (status) {
+    case "active":
+      return "pause";
+    case "paused":
+    case "blocked":
+    case "usage_limited":
+      return "resume";
+    case "budget_limited":
+    case "complete":
+      return null;
+  }
 }
 
 export function goalBannerModel(
@@ -117,21 +200,24 @@ export function goalBannerModel(
 ): GoalBannerModel | null {
   const state = goalStateFromThread(thread);
   if (!state) return null;
+  const label = goalStatusLabel(state.status);
+  if (label === null) return null;
   const seconds = goalElapsedSeconds(state.startedAt, state.pausedAt, nowMs);
   return {
-    label: goalStatusLabel(state.paused),
+    label,
     objective: state.objective,
     elapsed: seconds === null ? null : formatGoalElapsed(seconds),
-    paused: state.paused,
+    status: state.status,
   };
 }
 
+/** The composer chip stays available for a completed goal so it can be cleared or replaced. */
 export function goalChipLabel(state: GoalState | null): string {
   if (!state) return "Goal";
-  return goalStatusLabel(state.paused);
+  return goalStatusLabel(state.status) ?? "Goal complete";
 }
 
-export function goalChipAttribute(state: GoalState | null): "none" | "active" | "paused" {
+export function goalChipAttribute(state: GoalState | null): "none" | GoalStatus {
   if (!state) return "none";
-  return state.paused ? "paused" : "active";
+  return state.status;
 }

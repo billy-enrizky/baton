@@ -10,7 +10,9 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::types::{PermissionMode, ProviderId, ProviderKey, SessionMode, TurnPhase, TurnUsage};
+use crate::types::{
+    GoalStatus, PermissionMode, ProviderId, ProviderKey, SessionMode, TurnPhase, TurnUsage,
+};
 
 #[derive(Debug, Clone)]
 pub struct ScheduleRow {
@@ -77,11 +79,18 @@ pub struct ThreadRow {
     pub reasoning_effort: Option<String>,
     pub permission_mode: PermissionMode,
     pub goal: Option<String>,
+    /// True while the goal status is paused. Kept alongside `goal_status` so
+    /// existing callers and wire fields keep one boolean to test.
     pub goal_paused: bool,
+    /// The provider or local lifecycle state. Active and paused are produced
+    /// locally; blocked, limited, and complete arrive from provider goal
+    /// frames.
+    pub goal_status: GoalStatus,
     /// When the goal clock started counting. A resume shifts it forward by the
     /// paused span, so the clock never counts paused time.
     pub goal_started_at: Option<String>,
-    /// Set while the goal is paused; the elapsed span ends here.
+    /// Set while the goal clock is frozen (paused, blocked, limited, or
+    /// complete); the elapsed span ends here.
     pub goal_paused_at: Option<String>,
     pub session_mode: SessionMode,
     pub pinned: bool,
@@ -989,14 +998,16 @@ pub fn single_line_goal(goal: &str) -> String {
 
 fn goal_clock_transition(
     current_goal: Option<&str>,
-    current_paused: bool,
+    current_status: GoalStatus,
     current_started: Option<String>,
     current_paused_at: Option<String>,
     goal: Option<&str>,
-    paused: bool,
+    status: GoalStatus,
     now: &str,
 ) -> (GoalClock, bool) {
-    let changed = current_goal != goal || current_paused != paused;
+    let changed = current_goal != goal || (goal.is_some() && current_status != status);
+    let frozen = status.freezes_clock();
+    let current_frozen = current_status.freezes_clock();
     let clock = match goal {
         None => GoalClock::default(),
         Some(goal) => {
@@ -1004,14 +1015,14 @@ fn goal_clock_transition(
             if !same_goal {
                 GoalClock {
                     started_at: Some(now.to_string()),
-                    paused_at: paused.then(|| now.to_string()),
+                    paused_at: frozen.then(|| now.to_string()),
                 }
-            } else if current_paused == paused {
+            } else if current_frozen == frozen {
                 GoalClock {
                     started_at: current_started,
                     paused_at: current_paused_at,
                 }
-            } else if paused {
+            } else if frozen {
                 GoalClock {
                     started_at: current_started.or_else(|| Some(now.to_string())),
                     paused_at: Some(now.to_string()),
@@ -1044,7 +1055,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1533,6 +1544,7 @@ SELECT
     threads.model_explicit,
     threads.goal,
     threads.goal_paused,
+    threads.goal_status,
     threads.goal_started_at,
     threads.goal_paused_at,
     threads.session_mode,
@@ -1615,6 +1627,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("threads", "model_explicit"),
     ("threads", "goal"),
     ("threads", "goal_paused"),
+    ("threads", "goal_status"),
     ("threads", "session_mode"),
     ("threads", "pinned"),
     ("threads", "pin_order_key"),
@@ -1822,6 +1835,18 @@ fn ensure_thread_columns(db: &Connection) -> Result<()> {
     ensure_column(db, "threads", "reasoning_effort", "TEXT")?;
     ensure_column(db, "threads", "goal", "TEXT")?;
     ensure_column(db, "threads", "goal_paused", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        db,
+        "threads",
+        "goal_status",
+        "TEXT NOT NULL DEFAULT 'active'",
+    )?;
+    // Not guarded on the column being new: an upgrade interrupted between the
+    // ALTER and this repair leaves goal_paused set over the active default.
+    db.execute(
+        "UPDATE threads SET goal_status = 'paused' WHERE goal_paused != 0 AND goal_status = 'active'",
+        [],
+    )?;
     ensure_column(db, "threads", "goal_started_at", "TEXT")?;
     ensure_column(db, "threads", "goal_paused_at", "TEXT")?;
     ensure_column(
@@ -2056,6 +2081,7 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         permission_mode: PermissionMode::parse(&permission_mode).unwrap_or(PermissionMode::Default),
         goal: row.get(8)?,
         goal_paused: row.get::<_, i64>(9)? != 0,
+        goal_status: GoalStatus::parse(&row.get::<_, String>(22)?).unwrap_or_default(),
         session_mode: SessionMode::parse(&session_mode).unwrap_or(SessionMode::Single),
         pinned: row.get::<_, i64>(12)? != 0,
         pin_order_key: row.get(13)?,
@@ -2121,11 +2147,11 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
     })
 }
 
-const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at, model_explicit";
+const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at, model_explicit, goal_status";
 
 /// The same list with table aliases, for queries that join another table.
 /// Keep the order identical to `THREAD_COLUMNS`: `map_thread` reads positions.
-const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at, t.model_explicit";
+const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at, t.model_explicit, t.goal_status";
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
@@ -2389,6 +2415,7 @@ impl BatonStore {
             permission_mode: PermissionMode::Default,
             goal: None,
             goal_paused: false,
+            goal_status: GoalStatus::Active,
             goal_started_at: None,
             goal_paused_at: None,
             session_mode,
@@ -2844,7 +2871,7 @@ impl BatonStore {
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         tx.execute(
-            "INSERT INTO threads (id, title, cwd, current_provider, current_model, model_explicit, reasoning_effort, permission_mode, goal, goal_paused, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO threads (id, title, cwd, current_provider, current_model, model_explicit, reasoning_effort, permission_mode, goal, goal_paused, goal_status, goal_started_at, goal_paused_at, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 title,
@@ -2856,6 +2883,9 @@ impl BatonStore {
                 source.permission_mode.as_str(),
                 source.goal,
                 source.goal_paused as i64,
+                source.goal_status.as_str(),
+                source.goal_started_at,
+                source.goal_paused_at,
                 source.session_mode.as_str(),
                 source.role,
                 now,
@@ -3768,6 +3798,7 @@ impl BatonStore {
             permission_mode: PermissionMode::Default,
             goal: None,
             goal_paused: false,
+            goal_status: GoalStatus::Active,
             goal_started_at: None,
             goal_paused_at: None,
             session_mode: SessionMode::Single,
@@ -4511,33 +4542,70 @@ impl BatonStore {
     /// resume, so elapsed time never includes a paused span. A repeated call
     /// with the same goal and pause flag leaves the clock untouched.
     pub fn set_thread_goal(&self, id: &str, goal: Option<&str>, paused: bool) -> Result<GoalClock> {
+        let status = if paused {
+            GoalStatus::Paused
+        } else {
+            GoalStatus::Active
+        };
+        self.set_thread_goal_status(id, goal, status)
+    }
+
+    /// Sets the goal and its lifecycle status. A provider goal frame can
+    /// report blocked, limited, or complete; every non-active state freezes
+    /// the clock, and returning to active shifts the start past the frozen
+    /// span. A repeated state leaves the clock untouched.
+    pub fn set_thread_goal_status(
+        &self,
+        id: &str,
+        goal: Option<&str>,
+        status: GoalStatus,
+    ) -> Result<GoalClock> {
         let write = self.write()?;
-        let (current_goal, current_paused, current_started, current_paused_at): (
+        let (current_goal, current_paused, current_status, current_started, current_paused_at): (
             Option<String>,
             i64,
+            String,
             Option<String>,
             Option<String>,
         ) = write.query_row(
-            "SELECT goal, goal_paused, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
+            "SELECT goal, goal_paused, goal_status, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         if current_goal.as_deref() != goal {
             validate_goal(goal)?;
         }
+        let current_status = GoalStatus::parse(&current_status).unwrap_or(if current_paused != 0 {
+            GoalStatus::Paused
+        } else {
+            GoalStatus::Active
+        });
+        let next_status = if goal.is_some() {
+            status
+        } else {
+            GoalStatus::Active
+        };
         let now = now_iso();
         let (clock, _) = goal_clock_transition(
             current_goal.as_deref(),
-            current_paused != 0,
+            current_status,
             current_started,
             current_paused_at,
             goal,
-            paused,
+            next_status,
             &now,
         );
         write.execute(
-            "UPDATE threads SET goal = ?, goal_paused = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
-            params![goal, if paused { 1 } else { 0 }, clock.started_at, clock.paused_at, now, id],
+            "UPDATE threads SET goal = ?, goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
+            params![
+                goal,
+                i64::from(next_status.is_paused()),
+                next_status.as_str(),
+                clock.started_at,
+                clock.paused_at,
+                now,
+                id
+            ],
         )?;
         write.commit()?;
         Ok(clock)
@@ -4557,36 +4625,75 @@ impl BatonStore {
     where
         F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
     {
+        let status = if paused {
+            GoalStatus::Paused
+        } else {
+            GoalStatus::Active
+        };
+        self.set_thread_goal_status_with_audit(id, goal, status, build_event)
+    }
+
+    /// The status-aware form of `set_thread_goal_with_audit` for callers that
+    /// know the full lifecycle state.
+    pub fn set_thread_goal_status_with_audit<F>(
+        &self,
+        id: &str,
+        goal: Option<&str>,
+        status: GoalStatus,
+        build_event: F,
+    ) -> Result<(GoalClock, bool)>
+    where
+        F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
+    {
         let write = self.write()?;
-        let (current_goal, current_paused, current_started, current_paused_at): (
+        let (current_goal, current_paused, current_status, current_started, current_paused_at): (
             Option<String>,
             i64,
+            String,
             Option<String>,
             Option<String>,
         ) = write.query_row(
-            "SELECT goal, goal_paused, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
+            "SELECT goal, goal_paused, goal_status, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         if current_goal.as_deref() != goal {
             validate_goal(goal)?;
         }
+        let current_status = GoalStatus::parse(&current_status).unwrap_or(if current_paused != 0 {
+            GoalStatus::Paused
+        } else {
+            GoalStatus::Active
+        });
+        let next_status = if goal.is_some() {
+            status
+        } else {
+            GoalStatus::Active
+        };
         let now = now_iso();
         let (clock, changed) = goal_clock_transition(
             current_goal.as_deref(),
-            current_paused != 0,
+            current_status,
             current_started,
             current_paused_at,
             goal,
-            paused,
+            next_status,
             &now,
         );
         write.execute(
-            "UPDATE threads SET goal = ?, goal_paused = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
-            params![goal, if paused { 1 } else { 0 }, clock.started_at, clock.paused_at, now, id],
+            "UPDATE threads SET goal = ?, goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
+            params![
+                goal,
+                i64::from(next_status.is_paused()),
+                next_status.as_str(),
+                clock.started_at,
+                clock.paused_at,
+                now,
+                id
+            ],
         )?;
         if changed {
-            let event = build_event(current_goal.as_deref(), current_paused != 0)?;
+            let event = build_event(current_goal.as_deref(), current_status.is_paused())?;
             Self::insert_audit_event_in(&write, &event, &now)?;
         }
         write.commit()?;
@@ -5764,6 +5871,8 @@ impl BatonStore {
                             .unwrap_or(PermissionMode::Default),
                         goal: row.get(8)?,
                         goal_paused: row.get::<_, i64>(9)? != 0,
+                        goal_status: GoalStatus::parse(&row.get::<_, String>(22)?)
+                            .unwrap_or_default(),
                         goal_started_at: row.get(19)?,
                         goal_paused_at: row.get(20)?,
                         session_mode: SessionMode::parse(&session_mode)
@@ -15823,6 +15932,203 @@ CREATE TABLE audit_events (
         assert!(stored.goal.is_none());
         assert!(stored.goal_started_at.is_none());
         assert!(stored.goal_paused_at.is_none());
+    }
+
+    #[test]
+    fn provider_goal_statuses_freeze_the_clock_and_count_as_changes() {
+        use crate::types::GoalStatus;
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "statuses".into(),
+                cwd: "/tmp/statuses".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let event = |goal: Option<&str>, paused: bool| {
+            crate::audit::event(
+                crate::audit::TUI_ACTOR,
+                "test-env",
+                Some(&thread.id),
+                Some(&thread.id),
+                crate::audit::AuditAction::ThreadGoal,
+                &serde_json::json!({ "goal": goal, "paused": paused }),
+            )
+        };
+
+        let active = store
+            .set_thread_goal_status(&thread.id, Some("ship it"), GoalStatus::Active)
+            .unwrap();
+        let started_at = active
+            .started_at
+            .clone()
+            .expect("a set goal starts its clock");
+        assert!(active.paused_at.is_none());
+
+        let (same, changed) = store
+            .set_thread_goal_status_with_audit(
+                &thread.id,
+                Some("ship it"),
+                GoalStatus::Active,
+                event,
+            )
+            .unwrap();
+        assert!(!changed, "the same status is not a change");
+        assert_eq!(same, active);
+
+        let mut frozen_at: Option<String> = None;
+        for status in [
+            GoalStatus::Paused,
+            GoalStatus::Blocked,
+            GoalStatus::UsageLimited,
+            GoalStatus::BudgetLimited,
+            GoalStatus::Complete,
+        ] {
+            let (clock, changed) = store
+                .set_thread_goal_status_with_audit(&thread.id, Some("ship it"), status, event)
+                .unwrap();
+            assert!(changed, "{status} with the same objective is a change");
+            assert_eq!(clock.started_at.as_deref(), Some(started_at.as_str()));
+            let instant = clock
+                .paused_at
+                .clone()
+                .expect("a frozen status freezes the clock");
+            match &frozen_at {
+                Some(previous) => {
+                    assert_eq!(
+                        &instant, previous,
+                        "a frozen clock keeps its instant: {status}"
+                    )
+                }
+                None => frozen_at = Some(instant),
+            }
+            let stored = store.get_thread(&thread.id).unwrap().unwrap();
+            assert_eq!(stored.goal_status, status);
+            assert_eq!(
+                stored.goal_paused,
+                status == GoalStatus::Paused,
+                "only paused sets the legacy boolean"
+            );
+        }
+        assert_eq!(
+            store
+                .list_audit_events(20)
+                .unwrap()
+                .iter()
+                .filter(|row| row.action == "thread.goal")
+                .count(),
+            5,
+            "one audit row per real status transition"
+        );
+
+        // Returning to active shifts the start past the frozen span and clears
+        // the frozen instant.
+        let resumed = store
+            .set_thread_goal_status(&thread.id, Some("ship it"), GoalStatus::Active)
+            .unwrap();
+        assert!(resumed.paused_at.is_none());
+        assert!(resumed.started_at.is_some());
+
+        // Clearing from a frozen status also resets the stored status.
+        let cleared = store
+            .set_thread_goal_status(&thread.id, None, GoalStatus::Complete)
+            .unwrap();
+        assert_eq!(cleared, GoalClock::default());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert!(stored.goal.is_none());
+        assert_eq!(stored.goal_status, GoalStatus::Active);
+        assert!(!stored.goal_paused);
+    }
+
+    #[test]
+    fn reopening_a_schema_38_store_backfills_goal_status_from_goal_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            let paused = store
+                .create_thread(NewThread {
+                    title: "paused".into(),
+                    cwd: "/tmp/paused".into(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            let active = store
+                .create_thread(NewThread {
+                    title: "active".into(),
+                    cwd: "/tmp/active".into(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            store
+                .set_thread_goal(&paused.id, Some("paused goal"), true)
+                .unwrap();
+            store
+                .set_thread_goal(&active.id, Some("active goal"), false)
+                .unwrap();
+            store
+                .db
+                .execute_batch(
+                    "ALTER TABLE threads DROP COLUMN goal_status; PRAGMA user_version = 38;",
+                )
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let paused = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.title == "paused")
+            .unwrap();
+        assert_eq!(paused.goal_status, GoalStatus::Paused);
+        assert!(paused.goal_paused);
+        let active = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.title == "active")
+            .unwrap();
+        assert_eq!(active.goal_status, GoalStatus::Active);
+    }
+
+    #[test]
+    fn an_interrupted_goal_status_upgrade_repairs_paused_rows_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let thread_id = {
+            let store = BatonStore::open(&path).unwrap();
+            let thread = store
+                .create_thread(NewThread {
+                    title: "interrupted".into(),
+                    cwd: "/tmp/interrupted".into(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            store
+                .set_thread_goal(&thread.id, Some("paused goal"), true)
+                .unwrap();
+            // What a crash between the ALTER and the backfill leaves behind:
+            // the column exists with the active default and goal_paused is set.
+            store
+                .db
+                .execute_batch(
+                    "UPDATE threads SET goal_status = 'active'; PRAGMA user_version = 38;",
+                )
+                .unwrap();
+            thread.id
+        };
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store.get_thread(&thread_id).unwrap().unwrap();
+        assert_eq!(thread.goal_status, GoalStatus::Paused);
+        assert!(thread.goal_paused);
     }
 
     #[test]

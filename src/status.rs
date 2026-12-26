@@ -1,6 +1,6 @@
 //! Stable, line-oriented thread status for humans and agents.
 
-use crate::types::{PermissionMode, ProviderKey, SessionMode, TurnPhase};
+use crate::types::{GoalStatus, PermissionMode, ProviderKey, SessionMode, TurnPhase};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const STALE_HINT: &str = "if no baton process is attached, this turn is stale and will be marked unverified on the next open";
@@ -25,7 +25,7 @@ pub struct ThreadStatus {
     pub permission_mode: PermissionMode,
     pub session_mode: SessionMode,
     pub goal: Option<String>,
-    pub goal_paused: bool,
+    pub goal_status: GoalStatus,
     pub latest_turn: Option<TurnStatus>,
     pub turn_count: usize,
     pub queued: Vec<String>,
@@ -70,7 +70,8 @@ pub fn to_json(status: &ThreadStatus) -> serde_json::Value {
         "permission_mode": status.permission_mode.as_str(),
         "session_mode": status.session_mode.as_str(),
         "goal": status.goal,
-        "goal_paused": status.goal_paused,
+        "goal_paused": status.goal_status.is_paused(),
+        "goal_status": status.goal_status.as_str(),
         "latest_turn": latest_turn,
         "turn_count": status.turn_count,
         "queue": status.queued,
@@ -96,6 +97,7 @@ pub fn empty_json() -> serde_json::Value {
         "session_mode": null,
         "goal": null,
         "goal_paused": false,
+        "goal_status": null,
         "latest_turn": null,
         "turn_count": 0,
         "queue": [],
@@ -133,7 +135,13 @@ pub fn render(status: &ThreadStatus) -> String {
     lines.push(format!("mode: {}", status.permission_mode));
     match &status.goal {
         Some(goal) => {
-            let suffix = if status.goal_paused { " (paused)" } else { "" };
+            let suffix = match status.goal_status {
+                GoalStatus::Active => "",
+                GoalStatus::Paused => " (paused)",
+                GoalStatus::Blocked => " (blocked)",
+                GoalStatus::UsageLimited | GoalStatus::BudgetLimited => " (limited)",
+                GoalStatus::Complete => " (complete)",
+            };
             lines.push(format!("goal: {goal}{suffix}"));
         }
         None => lines.push("goal: none".to_string()),
@@ -193,7 +201,7 @@ mod tests {
             permission_mode: PermissionMode::Plan,
             session_mode: SessionMode::Orchestrate,
             goal: Some("ship the fix".into()),
-            goal_paused: true,
+            goal_status: GoalStatus::Paused,
             latest_turn: Some(TurnStatus {
                 turn: 3,
                 phase: TurnPhase::Failed,
@@ -225,6 +233,26 @@ mod tests {
         assert!(text.contains("effort: high"));
         assert!(text.contains("mode: plan"));
         assert!(text.contains("goal: ship the fix (paused)"));
+        let active = ThreadStatus {
+            goal_status: GoalStatus::Active,
+            ..status()
+        };
+        assert!(render(&active).contains("goal: ship the fix\n"));
+        let blocked = ThreadStatus {
+            goal_status: GoalStatus::Blocked,
+            ..status()
+        };
+        assert!(render(&blocked).contains("goal: ship the fix (blocked)"));
+        let limited = ThreadStatus {
+            goal_status: GoalStatus::BudgetLimited,
+            ..status()
+        };
+        assert!(render(&limited).contains("goal: ship the fix (limited)"));
+        let complete = ThreadStatus {
+            goal_status: GoalStatus::Complete,
+            ..status()
+        };
+        assert!(render(&complete).contains("goal: ship the fix (complete)"));
         assert!(text.contains("turns: 3"));
         assert!(text.contains("turn: 3 failed (started 2026-11-11T00:00:00Z, ended 2026-11-11T00:00:05Z)"));
         assert!(text.contains("provider turn: provider-turn-3"));
@@ -242,6 +270,8 @@ mod tests {
         assert_eq!(value["thread_id"], "thread-1");
         assert_eq!(value["reasoning_effort"], "high");
         assert_eq!(value["permission_mode"], "plan");
+        assert_eq!(value["goal_status"], "paused");
+        assert_eq!(value["goal_paused"], true);
         assert_eq!(value["latest_turn"]["phase"], "failed");
         assert_eq!(value["turn_count"], 3);
         assert_eq!(value["queue_count"], 2);

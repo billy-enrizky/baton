@@ -6,8 +6,8 @@ use tokio::process::Child;
 use tokio::sync::oneshot;
 
 use crate::types::{
-    ApprovalChoice, ApprovalDecision, NativeSessionRef, PermissionMode, PlanEntry, QuestionAnswer,
-    QuestionPrompt, TurnUsage,
+    ApprovalChoice, ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, PlanEntry,
+    QuestionAnswer, QuestionPrompt, TurnUsage,
 };
 
 /// A provider reported that its saved native session no longer exists. The
@@ -665,11 +665,11 @@ pub enum TurnEvent {
         kind: RetryKind,
         message: String,
     },
-    /// A harness-reported thread goal. A null goal clears it; paused keeps the
-    /// objective but stops the harness from working toward it.
+    /// A harness-reported thread goal. A null goal clears it; the status
+    /// carries active, paused, blocked, limited, or complete lifecycle state.
     ThreadGoal {
         goal: Option<String>,
-        paused: bool,
+        status: GoalStatus,
     },
     /// The harness kept its own model after a pick it did not apply. The TUI
     /// records the kept model on the thread so the declined pick is not

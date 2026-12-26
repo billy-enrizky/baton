@@ -17,6 +17,7 @@ import {
   goalChipAttribute,
   goalChipLabel,
   goalObjectiveError,
+  goalStatusChange,
   type GoalState,
 } from "./goalModel";
 
@@ -171,6 +172,7 @@ export function GoalChip({
 
   const label = goalChipLabel(goal);
   const state = goalChipAttribute(goal);
+  const statusChange = goal ? goalStatusChange(goal.status) : null;
 
   return (
     <div className="goal-chip" ref={rootRef} data-goal-root>
@@ -239,7 +241,7 @@ export function GoalChip({
           </form>
           {goal ? (
             <div className="goal-chip__actions">
-              {goal.paused ? (
+              {statusChange === "resume" ? (
                 <button
                   type="button"
                   className="goal-chip__action"
@@ -250,7 +252,7 @@ export function GoalChip({
                   <PlayIcon aria-hidden width={12} height={12} />
                   <span>Resume goal</span>
                 </button>
-              ) : (
+              ) : statusChange === "pause" ? (
                 <button
                   type="button"
                   className="goal-chip__action"
@@ -261,7 +263,7 @@ export function GoalChip({
                   <PauseIcon aria-hidden width={12} height={12} />
                   <span>Pause goal</span>
                 </button>
-              )}
+              ) : null}
               <button
                 type="button"
                 className="goal-chip__action"

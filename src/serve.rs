@@ -448,11 +448,23 @@ struct SteerOutcomeRecord {
 
 type SteerOutcomes = Arc<Mutex<Vec<SteerOutcomeRecord>>>;
 
-/// Drained turns in flight, keyed by `(thread_id, delivered_text)`. The value is
-/// the queued row's original text: the goal prefix is applied at drain time, so a
-/// refused drain must restore the original text or the next drain would prefix it
-/// a second time.
-type PendingDrains = Arc<Mutex<std::collections::HashMap<(String, String), String>>>;
+/// One drained turn in flight. The host assigns a unique id so a late
+/// `UserEcho` or `TurnRejected` from an earlier submission with the same text
+/// cannot clear or restore the wrong drain. The value keeps the queued row's
+/// original text: the goal prefix is applied at drain time, so a refused drain
+/// must restore the original text or the next drain would prefix it a second
+/// time.
+#[derive(Debug, Clone)]
+struct PendingDrain {
+    thread_id: String,
+    queued_text: String,
+}
+
+type PendingDrains = Arc<Mutex<std::collections::HashMap<u64, PendingDrain>>>;
+
+/// One host-wide counter for queued-drain identities so no two pending drains
+/// share an id.
+static NEXT_DRAIN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The most recent turn the engine refused before a turn record existed.
 /// `messages` exposes it so a client stops waiting for a turn that will never
@@ -626,6 +638,7 @@ impl EngineLink {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .is_ok()
     }
@@ -653,6 +666,7 @@ impl EngineLink {
                 expected_provider: Some(expected_provider),
                 retry: true,
                 drain_queued: false,
+                drain_id: None,
             })
             .is_ok()
     }
@@ -683,9 +697,9 @@ impl EngineLink {
             .is_ok()
     }
 
-    fn cancel_pending_drain(&self, thread_id: &str, text: &str) {
+    fn cancel_pending_drain(&self, drain_id: u64) {
         if let Ok(mut pending) = self.pending_drains.lock() {
-            pending.remove(&(thread_id.to_string(), text.to_string()));
+            pending.remove(&drain_id);
         }
     }
 
@@ -714,16 +728,21 @@ impl EngineLink {
         delivered_text: &str,
         queued_text: &str,
         permission_mode: crate::types::PermissionMode,
-    ) -> bool {
+    ) -> Option<u64> {
         self.clear_live(thread_id);
         self.clear_turn_rejection(thread_id);
+        let drain_id = NEXT_DRAIN_ID.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut pending) = self.pending_drains.lock() {
             pending.insert(
-                (thread_id.to_string(), delivered_text.to_string()),
-                queued_text.to_string(),
+                drain_id,
+                PendingDrain {
+                    thread_id: thread_id.to_string(),
+                    queued_text: queued_text.to_string(),
+                },
             );
         }
-        self.sender
+        let sent = self
+            .sender
             .send(crate::runtime::EngineCommand::Submit {
                 display_text: None,
                 thread_id: thread_id.to_string(),
@@ -734,8 +753,15 @@ impl EngineLink {
                 expected_provider: None,
                 retry: false,
                 drain_queued: true,
+                drain_id: Some(drain_id),
             })
-            .is_ok()
+            .is_ok();
+        if sent {
+            Some(drain_id)
+        } else {
+            self.cancel_pending_drain(drain_id);
+            None
+        }
     }
 
     pub fn environment(&self) -> String {
@@ -1254,23 +1280,29 @@ fn handle_engine_event(sinks: &EngineEventSinks, event: crate::runtime::EngineEv
             );
         }
         crate::runtime::EngineEvent::UserEcho {
-            thread_id, text, ..
+            drain_id: Some(drain_id),
+            ..
         } => {
             if let Ok(mut pending) = sinks.pending_drains.lock() {
-                pending.remove(&(thread_id, text));
+                pending.remove(&drain_id);
             }
         }
         crate::runtime::EngineEvent::TurnRejected {
             thread_id,
-            text,
+            text: _,
             reason,
             retry,
+            drain_id,
         } => {
-            let restored_text = sinks
-                .pending_drains
-                .lock()
-                .map(|mut pending| pending.remove(&(thread_id.clone(), text.clone())))
-                .unwrap_or(None);
+            let restored_text = drain_id.and_then(|drain_id| {
+                let mut pending = sinks.pending_drains.lock().ok()?;
+                match pending.get(&drain_id) {
+                    Some(drain) if drain.thread_id == thread_id => {
+                        pending.remove(&drain_id).map(|drain| drain.queued_text)
+                    }
+                    _ => None,
+                }
+            });
             if let Some(queued_text) = restored_text {
                 if let Ok(store) = sinks.store.lock() {
                     let _ = store.enqueue_message(&thread_id, &queued_text);
@@ -6202,13 +6234,15 @@ fn queue_drain_request(
     ) {
         Ok(crate::store::QueueDeleteOutcome::Deleted { message, .. }) => {
             let delivered_text = goal_prefixed_text(&thread, &message.text);
-            if !engine.submit_queued(
-                &thread.id,
-                &delivered_text,
-                &message.text,
-                thread.permission_mode,
-            ) {
-                engine.cancel_pending_drain(&thread.id, &delivered_text);
+            if engine
+                .submit_queued(
+                    &thread.id,
+                    &delivered_text,
+                    &message.text,
+                    thread.permission_mode,
+                )
+                .is_none()
+            {
                 let remaining = store.list_queued_messages(&thread.id).unwrap_or_default();
                 let mut restored = vec![message.text.clone()];
                 restored.extend(remaining.iter().cloned());
@@ -10443,6 +10477,7 @@ mod tests {
                 text: "do the thing".into(),
                 reason: "a turn is already running for this thread".into(),
                 retry: false,
+                drain_id: None,
             },
         );
         let refused = page_for(&thread.id);
@@ -10476,6 +10511,7 @@ mod tests {
                 text: "again".into(),
                 reason: "the thread harness changed while retry was confirming".into(),
                 retry: true,
+                drain_id: None,
             },
         );
         let second = page_for(&thread.id);
@@ -10520,12 +10556,14 @@ mod tests {
         )
         .unwrap();
 
-        assert!(link.submit_queued(
-            &thread.id,
-            "queued follow-up",
-            "queued follow-up",
-            crate::types::PermissionMode::Default
-        ));
+        let drain_id = link
+            .submit_queued(
+                &thread.id,
+                "queued follow-up",
+                "queued follow-up",
+                crate::types::PermissionMode::Default,
+            )
+            .expect("the drain reaches the engine");
         assert!(receiver.try_recv().is_ok());
         handle_engine_event(
             &sinks,
@@ -10534,6 +10572,7 @@ mod tests {
                 text: "queued follow-up".into(),
                 reason: "a turn is already running for this thread".into(),
                 retry: false,
+                drain_id: Some(drain_id),
             },
         );
 
@@ -11610,6 +11649,7 @@ for line in sys.stdin:
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .is_ok());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -14191,8 +14231,17 @@ exit 1
             "a drain removes the queued row once"
         );
         match receiver.try_recv() {
-            Ok(crate::runtime::EngineCommand::Submit { text, .. }) => {
+            Ok(crate::runtime::EngineCommand::Submit { text, drain_id, .. }) => {
                 assert_eq!(text, "[goal: ship the release]\nfollow up");
+                let pending = pending_drains.lock().unwrap();
+                let drain = pending
+                    .get(&drain_id.expect("a drain carries its identity"))
+                    .expect("the drain is pending");
+                assert_eq!(drain.thread_id, thread.id);
+                assert_eq!(
+                    drain.queued_text, "follow up",
+                    "the pending drain keeps the queued text so a refused drain restores it"
+                );
             }
             other => panic!(
                 "expected a queued submit, got {}",
@@ -14203,18 +14252,6 @@ exit 1
                 }
             ),
         }
-        assert_eq!(
-            pending_drains
-                .lock()
-                .unwrap()
-                .get(&(
-                    thread.id.clone(),
-                    "[goal: ship the release]\nfollow up".to_string(),
-                ))
-                .map(String::as_str),
-            Some("follow up"),
-            "the pending drain keeps the queued text so a refused drain restores it"
-        );
 
         store
             .set_thread_goal(&thread.id, Some("ship the release"), true)
@@ -14261,6 +14298,113 @@ exit 1
                 }
             ),
         }
+    }
+
+    #[test]
+    fn a_stale_echo_for_an_earlier_submit_keeps_a_pending_drain() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let (_pool, link, mut receiver) = fake_pool_with_link(home.path(), work.path());
+        let sinks = EngineEventSinks {
+            steer_outcomes: link.steer_outcomes.clone(),
+            pending_drains: link.pending_drains.clone(),
+            turn_rejections: link.turn_rejections.clone(),
+            store: store.clone(),
+            home: home.path().to_path_buf(),
+        };
+
+        // A direct submit and a later queued drain carry the same delivered
+        // text when a goal is active. The direct turn's echo can arrive after
+        // the drain is registered; it must not clear the drain because it has
+        // no drain identity.
+        let drain_id = link
+            .submit_queued(
+                &thread.id,
+                "[goal: ship]\ncontinue",
+                "continue",
+                crate::types::PermissionMode::Default,
+            )
+            .expect("the drain reaches the engine");
+        assert!(receiver.try_recv().is_ok());
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::UserEcho {
+                thread_id: thread.id.clone(),
+                turn: 1,
+                text: "[goal: ship]\ncontinue".into(),
+                provider: crate::types::ProviderKey::from(ProviderId::Codex),
+                model: None,
+                drain_id: None,
+            },
+        );
+        assert!(
+            sinks.pending_drains.lock().unwrap().contains_key(&drain_id),
+            "a direct submit's echo leaves the drain pending"
+        );
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::TurnRejected {
+                thread_id: thread.id.clone(),
+                text: "[goal: ship]\ncontinue".into(),
+                reason: "a turn is already running for this thread".into(),
+                retry: false,
+                drain_id: Some(drain_id),
+            },
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread.id)
+                .unwrap(),
+            vec!["continue".to_string()],
+            "the rejected drain restores the queued text despite the stale echo"
+        );
+
+        // A drain's own echo clears only its own record, so a later rejection
+        // does not restore the same row twice.
+        let second_id = link
+            .submit_queued(
+                &thread.id,
+                "[goal: ship]\ncontinue",
+                "continue",
+                crate::types::PermissionMode::Default,
+            )
+            .expect("the second drain reaches the engine");
+        assert_ne!(second_id, drain_id, "every drain gets a fresh identity");
+        assert!(receiver.try_recv().is_ok());
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::UserEcho {
+                thread_id: thread.id.clone(),
+                turn: 2,
+                text: "[goal: ship]\ncontinue".into(),
+                provider: crate::types::ProviderKey::from(ProviderId::Codex),
+                model: None,
+                drain_id: Some(second_id),
+            },
+        );
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::TurnRejected {
+                thread_id: thread.id.clone(),
+                text: "[goal: ship]\ncontinue".into(),
+                reason: "a turn is already running for this thread".into(),
+                retry: false,
+                drain_id: Some(second_id),
+            },
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread.id)
+                .unwrap(),
+            vec!["continue".to_string()],
+            "an accepted drain is not restored by a later rejection"
+        );
     }
 
     #[cfg(unix)]
@@ -14346,8 +14490,10 @@ exit 1
             Some(&engine),
         );
         assert_eq!(first["result"]["drained"], true, "{first}");
-        let delivered = match receiver.try_recv() {
-            Ok(crate::runtime::EngineCommand::Submit { text, .. }) => text,
+        let (delivered, drain_id) = match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit { text, drain_id, .. }) => {
+                (text, drain_id.expect("a drain carries its identity"))
+            }
             other => panic!(
                 "expected a queued submit, got {}",
                 if other.is_ok() {
@@ -14368,6 +14514,7 @@ exit 1
                 text: delivered,
                 reason: "a turn is already running for this thread".into(),
                 retry: false,
+                drain_id: Some(drain_id),
             },
         );
         assert_eq!(

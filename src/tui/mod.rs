@@ -5751,6 +5751,7 @@ fn apply_engine_event(
             text,
             provider,
             model,
+            drain_id: _,
         } => {
             if thread_id == state.thread.id {
                 if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone())
@@ -6356,6 +6357,7 @@ fn apply_engine_event(
             text,
             reason,
             retry,
+            drain_id: _,
         } => {
             state.parallel_turns.remove(&thread_id);
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
@@ -8878,6 +8880,7 @@ fn background_queue_advance(
         expected_provider: None,
         retry: false,
         drain_queued: false,
+        drain_id: None,
     });
     state.notice = Some(format!(
         "background turn in {title} finished; sending queued message ({remaining} remaining): {preview}"
@@ -26830,6 +26833,7 @@ fn dispatch_submit(
         expected_provider: options.expected_provider,
         retry: options.retry,
         drain_queued: options.drain_queued,
+        drain_id: None,
     });
     if sent.is_ok() {
         state.running = true;
@@ -27344,6 +27348,7 @@ fn fire_due_limit_resume(
             expected_provider: Some(pending.provider.clone()),
             retry: true,
             drain_queued: false,
+            drain_id: None,
         });
         if sent.is_err() {
             state.notice = Some("cannot reach the engine for the limit retry".to_string());
@@ -28819,6 +28824,7 @@ fn handle_command(
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
+                    drain_id: None,
                 });
             }
             state.multi = Some(MultiView {
@@ -47250,6 +47256,7 @@ fn submit_question_follow_up(
         expected_provider: None,
         retry: false,
         drain_queued: false,
+        drain_id: None,
     });
     if sent.is_err() {
         if let Some(run) = state.background_runs.get_mut(&thread.id) {
@@ -62786,6 +62793,7 @@ mod tests {
                 text: "retry after rejection".into(),
                 reason: "provider refused the prompt".into(),
                 retry: false,
+                drain_id: None,
             },
             &engine_command_sender,
         );
@@ -62825,6 +62833,7 @@ mod tests {
                 text: "hello".into(),
                 provider: crate::types::ProviderKey::from(ProviderId::Codex),
                 model: Some("gpt-6.2-sol".into()),
+                drain_id: None,
             },
             &engine_command_sender,
         );
@@ -68855,6 +68864,7 @@ JSON
                 text: "second".into(),
                 reason: "a turn is already running for this thread".into(),
                 retry: false,
+                drain_id: None,
             },
             &engine_command_sender,
         );
@@ -68881,6 +68891,7 @@ JSON
                 text: "retry".into(),
                 reason: "a turn is already running for this thread".into(),
                 retry: true,
+                drain_id: None,
             },
             &engine_command_sender,
         );
@@ -76499,6 +76510,7 @@ exit 1
                 text: "hello".into(),
                 reason: "rejected".into(),
                 retry: false,
+                drain_id: None,
             },
             &engine_command_sender,
         );
@@ -84930,6 +84942,7 @@ exit 1
                 text: "keep this prompt".into(),
                 reason: "provider refused".into(),
                 retry: false,
+                drain_id: None,
             },
             &sender,
         );
@@ -84981,6 +84994,7 @@ exit 1
                 text: "background prompt".into(),
                 reason: "provider refused".into(),
                 retry: false,
+                drain_id: None,
             },
             &sender,
         );
@@ -90173,6 +90187,7 @@ exit 1
                 text: "first prompt".into(),
                 reason: "provider refused the prompt".into(),
                 retry: false,
+                drain_id: None,
             },
             &sender,
         );
@@ -90396,6 +90411,7 @@ exit 1
                 text: "first prompt".into(),
                 reason: "provider refused the prompt".into(),
                 retry: false,
+                drain_id: None,
             },
             &sender,
         );
@@ -95992,6 +96008,7 @@ exit 1
                 text: "pending submit".into(),
                 reason: "provider refused the prompt".into(),
                 retry: false,
+                drain_id: None,
             },
             &sender,
         );
@@ -97451,6 +97468,7 @@ exit 1
                 text: "queued one".into(),
                 reason: "a turn is already running for this thread".into(),
                 retry: false,
+                drain_id: None,
             },
             &sender,
         );

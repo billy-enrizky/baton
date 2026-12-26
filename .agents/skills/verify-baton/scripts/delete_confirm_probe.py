@@ -194,6 +194,19 @@ def wait_for_screen(master, needle, timeout, transcript, width, height):
     return False
 
 
+def wait_for_screen_all(master, needles, timeout, transcript, width, height):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = read_available(master)
+        if data:
+            transcript.extend(data)
+        text = screen_text(transcript, width, height)
+        if all(needle in text for needle in needles):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 def wait_for_file(path: Path, timeout: float, master, transcript) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -508,16 +521,14 @@ def main() -> int:
         checks.append(
             (
                 "closing the draft tab returns to the victim session",
-                wait_for_screen(
+                wait_for_screen_all(
                     master,
-                    "FIRST_DELETE_PROBE",
+                    ["closed New thread", "FIRST_DELETE_PROBE"],
                     args.timeout,
                     transcript,
                     args.width,
                     args.height,
-                )
-                and "closed New thread"
-                in screen_text(transcript, args.width, args.height),
+                ),
             )
         )
         pump(master, 0.2, transcript)

@@ -81,10 +81,24 @@ export function ComposerPicker({
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
         setOpen(false);
         setQuery("");
+        setActiveIndex(0);
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+        setQuery("");
+        setActiveIndex(0);
+        triggerRef.current?.focus();
       }
     };
     document.addEventListener("pointerdown", onPointer);
-    return () => document.removeEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKeyDown);
+    };
   }, [open]);
 
   function close() {
@@ -226,23 +240,26 @@ export function ComposerPicker({
                 profiles.map((entry) => {
                   const selected = entry.name === activeProfile;
                   const subtext = profileSubtext(entry);
-                  const disabled = profileBusy || entry.status === "cooling";
+                  const cooling = entry.status === "cooling";
+                  const blocked = profileBusy || cooling;
                   return (
                     <button
                       key={entry.name}
                       type="button"
                       role="option"
                       aria-selected={selected}
+                      aria-disabled={blocked ? "true" : undefined}
                       data-picker-profile={entry.name}
                       data-profile-status={entry.status}
-                      disabled={disabled}
+                      disabled={cooling}
                       title={entry.description || entry.name}
                       className="composer-picker__row composer-picker__row--profile"
                       onClick={() => {
-                        if (selected || disabled) return;
+                        if (selected || blocked) return;
                         onProfile(entry.name);
                         setQuery("");
                         setActiveIndex(0);
+                        searchRef.current?.focus();
                       }}
                     >
                       <span className="composer-picker__row-stack">

@@ -1965,6 +1965,14 @@ try {
     throw new Error(`codex model catalog is missing models: ${codexModels}`);
   }
   if (process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT) {
+    await workspace.waitForFunction(
+      () =>
+        !document
+          .querySelector(".composer-picker__profiles")
+          ?.textContent?.includes("Switching..."),
+      undefined,
+      { timeout: 15000 },
+    );
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await workspace.evaluate(() => window.scrollTo(0, 0));
@@ -2072,6 +2080,14 @@ try {
     throw new Error(`ergo model missing per-model efforts: ${ergoEfforts}`);
   }
   if (process.env.BATON_E2E_COMPOSER_PICKER_SCREENSHOT) {
+    await workspace.waitForFunction(
+      () =>
+        !document
+          .querySelector(".composer-picker__profiles")
+          ?.textContent?.includes("Switching..."),
+      undefined,
+      { timeout: 15000 },
+    );
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await workspace.evaluate(() => window.scrollTo(0, 0));

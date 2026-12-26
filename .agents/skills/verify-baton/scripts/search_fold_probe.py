@@ -2,9 +2,10 @@
 """Prove /find and baton search fold accents, case, and Unicode scripts.
 
 The CLI leg seeds one store with accented, decomposed, Thai, Greek, Sinhala,
-and multibyte-window text and runs `baton search` on the real binary. The TUI
-leg drives `/find` in a real PTY for the same text. The `needle` message sits
-more than 30 bytes into a line of two-byte characters, which used to slice a
+compatibility jamo, macron-composed Latin, double-struck capital, and
+multibyte-window text and runs `baton search` on the real binary. The TUI leg
+drives `/find` in a real PTY for the same text. The `needle` message sits more
+than 30 bytes into a line of two-byte characters, which used to slice a
 character in half and panic.
 """
 
@@ -34,6 +35,9 @@ MESSAGES = [
     "é" * 40 + " needle",
     "ΟΔΟΣ final sigma",
     "STRASSE",
+    "ㄱㅏ jamo",
+    "ǣ macron",
+    "ℤ zone",
 ]
 
 
@@ -164,12 +168,15 @@ def main() -> int:
         connection.close()
 
         cli_cases = [
-            ("cafe", 7, "Café résumé", "accents fold for a title and a message"),
+            ("cafe", 10, "Café résumé", "accents fold for a title and a message"),
             ("résumé", 2, "re\u0301sume\u0301 decomposed", "decomposed spelling matches"),
             ("ทำ", 1, "ท\u0e4d\u0e32 am", "composed Thai SARA AM matches decomposed"),
             ("οδοσ", 1, "ΟΔΟΣ final sigma", "Greek final sigma folds"),
             ("straße", 1, "STRASSE", "sharp s expands"),
             ("ක්‍ය", 1, "ක්‍ය conjunct", "Sinhala conjunct matches"),
+            ("가", 1, "ㄱㅏ jamo", "compatibility jamo composes across graphemes"),
+            ("ae", 1, "ǣ macron", "macron over ae folds like ae"),
+            ("z", 1, "ℤ zone", "double-struck capital lowercases after NFKC"),
         ]
         cli_results = {}
         for query, expected_count, expected_text, label in cli_cases:
@@ -208,6 +215,9 @@ def main() -> int:
                 ("ක්‍ය", "find | 1 match", None),
                 ("οδοσ", "find | 1 match", None),
                 ("straße", "find | 1 match", None),
+                ("가", "find | 1 match", "jamo"),
+                ("ae", "find | 1 match", "ǣ"),
+                ("z", "find | 1 match", "ℤ"),
                 ("needle", "find | 1 match", "needle"),
             ]
             for query, header, expected_row in tui_cases:

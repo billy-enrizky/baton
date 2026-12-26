@@ -90989,6 +90989,9 @@ exit 1
             long_prefixed,
             "ΟΔΟΣ final sigma".to_string(),
             "STRASSE".to_string(),
+            "ㄱㅏ jamo".to_string(),
+            "ǣ macron".to_string(),
+            "ℤ zone".to_string(),
         ];
         let mut messages = Vec::new();
         for (index, text) in texts.into_iter().enumerate() {
@@ -91025,6 +91028,13 @@ exit 1
         assert_eq!(find("/find ක්‍ය").len(), 1, "Sinhala conjunct");
         assert_eq!(find("/find οδοσ").len(), 1, "Greek final sigma folds");
         assert_eq!(find("/find straße").len(), 1, "sharp s expands");
+        let excerpts = find("/find 가");
+        assert_eq!(excerpts.len(), 1, "{excerpts:?}");
+        assert!(excerpts[0].contains("ㄱㅏ"), "{excerpts:?}");
+        assert_eq!(find("/find ae").len(), 1, "composed æ with macron folds");
+        let excerpts = find("/find z");
+        assert_eq!(excerpts.len(), 1, "{excerpts:?}");
+        assert!(excerpts[0].contains("ℤ"), "{excerpts:?}");
 
         let excerpts = find("/find needle");
         assert_eq!(excerpts.len(), 1, "{excerpts:?}");

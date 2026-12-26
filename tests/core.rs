@@ -5575,6 +5575,24 @@ fn store_search_folds_accents_case_and_unicode_scripts() {
     store
         .add_message(&greek.id, 1, "assistant", None, None, "οδος detail")
         .unwrap();
+    let forms = store
+        .create_thread(NewThread {
+            title: "Unicode forms".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(&forms.id, 1, "assistant", None, None, "ㄱㅏ jamo")
+        .unwrap();
+    store
+        .add_message(&forms.id, 2, "assistant", None, None, "ǣ macron")
+        .unwrap();
+    store
+        .add_message(&forms.id, 3, "assistant", None, None, "ℤ zone")
+        .unwrap();
 
     for (query, expected_thread) in [
         ("cafe", accented.id.as_str()),
@@ -5585,6 +5603,9 @@ fn store_search_folds_accents_case_and_unicode_scripts() {
         ("ท\u{0E4D}\u{0E32}", thai.id.as_str()),
         ("οδοσ", greek.id.as_str()),
         ("ΟΔΟΣ", greek.id.as_str()),
+        ("가", forms.id.as_str()),
+        ("ae", forms.id.as_str()),
+        ("z", forms.id.as_str()),
     ] {
         let results = store.search_messages(Some("/tmp/one"), query, 20).unwrap();
         assert!(

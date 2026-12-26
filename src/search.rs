@@ -26,16 +26,22 @@ pub fn fold_search_text(text: &str) -> String {
     } else {
         Cow::Borrowed(text)
     };
-    let lowered = if source.chars().any(char::is_uppercase) {
-        Cow::Owned(source.to_lowercase())
-    } else {
-        Cow::Borrowed(source.as_ref())
-    };
-    let normalized = if is_nfkc(&lowered) {
-        Cow::Borrowed(lowered.as_ref())
-    } else {
-        Cow::Owned(lowered.nfkc().collect())
-    };
+    // NFKC can surface characters that lowercase mapping missed, such as
+    // double-struck capitals, and lowercasing can surface new NFKC work, so
+    // repeat both until the text stops changing.
+    let mut normalized = source;
+    if normalized.chars().any(char::is_uppercase) || !is_nfkc(&normalized) {
+        let mut owned = normalized.into_owned();
+        loop {
+            let lowered = owned.to_lowercase();
+            let next: String = lowered.nfkc().collect();
+            if next == owned {
+                break;
+            }
+            owned = next;
+        }
+        normalized = Cow::Owned(owned);
+    }
     let mut out = String::with_capacity(normalized.len());
     let mut characters = normalized.chars().peekable();
     while let Some(character) = characters.next() {
@@ -56,13 +62,13 @@ pub fn fold_search_text(text: &str) -> String {
         } else if marks.is_empty() {
             for folded in std::iter::once(character).nfkd() {
                 if !is_stripped_accent(folded) {
-                    push_folded(&mut out, folded);
+                    push_mapped(&mut out, folded);
                 }
             }
         } else {
             for folded in std::iter::once(character).chain(marks.chars()).nfkd() {
                 if !is_stripped_accent(folded) {
-                    push_folded(&mut out, folded);
+                    push_mapped(&mut out, folded);
                 }
             }
         }
@@ -104,24 +110,50 @@ pub fn find_folded_parts(haystack: &str, folded_query: &str) -> Option<(usize, u
             .position(|window| window.eq_ignore_ascii_case(needle))
             .map(|start| (start, start + needle.len()));
     }
-    let mut folded = String::with_capacity(haystack.len());
-    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for (original_start, grapheme) in haystack.grapheme_indices(true) {
-        let piece = fold_search_text(grapheme);
-        if piece.is_empty() {
-            continue;
-        }
-        let folded_start = folded.len();
-        folded.push_str(&piece);
-        spans.push((
-            folded_start,
-            folded.len(),
-            original_start,
-            original_start + grapheme.len(),
-        ));
-    }
-    let start = folded.find(folded_query)?;
+    let whole = fold_search_text(haystack);
+    let start = whole.find(folded_query)?;
     let end = start + folded_query.len();
+    let graphemes: Vec<(usize, usize)> = haystack
+        .grapheme_indices(true)
+        .map(|(original_start, grapheme)| (original_start, original_start + grapheme.len()))
+        .collect();
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(graphemes.len());
+    let mut index = 0;
+    let mut folded_len = 0;
+    while index < graphemes.len() {
+        let boundary = graphemes[index].0;
+        let max = (index + MAX_GRAPHEME_MERGE).min(graphemes.len());
+        let mut committed = false;
+        for next in index + 1..=max {
+            let piece = fold_search_text(&haystack[boundary..graphemes[next - 1].1]);
+            if piece.is_empty() {
+                if next == index + 1 {
+                    index = next;
+                    committed = true;
+                    break;
+                }
+                continue;
+            }
+            // Per-grapheme folding matches the whole-string fold except where
+            // compatibility normalization composes across grapheme boundaries,
+            // such as ㄱ followed by ㅏ becoming 가, so widen until the folded
+            // span matches the whole-string fold at this offset.
+            if whole[folded_len..].starts_with(&piece) {
+                let next_len = folded_len + piece.len();
+                spans.push((folded_len, next_len, boundary, graphemes[next - 1].1));
+                folded_len = next_len;
+                index = next;
+                committed = true;
+                break;
+            }
+        }
+        if !committed {
+            return Some((0, haystack.len()));
+        }
+    }
+    if folded_len != whole.len() {
+        return Some((0, haystack.len()));
+    }
     let first = spans.iter().find(|span| span.1 > start)?;
     let last = spans.iter().rev().find(|span| span.0 < end)?;
     Some((first.2, last.3))
@@ -186,6 +218,13 @@ pub fn context_window(
 
 fn push_folded(out: &mut String, character: char) {
     out.push(if character == 'ς' { 'σ' } else { character });
+}
+
+fn push_mapped(out: &mut String, character: char) {
+    match latin_fold(character) {
+        Some(folded) => out.push_str(folded),
+        None => push_folded(out, character),
+    }
 }
 
 fn is_stripped_accent(character: char) -> bool {
@@ -300,6 +339,8 @@ fn is_sinhala_consonant(character: char) -> bool {
     ('\u{0D9A}'..='\u{0DC6}').contains(&character)
 }
 
+const MAX_GRAPHEME_MERGE: usize = 16;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +359,11 @@ mod tests {
         assert_eq!(fold_search_text("ς"), "σ");
         assert_eq!(fold_search_text("ﬁle"), "file");
         assert_eq!(fold_search_text("Ａ"), "a");
+        assert_eq!(fold_search_text("𝐀"), "a");
+        assert_eq!(fold_search_text("ℂ"), "c");
+        assert_eq!(fold_search_text("ǣ"), "ae");
+        assert_eq!(fold_search_text("ǿ"), "o");
+        assert_eq!(fold_search_text("Ǽ"), "ae");
         assert_eq!(
             fold_search_text("ทำ"),
             fold_search_text("ท\u{0E4D}\u{0E32}"),
@@ -374,6 +420,18 @@ mod tests {
         let haystack = "x ทำ y";
         let (start, end) = find_folded(haystack, "ท\u{0E4D}\u{0E32}").unwrap();
         assert_eq!(&haystack[start..end], "ทำ");
+
+        let haystack = "x ㄱㅏ y";
+        let (start, end) = find_folded(haystack, "가").unwrap();
+        assert_eq!(&haystack[start..end], "ㄱㅏ");
+
+        assert_eq!(fold_search_text("ㄱㅏㄴㄷㅏ"), "가ᄂ다");
+        assert!(contains_folded("x ㄱㅏ y", &fold_search_text("가")));
+        assert!(find_folded("x ㄱㅏ y", "가").is_some());
+
+        let haystack = "x ㄱㅏㄴㄷㅏ y";
+        let (start, end) = find_folded(haystack, "가ᄂ다").unwrap();
+        assert_eq!(&haystack[start..end], "ㄱㅏㄴㄷㅏ");
 
         let haystack = "plain ascii";
         let (start, end) = find_folded(haystack, "ASCII").unwrap();

@@ -1369,6 +1369,19 @@ fn model_efforts(model: &Value) -> Vec<String> {
     efforts
 }
 
+/// The default reasoning effort a `model/list` entry reports, under any of
+/// the camelCase or snake_case keys Codex has used for it.
+fn model_default_effort(model: &Value) -> Option<String> {
+    [
+        "defaultReasoningEffort",
+        "default_reasoning_effort",
+        "default_reasoning_level",
+    ]
+    .into_iter()
+    .find_map(|key| model.get(key).and_then(Value::as_str))
+    .and_then(crate::types::normalize_reasoning_effort)
+}
+
 /// The configured reasoning effort an item reports, when it names one. Newer
 /// app-servers use `reasoningEffort`; older records carried the snake_case key.
 /// A transient provider error the app server says it will retry. The kind
@@ -1665,6 +1678,7 @@ impl BatonAdapter for CodexAdapter {
                             models.push(crate::models::ModelListing {
                                 id: slug.to_string(),
                                 efforts: model_efforts(model),
+                                default_effort: model_default_effort(model),
                             });
                         }
                     }

@@ -2328,8 +2328,21 @@ fn effective_reasoning_effort(
     model: &str,
     effort: Option<String>,
     model_source: &crate::config::ModelSource,
+    codex_listing: Option<&crate::models::ModelListing>,
 ) -> Option<String> {
     let effort = effort.filter(|value| !crate::types::is_effort_clear(value));
+    if provider == ProviderId::Codex {
+        if let (Some(effort), Some(listing)) = (effort.as_deref(), codex_listing) {
+            if !listing.efforts.is_empty() {
+                return crate::models::codex_effort_to_run(
+                    effort,
+                    &listing.efforts,
+                    listing.default_effort.as_deref(),
+                );
+            }
+        }
+        return effort;
+    }
     if provider != ProviderId::Antigravity {
         return effort;
     }
@@ -2339,6 +2352,34 @@ fn effective_reasoning_effort(
         model_source.harness_model(),
     )
     .or(effort)
+}
+
+/// The model catalog row for a Codex model from the profile's
+/// `model_catalog_json`, when the profile names one that lists the model.
+fn codex_model_listing(
+    provider: ProviderId,
+    codex_profile: Option<&str>,
+    model: &str,
+) -> Option<crate::models::ModelListing> {
+    if provider != ProviderId::Codex {
+        return None;
+    }
+    codex_model_listing_in(
+        &crate::paths::codex_global_home(),
+        codex_profile,
+        model,
+    )
+}
+
+fn codex_model_listing_in(
+    codex_home: &std::path::Path,
+    codex_profile: Option<&str>,
+    model: &str,
+) -> Option<crate::models::ModelListing> {
+    let path = crate::config::codex_model_catalog_path(codex_home, codex_profile)?;
+    crate::models::read_codex_model_catalog(&path)
+        .into_iter()
+        .find(|listing| listing.id == model)
 }
 
 async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
@@ -2459,11 +2500,17 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                 } else {
                     model
                 };
+                let codex_listing = codex_model_listing(
+                    provider,
+                    provider_config.codex_profile.as_deref(),
+                    &model,
+                );
                 reasoning_effort = effective_reasoning_effort(
                     provider,
                     &model,
                     reasoning_effort,
                     &provider_config.model_source,
+                    codex_listing.as_ref(),
                 );
                 let api_key = provider_config.api_key.clone();
                 (
@@ -3294,7 +3341,8 @@ mod tests {
                 ProviderId::Antigravity,
                 "gemini-4-neon",
                 None,
-                &source
+                &source,
+                None
             )
             .as_deref(),
             Some("xhigh")
@@ -3304,7 +3352,8 @@ mod tests {
                 ProviderId::Antigravity,
                 "gemini-4-neon",
                 Some("low".to_string()),
-                &source
+                &source,
+                None
             )
             .as_deref(),
             Some("low")
@@ -3314,7 +3363,8 @@ mod tests {
                 ProviderId::Antigravity,
                 "gemini-4-carbon",
                 None,
-                &source
+                &source,
+                None
             ),
             None
         );
@@ -3324,13 +3374,20 @@ mod tests {
                 ProviderId::Antigravity,
                 "Gemini 4 Carbon",
                 None,
-                &label_source
+                &label_source,
+                None
             )
             .as_deref(),
             Some("high")
         );
         assert_eq!(
-            super::effective_reasoning_effort(ProviderId::Codex, "gpt-6.3-astra", None, &source),
+            super::effective_reasoning_effort(
+                ProviderId::Codex,
+                "gpt-6.3-astra",
+                None,
+                &source,
+                None
+            ),
             None
         );
         assert_eq!(
@@ -3338,7 +3395,8 @@ mod tests {
                 ProviderId::Codex,
                 "gpt-6.3-astra",
                 Some("default".to_string()),
-                &source
+                &source,
+                None
             ),
             None,
             "the UI clear sentinel never reaches the provider"
@@ -3348,8 +3406,60 @@ mod tests {
                 ProviderId::Codex,
                 "gpt-6.3-astra",
                 Some("off".to_string()),
-                &source
+                &source,
+                None
             ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_codex_turn_replaces_the_effort_the_profile_model_catalog_does_not_list() {
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("config.toml"),
+            "model = \"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\nmodel_catalog_json = \"litellm-model-catalog.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-model-catalog.json"),
+            r#"{"models":[{"slug":"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017","default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"}]}]}"#,
+        )
+        .unwrap();
+        let source = crate::config::ModelSource::Fallback;
+        let listing = super::codex_model_listing_in(
+            codex_home.path(),
+            None,
+            "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        )
+        .expect("the profile catalog lists the model");
+
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Codex,
+                "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                Some("persistent".to_string()),
+                &source,
+                Some(&listing),
+            )
+            .as_deref(),
+            Some("max"),
+            "persistent runs as the model default instead of reaching the gateway"
+        );
+        assert_eq!(
+            super::effective_reasoning_effort(
+                ProviderId::Codex,
+                "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                Some("high".to_string()),
+                &source,
+                Some(&listing),
+            )
+            .as_deref(),
+            Some("high"),
+            "a level the model lists reaches the gateway unchanged"
+        );
+        assert_eq!(
+            super::codex_model_listing_in(codex_home.path(), None, "unlisted-model"),
             None
         );
     }
@@ -4060,6 +4170,7 @@ mod tests {
             crate::models::ModelListing {
                 id: "gpt-6.4".to_string(),
                 efforts: vec!["low".to_string(), "ultra".to_string()],
+                default_effort: None,
             },
             crate::models::ModelListing::id_only("gpt-plain"),
         ];

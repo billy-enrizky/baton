@@ -3,12 +3,13 @@
 
 The fake Codex app server completes the first turn and holds the second open
 until `turn/interrupt`. The probe lists the `/delete` completion choices during
-the live turn, opens the confirmation, proves the default No and a typed `y`
+the live turn, proves a shell running on the session blocks the delete from
+another tab, opens the confirmation, proves the default No and a typed `y`
 leave the turn untouched, then confirms: one `turn/interrupt` is sent, the row
 survives until the interrupted `turn/completed` settles, and the delete then
 removes the thread rows, writes the `thread.delete` audit row, and starts a new
-draft. An idle thread is deleted by id prefix, and a fresh draft refuses bare
-`/delete`.
+draft. An idle thread is deleted by id prefix, a fresh draft refuses bare
+`/delete`, and an imported Codex session stays deleted across a restart.
 """
 
 from __future__ import annotations
@@ -234,6 +235,39 @@ def thread_exists(home: Path, thread_id: str) -> bool:
     return thread_id in thread_titles(home)
 
 
+def thread_rows(home: Path) -> list[tuple[str, str]]:
+    conn = sqlite3.connect(home / "baton.sqlite", timeout=5)
+    try:
+        return list(conn.execute("SELECT id, title FROM threads"))
+    finally:
+        conn.close()
+
+
+def tombstone_rows(home: Path) -> list[tuple[str, str]]:
+    conn = sqlite3.connect(home / "baton.sqlite", timeout=5)
+    try:
+        return list(
+            conn.execute("SELECT provider, native_session_id FROM deleted_native_sessions")
+        )
+    finally:
+        conn.close()
+
+
+def wait_for_thread_title(
+    home: Path, needle: str, timeout: float, master, transcript: bytearray
+) -> str | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = read_available(master)
+        if data:
+            transcript.extend(data)
+        for thread_id, title in thread_rows(home):
+            if needle in title:
+                return thread_id
+        time.sleep(0.05)
+    return None
+
+
 def owned_row_counts(home: Path, thread_id: str) -> dict[str, int]:
     conn = sqlite3.connect(home / "baton.sqlite", timeout=5)
     try:
@@ -398,6 +432,90 @@ def main() -> int:
         )
         pump(master, 0.3, transcript)
 
+        for character in "!while [ ! -f stop-shell ]; do sleep 0.05; done":
+            os.write(master, character.encode())
+            pump(master, 0.005, transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "a shell command starts on the victim session",
+                wait_for_screen(
+                    master,
+                    "terminal command running in this thread",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        for character in "/new":
+            os.write(master, character.encode())
+            pump(master, 0.01, transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "a new tab switches away from the shell owner",
+                wait_for_screen(
+                    master,
+                    "new thread, unsaved until you send a message",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        for character in f"/delete {victim_prefix}":
+            os.write(master, character.encode())
+            pump(master, 0.01, transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "an inactive target with a running shell refuses the delete",
+                wait_for_screen(
+                    master,
+                    "wait for the running shell command before deleting running victim",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                )
+                and "Delete this session?"
+                not in screen_text(transcript, args.width, args.height)
+                and thread_exists(home, victim_id),
+            )
+        )
+        (repo / "stop-shell").write_text("go")
+        checks.append(
+            (
+                "the shell result lands on the original thread",
+                wait_for_screen(
+                    master,
+                    "terminal finished",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        os.write(master, b"\t")
+        checks.append(
+            (
+                "tab returns to the victim session",
+                wait_for_screen(
+                    master,
+                    "FIRST_DELETE_PROBE",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        pump(master, 0.2, transcript)
+
         for character in "second prompt":
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
@@ -464,6 +582,7 @@ def main() -> int:
                 "the running warning and default No are shown",
                 "Stops the current turn and deletes this session, subagents and saved side chats. Cannot be undone."
                 in dialog
+                and f"running victim ({victim_prefix})" in dialog
                 and "❯ No, keep this session" in dialog
                 and "Yes, delete this session" in dialog
                 and "↑↓ select, enter confirm, esc cancel" in dialog,
@@ -628,6 +747,7 @@ def main() -> int:
             (
                 "the idle warning omits the running-turn sentence",
                 "Also deletes subagents and saved side chats. Cannot be undone." in idle_dialog
+                and f"idle victim ({idle_prefix})" in idle_dialog
                 and "Stops the current turn" not in idle_dialog
                 and "❯ No, keep this session" in idle_dialog
                 and "deleted idle victim" not in idle_dialog,
@@ -690,6 +810,116 @@ def main() -> int:
         os.write(master, b"/quit\r")
         pump(master, 0.3, transcript)
         exit_code = reap(pid, 10)
+
+        sessions_dir = fake_home / ".codex" / "sessions" / "2026" / "12" / "25"
+        sessions_dir.mkdir(parents=True)
+        native_id = "019a0000-0000-7000-8000-000000000777"
+        rollout = sessions_dir / f"rollout-2026-12-25T10-00-00-{native_id}.jsonl"
+        rollout.write_text(
+            json.dumps(
+                {"type": "session_meta", "payload": {"id": native_id, "cwd": str(repo)}}
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {"type": "user_message", "message": "IMPORTED_DELETE_PROBE"},
+                }
+            )
+            + "\n"
+        )
+        import_env = dict(env)
+        import_env.pop("BATON_TEST_NO_AUTO_IMPORT", None)
+
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(repo)
+            os.execvpe(str(binary), [str(binary)], import_env)
+        set_size(master, args.width, args.height)
+        transcript = bytearray()
+        if not wait_for_screen(
+            master, "Ask anything", args.timeout, transcript, args.width, args.height
+        ):
+            raise RuntimeError("the import TUI did not show the composer")
+        imported_id = wait_for_thread_title(
+            home, "IMPORTED_DELETE_PROBE", args.timeout, master, transcript
+        )
+        checks.append(
+            (
+                "the startup scan imports the local Codex transcript",
+                imported_id is not None,
+            )
+        )
+        if imported_id is None:
+            raise RuntimeError("the local Codex transcript was not imported")
+        imported_prefix = imported_id[:8]
+        for character in f"/delete {imported_prefix}":
+            os.write(master, character.encode())
+            pump(master, 0.005, transcript)
+        os.write(master, b"\r")
+        if not wait_for_screen(
+            master, "Delete this session?", args.timeout, transcript, args.width, args.height
+        ):
+            raise RuntimeError("the imported delete confirmation did not open")
+        import_dialog = screen_text(transcript, args.width, args.height)
+        checks.append(
+            (
+                "the imported target confirmation names its title and id",
+                f"IMPORTED_DELETE_PROBE ({imported_prefix})" in import_dialog,
+            )
+        )
+        os.write(master, b"\x1b[B")
+        pump(master, 0.2, transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "the imported session deletes and records its tombstone",
+                wait_for_screen(
+                    master,
+                    "deleted IMPORTED_DELETE_PROBE",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                )
+                and not thread_exists(home, imported_id)
+                and ("codex", native_id) in tombstone_rows(home),
+            )
+        )
+        os.write(master, b"/quit\r")
+        pump(master, 0.3, transcript)
+        import_exit = reap(pid, 10)
+        checks.append(("the import TUI exits cleanly", import_exit == 0))
+
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(repo)
+            os.execvpe(str(binary), [str(binary)], import_env)
+        set_size(master, args.width, args.height)
+        transcript = bytearray()
+        if not wait_for_screen(
+            master, "Ask anything", args.timeout, transcript, args.width, args.height
+        ):
+            raise RuntimeError("the restart TUI did not show the composer")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            data = read_available(master)
+            if data:
+                transcript.extend(data)
+            time.sleep(0.05)
+        checks.append(
+            (
+                "a restart does not resurrect the deleted import",
+                not any(
+                    "IMPORTED_DELETE_PROBE" in title for _, title in thread_rows(home)
+                )
+                and ("codex", native_id) in tombstone_rows(home),
+            )
+        )
+        os.write(master, b"/quit\r")
+        pump(master, 0.3, transcript)
+        restart_exit = reap(pid, 10)
+        checks.append(("the restart TUI exits cleanly", restart_exit == 0))
     except Exception as caught:  # noqa: BLE001
         error = str(caught)
         try:

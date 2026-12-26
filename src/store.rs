@@ -452,6 +452,19 @@ impl fmt::Display for SubmitRefused {
 
 impl std::error::Error for SubmitRefused {}
 
+/// A submission refused because its thread was deleted before the transaction
+/// took the write lock. Nothing was written for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadMissing;
+
+impl fmt::Display for ThreadMissing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the thread no longer exists")
+    }
+}
+
+impl std::error::Error for ThreadMissing {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPlan {
     pub provider: crate::types::ProviderKey,
@@ -972,7 +985,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1065,6 +1078,12 @@ CREATE TABLE IF NOT EXISTS provider_sessions (
   updated_at TEXT NOT NULL,
   covered_turn INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (thread_id, provider)
+);
+CREATE TABLE IF NOT EXISTS deleted_native_sessions (
+  provider TEXT NOT NULL,
+  native_session_id TEXT NOT NULL,
+  deleted_at TEXT NOT NULL,
+  PRIMARY KEY (provider, native_session_id)
 );
 CREATE TABLE IF NOT EXISTS thread_profiles (
   thread_id TEXT NOT NULL,
@@ -1472,6 +1491,7 @@ SELECT
     provider_sessions.profile,
     provider_sessions.codex_profile,
     provider_sessions.codex_profile_digest,
+    deleted_native_sessions.native_session_id,
     provider_processes.process_start,
     turns.owner_grant_id,
     turns.profile,
@@ -1521,7 +1541,7 @@ SELECT
     schedule_runs.id,
     browser_tab_grants.origin,
     browser_tab_actions.id
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, schedule_runs, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions
+FROM threads, turns, provider_sessions, deleted_native_sessions, thread_profiles, messages, review_notes, queued_messages, queue_edit_drafts, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, schedule_runs, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies, browser_tab_grants, browser_tab_actions
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1550,6 +1570,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("provider_sessions", "profile"),
     ("provider_sessions", "codex_profile"),
     ("provider_sessions", "codex_profile_digest"),
+    ("deleted_native_sessions", "native_session_id"),
     ("provider_processes", "process_start"),
     ("turns", "owner_grant_id"),
     ("turns", "profile"),
@@ -4041,23 +4062,8 @@ impl BatonStore {
             return Ok(DeleteOutcome::NotFound);
         }
 
-        // Saved side chats go with their source. Follow sources transitively
-        // and keep a visited set so a corrupt cycle cannot loop forever.
-        let mut ids = vec![id.to_string()];
-        let mut index = 0;
-        while index < ids.len() {
-            let current = ids[index].clone();
-            index += 1;
-            let children: Vec<String> = transaction
-                .prepare("SELECT thread_id FROM side_chats WHERE source_thread_id = ?")?
-                .query_map(params![current], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for child in children {
-                if !ids.contains(&child) {
-                    ids.push(child);
-                }
-            }
-        }
+        // Saved side chats go with their source.
+        let ids = Self::thread_tree_on(&transaction, id)?;
 
         for target in &ids {
             if let Some(work) = Self::thread_open_work_on(&transaction, target, true)? {
@@ -4066,6 +4072,7 @@ impl BatonStore {
             }
         }
 
+        let deleted_at = now_iso();
         let mut cwds = Vec::new();
         for target in &ids {
             let cwd: Option<String> = transaction
@@ -4078,6 +4085,12 @@ impl BatonStore {
             if let Some(cwd) = cwd {
                 cwds.push((target.clone(), cwd));
             }
+            // Remember which native transcripts this delete retired so the
+            // startup scan cannot import them back as new threads.
+            transaction.execute(
+                "INSERT OR REPLACE INTO deleted_native_sessions (provider, native_session_id, deleted_at) SELECT provider, native_session_id, ? FROM provider_sessions WHERE thread_id = ?",
+                params![deleted_at, target],
+            )?;
             // Orchestration tasks keep their history; the link to a deleted
             // thread must not point at nothing.
             transaction.execute(
@@ -4129,6 +4142,31 @@ impl BatonStore {
         }
 
         Ok(DeleteOutcome::Deleted { ids })
+    }
+
+    /// The thread and every saved side chat below it, in walk order. A corrupt
+    /// cycle cannot loop forever because already-seen ids are skipped.
+    pub fn thread_tree(&self, id: &str) -> Result<Vec<String>> {
+        Self::thread_tree_on(&self.db, id)
+    }
+
+    fn thread_tree_on(db: &Connection, id: &str) -> Result<Vec<String>> {
+        let mut ids = vec![id.to_string()];
+        let mut index = 0;
+        while index < ids.len() {
+            let current = ids[index].clone();
+            index += 1;
+            let children: Vec<String> = db
+                .prepare("SELECT thread_id FROM side_chats WHERE source_thread_id = ?")?
+                .query_map(params![current], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for child in children {
+                if !ids.contains(&child) {
+                    ids.push(child);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     pub fn clear_thread_snooze(&self, id: &str) -> Result<bool> {
@@ -5661,12 +5699,16 @@ impl BatonStore {
             .map_err(Into::into)
     }
 
-    /// Every imported native session key. A discovery scan can snapshot this
-    /// set and run without holding the store lock.
+    /// Every native session key already imported or retired by a delete. All
+    /// discovery surfaces treat these as known, so a deleted session cannot
+    /// return through automatic import or the local session pickers. A
+    /// discovery scan can snapshot this set and run without the store lock.
     pub fn native_session_keys(&self) -> Result<HashSet<(ProviderId, String)>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT provider, native_session_id FROM provider_sessions")?;
+        let mut statement = self.db.prepare(
+            "SELECT provider, native_session_id FROM provider_sessions
+             UNION
+             SELECT provider, native_session_id FROM deleted_native_sessions",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -5867,6 +5909,14 @@ impl BatonStore {
         drain_queued: bool,
     ) -> Result<i64> {
         let provider: crate::types::ProviderKey = provider.into();
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?)",
+            params![thread_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(ThreadMissing.into());
+        }
         if let Some(work) = Self::thread_open_work_on(tx, thread_id, drain_queued)? {
             return Err(SubmitRefused(work).into());
         }
@@ -8876,6 +8926,10 @@ impl BatonStore {
         let now = now_iso();
         let thread = self.create_thread_with_id(input, Uuid::new_v4().to_string())?;
         let tx = self.write()?;
+        tx.execute(
+            "DELETE FROM deleted_native_sessions WHERE provider = ? AND native_session_id = ?",
+            params![thread.current_provider.as_str(), native_session_id],
+        )?;
         tx.execute(
             "INSERT INTO provider_sessions (thread_id, provider, native_session_id, model, rollout_path, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
             params![
@@ -14282,6 +14336,139 @@ CREATE TABLE audit_events (
             DeleteOutcome::Deleted { .. }
         ));
         assert!(store.get_thread(&thread.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_thread_retires_native_session_keys_from_discovery() {
+        let store = BatonStore::memory().unwrap();
+        let doomed = thread_for_archive(&store, "doomed");
+        let kept = thread_for_archive(&store, "kept");
+        store
+            .upsert_provider_session(
+                &doomed.id,
+                ProviderId::Codex,
+                "native-doomed",
+                Some("gpt".into()),
+                None,
+            )
+            .unwrap();
+        store
+            .upsert_provider_session(
+                &kept.id,
+                ProviderId::Codex,
+                "native-kept",
+                Some("gpt".into()),
+                None,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.delete_thread(&doomed.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+        let keys = store.native_session_keys().unwrap();
+        assert!(
+            keys.contains(&(ProviderId::Codex, "native-doomed".to_string())),
+            "the retired native session stays excluded from discovery"
+        );
+        assert!(keys.contains(&(ProviderId::Codex, "native-kept".to_string())));
+        assert_eq!(count_thread_rows(&store, "provider_sessions", &doomed.id), 0);
+        let tombstones: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM deleted_native_sessions WHERE provider = 'codex' AND native_session_id = 'native-doomed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstones, 1);
+
+        let imported = store
+            .import_thread(
+                NewThread {
+                    title: "re-imported".to_string(),
+                    cwd: "/work".to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                },
+                "native-doomed",
+                None,
+                &[],
+            )
+            .unwrap();
+        assert!(store.get_thread(&imported.id).unwrap().is_some());
+        let tombstones: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM deleted_native_sessions WHERE provider = 'codex' AND native_session_id = 'native-doomed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            tombstones, 0,
+            "an explicit import clears the retired marker"
+        );
+    }
+
+    #[test]
+    fn a_schema_37_store_gains_the_deleted_native_sessions_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(store.native_session_keys().unwrap().is_empty());
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE deleted_native_sessions; PRAGMA user_version = 37;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.native_session_keys().unwrap().is_empty());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn submit_refuses_a_deleted_thread_without_writing_rows() {
+        let store = BatonStore::memory().unwrap();
+        let doomed = thread_for_archive(&store, "doomed");
+        assert!(matches!(
+            store.delete_thread(&doomed.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+        let error = store
+            .submit_turn(&doomed.id, ProviderId::Codex, None, "hello", false)
+            .expect_err("a deleted thread cannot accept a turn");
+        assert_eq!(error.downcast_ref::<ThreadMissing>(), Some(&ThreadMissing));
+        assert_eq!(count_thread_rows(&store, "messages", &doomed.id), 0);
+        assert_eq!(count_thread_rows(&store, "turns", &doomed.id), 0);
+
+        let mut event = sample_audit_event("turn.submit");
+        event.thread_id = Some(doomed.id.clone());
+        let error = store
+            .submit_turn_with_audit(
+                &doomed.id,
+                ProviderId::Codex,
+                Default::default(),
+                "hello",
+                false,
+                &event,
+            )
+            .expect_err("the audited submission refuses a deleted thread");
+        assert_eq!(error.downcast_ref::<ThreadMissing>(), Some(&ThreadMissing));
+        assert_eq!(count_thread_rows(&store, "messages", &doomed.id), 0);
+        assert_eq!(count_thread_rows(&store, "turns", &doomed.id), 0);
+        assert!(
+            store.list_audit_events(10).unwrap().is_empty(),
+            "a refused submission writes no audit row"
+        );
     }
 
     #[test]

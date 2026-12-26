@@ -5,10 +5,12 @@ The turn's apiKeyCommand blocks the engine inside execute_turn before
 TurnStarted, so the real TUI sits in submit_pending while the fake Codex app
 server has received no turn. While that window is held the probe sends /new
 and /fork: each must show the wait notice, keep the command in the composer,
-switch no thread, and create no fork row. Releasing the key command lets
-TurnStarted clear submit_pending; Enter on the held /fork then dispatches it
-(it reports the open-turn fork refusal because the turn is now live), and a
-fresh /new opens a draft immediately. Zero model calls.
+switch no thread, and create no fork row. Ctrl+N and a palette /sessions must
+be refused with the same wait notice, keep the composer and thread, and leave
+no draft or overlay behind. Releasing the key command lets TurnStarted clear
+submit_pending; Enter on the held /fork then dispatches it (it reports the
+open-turn fork refusal because the turn is now live), and a fresh /new opens a
+draft immediately. Zero model calls.
 """
 
 from __future__ import annotations
@@ -493,6 +495,83 @@ def main() -> int:
         (evidence / "pending-fork.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )
+
+        os.write(master, b"\x0e")
+        chord_refusal = wait_for_notice(
+            master,
+            "wait for the turn to start before using /new",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks.append(
+            ("the new-thread chord is refused while the submit is pending", chord_refusal is not None)
+        )
+        if chord_refusal is not None:
+            checks.append(
+                (
+                    "the refused chord keeps the thread, composer, and draft state",
+                    len(thread_rows(home)) == 1
+                    and "New thread" not in chord_refusal
+                    and "/fork" in composer_draft(chord_refusal),
+                )
+            )
+        (evidence / "pending-chord.txt").write_text(
+            screen_text(transcript, args.width, args.height) + "\n"
+        )
+
+        os.write(master, b"\x0b")
+        checks.append(
+            (
+                "the command palette opens during a pending submit",
+                wait_for_screen(master, "palette |", args.timeout, transcript, args.width, args.height),
+            )
+        )
+        for character in "sessions":
+            os.write(master, character.encode())
+            probe.pump(master, 0.01, transcript)
+        checks.append(
+            (
+                "the palette filters to the sessions command",
+                wait_for_screen(
+                    master, "palette | 1 matches", args.timeout, transcript, args.width, args.height
+                ),
+            )
+        )
+        os.write(master, b"\r")
+        palette_refusal = wait_for_notice(
+            master,
+            "wait for the turn to start before using /sessions",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks.append(
+            (
+                "a palette session command is refused while the submit is pending",
+                palette_refusal is not None,
+            )
+        )
+        if palette_refusal is not None:
+            checks.append(
+                (
+                    "the refused palette command closes the palette and keeps the thread and composer",
+                    "palette |" not in palette_refusal
+                    and len(thread_rows(home)) == 1
+                    and "New thread" not in palette_refusal
+                    and "/fork" in composer_draft(palette_refusal),
+                )
+            )
+        (evidence / "pending-palette.txt").write_text(
+            screen_text(transcript, args.width, args.height) + "\n"
+        )
+
+        # The palette Enter changed the overlay, which arms the one-second
+        # view-transition guard for Enter. Let it expire so the post-admission
+        # Enter below reaches the composer instead of being guarded.
+        probe.pump(master, 1.2, transcript)
 
         (key_dir / "release-2").write_text("go")
         checks.append(

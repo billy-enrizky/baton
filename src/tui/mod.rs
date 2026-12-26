@@ -14957,7 +14957,9 @@ fn handle_key(
                 return;
             }
             Some("new_thread") if reports_closed => {
-                handle_command(state, store, engine_command_sender, "/new");
+                if !pending_submit_refuses_session_command(state, "/new") {
+                    handle_command(state, store, engine_command_sender, "/new");
+                }
                 return;
             }
             _ => {}
@@ -20718,7 +20720,9 @@ fn handle_key(
                         match action {
                             PaletteAction::Command(command) => {
                                 state.overlay = Overlay::None;
-                                handle_command(state, store, engine_command_sender, command);
+                                if !pending_submit_refuses_session_command(state, command) {
+                                    handle_command(state, store, engine_command_sender, command);
+                                }
                             }
                             PaletteAction::Thread(thread_id) => {
                                 open_thread_by_id(state, store, &thread_id);
@@ -21991,6 +21995,23 @@ fn pending_submit_held_command(state: &TuiState) -> Option<String> {
     }
     let command = state.input.split_whitespace().next()?;
     session_command_held_by_pending_submit(command).then(|| command.to_string())
+}
+
+/// Session commands chosen outside the composer, from the command palette or
+/// the new-thread chord, have no draft to keep, so they are refused until
+/// `TurnStarted` clears `submit_pending`.
+fn pending_submit_refuses_session_command(state: &mut TuiState, command: &str) -> bool {
+    if !state.submit_pending {
+        return false;
+    }
+    let Some(name) = command.split_whitespace().next() else {
+        return false;
+    };
+    if !session_command_held_by_pending_submit(name) {
+        return false;
+    }
+    state.notice = Some(format!("wait for the turn to start before using {name}"));
+    true
 }
 
 fn queue_compact(state: &mut TuiState, choice: PendingCompact) {
@@ -64588,6 +64609,54 @@ mod tests {
                 "wait for the turn to start before using /fork; the command stays in the composer"
             )
         );
+        assert_eq!(store.lock().unwrap().list_threads(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn palette_and_shortcut_session_commands_wait_for_the_submit_to_start() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.submit_pending = true;
+        let held = Some("wait for the turn to start before using /new");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.thread.id, source_id, "ctrl+n");
+        assert_eq!(state.notice.as_deref(), held, "ctrl+n");
+        assert_eq!(store.lock().unwrap().list_threads(None).unwrap().len(), 1);
+
+        state.notice = None;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(state.overlay, Overlay::CommandPalette { .. }));
+        for character in "new thread".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &sender,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::empty()),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.id, source_id, "palette /new");
+        assert_eq!(state.notice.as_deref(), held, "palette /new");
         assert_eq!(store.lock().unwrap().list_threads(None).unwrap().len(), 1);
     }
 

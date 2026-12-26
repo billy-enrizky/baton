@@ -5755,55 +5755,55 @@ export function App() {
       id: "activity",
       label: "Activity",
       icon: <ActivityLogIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("activity"),
+      onClick: () => revealWorkspace("activity", "activity-heading"),
     },
     {
       id: "changes",
       label: "Changes",
       icon: <CodeIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("changes"),
+      onClick: () => revealWorkspace("changes", "changes-heading"),
     },
     {
       id: "files",
       label: "Files",
       icon: <FileIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("files"),
+      onClick: () => revealWorkspace("files", "files-heading"),
     },
     {
       id: "skills",
       label: "Skills and MCP",
       icon: <CubeIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("skills"),
+      onClick: () => revealWorkspace("skills", "skills-mcp-heading"),
     },
     {
       id: "automations",
       label: "Automations",
       icon: <ClockIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("automations"),
+      onClick: () => revealWorkspace("automations", "automations-heading"),
     },
     {
       id: "tasks",
       label: "Tasks",
       icon: <CheckboxIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("tasks"),
+      onClick: () => revealWorkspace("tasks", "tasks-heading"),
     },
     {
       id: "usage",
       label: "Usage",
       icon: <ReaderIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("usage"),
+      onClick: () => revealWorkspace("usage", "usage-heading"),
     },
     {
       id: "browser",
       label: "Browser",
       icon: <GlobeIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("browser"),
+      onClick: () => revealWorkspace("browser", "tabs-heading"),
     },
     {
       id: "openbrowser",
       label: "OpenBrowser",
       icon: <RocketIcon aria-hidden width={16} height={16} />,
-      onClick: () => revealWorkspace("openbrowser"),
+      onClick: () => revealWorkspace("openbrowser", "openbrowser-heading"),
     },
   ];
 
@@ -5919,7 +5919,7 @@ export function App() {
               aria-current={workspaceSection === "settings" ? "page" : undefined}
               aria-label="Settings"
               title="Settings"
-              onClick={() => revealWorkspace("settings")}
+              onClick={() => revealWorkspace("settings", "settings-heading")}
             >
               <GearIcon aria-hidden width={16} height={16} />
               <span className="rail-label">Settings</span>

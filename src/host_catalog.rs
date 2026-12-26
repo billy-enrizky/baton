@@ -559,11 +559,11 @@ mod tests {
         );
         assert_eq!(
             ergo["model_efforts"]["rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"],
-            json!(["default", "low", "high", "max", "persistent"])
+            json!(["default", "low", "high", "max"])
         );
         assert_eq!(
             ergo["model_efforts"]["rits/Amazon-FMR/Ergo"],
-            json!(["default", "low", "medium", "persistent"])
+            json!(["default", "low", "medium"])
         );
 
         let default = models_for_profile_with_codex_home(

@@ -33,6 +33,8 @@ pub struct ModelCatalog {
 pub struct ModelListing {
     pub id: String,
     pub efforts: Vec<String>,
+    /// The level the harness runs when none is picked, when it reports one.
+    pub default_effort: Option<String>,
 }
 
 impl ModelListing {
@@ -40,6 +42,7 @@ impl ModelListing {
         Self {
             id: id.into(),
             efforts: Vec::new(),
+            default_effort: None,
         }
     }
 }
@@ -50,10 +53,12 @@ impl From<String> for ModelListing {
     }
 }
 
-/// The effort rows the `/switch` effort step offers for one model: `default`,
-/// the levels the harness reported for that model, then Baton's Codex-only
-/// `persistent` extension. A model with no reported levels falls back to the
-/// provider's own list.
+/// The effort rows the `/switch` effort step offers for one model: `default`
+/// then the levels the harness reported for that model. A model that reports
+/// `persistent` offers it; a model that reports its own levels but not
+/// `persistent` does not, because a gateway can reject a level the model does
+/// not list. A model with no reported levels falls back to the provider list,
+/// which includes Baton's Codex-only `persistent` row.
 pub fn model_effort_choices(provider: ProviderId, reported: &[String]) -> Vec<String> {
     let mut levels = vec!["default".to_string()];
     for level in reported {
@@ -71,10 +76,55 @@ pub fn model_effort_choices(provider: ProviderId, reported: &[String]) -> Vec<St
             .map(|level| (*level).to_string())
             .collect();
     }
-    if provider == ProviderId::Codex && !levels.iter().any(|level| level == "persistent") {
-        levels.push("persistent".to_string());
-    }
     levels
+}
+
+/// The strength order shared with Orca for the effort levels the harnesses
+/// name. Unknown levels keep whatever the user picked.
+const EFFORT_ORDER: [&str; 9] = [
+    "none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+pub fn effort_rank(value: &str) -> Option<usize> {
+    let value = value.trim().to_ascii_lowercase();
+    EFFORT_ORDER.iter().position(|level| *level == value)
+}
+
+/// The strongest of `levels` that is no stronger than `effort`.
+pub fn strongest_effort_level_up_to(levels: &[String], effort: &str) -> Option<String> {
+    let ceiling = effort_rank(effort)?;
+    levels
+        .iter()
+        .filter(|level| effort_rank(level).is_some_and(|rank| rank <= ceiling))
+        .max_by_key(|level| effort_rank(level).unwrap_or(0))
+        .cloned()
+}
+
+/// Codex's own replacement rule for an effort the chosen model does not list,
+/// matching Orca: keep `none` and unknown levels; run `ultra` or `persistent`
+/// as the model default; otherwise lower a known level to the strongest listed
+/// level at or below it, then fall back to the model default. Returns `None`
+/// when the model lists levels but none can run the pick.
+pub fn codex_effort_to_run(
+    effort: &str,
+    levels: &[String],
+    default_effort: Option<&str>,
+) -> Option<String> {
+    let effort = effort.trim().to_ascii_lowercase();
+    if effort == "none" || levels.iter().any(|level| level == &effort) {
+        return Some(effort);
+    }
+    let default = default_effort
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|value| levels.iter().any(|level| level == value));
+    if effort == "ultra" || effort == "persistent" {
+        return default;
+    }
+    if effort_rank(&effort).is_none() {
+        return Some(effort);
+    }
+    strongest_effort_level_up_to(levels, &effort).or(default)
 }
 
 pub fn catalog(provider: ProviderId) -> &'static [&'static str] {
@@ -351,8 +401,8 @@ pub fn read_codex_model_catalog(path: &Path) -> Vec<ModelListing> {
     };
     let mut listings: Vec<ModelListing> = Vec::new();
     for entry in entries {
-        let (raw_id, raw_efforts) = if let Some(id) = entry.as_str() {
-            (id, Vec::new())
+        let (raw_id, raw_efforts, default_effort) = if let Some(id) = entry.as_str() {
+            (id, Vec::new(), None)
         } else if let Some(obj) = entry.as_object() {
             let Some(id) = obj
                 .get("slug")
@@ -378,7 +428,13 @@ pub fn read_codex_model_catalog(path: &Path) -> Vec<ModelListing> {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            (id, efforts)
+            let default_effort = obj
+                .get("default_reasoning_level")
+                .or_else(|| obj.get("default_reasoning_effort"))
+                .or_else(|| obj.get("defaultReasoningEffort"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(crate::types::normalize_reasoning_effort);
+            (id, efforts, default_effort)
         } else {
             continue;
         };
@@ -392,6 +448,7 @@ pub fn read_codex_model_catalog(path: &Path) -> Vec<ModelListing> {
         listings.push(ModelListing {
             id: id.to_string(),
             efforts: raw_efforts,
+            default_effort,
         });
         if listings.len() == MAX_CACHED_MODELS {
             break;
@@ -1109,8 +1166,12 @@ mod tests {
         let reported = vec!["low".to_string(), "high".to_string(), "ultra".to_string()];
         assert_eq!(
             model_effort_choices(ProviderId::Codex, &reported),
-            vec!["default", "low", "high", "ultra", "persistent"],
-            "reported levels come first, then Baton's Codex-only persistent row"
+            vec!["default", "low", "high", "ultra"],
+            "only the levels the model reported are offered"
+        );
+        assert!(
+            !model_effort_choices(ProviderId::Codex, &reported).contains(&"persistent".to_string()),
+            "a model that lists its levels but not persistent does not offer it"
         );
         assert!(
             !model_effort_choices(ProviderId::Codex, &reported).contains(&"xhigh".to_string()),
@@ -1120,8 +1181,15 @@ mod tests {
         let with_none = vec!["none".to_string(), "low".to_string(), "none".to_string()];
         assert_eq!(
             model_effort_choices(ProviderId::Codex, &with_none),
-            vec!["default", "low", "persistent"],
+            vec!["default", "low"],
             "a model-reported none collapses into default and duplicates are dropped"
+        );
+
+        let with_persistent = vec!["high".to_string(), "persistent".to_string()];
+        assert_eq!(
+            model_effort_choices(ProviderId::Codex, &with_persistent),
+            vec!["default", "high", "persistent"],
+            "a model that advertises persistent keeps it"
         );
 
         assert_eq!(
@@ -1138,5 +1206,76 @@ mod tests {
             vec!["default", "high"],
             "providers without a Codex extension keep only the reported levels"
         );
+    }
+
+    #[test]
+    fn codex_replaces_an_effort_the_model_does_not_list() {
+        let levels = |values: &[&str]| values.iter().map(|value| value.to_string()).collect::<Vec<_>>();
+        let up_to_xhigh = levels(&["low", "medium", "high", "xhigh"]);
+        let full = levels(&["low", "medium", "high", "xhigh", "max"]);
+
+        assert_eq!(
+            codex_effort_to_run("persistent", &full, Some("max")).as_deref(),
+            Some("max"),
+            "persistent runs as the model default"
+        );
+        assert_eq!(
+            codex_effort_to_run("max", &up_to_xhigh, Some("medium")).as_deref(),
+            Some("xhigh"),
+            "a known level above the model lowers to its highest listed level"
+        );
+        assert_eq!(
+            codex_effort_to_run("max", &up_to_xhigh, None).as_deref(),
+            Some("xhigh"),
+            "no listed default still lowers to the strongest listed level"
+        );
+        assert_eq!(
+            codex_effort_to_run("ultra", &full, Some("medium")).as_deref(),
+            Some("medium"),
+            "ultra runs as the model default"
+        );
+        assert_eq!(
+            codex_effort_to_run("persistent", &full, Some("minimal")).as_deref(),
+            None,
+            "a default the model does not list sends no effort"
+        );
+        assert_eq!(
+            codex_effort_to_run("none", &full, Some("max")).as_deref(),
+            Some("none"),
+            "reasoning off is kept"
+        );
+        assert_eq!(
+            codex_effort_to_run("turbo", &full, Some("max")).as_deref(),
+            Some("turbo"),
+            "a level Orca does not know is kept"
+        );
+        assert_eq!(
+            codex_effort_to_run("high", &full, Some("max")).as_deref(),
+            Some("high"),
+            "a listed level is kept"
+        );
+        assert_eq!(
+            strongest_effort_level_up_to(&up_to_xhigh, "max").as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(strongest_effort_level_up_to(&up_to_xhigh, "low").as_deref(), Some("low"));
+        assert_eq!(strongest_effort_level_up_to(&up_to_xhigh, "minimal"), None);
+    }
+
+    #[test]
+    fn read_codex_model_catalog_reads_the_default_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.json");
+        std::fs::write(
+            &path,
+            r#"{"models":[{"slug":"rits/deepseek","default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"low"},{"effort":"max"}]},{"slug":"plain"}]}"#,
+        )
+        .unwrap();
+        let listings = read_codex_model_catalog(&path);
+        assert_eq!(listings.len(), 2);
+        assert_eq!(listings[0].id, "rits/deepseek");
+        assert_eq!(listings[0].efforts, vec!["low", "max"]);
+        assert_eq!(listings[0].default_effort.as_deref(), Some("max"));
+        assert_eq!(listings[1].default_effort, None);
     }
 }

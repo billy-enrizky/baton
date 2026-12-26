@@ -59331,8 +59331,8 @@ mod tests {
         };
         assert_eq!(
             levels,
-            vec!["default", "low", "high", "ultra", "persistent"],
-            "the effort rows come from the selected model, plus Baton's Codex extension"
+            vec!["default", "low", "high", "ultra"],
+            "the effort rows come from the levels the selected model reported"
         );
         for _ in 0..3 {
             handle_key(&mut state, &store, &sender, key(KeyCode::Down));

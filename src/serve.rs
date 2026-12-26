@@ -5106,7 +5106,7 @@ fn thread_goal_request(
     let environment = engine
         .map(EnginePool::environment)
         .unwrap_or_else(|| "unclaimed".into());
-    let (clock, changed) = match store.set_thread_goal_status_with_audit(
+    let update = match store.set_thread_goal_status_with_audit(
         &thread.id,
         next_goal.as_deref(),
         next_status,
@@ -5131,12 +5131,6 @@ fn thread_goal_request(
         Ok(result) => result,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
-    let (goal_checks, goal_last_check) = store
-        .get_thread(&thread.id)
-        .ok()
-        .flatten()
-        .map(|row| (row.goal_checks, row.goal_last_check))
-        .unwrap_or((0, None));
     response(
         id,
         json!({
@@ -5145,12 +5139,12 @@ fn thread_goal_request(
                 "goal": next_goal,
                 "goal_paused": next_paused,
                 "goal_status": next_status.as_str(),
-                "goal_started_at": clock.started_at,
-                "goal_paused_at": clock.paused_at,
-                "goal_checks": goal_checks,
-                "goal_last_check": goal_last_check,
+                "goal_started_at": update.clock.started_at,
+                "goal_paused_at": update.clock.paused_at,
+                "goal_checks": update.checks,
+                "goal_last_check": update.last_check,
             },
-            "changed": changed,
+            "changed": update.changed,
         }),
     )
 }
@@ -11512,6 +11506,24 @@ mod tests {
 
         let configured = request(34, "thread-config", json!({"thread": &thread.id}));
         assert_eq!(configured["result"]["thread"]["goal_status"], "active");
+
+        // The goal update transaction returns the stored check fields, so a
+        // pause does not depend on a follow-up read that could fail.
+        store
+            .record_thread_goal_check(&thread.id, "ship it", "coverage is low")
+            .unwrap();
+        let paused = request(
+            35,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "pause"}),
+        );
+        assert_eq!(paused["ok"], true, "{paused}");
+        assert_eq!(paused["result"]["thread"]["goal_status"], "paused");
+        assert_eq!(paused["result"]["thread"]["goal_checks"], 1);
+        assert_eq!(
+            paused["result"]["thread"]["goal_last_check"],
+            "coverage is low"
+        );
     }
 
     #[cfg(unix)]

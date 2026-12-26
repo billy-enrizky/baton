@@ -2781,6 +2781,13 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let forwarder = std::thread::spawn(move || {
         let mut pre_tool_text = String::new();
         for mut event in event_receiver {
+            // Redaction can rewrite a secret inside a goal name, but the store
+            // matches checks against the objective it already holds, so keep
+            // the original label for that comparison only.
+            let goal_check_objective = match &event {
+                TurnEvent::GoalCheck { objective, .. } => Some(objective.clone()),
+                _ => None,
+            };
             redact_turn_event(&mut event, &secrets_for_forwarder);
             if let TurnEvent::RateLimits {
                 profile,
@@ -2834,8 +2841,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::GoalCheck { objective, reason } => {
+                    let label = goal_check_objective
+                        .as_deref()
+                        .unwrap_or(objective.as_str());
                     if let Ok(store) = store_for_forwarder.lock() {
-                        let _ = store.record_thread_goal_check(&event_thread_id, objective, reason);
+                        let _ = store.record_thread_goal_check(&event_thread_id, label, reason);
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
@@ -4468,6 +4478,65 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_goal_check_matches_the_original_objective_and_redacts_the_event() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"claude":{"api_key":"sk-live-abcdef123456"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "goal check secret".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_goal_status(
+                &thread.id,
+                Some("ship sk-live-abcdef123456"),
+                crate::types::GoalStatus::Active,
+            )
+            .unwrap();
+        let forwarded = run_goal_check_turn(
+            &store,
+            home.path(),
+            &thread.id,
+            "ship sk-live-abcdef123456",
+            "tests still fail",
+        )
+        .await;
+        let row = store
+            .lock()
+            .unwrap()
+            .get_thread(&thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.goal_checks, 1, "the check matched the stored objective");
+        assert_eq!(row.goal_last_check.as_deref(), Some("tests still fail"));
+        let event = forwarded
+            .iter()
+            .find_map(|(_, event)| match event {
+                TurnEvent::GoalCheck { objective, reason } => {
+                    Some((objective.clone(), reason.clone()))
+                }
+                _ => None,
+            })
+            .expect("the TUI sees the goal check");
+        assert!(!event.0.contains("sk-live-abcdef123456"), "{event:?}");
+        assert!(event.0.contains(crate::redact::PLACEHOLDER), "{event:?}");
+        assert_eq!(event.1, "tests still fail");
     }
 
     struct CapturingAdapter {

@@ -7,7 +7,7 @@
 - A matching check increments the persisted `goal_checks`, replaces `goal_last_check` with the newest reason, keeps the status (active, paused, blocked, usage-limited, budget-limited), and reopens a completed goal to active with the same clock continuity as a resume. The check-in reason is capitalized and gets a trailing period; Stop-hook reasons keep their text.
 - The runtime forwarder persists each check once for every host (TUI, headless serve, `baton exec`); the TUI reloads the stored thread row instead of counting again.
 - A new objective and a clear reset `goal_checks` to 0 and `goal_last_check` to null. Re-setting the same objective (pause, resume, a provider status frame) keeps both. Schema 40 adds `goal_checks` and `goal_last_check`; a fork copies both.
-- `goal_checks` and `goal_last_check` are exposed on `thread-config`, `threads`, `thread-goal`, `status --json`, `baton status`, MCP thread status, host commands, and the `goal_check` exec event.
+- `goal_checks` and `goal_last_check` are exposed on `thread-config`, `threads`, `thread-goal`, `status --json`, `baton status`, MCP thread status, and host commands. The `goal_check` exec event carries `objective`, `reason`, `schema_version`, and `thread_id`.
 - The TUI status bar appends `, 1 check` or `, N checks` to the goal label; `/status` prints `goal checks: N` and `last goal check: ...`; the `/goal` picker appends `| 1 check` to its current line and draws a `last goal check:` row.
 - The extension banner shows `1 check` or `N checks` beside the elapsed clock and a collapsible `Last goal check` section when the goal has a last check; the two fields survive a `thread-config` response that omits them and update when it returns them.
 

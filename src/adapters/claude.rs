@@ -617,7 +617,7 @@ fn claude_goal_check_feedback(text: &str) -> Option<(String, String)> {
     const STOP_HOOK_PREFIX: &str = "Stop hook feedback:\n";
 
     if let Some(rest) = text.strip_prefix(CHECK_IN_PREFIX) {
-        let end = rest.find(CHECK_IN_MIDDLE)?;
+        let end = check_in_header_end(rest)?;
         let objective = &rest[..end];
         if objective.is_empty() {
             return None;
@@ -645,24 +645,64 @@ fn claude_goal_check_feedback(text: &str) -> Option<(String, String)> {
     if !body.starts_with('[') {
         return None;
     }
-    let close = body.find("]: ")?;
+    let close = stop_hook_label_close(body)?;
     let label = &body[1..close];
-    if label.trim().is_empty() || label.contains(['\n', ']']) {
+    if label.trim().is_empty() || label.contains('\n') {
         return None;
     }
-    let reason = body[close + 3..].trim();
-    if reason
+    let remainder = &body[close + 3..];
+    if remainder
         .lines()
         .skip(1)
         .any(|line| line.starts_with('[') && line.contains("]: "))
     {
         return None;
     }
-    let reason = bounded_goal_check_reason(reason);
+    let reason = bounded_goal_check_reason(remainder);
     if reason.is_empty() {
         return None;
     }
     Some((label.to_string(), reason))
+}
+
+/// Finds the `» is still active` header terminator followed by a reason
+/// separator. An objective can contain the phrase itself, so the bare phrase
+/// is not a boundary until `, and ` or `. ` follows it.
+fn check_in_header_end(rest: &str) -> Option<usize> {
+    const CHECK_IN_MIDDLE: &str = "» is still active";
+    let mut search = 0;
+    while let Some(offset) = rest[search..].find(CHECK_IN_MIDDLE) {
+        let end = search + offset;
+        let tail = &rest[end + CHECK_IN_MIDDLE.len()..];
+        if tail.starts_with(", and ") || tail.starts_with(". ") {
+            return Some(end);
+        }
+        search = end + CHECK_IN_MIDDLE.len();
+    }
+    None
+}
+
+/// Finds the closing bracket of a Stop hook's `[label]: reason` line. Brackets
+/// inside the objective (`[P1] ship`, Orca's `… [+N chars]` label) nest, so
+/// the outer close is the one that returns the depth to zero; an unbalanced
+/// objective falls back to the first `]: ` on the line.
+fn stop_hook_label_close(body: &str) -> Option<usize> {
+    let line_end = body.find('\n').unwrap_or(body.len());
+    let line = &body[..line_end];
+    let mut depth = 0usize;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && line[index + 1..].starts_with(": ") {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    line.find("]: ")
 }
 
 /// The fallback a Claude `model_refusal_fallback` frame reports: the model the
@@ -2412,6 +2452,16 @@ mod tests {
             None
         );
         assert_eq!(claude_goal_check_feedback("Goal check-in: ship it"), None);
+        // The header phrase can appear inside the objective itself.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Goal check-in: «explain » is still active syntax» is still active, and tests fail."
+            ),
+            Some((
+                "explain » is still active syntax".to_string(),
+                "Tests fail.".to_string()
+            ))
+        );
     }
 
     #[test]
@@ -2443,6 +2493,39 @@ mod tests {
                 "Stop hook feedback:\n[ship the parser]: tests fail\n[lint]: fix warnings"
             ),
             None
+        );
+        // A blank first reason line does not hide a second hook.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Stop hook feedback:\n[ship the parser]: \n[lint]: fix warnings"
+            ),
+            None
+        );
+        // Brackets inside the objective stay part of the label.
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[[P1] ship the parser]: tests fail"),
+            Some(("[P1] ship the parser".to_string(), "tests fail".to_string()))
+        );
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Stop hook feedback:\n[ship the par… [+100 chars]]: tests fail"
+            ),
+            Some((
+                "ship the par… [+100 chars]".to_string(),
+                "tests fail".to_string()
+            ))
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[ship [urgent]: parser]: tests fail"),
+            Some((
+                "ship [urgent]: parser".to_string(),
+                "tests fail".to_string()
+            ))
+        );
+        // An unbalanced bracket in the objective still finds the outer close.
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[use [x]: tests fail"),
+            Some(("use [x".to_string(), "tests fail".to_string()))
         );
     }
 

@@ -124,6 +124,16 @@ pub struct GoalClock {
     pub paused_at: Option<String>,
 }
 
+/// The goal fields one update leaves stored. Returned from the same
+/// transaction so a caller never reports defaults after a failed read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalUpdate {
+    pub clock: GoalClock,
+    pub changed: bool,
+    pub checks: i64,
+    pub last_check: Option<String>,
+}
+
 impl GoalClock {
     /// Elapsed seconds at `now`. Paused spans are already removed from
     /// `started_at`, so a paused clock ends at `paused_at`.
@@ -4722,7 +4732,7 @@ impl BatonStore {
         goal: Option<&str>,
         paused: bool,
         build_event: F,
-    ) -> Result<(GoalClock, bool)>
+    ) -> Result<GoalUpdate>
     where
         F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
     {
@@ -4742,7 +4752,7 @@ impl BatonStore {
         goal: Option<&str>,
         status: GoalStatus,
         build_event: F,
-    ) -> Result<(GoalClock, bool)>
+    ) -> Result<GoalUpdate>
     where
         F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
     {
@@ -4798,7 +4808,12 @@ impl BatonStore {
             Self::insert_audit_event_in(&write, &event, &now)?;
         }
         write.commit()?;
-        Ok((clock, changed))
+        Ok(GoalUpdate {
+            clock,
+            changed,
+            checks: next_checks,
+            last_check: next_last_check,
+        })
     }
 
     /// Records one goal check for the current objective. A check only counts
@@ -16143,7 +16158,7 @@ CREATE TABLE audit_events (
             .expect("a set goal starts its clock");
         assert!(active.paused_at.is_none());
 
-        let (same, changed) = store
+        let update = store
             .set_thread_goal_status_with_audit(
                 &thread.id,
                 Some("ship it"),
@@ -16151,8 +16166,9 @@ CREATE TABLE audit_events (
                 event,
             )
             .unwrap();
-        assert!(!changed, "the same status is not a change");
-        assert_eq!(same, active);
+        assert!(!update.changed, "the same status is not a change");
+        assert_eq!(update.clock, active);
+        assert_eq!(update.checks, 0);
 
         let mut frozen_at: Option<String> = None;
         for status in [
@@ -16162,12 +16178,19 @@ CREATE TABLE audit_events (
             GoalStatus::BudgetLimited,
             GoalStatus::Complete,
         ] {
-            let (clock, changed) = store
+            let update = store
                 .set_thread_goal_status_with_audit(&thread.id, Some("ship it"), status, event)
                 .unwrap();
-            assert!(changed, "{status} with the same objective is a change");
-            assert_eq!(clock.started_at.as_deref(), Some(started_at.as_str()));
-            let instant = clock
+            assert!(
+                update.changed,
+                "{status} with the same objective is a change"
+            );
+            assert_eq!(
+                update.clock.started_at.as_deref(),
+                Some(started_at.as_str())
+            );
+            let instant = update
+                .clock
                 .paused_at
                 .clone()
                 .expect("a frozen status freezes the clock");
@@ -16567,11 +16590,11 @@ CREATE TABLE audit_events (
             )
         };
 
-        let (clock, changed) = store
+        let update = store
             .set_thread_goal_with_audit(&thread.id, Some("ship it"), false, event)
             .unwrap();
-        assert!(changed);
-        assert!(clock.started_at.is_some());
+        assert!(update.changed);
+        assert!(update.clock.started_at.is_some());
         let stored = store.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(stored.goal.as_deref(), Some("ship it"));
         assert_eq!(
@@ -16585,11 +16608,11 @@ CREATE TABLE audit_events (
         );
 
         // Repeating the same state writes no audit row.
-        let (again, changed) = store
+        let again = store
             .set_thread_goal_with_audit(&thread.id, Some("ship it"), false, event)
             .unwrap();
-        assert!(!changed);
-        assert_eq!(again.started_at, clock.started_at);
+        assert!(!again.changed);
+        assert_eq!(again.clock.started_at, update.clock.started_at);
         assert_eq!(
             store
                 .list_audit_events(10)

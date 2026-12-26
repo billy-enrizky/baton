@@ -305,11 +305,34 @@ def main() -> int:
             )
         second_retry_returned = time.time()
 
-        queued = socket_request(
+        # A third accepted retry sits in the engine command channel before the
+        # queued drain. The second and third retries each wait for the running
+        # turn claim, so the drain rejection cannot be emitted until well after
+        # the direct turn's echo.
+        third_retry = socket_request(
             home,
             grant_id,
             secret,
             5,
+            "retry",
+            {"thread": thread_id, "turn": 1, "idempotency_key": "drain-probe-retry-3"},
+        )
+        checks["third retry accepted before the turn row"] = (
+            third_retry.get("ok") is True
+            and third_retry["result"].get("accepted") is True
+        )
+        if not checks["third retry accepted before the turn row"]:
+            raise RuntimeError(
+                "third retry did not reach the engine before the direct turn row "
+                f"(increase --padding-bytes): {third_retry}"
+            )
+        third_retry_returned = time.time()
+
+        queued = socket_request(
+            home,
+            grant_id,
+            secret,
+            6,
             "queue-add",
             {"thread": thread_id, "text": "continue", "idempotency_key": "drain-probe-queue-add"},
         )
@@ -323,7 +346,7 @@ def main() -> int:
             home,
             grant_id,
             secret,
-            6,
+            7,
             "queue-drain",
             {"thread": thread_id, "idempotency_key": "drain-probe-queue-drain"},
         )
@@ -340,34 +363,93 @@ def main() -> int:
             )
         queue_drain_returned = time.time()
 
-        # The direct retry writes its turn row and emits UserEcho after the
-        # pending drain is registered, while the engine is still blocked on the
-        # second retry. The restored raw row must appear only after that block
-        # releases and the queued drain is rejected.
+        # At the moment the drain returns, its pending record exists and the
+        # direct turn has not written a row yet, so its UserEcho has not been
+        # emitted.
+        rows_at_drain = read_rows(
+            home,
+            "SELECT turn, phase FROM turns WHERE thread_id = ? AND turn = 2",
+            (thread_id,),
+        )
+        queue_at_drain = read_rows(
+            home,
+            "SELECT text FROM queued_messages WHERE thread_id = ?",
+            (thread_id,),
+        )
+        direct_absent_at_drain = not rows_at_drain
+        queue_empty_at_drain = not queue_at_drain
+
+        # The direct retry writes its turn row, emits UserEcho, then starts the
+        # provider while the engine is blocked on the second and third retries.
         deadline = time.time() + 10
         direct_seen = False
+        provider_started = False
+        direct_started = time.time()
+        queue_at_start: list[tuple] = []
         while time.time() < deadline:
             rows = read_rows(
                 home,
                 "SELECT turn, phase FROM turns WHERE thread_id = ? AND turn = 2",
                 (thread_id,),
             )
-            if rows:
+            if rows and not direct_seen:
                 direct_seen = True
+                direct_started = time.time()
+                queue_at_start = read_rows(
+                    home,
+                    "SELECT text FROM queued_messages WHERE thread_id = ?",
+                    (thread_id,),
+                )
+            if prompts_path.exists() and "started" in prompts_path.read_text().splitlines():
+                provider_started = True
                 break
             time.sleep(0.01)
-        direct_started = time.time()
-        checks["direct retry started while drain pending"] = direct_seen
+        direct_provider_started = time.time()
+        checks["direct retry started while drain pending"] = (
+            direct_seen
+            and direct_absent_at_drain
+            and queue_empty_at_drain
+            and not queue_at_start
+        )
+
+        # Event ordering proof for the stale echo:
+        # - the pending record existed before the direct turn row committed,
+        #   and execute_turn sends UserEcho immediately after that commit;
+        # - the third retry sits ahead of the queued drain in the engine's
+        #   command channel and waits up to 500 ms for the running turn claim,
+        #   so the drain rejection cannot be emitted until after that wait;
+        # - a direct turn echoed within 350 ms of the third retry returning is
+        #   therefore well before the drain rejection, and the single host
+        #   engine-event channel delivers that stale echo while the drain is
+        #   still pending.
+        direct_after_third_ms = (direct_started - third_retry_returned) * 1000
+        echo_before_rejection = provider_started and 0 <= direct_after_third_ms <= 350
+        checks["stale echo handled before drain rejection"] = (
+            direct_absent_at_drain
+            and queue_empty_at_drain
+            and echo_before_rejection
+        )
+        summary["ordering"] = {
+            "direct_absent_at_drain": direct_absent_at_drain,
+            "queue_empty_at_drain": queue_empty_at_drain,
+            "provider_started": provider_started,
+            "direct_after_third_retry_ms": round(direct_after_third_ms),
+            "max_direct_after_third_retry_ms": 350,
+            "engine_retry_wait_ms": 500,
+        }
         summary["timings_ms"] = {
             "first_retry_returned": round((first_retry_returned - started_at) * 1000),
             "second_retry_returned": round((second_retry_returned - started_at) * 1000),
+            "third_retry_returned": round((third_retry_returned - started_at) * 1000),
             "queue_drain_returned": round((queue_drain_returned - started_at) * 1000),
             "direct_turn_started": round((direct_started - started_at) * 1000),
             "direct_after_queue_drain": round((direct_started - queue_drain_returned) * 1000),
+            "direct_provider_started": round((direct_provider_started - started_at) * 1000),
         }
 
         restored: list[str] | None = None
         audit_count = 0
+        restored_at = time.time()
         deadline = time.time() + 10
         while time.time() < deadline:
             rows = read_rows(
@@ -384,11 +466,13 @@ def main() -> int:
             audit_count = audits[0][0]
             if rows and audit_count == 2:
                 restored = [row[0] for row in rows]
+                restored_at = time.time()
                 break
             time.sleep(0.01)
         checks["rejected drain restored the raw follow-up"] = restored == ["continue"]
         checks["restored exactly once"] = restored == ["continue"]
         checks["restore audited"] = audit_count == 2
+        summary["timings_ms"]["drain_restored"] = round((restored_at - started_at) * 1000)
         summary["restored_queue"] = restored
         summary["queue_add_audits"] = audit_count
         summary["elapsed_ms"] = round((time.time() - started) * 1000)

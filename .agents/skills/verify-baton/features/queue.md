@@ -61,7 +61,7 @@ A second action picker per item would add a level for four actions that fit in t
 - `remote-queue-delete-state-machine` with five mutants
 - `serve::tests::a_stale_echo_for_an_earlier_submit_keeps_a_pending_drain`
 - `serve::tests::a_refused_goal_prefixed_drain_restores_the_queued_text_and_prefixes_once`
-- `drain_identity_probe.py` against the real host socket: a stale echo with identical goal-prefixed text leaves the pending drain intact and its rejection restores raw `continue` exactly once
+- `drain_identity_probe.py` against the real host socket: the probe records that no direct turn row existed when the drain returned and that the direct turn started within 350 ms of the third retry return, so the stale echo is ordered before the drain rejection while the pending drain exists; the rejection then restores raw `continue` exactly once with a restore audit row
 - `goal-queue-drain-state-machine`: host drain identity, stale echo, mismatched rejection id, cross-thread rejection, wrong-text restore, and double restore mutants
 - `remote_queue_delete_probe.py` against the installed binary
 - `claude_adapter::tests::claude_steer_backgrounds_a_foreground_tool_after_delivery`

@@ -5,9 +5,10 @@ A fake Codex app server holds the first turn in both in-flight phases: it
 receives turn/start while the TUI is submit_pending and waits on an admit file,
 then streams a live delta and waits on a release file. While each phase is
 gated the probe sends /import, /sessions, /resume, /worktree, /worktrees,
-/move, and /task and requires the wait notice with no overlay, import, gh
-call, or worktree. After the turn is released, /sessions must open the session
-browser again.
+/move, /task, /memory, and /memory --settings and requires the wait notice
+with no overlay, import, gh call, or worktree. After the turn is released,
+/sessions must open the session browser again and /memory must open the memory
+picker.
 """
 
 from __future__ import annotations
@@ -375,6 +376,28 @@ def main() -> int:
                 pending_import is not None and not gh_log.exists(),
             )
         )
+
+        os.write(master, b"/memory\r")
+        pending_memory = wait_for_notice(
+            master,
+            "wait for the current turn to finish before editing memory",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks.append(
+            (
+                "a pending submit rejects /memory with the wait notice",
+                pending_memory is not None,
+            )
+        )
+        checks.append(
+            (
+                "the pending /memory opened no memory picker",
+                pending_memory is not None and "Memory:" not in pending_memory,
+            )
+        )
         (evidence / "pending-disabled.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )
@@ -455,6 +478,18 @@ def main() -> int:
                 "wait for the current turn to finish before importing",
                 "invalid import",
                 (),
+            ),
+            (
+                "/memory",
+                "wait for the current turn to finish before editing memory",
+                "memory",
+                ("Memory:",),
+            ),
+            (
+                "/memory --settings",
+                "wait for the current turn to finish before editing memory",
+                "memory settings",
+                ("Memory:",),
             ),
         ]:
             os.write(master, (command + "\r").encode())
@@ -552,6 +587,38 @@ def main() -> int:
                 ),
             )
         )
+        pump(master, 0.3, transcript)
+
+        os.write(master, b"/memory\r")
+        memory_picker = wait_for_stable_screen(
+            master,
+            ("Memory: 1/",),
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks.append(
+            (
+                "/memory opens the memory picker after the turn finishes",
+                memory_picker is not None,
+            )
+        )
+        os.write(master, b"\x1b")
+        checks.append(
+            (
+                "escape closes the memory picker",
+                wait_for_screen_without(
+                    master,
+                    "Memory:",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        pump(master, 0.3, transcript)
 
         calls = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
         checks.append(

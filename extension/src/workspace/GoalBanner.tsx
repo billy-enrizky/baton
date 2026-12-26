@@ -7,7 +7,7 @@ import {
   TargetIcon,
   TrashIcon,
 } from "@radix-ui/react-icons";
-import { goalStatusChange, type GoalBannerModel } from "./goalModel";
+import { goalCheckCountLabel, goalStatusChange, type GoalBannerModel } from "./goalModel";
 
 type GoalBannerProps = {
   model: GoalBannerModel;
@@ -21,6 +21,8 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
   const [expanded, setExpanded] = useState(false);
   const expandLabel = expanded ? "Hide full goal" : "Show full goal";
   const statusChange = goalStatusChange(model.status);
+  const checksLabel = goalCheckCountLabel(model.checks);
+  const lastCheck = model.lastCheck;
   return (
     <section
       className="goal-banner"
@@ -28,71 +30,86 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
       data-goal-state={model.status}
       aria-label="Thread goal"
     >
-      <TargetIcon aria-hidden width={14} height={14} className="goal-banner__icon" />
-      <p className={expanded ? "goal-banner__text goal-banner__text--expanded" : "goal-banner__text"}>
-        <span className="goal-banner__label">{model.label}</span>{" "}
-        <span className="goal-banner__objective" data-goal-objective>
-          {model.objective}
-        </span>
-        {model.elapsed ? (
-          <span className="goal-banner__elapsed" data-goal-elapsed>
-            {` • ${model.elapsed}`}
+      <div className="goal-banner__line">
+        <TargetIcon aria-hidden width={14} height={14} className="goal-banner__icon" />
+        <p
+          className={expanded ? "goal-banner__text goal-banner__text--expanded" : "goal-banner__text"}
+        >
+          <span className="goal-banner__label">{model.label}</span>{" "}
+          <span className="goal-banner__objective" data-goal-objective>
+            {model.objective}
+          </span>
+          {model.elapsed ? (
+            <span className="goal-banner__elapsed" data-goal-elapsed>
+              {` • ${model.elapsed}`}
+            </span>
+          ) : null}
+        </p>
+        {checksLabel ? (
+          <span className="goal-banner__checks" data-goal-checks>
+            {checksLabel}
           </span>
         ) : null}
-      </p>
-      <div className="goal-banner__actions">
-        <button
-          type="button"
-          className="goal-banner__action"
-          data-goal-action="clear"
-          aria-label="Clear goal"
-          title="Clear goal"
-          disabled={busy}
-          onClick={onClear}
-        >
-          <TrashIcon aria-hidden width={14} height={14} />
-        </button>
-        {statusChange === "resume" ? (
+        <div className="goal-banner__actions">
           <button
             type="button"
             className="goal-banner__action"
-            data-goal-action="resume"
-            aria-label="Resume goal"
-            title="Resume goal"
+            data-goal-action="clear"
+            aria-label="Clear goal"
+            title="Clear goal"
             disabled={busy}
-            onClick={onResume}
+            onClick={onClear}
           >
-            <PlayIcon aria-hidden width={14} height={14} />
+            <TrashIcon aria-hidden width={14} height={14} />
           </button>
-        ) : statusChange === "pause" ? (
+          {statusChange === "resume" ? (
+            <button
+              type="button"
+              className="goal-banner__action"
+              data-goal-action="resume"
+              aria-label="Resume goal"
+              title="Resume goal"
+              disabled={busy}
+              onClick={onResume}
+            >
+              <PlayIcon aria-hidden width={14} height={14} />
+            </button>
+          ) : statusChange === "pause" ? (
+            <button
+              type="button"
+              className="goal-banner__action"
+              data-goal-action="pause"
+              aria-label="Pause goal"
+              title="Pause goal"
+              disabled={busy}
+              onClick={onPause}
+            >
+              <PauseIcon aria-hidden width={14} height={14} />
+            </button>
+          ) : null}
           <button
             type="button"
             className="goal-banner__action"
-            data-goal-action="pause"
-            aria-label="Pause goal"
-            title="Pause goal"
-            disabled={busy}
-            onClick={onPause}
+            data-goal-action="expand"
+            aria-label={expandLabel}
+            title={expandLabel}
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
           >
-            <PauseIcon aria-hidden width={14} height={14} />
+            {expanded ? (
+              <ChevronUpIcon aria-hidden width={14} height={14} />
+            ) : (
+              <ChevronDownIcon aria-hidden width={14} height={14} />
+            )}
           </button>
-        ) : null}
-        <button
-          type="button"
-          className="goal-banner__action"
-          data-goal-action="expand"
-          aria-label={expandLabel}
-          title={expandLabel}
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? (
-            <ChevronUpIcon aria-hidden width={14} height={14} />
-          ) : (
-            <ChevronDownIcon aria-hidden width={14} height={14} />
-          )}
-        </button>
+        </div>
       </div>
+      {expanded && lastCheck ? (
+        <div className="goal-banner__last-check" data-goal-last-check>
+          <p className="goal-banner__last-check-label">Last goal check</p>
+          <p className="goal-banner__last-check-reason">{lastCheck}</p>
+        </div>
+      ) : null}
     </section>
   );
 }

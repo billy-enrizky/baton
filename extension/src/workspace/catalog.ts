@@ -74,6 +74,8 @@ export type Thread = {
   goal_status?: string;
   goal_started_at?: string | null;
   goal_paused_at?: string | null;
+  goal_checks?: number;
+  goal_last_check?: string | null;
 };
 
 export type ThreadSummary = {
@@ -89,6 +91,8 @@ export type ThreadSummary = {
   goal_status?: string;
   goal_started_at?: string | null;
   goal_paused_at?: string | null;
+  goal_checks?: number;
+  goal_last_check?: string | null;
   running_turns: number;
   archived: boolean;
   updated_at?: string;

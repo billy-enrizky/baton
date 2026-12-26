@@ -671,6 +671,13 @@ pub enum TurnEvent {
         goal: Option<String>,
         status: GoalStatus,
     },
+    /// A Claude goal check carried by injected Stop hook feedback or a goal
+    /// check-in. `objective` is the label from the provider frame; the store
+    /// counts it only when it names the thread's current goal.
+    GoalCheck {
+        objective: String,
+        reason: String,
+    },
     /// The harness kept its own model after a pick it did not apply. The TUI
     /// records the kept model on the thread so the declined pick is not
     /// replayed on the next turn.

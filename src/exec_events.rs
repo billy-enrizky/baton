@@ -107,6 +107,11 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "status": status.as_str(),
             "paused": status.is_paused(),
         }),
+        TurnEvent::GoalCheck { objective, reason } => json!({
+            "type": "goal_check",
+            "objective": objective,
+            "reason": reason,
+        }),
         TurnEvent::ModelKept { model } => json!({
             "type": "model_kept",
             "model": model,

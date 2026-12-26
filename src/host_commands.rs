@@ -30,6 +30,8 @@ pub fn thread_json(thread: &ThreadRow) -> Value {
         "goal_status": thread.goal_status.as_str(),
         "goal_started_at": thread.goal_started_at,
         "goal_paused_at": thread.goal_paused_at,
+        "goal_checks": thread.goal_checks,
+        "goal_last_check": thread.goal_last_check,
         "running_turns": 0,
     })
 }

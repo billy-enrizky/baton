@@ -8489,9 +8489,18 @@ fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntr
     });
 }
 
-/// Persists a provider goal frame for the thread it belongs to and mirrors it
-/// into the active state, an open tab, and the store. A null goal clears the
-/// status; otherwise the provider status is kept as reported.
+fn copy_thread_goal_fields(target: &mut crate::store::ThreadRow, source: &crate::store::ThreadRow) {
+    target.goal = source.goal.clone();
+    target.goal_paused = source.goal_paused;
+    target.goal_status = source.goal_status;
+    target.goal_started_at = source.goal_started_at.clone();
+    target.goal_paused_at = source.goal_paused_at.clone();
+    target.goal_checks = source.goal_checks;
+    target.goal_last_check = source.goal_last_check.clone();
+}
+
+/// Persists a provider goal frame for the thread it belongs to and mirrors the
+/// stored state into the active state and every open tab.
 fn apply_thread_goal_event(
     state: &mut TuiState,
     thread_id: &str,
@@ -8504,30 +8513,44 @@ fn apply_thread_goal_event(
     } else {
         GoalStatus::Active
     };
-    let persisted = state.store.lock().ok().and_then(|store| {
+    let updated = state.store.lock().ok().and_then(|store| {
         store
             .set_thread_goal_status(thread_id, goal.as_deref(), status)
-            .ok()
+            .ok()?;
+        store.get_thread(thread_id).ok().flatten()
     });
-    let Some(clock) = persisted else {
+    let Some(row) = updated else {
         state.notice = Some("the goal could not be saved".into());
         return;
     };
     if thread_id == state.thread.id {
-        state.goal = goal.clone();
-        state.goal_status = status;
-        state.thread.goal = goal.clone();
-        state.thread.goal_paused = status.is_paused();
-        state.thread.goal_status = status;
-        state.thread.goal_started_at = clock.started_at.clone();
-        state.thread.goal_paused_at = clock.paused_at.clone();
+        state.goal = row.goal.clone();
+        state.goal_status = row.goal_status;
+        copy_thread_goal_fields(&mut state.thread, &row);
     }
     if let Some(tab) = state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id) {
-        tab.thread.goal = goal;
-        tab.thread.goal_paused = status.is_paused();
-        tab.thread.goal_status = status;
-        tab.thread.goal_started_at = clock.started_at;
-        tab.thread.goal_paused_at = clock.paused_at;
+        copy_thread_goal_fields(&mut tab.thread, &row);
+    }
+}
+
+/// The runtime forwarder already persisted the check, so the TUI only reloads
+/// the thread row; incrementing here as well would double-count it.
+fn apply_thread_goal_check_event(state: &mut TuiState, thread_id: &str) {
+    let row = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_thread(thread_id).ok().flatten());
+    let Some(row) = row else {
+        return;
+    };
+    if thread_id == state.thread.id {
+        state.goal = row.goal.clone();
+        state.goal_status = row.goal_status;
+        copy_thread_goal_fields(&mut state.thread, &row);
+    }
+    if let Some(tab) = state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id) {
+        copy_thread_goal_fields(&mut tab.thread, &row);
     }
 }
 
@@ -8603,6 +8626,10 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         TurnEvent::ThreadGoal { goal, status } => {
             let thread_id = state.thread.id.clone();
             apply_thread_goal_event(state, &thread_id, goal, status);
+        }
+        TurnEvent::GoalCheck { .. } => {
+            let thread_id = state.thread.id.clone();
+            apply_thread_goal_check_event(state, &thread_id);
         }
         TurnEvent::ToolStarted { id, tool, detail } => {
             state.provider_finished = false;
@@ -9132,6 +9159,9 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
         }
         TurnEvent::ThreadGoal { goal, status } => {
             apply_thread_goal_event(state, &thread_id, goal, status);
+        }
+        TurnEvent::GoalCheck { .. } => {
+            apply_thread_goal_check_event(state, &thread_id);
         }
         event @ (TurnEvent::TurnCompleted { .. }
         | TurnEvent::TurnFailed { .. }
@@ -28979,6 +29009,15 @@ fn handle_command(
                         (status, None) => format!(" ({})", goal_status_word(status)),
                     };
                     text.push_str(&format!("\ngoal: {goal}{suffix}"));
+                    if state.thread.goal_checks > 0 {
+                        text.push_str(&format!("\ngoal checks: {}", state.thread.goal_checks));
+                        if let Some(last_check) = &state.thread.goal_last_check {
+                            text.push_str(&format!(
+                                "\nlast goal check: {}",
+                                crate::sanitize::sanitize_terminal_text(last_check)
+                            ));
+                        }
+                    }
                 }
                 None => text.push_str("\ngoal: none"),
             }
@@ -32902,7 +32941,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProfileEditValue { .. } => 6,
             Overlay::ProfileModePicker { .. } => 7,
             Overlay::OrchestratePicker { .. } => 7,
-            Overlay::GoalPicker { .. } => 7,
+            Overlay::GoalPicker { .. } => 7 + usize::from(state.thread.goal_last_check.is_some()),
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
             Overlay::AuthPicker { .. } => {
                 let wanted = PROVIDERS.len() * 2 + 4;
@@ -41054,6 +41093,13 @@ fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         (Some(goal), status, None) => format!("{goal} ({})", goal_status_word(status)),
         (None, _, _) => "none".to_string(),
     };
+    let checks = state.thread.goal_checks;
+    let current = if checks > 0 {
+        let unit = if checks == 1 { "check" } else { "checks" };
+        format!("{current} | {checks} {unit}")
+    } else {
+        current
+    };
     let rows = [
         (
             "Set a new goal",
@@ -41080,6 +41126,16 @@ fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(format!("{cursor} {label} | {detail}"), style));
+    }
+    if let Some(last_check) = &state.thread.goal_last_check {
+        let text = crate::sanitize::sanitize_single_line(last_check);
+        lines.push(Line::styled(
+            truncate_chars(
+                &format!("last goal check: {text}"),
+                area.width.saturating_sub(2) as usize,
+            ),
+            Style::default().fg(COLORS.muted),
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -49382,6 +49438,13 @@ fn goal_status_label(state: &TuiState) -> Option<(String, ratatui::style::Color)
         Some(elapsed) => format!("{base} {elapsed}"),
         None => base.to_string(),
     };
+    let checks = state.thread.goal_checks;
+    let label = if checks > 0 {
+        let unit = if checks == 1 { "check" } else { "checks" };
+        format!("{label}, {checks} {unit}")
+    } else {
+        label
+    };
     Some((label, color))
 }
 
@@ -50292,22 +50355,35 @@ impl TuiState {
         } else {
             GoalStatus::Active
         };
-        // A draft thread has no row yet, so the clock stays in memory until
-        // the first turn persists the goal.
-        if let Ok(clock) =
-            store
-                .lock()
-                .unwrap()
+        let same_goal = goal.is_some() && self.thread.goal.as_deref() == goal.as_deref();
+        // A draft thread has no row yet, so the goal stays in memory until the
+        // first turn persists it.
+        let stored = {
+            let guard = store.lock().unwrap();
+            if guard
                 .set_thread_goal_status(&self.thread.id, goal.as_deref(), status)
-        {
-            self.thread.goal_started_at = clock.started_at;
-            self.thread.goal_paused_at = clock.paused_at;
+                .is_ok()
+            {
+                guard.get_thread(&self.thread.id).ok().flatten()
+            } else {
+                None
+            }
+        };
+        if let Some(row) = stored {
+            self.goal = row.goal.clone();
+            self.goal_status = row.goal_status;
+            copy_thread_goal_fields(&mut self.thread, &row);
+        } else {
+            self.goal = goal;
+            self.goal_status = status;
+            self.thread.goal = self.goal.clone();
+            self.thread.goal_paused = status.is_paused();
+            self.thread.goal_status = status;
+            if !same_goal {
+                self.thread.goal_checks = 0;
+                self.thread.goal_last_check = None;
+            }
         }
-        self.goal = goal;
-        self.goal_status = status;
-        self.thread.goal = self.goal.clone();
-        self.thread.goal_paused = status.is_paused();
-        self.thread.goal_status = status;
         self.sync_active_tab();
     }
 
@@ -50332,13 +50408,22 @@ impl TuiState {
             if tab.thread.id == self.thread.id || thread_project_root(&tab.thread) != project {
                 continue;
             }
+            if guard
+                .set_thread_goal_status(&tab.thread.id, goal.as_deref(), status)
+                .is_ok()
+            {
+                if let Ok(Some(row)) = guard.get_thread(&tab.thread.id) {
+                    copy_thread_goal_fields(&mut tab.thread, &row);
+                    continue;
+                }
+            }
+            let same_goal = goal.is_some() && tab.thread.goal.as_deref() == goal.as_deref();
             tab.thread.goal = goal.clone();
             tab.thread.goal_paused = status.is_paused();
             tab.thread.goal_status = status;
-            if let Ok(clock) = guard.set_thread_goal_status(&tab.thread.id, goal.as_deref(), status)
-            {
-                tab.thread.goal_started_at = clock.started_at;
-                tab.thread.goal_paused_at = clock.paused_at;
+            if !same_goal {
+                tab.thread.goal_checks = 0;
+                tab.thread.goal_last_check = None;
             }
         }
     }

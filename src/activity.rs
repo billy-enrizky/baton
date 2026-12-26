@@ -274,6 +274,8 @@ mod tests {
             goal_status: crate::types::GoalStatus::Active,
             goal_started_at: None,
             goal_paused_at: None,
+            goal_checks: 0,
+            goal_last_check: None,
             session_mode: crate::types::SessionMode::Single,
             pinned: false,
             pin_order_key: None,

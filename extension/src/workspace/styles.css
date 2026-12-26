@@ -5125,8 +5125,8 @@ details[open] > summary > .disclosure-chevron {
 
 .goal-banner {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
@@ -5134,6 +5134,13 @@ details[open] > summary > .disclosure-chevron {
   padding: 7px 6px 7px 12px;
   font-size: 12px;
   line-height: 1.45;
+}
+
+.goal-banner__line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
 }
 
 .goal-banner[data-goal-state="paused"],
@@ -5176,6 +5183,33 @@ details[open] > summary > .disclosure-chevron {
 
 .goal-banner__elapsed {
   font-variant-numeric: tabular-nums;
+}
+
+.goal-banner__checks {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.goal-banner__last-check {
+  max-height: 160px;
+  overflow-y: auto;
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  padding: 6px 4px 0 22px;
+}
+
+.goal-banner__last-check-label {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.goal-banner__last-check-reason {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .goal-banner__actions {

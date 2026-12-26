@@ -4373,6 +4373,8 @@ fn thread_config_request(
                 "goal_status": thread.goal_status.as_str(),
                 "goal_started_at": thread.goal_started_at.clone(),
                 "goal_paused_at": thread.goal_paused_at.clone(),
+                "goal_checks": thread.goal_checks,
+                "goal_last_check": thread.goal_last_check.clone(),
             }
         }),
     )
@@ -5129,6 +5131,12 @@ fn thread_goal_request(
         Ok(result) => result,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
+    let (goal_checks, goal_last_check) = store
+        .get_thread(&thread.id)
+        .ok()
+        .flatten()
+        .map(|row| (row.goal_checks, row.goal_last_check))
+        .unwrap_or((0, None));
     response(
         id,
         json!({
@@ -5139,6 +5147,8 @@ fn thread_goal_request(
                 "goal_status": next_status.as_str(),
                 "goal_started_at": clock.started_at,
                 "goal_paused_at": clock.paused_at,
+                "goal_checks": goal_checks,
+                "goal_last_check": goal_last_check,
             },
             "changed": changed,
         }),
@@ -8513,6 +8523,8 @@ fn threads(
             "goal_status": row.goal_status.as_str(),
             "goal_started_at": row.goal_started_at,
             "goal_paused_at": row.goal_paused_at,
+            "goal_checks": row.goal_checks,
+            "goal_last_check": row.goal_last_check,
             "running_turns": store.count_open_turns(Some(&row.id))?,
             "archived": row.archived_at.is_some(),
             "updated_at": row.updated_at,

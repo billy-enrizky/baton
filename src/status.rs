@@ -26,6 +26,8 @@ pub struct ThreadStatus {
     pub session_mode: SessionMode,
     pub goal: Option<String>,
     pub goal_status: GoalStatus,
+    pub goal_checks: i64,
+    pub goal_last_check: Option<String>,
     pub latest_turn: Option<TurnStatus>,
     pub turn_count: usize,
     pub queued: Vec<String>,
@@ -72,6 +74,8 @@ pub fn to_json(status: &ThreadStatus) -> serde_json::Value {
         "goal": status.goal,
         "goal_paused": status.goal_status.is_paused(),
         "goal_status": status.goal_status.as_str(),
+        "goal_checks": status.goal_checks,
+        "goal_last_check": status.goal_last_check,
         "latest_turn": latest_turn,
         "turn_count": status.turn_count,
         "queue": status.queued,
@@ -98,6 +102,8 @@ pub fn empty_json() -> serde_json::Value {
         "goal": null,
         "goal_paused": false,
         "goal_status": null,
+        "goal_checks": 0,
+        "goal_last_check": null,
         "latest_turn": null,
         "turn_count": 0,
         "queue": [],
@@ -143,6 +149,15 @@ pub fn render(status: &ThreadStatus) -> String {
                 GoalStatus::Complete => " (complete)",
             };
             lines.push(format!("goal: {goal}{suffix}"));
+            if status.goal_checks > 0 {
+                lines.push(format!("goal checks: {}", status.goal_checks));
+                if let Some(last_check) = &status.goal_last_check {
+                    lines.push(format!(
+                        "last goal check: {}",
+                        crate::sanitize::sanitize_terminal_text(last_check)
+                    ));
+                }
+            }
         }
         None => lines.push("goal: none".to_string()),
     }
@@ -202,6 +217,8 @@ mod tests {
             session_mode: SessionMode::Orchestrate,
             goal: Some("ship the fix".into()),
             goal_status: GoalStatus::Paused,
+            goal_checks: 2,
+            goal_last_check: Some("Verify the test result.".into()),
             latest_turn: Some(TurnStatus {
                 turn: 3,
                 phase: TurnPhase::Failed,
@@ -233,6 +250,8 @@ mod tests {
         assert!(text.contains("effort: high"));
         assert!(text.contains("mode: plan"));
         assert!(text.contains("goal: ship the fix (paused)"));
+        assert!(text.contains("goal checks: 2"));
+        assert!(text.contains("last goal check: Verify the test result."));
         let active = ThreadStatus {
             goal_status: GoalStatus::Active,
             ..status()
@@ -272,6 +291,8 @@ mod tests {
         assert_eq!(value["permission_mode"], "plan");
         assert_eq!(value["goal_status"], "paused");
         assert_eq!(value["goal_paused"], true);
+        assert_eq!(value["goal_checks"], 2);
+        assert_eq!(value["goal_last_check"], "Verify the test result.");
         assert_eq!(value["latest_turn"]["phase"], "failed");
         assert_eq!(value["turn_count"], 3);
         assert_eq!(value["queue_count"], 2);

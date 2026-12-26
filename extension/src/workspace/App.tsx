@@ -1655,12 +1655,16 @@ export function App() {
           summary.goal_status ?? (paused ? "paused" : "active");
         const startedAt = summary.goal_started_at ?? null;
         const pausedAt = summary.goal_paused_at ?? null;
+        const checks = summary.goal_checks ?? 0;
+        const lastCheck = summary.goal_last_check ?? null;
         if (
           (current.goal ?? null) === goal &&
           Boolean(current.goal_paused) === paused &&
           goalStatusFromThread(current) === status &&
           (current.goal_started_at ?? null) === startedAt &&
-          (current.goal_paused_at ?? null) === pausedAt
+          (current.goal_paused_at ?? null) === pausedAt &&
+          (current.goal_checks ?? 0) === checks &&
+          (current.goal_last_check ?? null) === lastCheck
         ) {
           return current;
         }
@@ -1671,6 +1675,8 @@ export function App() {
           goal_status: status,
           goal_started_at: startedAt,
           goal_paused_at: pausedAt,
+          goal_checks: checks,
+          goal_last_check: lastCheck,
         };
         void chrome.storage.local.set({ thread: next });
         return next;
@@ -3349,6 +3355,8 @@ export function App() {
       goal_status: summary.goal_status ?? (summary.goal_paused ? "paused" : "active"),
       goal_started_at: summary.goal_started_at ?? null,
       goal_paused_at: summary.goal_paused_at ?? null,
+      goal_checks: summary.goal_checks ?? 0,
+      goal_last_check: summary.goal_last_check ?? null,
     };
     cursor.current = 0;
     rejectionSeq.current = 0;
@@ -3634,6 +3642,8 @@ export function App() {
           goal_status: string;
           goal_started_at: string | null;
           goal_paused_at: string | null;
+          goal_checks: number;
+          goal_last_check: string | null;
         };
         changed: boolean;
       }>("thread-goal", {
@@ -3655,6 +3665,8 @@ export function App() {
           goal_status: result.thread.goal_status,
           goal_started_at: result.thread.goal_started_at,
           goal_paused_at: result.thread.goal_paused_at,
+          goal_checks: result.thread.goal_checks,
+          goal_last_check: result.thread.goal_last_check,
         };
         void chrome.storage.local.set({ thread: next });
         return next;

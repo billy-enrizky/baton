@@ -222,10 +222,11 @@ def main() -> int:
             not default_error and default_page.get("thread_id") == threads[0]["thread_id"]
         )
 
-        bad_error, bad = rpc.tool("baton_messages", {"before": 0})
-        checks["bad cursor refused"] = bad_error and "positive message id" in json.dumps(
-            bad
-        )
+        for label, bad_value in [("zero", 0), ("negative", -3), ("string", "3")]:
+            bad_error, bad = rpc.tool("baton_messages", {"before": bad_value})
+            checks[f"bad cursor {label} refused"] = bool(
+                bad_error and "positive message id" in json.dumps(bad)
+            )
         checks["schema exposes before"] = (
             before_schema.get("type") == "integer"
             and before_schema.get("minimum") == 1

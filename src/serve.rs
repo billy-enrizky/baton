@@ -2243,13 +2243,32 @@ fn handle_socket_line_with_pty(
         else {
             return error_response(id, "malformed_line", "models args.provider is required");
         };
+        let profile = match value
+            .get("args")
+            .and_then(|args| args.get("profile"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) if name != "default" && !crate::config::is_safe_profile_name(name) => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "models args.profile must be default or a safe profile name",
+                );
+            }
+            other => other,
+        };
         let cwd = value
             .get("args")
             .and_then(|args| args.get("cwd"))
             .and_then(Value::as_str)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.to_path_buf());
-        return response(id, crate::host_catalog::models(home, &cwd, provider));
+        return response(
+            id,
+            crate::host_catalog::models_for_profile(home, &cwd, provider, profile),
+        );
     }
     if command == "efforts" {
         let Some(provider) = value
@@ -15719,5 +15738,45 @@ exit 1
                 "{command}: {denied}"
             );
         }
+    }
+
+    #[test]
+    fn models_command_scopes_profile_and_rejects_unsafe_profile_name() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read_only = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = |args: Value| {
+            let line = serde_json::to_string(&json!({
+                "v": 1,
+                "kind": "request",
+                "id": 1,
+                "grant_id": read_only.summary.grant_id,
+                "secret": read_only.secret,
+                "command": "models",
+                "args": args,
+            }))
+            .unwrap();
+            handle_socket_line(&store, home.path(), &line, None)
+        };
+
+        let default_reply = request(json!({
+            "provider": "codex",
+            "profile": "default",
+            "cwd": home.path(),
+        }));
+        assert_eq!(default_reply["ok"], true, "{default_reply}");
+        assert_eq!(default_reply["result"]["provider"], "codex");
+        assert_eq!(default_reply["result"]["profile"], "default");
+        assert!(default_reply["result"]["model_efforts"].is_object());
+
+        let rejected = request(json!({
+            "provider": "codex",
+            "profile": "../escape",
+            "cwd": home.path(),
+        }));
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert_eq!(rejected["error"]["code"], "malformed_line", "{rejected}");
     }
 }

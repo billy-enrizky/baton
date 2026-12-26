@@ -1,5 +1,6 @@
 //! Read-only harness, model, and effort catalogs for remote clients.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -52,6 +53,7 @@ pub fn harnesses(home: &Path, cwd: &Path) -> Value {
                 "name": provider_label(*provider),
                 "kind": "builtin",
                 "binary": provider.binary_name(),
+                "profile": auth.profile.as_deref().unwrap_or("default"),
                 "model": auth.model,
                 "auth": auth_json(auth),
                 "effort": effort_json(ProviderKey::from(*provider)),
@@ -166,7 +168,16 @@ pub fn profiles_with_codex_home(
 }
 
 pub fn models(home: &Path, cwd: &Path, provider: ProviderId) -> Value {
-    models_with_codex_home(home, cwd, None, provider)
+    models_for_profile_with_codex_home(home, cwd, None, provider, None)
+}
+
+pub fn models_for_profile(
+    home: &Path,
+    cwd: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+) -> Value {
+    models_for_profile_with_codex_home(home, cwd, None, provider, profile)
 }
 
 /// [`models`] with an explicit Codex home for tests.
@@ -176,17 +187,80 @@ pub fn models_with_codex_home(
     codex_home: Option<&Path>,
     provider: ProviderId,
 ) -> Value {
-    let auth = config::resolve_provider_config(provider, home, cwd, None, codex_home, None);
+    models_for_profile_with_codex_home(home, cwd, codex_home, provider, None)
+}
+
+/// [`models_for_profile`] with an explicit Codex home for tests.
+pub fn models_for_profile_with_codex_home(
+    home: &Path,
+    cwd: &Path,
+    codex_home: Option<&Path>,
+    provider: ProviderId,
+    profile: Option<&str>,
+) -> Value {
+    let auth = match profile {
+        Some(requested) => {
+            let pin = if requested == "default" { "" } else { requested };
+            config::resolve_provider_config_pinned(
+                provider,
+                home,
+                cwd,
+                None,
+                codex_home,
+                None,
+                Some(pin),
+            )
+        }
+        None => config::resolve_provider_config(provider, home, cwd, None, codex_home, None),
+    };
     let cached = models::read_cached_catalog_tagged(
         home,
         provider,
         auth.profile.as_deref(),
         auth.model_cache_tag(),
     );
+    let mut model_efforts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let profile_catalog = if provider == ProviderId::Codex {
+        let effective_codex_home = codex_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(crate::paths::codex_global_home);
+        config::codex_model_catalog_path(&effective_codex_home, auth.codex_profile.as_deref())
+            .map(|path| models::read_codex_model_catalog(&path))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let listed = if !profile_catalog.is_empty() {
+        let mut names = Vec::with_capacity(profile_catalog.len() + cached.len() + 1);
+        for listing in profile_catalog {
+            if !listing.efforts.is_empty() {
+                model_efforts.insert(
+                    listing.id.clone(),
+                    models::model_effort_choices(provider, &listing.efforts),
+                );
+            }
+            if !names.iter().any(|existing| existing == &listing.id) {
+                names.push(listing.id);
+            }
+        }
+        for model in cached {
+            if !names.iter().any(|existing| existing == &model) {
+                names.push(model);
+            }
+        }
+        if !auth.model.trim().is_empty() && !names.iter().any(|existing| existing == &auth.model) {
+            names.insert(0, auth.model.clone());
+        }
+        names
+    } else {
+        models::merge_catalogs(provider, Vec::new(), &cached)
+    };
     json!({
         "provider": provider.as_str(),
+        "profile": auth.profile.as_deref().unwrap_or("default"),
         "current": auth.model,
-        "models": models::merge_catalogs(provider, Vec::new(), &cached),
+        "models": listed,
+        "model_efforts": model_efforts,
     })
 }
 
@@ -401,7 +475,13 @@ mod tests {
     #[test]
     fn the_model_catalog_carries_the_current_model() {
         let home = tempfile::tempdir().unwrap();
-        let value = models(home.path(), home.path(), ProviderId::Codex);
+        let codex_home = tempfile::tempdir().unwrap();
+        let value = models_with_codex_home(
+            home.path(),
+            home.path(),
+            Some(codex_home.path()),
+            ProviderId::Codex,
+        );
         assert!(value["current"].is_string());
         let default = models::default_model(ProviderId::Codex);
         assert!(value["models"]
@@ -409,6 +489,100 @@ mod tests {
             .unwrap()
             .iter()
             .any(|model| model == default));
+    }
+
+    #[test]
+    fn models_for_profile_loads_codex_model_catalog_json_and_per_model_efforts() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-model-catalog.json"),
+            r#"{
+                "models": [
+                    {
+                        "slug": "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "high"},
+                            {"effort": "max"}
+                        ]
+                    },
+                    {
+                        "slug": "rits/Amazon-FMR/Ergo",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "medium"}
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.path().join("litellm-ergo.config.toml"),
+            "model = \"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\nmodel_provider = \"litellm\"\nmodel_catalog_json = \"litellm-model-catalog.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_home.path().join("config.toml"),
+            "model = \"gpt-6.1-sol\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{
+                "activeProfiles": {"codex": "default"},
+                "profiles": {
+                    "codex": {
+                        "litellm-ergo": {"mode": "api", "codexProfile": "litellm-ergo"}
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let ergo = models_for_profile_with_codex_home(
+            home.path(),
+            home.path(),
+            Some(codex_home.path()),
+            ProviderId::Codex,
+            Some("litellm-ergo"),
+        );
+        assert_eq!(ergo["profile"], "litellm-ergo");
+        assert_eq!(ergo["current"], "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        assert_eq!(
+            ergo["models"],
+            json!([
+                "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "rits/Amazon-FMR/Ergo"
+            ])
+        );
+        assert_eq!(
+            ergo["model_efforts"]["rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"],
+            json!(["default", "low", "high", "max", "persistent"])
+        );
+        assert_eq!(
+            ergo["model_efforts"]["rits/Amazon-FMR/Ergo"],
+            json!(["default", "low", "medium", "persistent"])
+        );
+
+        let default = models_for_profile_with_codex_home(
+            home.path(),
+            home.path(),
+            Some(codex_home.path()),
+            ProviderId::Codex,
+            Some("default"),
+        );
+        assert_eq!(default["profile"], "default");
+        assert_eq!(default["current"], "gpt-6.1-sol");
+        assert!(default["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("gpt-6.3-astra")));
+        assert!(!default["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("rits/Amazon-FMR/Ergo")));
     }
 
     #[test]

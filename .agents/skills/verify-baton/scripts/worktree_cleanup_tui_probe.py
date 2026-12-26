@@ -70,16 +70,44 @@ def main() -> int:
     parser.add_argument("--binary", required=True)
     parser.add_argument("--max-clean-ms", type=int, default=2000)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--submodule",
         action="store_true",
         help="initialize a clean submodule in the managed worktree before cleanup",
+    )
+    modes.add_argument(
+        "--paused",
+        action="store_true",
+        help="pause a rebase, prove forced and TUI cleanup keep it, then resolve and clean through the TUI",
+    )
+    modes.add_argument(
+        "--submodule-paused",
+        action="store_true",
+        help="pause a cherry-pick in a submodule, prove forced and TUI cleanup keep it, then resolve and clean",
+    )
+    modes.add_argument(
+        "--task-submodule-paused",
+        action="store_true",
+        help="pause a cherry-pick in a task-folder submodule, prove forced and TUI cleanup keep it, then resolve and clean",
+    )
+    modes.add_argument(
+        "--teardown-paused",
+        action="store_true",
+        help="start a bisect in a teardown hook and prove forced and TUI cleanup recheck after teardown",
+    )
+    modes.add_argument(
+        "--missing-project",
+        action="store_true",
+        help="move the project folder and prove forced CLI cleanup keeps the worktree",
     )
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
 
     home = Path(tempfile.mkdtemp(prefix="baton-cleanup-home-"))
-    repo = Path(tempfile.mkdtemp(prefix="baton-cleanup-repo-"))
+    repo_parent = Path(tempfile.mkdtemp(prefix="baton-cleanup-repo-"))
+    repo = repo_parent / "repo"
+    repo.mkdir()
     fake_bin = Path(tempfile.mkdtemp(prefix="baton-cleanup-bin-"))
     submodule_source = Path(tempfile.mkdtemp(prefix="baton-cleanup-submodule-"))
     submodule_remote = Path(tempfile.mkdtemp(prefix="baton-cleanup-submodule-remote-"))
@@ -106,13 +134,19 @@ def main() -> int:
         git("config", "user.name", "probe")
         git("config", "commit.gpgsign", "false")
         (repo / "README.md").write_text("cleanup probe\n")
+        teardown = [f"printf cleaned > {marker}"]
+        if args.teardown_paused:
+            pause_once = marker.parent / "pause-once"
+            teardown.append(
+                f"if [ ! -f {pause_once} ]; then printf once > {pause_once}; git bisect start; fi"
+            )
         (repo / "baton.json").write_text(json.dumps({"worktree": {
             "setup": ["printf setup"],
-            "teardown": [f"printf cleaned > {marker}"],
+            "teardown": teardown,
         }}))
         git("add", "README.md", "baton.json")
         git("commit", "-qm", "init")
-        if args.submodule:
+        if args.submodule or args.submodule_paused or args.task_submodule_paused:
             source_git = ["git", "-C", str(submodule_source)]
             remote_git = ["git", "-C", str(submodule_remote)]
             for command in (
@@ -153,21 +187,67 @@ def main() -> int:
 
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
+        env["BATON_TEST_NO_AUTO_IMPORT"] = "1"
         env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
         trust = subprocess.run([binary, "project", "trust", str(repo), "--json"], env=env, cwd=repo, capture_output=True, text=True)
         assert trust.returncode == 0, trust.stderr
-        plan = home / "plan.json"
-        plan.write_text(json.dumps({"tasks": [{"title": "say ok", "provider": "codex", "model": MODEL, "prompt": "say ok"}]}))
-        run = subprocess.run(
-            [binary, "--yolo", "-C", str(repo), "orchestrate", "--plan-file", str(plan), "--json", "cleanup probe"],
-            env=env, cwd=repo, capture_output=True, text=True, timeout=120,
-        )
-        assert run.returncode == 0, run.stderr[-2000:]
-        worktrees = [path for path in (home / "worktrees").glob("*/*") if path.is_dir()]
-        assert len(worktrees) == 1, worktrees
-        worktree = worktrees[0]
+        if args.task_submodule_paused:
+            created = subprocess.run(
+                [
+                    binary,
+                    "worktrees",
+                    "create",
+                    "task-sub-paused",
+                    "--repo",
+                    str(repo),
+                    "--branch",
+                    "probe/task-sub-paused",
+                    "--json",
+                ],
+                env=env,
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert created.returncode == 0, created.stderr[-2000:]
+            record = json.loads(created.stdout)
+            task_folder = Path(record["path"])
+            assert len(record["repositories"]) == 1, record
+            worktree = Path(record["repositories"][0]["path"])
+            target = task_folder
+            metrics["task_folder"] = str(task_folder)
+        else:
+            plan = home / "plan.json"
+            plan.write_text(json.dumps({"tasks": [{"title": "say ok", "provider": "codex", "model": MODEL, "prompt": "say ok"}]}))
+            run = subprocess.run(
+                [binary, "--yolo", "-C", str(repo), "orchestrate", "--plan-file", str(plan), "--json", "cleanup probe"],
+                env=env, cwd=repo, capture_output=True, text=True, timeout=120,
+            )
+            assert run.returncode == 0, run.stderr[-2000:]
+            worktrees = [path for path in (home / "worktrees").glob("*/*") if path.is_dir()]
+            assert len(worktrees) == 1, worktrees
+            worktree = worktrees[0]
+            target = worktree
         metrics["worktree"] = str(worktree)
-        if args.submodule:
+
+        def git_at(
+            cwd: Path, *command: str, check: bool = True
+        ) -> subprocess.CompletedProcess[str]:
+            result = subprocess.run(
+                ["git", "-C", str(cwd), *command],
+                capture_output=True,
+                text=True,
+            )
+            if check:
+                assert result.returncode == 0, result.stderr
+            return result
+
+        def git_path(cwd: Path, name: str) -> Path:
+            result = git_at(cwd, "rev-parse", "--path-format=absolute", "--git-path", name)
+            return Path(result.stdout.strip())
+
+        if args.submodule or args.submodule_paused or args.task_submodule_paused:
             initialized = subprocess.run(
                 [
                     "git",
@@ -185,6 +265,162 @@ def main() -> int:
             )
             assert initialized.returncode == 0, initialized.stderr
             metrics["submodule_initialized"] = (worktree / "deps/sub/.git").exists()
+
+        def run_clean(cwd: Path) -> dict[str, object]:
+            result = subprocess.run(
+                [binary, "worktrees", "--clean", "--force", "--json"],
+                env=env,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr[-2000:]
+            return json.loads(result.stdout)
+
+        if args.missing_project:
+            moved = repo_parent / "repo-moved"
+            repo.rename(moved)
+            started = time.time()
+            try:
+                before = run_clean(repo_parent)
+                metrics["missing_project_skip_ms"] = int((time.time() - started) * 1000)
+                metrics["missing_project_reasons"] = [
+                    row.get("reason", "") for row in before.get("skipped", [])
+                ]
+                metrics["missing_project_skipped"] = any(
+                    "project folder is missing" in reason
+                    for reason in metrics["missing_project_reasons"]
+                )
+                metrics["missing_project_kept"] = target.exists()
+            finally:
+                if moved.exists() and not repo.exists():
+                    moved.rename(repo)
+            started = time.time()
+            after = run_clean(repo_parent)
+            metrics["missing_project_remove_ms"] = int((time.time() - started) * 1000)
+            metrics["missing_project_removed"] = len(after.get("removed", [])) == 1
+            metrics["worktree_gone"] = not target.exists()
+            metrics["teardown_marker"] = marker.exists() and marker.read_text() == "cleaned"
+            (evidence / "missing-project-before.json").write_text(
+                json.dumps(before, indent=2)
+            )
+            (evidence / "missing-project-after.json").write_text(
+                json.dumps(after, indent=2)
+            )
+            (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
+            (Path(args.evidence_dir) / "worktree-cleanup-tui-latest.path").write_text(
+                str(evidence)
+            )
+            print(json.dumps(metrics))
+            return 0 if (
+                metrics.get("missing_project_skipped") is True
+                and metrics.get("missing_project_kept") is True
+                and metrics.get("missing_project_removed") is True
+                and metrics.get("worktree_gone") is True
+                and metrics.get("teardown_marker") is True
+            ) else 1
+
+        paused_label = None
+        resolve_paused = None
+        if args.paused:
+            git_at(worktree, "config", "user.email", "probe@example.com")
+            git_at(worktree, "config", "user.name", "probe")
+            git_at(worktree, "config", "commit.gpgsign", "false")
+            base = git_at(repo, "rev-parse", "HEAD").stdout.strip()
+            repo_branch = git_at(repo, "branch", "--show-current").stdout.strip()
+            worker_branch = git_at(worktree, "branch", "--show-current").stdout.strip()
+            (worktree / "paused.txt").write_text("worker\n")
+            git_at(worktree, "add", "paused.txt")
+            git_at(worktree, "commit", "-qm", "worker pause")
+            (repo / "paused.txt").write_text("main\n")
+            git_at(repo, "add", "paused.txt")
+            git_at(repo, "commit", "-qm", "main pause")
+            conflict = git_at(worktree, "rebase", repo_branch, check=False)
+            assert conflict.returncode != 0, conflict.stdout + conflict.stderr
+            assert git_path(worktree, "rebase-merge").exists()
+            paused_label = "paused rebase"
+
+            started = time.time()
+            forced = run_clean(repo)
+            metrics["force_paused_ms"] = int((time.time() - started) * 1000)
+            force_reasons = [row.get("reason", "") for row in forced.get("skipped", [])]
+            metrics["force_paused_seen"] = any(
+                paused_label in reason for reason in force_reasons
+            )
+            metrics["force_paused_kept"] = target.exists()
+            metrics["force_teardown_ran"] = marker.exists()
+            metrics["force_teardown_gate"] = (
+                metrics["force_teardown_ran"] is False
+            )
+            (evidence / "force-paused.json").write_text(json.dumps(forced, indent=2))
+            assert metrics["force_paused_seen"] is True, forced
+            assert metrics["force_paused_kept"] is True, forced
+            assert metrics["force_teardown_gate"] is True, "teardown ran before pause"
+
+            def resolve_paused() -> None:
+                git_at(worktree, "rebase", "--abort")
+                git_at(repo, "reset", "--hard", base)
+                git_at(
+                    repo,
+                    "merge",
+                    "--no-ff",
+                    "-q",
+                    worker_branch,
+                    "-m",
+                    "merge worker",
+                )
+        elif args.teardown_paused:
+            started = time.time()
+            forced = run_clean(repo)
+            metrics["force_paused_ms"] = int((time.time() - started) * 1000)
+            force_reasons = [row.get("reason", "") for row in forced.get("skipped", [])]
+            paused_label = "paused bisect"
+            metrics["force_paused_seen"] = any(
+                paused_label in reason for reason in force_reasons
+            )
+            metrics["force_paused_kept"] = target.exists()
+            metrics["force_teardown_ran"] = marker.exists()
+            metrics["force_teardown_gate"] = (
+                metrics["force_teardown_ran"] is True
+            )
+            (evidence / "force-paused.json").write_text(json.dumps(forced, indent=2))
+            assert metrics["force_paused_seen"] is True, forced
+            assert metrics["force_paused_kept"] is True, forced
+            assert metrics["force_teardown_gate"] is True, "teardown did not run"
+
+            def resolve_paused() -> None:
+                git_at(worktree, "bisect", "reset")
+        elif args.submodule_paused or args.task_submodule_paused:
+            submodule = worktree / "deps/sub"
+            git_at(submodule, "config", "user.email", "probe@example.com")
+            git_at(submodule, "config", "user.name", "probe")
+            git_at(submodule, "config", "commit.gpgsign", "false")
+            head = git_at(submodule, "rev-parse", "HEAD").stdout.strip()
+            pick = git_at(submodule, "cherry-pick", head, check=False)
+            assert pick.returncode != 0, pick.stdout + pick.stderr
+            assert git_path(submodule, "CHERRY_PICK_HEAD").exists()
+            paused_label = "paused cherry-pick"
+
+            started = time.time()
+            forced = run_clean(repo)
+            metrics["force_paused_ms"] = int((time.time() - started) * 1000)
+            force_reasons = [row.get("reason", "") for row in forced.get("skipped", [])]
+            metrics["force_paused_seen"] = any(
+                paused_label in reason for reason in force_reasons
+            )
+            metrics["force_paused_kept"] = target.exists()
+            metrics["force_teardown_ran"] = marker.exists()
+            metrics["force_teardown_gate"] = (
+                metrics["force_teardown_ran"] is False
+            )
+            (evidence / "force-paused.json").write_text(json.dumps(forced, indent=2))
+            assert metrics["force_paused_seen"] is True, forced
+            assert metrics["force_paused_kept"] is True, forced
+            assert metrics["force_teardown_gate"] is True, "teardown ran before pause"
+
+            def resolve_paused() -> None:
+                git_at(submodule, "cherry-pick", "--abort")
 
         tui_pid, master = pty.fork()
         if tui_pid == 0:
@@ -221,18 +457,54 @@ def main() -> int:
         pressed = time.time()
         cleaning = wait(lambda text: "cleaning " in text, args.max_clean_ms / 1000 + 2)
         metrics["cleaning_ms"] = int((cleaning - pressed) * 1000) if cleaning else None
-        (evidence / "screen-cleaning.txt").write_text(read_screen())
-        os.write(master, b"p")
-        responsive = wait(lambda text: "all projects" in text, 5)
-        metrics["responsive_ms"] = int((responsive - pressed) * 1000) if responsive else None
-        metrics["responsive_seen"] = responsive is not None
-        removed = wait(lambda text: "removed " in text, 15)
-        metrics["removed_ms"] = int((removed - pressed) * 1000) if removed else None
         metrics["cleaning_seen"] = cleaning is not None
-        metrics["removed_seen"] = removed is not None
-        metrics["worktree_gone"] = not worktree.exists()
-        metrics["teardown_marker"] = marker.exists() and marker.read_text() == "cleaned"
-        metrics["max_clean_ms"] = args.max_clean_ms
+        (evidence / "screen-cleaning.txt").write_text(read_screen())
+        if paused_label is not None:
+            skipped = wait(
+                lambda text: "skipped " in text and paused_label in text, 10
+            )
+            metrics["paused_skip_ms"] = int((skipped - pressed) * 1000) if skipped else None
+            metrics["paused_skip_seen"] = skipped is not None
+            metrics["paused_kept"] = target.exists()
+            metrics["teardown_ran"] = marker.exists()
+            metrics["teardown_gate"] = (
+                metrics["teardown_ran"] is args.teardown_paused
+            )
+            (evidence / "screen-paused-skip.txt").write_text(read_screen())
+            assert skipped is not None, read_screen()
+            assert metrics["teardown_gate"] is True, "teardown ordering mismatch"
+            resolve_paused()
+            os.write(master, b"\x1b")
+            assert wait(lambda text: "worktrees |" not in text, 5) is not None, "picker did not close"
+            for character in "/worktrees":
+                os.write(master, character.encode())
+                pump(master, 0.005, transcript)
+            os.write(master, b"\r")
+            assert wait(
+                lambda text: "worktrees |" in text and "| merged" in text, 10
+            ) is not None, "refreshed picker missing"
+            retry_pressed = time.time()
+            os.write(master, b"c")
+            removed = wait(lambda text: "removed " in text, 15)
+            metrics["retry_removed_ms"] = (
+                int((removed - retry_pressed) * 1000) if removed else None
+            )
+            metrics["removed_ms"] = int((removed - pressed) * 1000) if removed else None
+            metrics["removed_seen"] = removed is not None
+            metrics["worktree_gone"] = not target.exists()
+            metrics["teardown_marker"] = marker.exists() and marker.read_text() == "cleaned"
+            metrics["max_clean_ms"] = args.max_clean_ms
+        else:
+            os.write(master, b"p")
+            responsive = wait(lambda text: "all projects" in text, 5)
+            metrics["responsive_ms"] = int((responsive - pressed) * 1000) if responsive else None
+            metrics["responsive_seen"] = responsive is not None
+            removed = wait(lambda text: "removed " in text, 15)
+            metrics["removed_ms"] = int((removed - pressed) * 1000) if removed else None
+            metrics["removed_seen"] = removed is not None
+            metrics["worktree_gone"] = not target.exists()
+            metrics["teardown_marker"] = marker.exists() and marker.read_text() == "cleaned"
+            metrics["max_clean_ms"] = args.max_clean_ms
         (evidence / "screen-removed.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
     finally:
@@ -244,22 +516,40 @@ def main() -> int:
                 pass
         if tui_pid is not None:
             reap(tui_pid, 5)
-        for path in (home, repo, fake_bin, marker.parent, submodule_source, submodule_remote):
+        for path in (home, repo_parent, fake_bin, marker.parent, submodule_source, submodule_remote):
             shutil.rmtree(path, ignore_errors=True)
 
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
     (Path(args.evidence_dir) / "worktree-cleanup-tui-latest.path").write_text(str(evidence))
     print(json.dumps(metrics))
-    ok = (
-        metrics.get("cleaning_seen") is True
-        and metrics["cleaning_ms"] is not None
-        and metrics["cleaning_ms"] <= args.max_clean_ms
-        and metrics.get("responsive_seen") is True
-        and metrics.get("removed_seen") is True
-        and metrics.get("worktree_gone") is True
-        and metrics.get("teardown_marker") is True
-        and (not args.submodule or metrics.get("submodule_initialized") is True)
-    )
+    if paused_label is not None:
+        ok = (
+            metrics.get("cleaning_seen") is True
+            and metrics.get("paused_skip_seen") is True
+            and metrics.get("paused_kept") is True
+            and metrics.get("teardown_gate") is True
+            and metrics.get("removed_seen") is True
+            and metrics.get("worktree_gone") is True
+            and metrics.get("teardown_marker") is True
+            and metrics.get("force_paused_seen") is True
+            and metrics.get("force_paused_kept") is True
+            and metrics.get("force_teardown_gate") is True
+            and (
+                not (args.submodule_paused or args.task_submodule_paused)
+                or metrics.get("submodule_initialized") is True
+            )
+        )
+    else:
+        ok = (
+            metrics.get("cleaning_seen") is True
+            and metrics["cleaning_ms"] is not None
+            and metrics["cleaning_ms"] <= args.max_clean_ms
+            and metrics.get("responsive_seen") is True
+            and metrics.get("removed_seen") is True
+            and metrics.get("worktree_gone") is True
+            and metrics.get("teardown_marker") is True
+            and (not args.submodule or metrics.get("submodule_initialized") is True)
+        )
     return 0 if ok else 1
 
 

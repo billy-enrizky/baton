@@ -1043,45 +1043,131 @@ pub fn clean_managed_entry_with_teardown(
     cleanup
 }
 
-const PAUSED_OPERATION_MARKERS: [(&str, &str); 4] = [
+const PAUSED_OPERATION_MARKERS: [(&str, &str); 8] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
     ("MERGE_HEAD", "merge"),
+    ("MERGE_AUTOSTASH", "autostash"),
     ("CHERRY_PICK_HEAD", "cherry-pick"),
     ("REVERT_HEAD", "revert"),
-    ("MERGE_AUTOSTASH", "autostash"),
+    ("sequencer", "sequencer"),
+    ("BISECT_LOG", "bisect"),
 ];
 
-fn paused_operations(path: &Path) -> Result<Vec<&'static str>> {
+const PAUSED_OPERATION_REFS: [(&str, &str); 2] = [
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CleanupBlocker {
+    Paused(Vec<&'static str>),
+    IndexLocked,
+}
+
+impl CleanupBlocker {
+    fn reason(&self) -> String {
+        match self {
+            Self::Paused(operations) if operations.len() == 1 => format!(
+                "a paused {} is in progress; resolve or abort it before cleaning",
+                operations[0]
+            ),
+            Self::Paused(operations) => format!(
+                "paused Git operations are in progress ({}); resolve or abort them before cleaning",
+                operations.join(", ")
+            ),
+            Self::IndexLocked => {
+                "Git index is locked; remove index.lock before cleaning".to_string()
+            }
+        }
+    }
+}
+
+fn git_path(path: &Path, raw: &str) -> PathBuf {
+    let file = PathBuf::from(raw.trim());
+    if file.is_absolute() {
+        file
+    } else {
+        path.join(file)
+    }
+}
+
+fn git_paths(path: &Path, names: &[&str]) -> Result<Vec<PathBuf>> {
     let mut args = vec!["rev-parse", "--path-format=absolute"];
-    for (marker, _) in PAUSED_OPERATION_MARKERS {
+    for name in names {
         args.push("--git-path");
-        args.push(marker);
+        args.push(name);
     }
     let output = Command::new("git")
         .args(&args)
         .current_dir(path)
         .output()
-        .with_context(|| format!("cannot inspect paused operations in {}", path.display()))?;
+        .with_context(|| format!("cannot inspect Git paths in {}", path.display()))?;
     if !output.status.success() {
         anyhow::bail!(
-            "cannot inspect paused operations in {}: {}",
+            "cannot inspect Git paths in {}: {}",
             path.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut found = Vec::new();
-    for ((_, name), line) in PAUSED_OPERATION_MARKERS.iter().zip(text.lines()) {
-        let file = PathBuf::from(line.trim());
-        let file = if file.is_absolute() {
-            file
-        } else {
-            path.join(file)
-        };
-        if file.exists() {
-            found.push(*name);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != names.len() {
+        anyhow::bail!(
+            "cannot inspect Git paths in {}: expected {} paths, got {}",
+            path.display(),
+            names.len(),
+            lines.len()
+        );
+    }
+    Ok(lines.into_iter().map(|line| git_path(path, line)).collect())
+}
+
+fn git_ref_exists(path: &Path, name: &str) -> Result<bool> {
+    let output = Command::new("git")
+        .args(["show-ref", "--exists", name])
+        .current_dir(path)
+        .output()
+        .with_context(|| format!("cannot inspect Git ref {name} in {}", path.display()))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        _ => anyhow::bail!(
+            "cannot inspect Git ref {name} in {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+fn cleanup_blocker(path: &Path) -> Result<Option<CleanupBlocker>> {
+    let mut names = vec!["index", "reftable"];
+    names.extend(PAUSED_OPERATION_MARKERS.iter().map(|(marker, _)| *marker));
+    let paths = git_paths(path, &names)?;
+    let mut lock = paths[0].as_os_str().to_os_string();
+    lock.push(".lock");
+    if Path::new(&lock).exists() {
+        return Ok(Some(CleanupBlocker::IndexLocked));
+    }
+    let reftable = &paths[1];
+    let mut operations: Vec<&'static str> = Vec::new();
+    if reftable.exists() {
+        for (name, label) in PAUSED_OPERATION_REFS {
+            if git_ref_exists(path, name)? && !operations.contains(&label) {
+                operations.push(label);
+            }
         }
     }
-    Ok(found)
+    for ((_, label), marker) in PAUSED_OPERATION_MARKERS.iter().zip(&paths[2..]) {
+        if marker.exists() && !operations.contains(label) {
+            operations.push(label);
+        }
+    }
+    if operations.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(CleanupBlocker::Paused(operations)))
+    }
 }
 
 fn paused_operation_skip(entry: &ManagedWorktree) -> Option<WorktreeSkip> {
@@ -1095,18 +1181,15 @@ fn paused_operation_skip(entry: &ManagedWorktree) -> Option<WorktreeSkip> {
         None => vec![entry.path.clone()],
     };
     for path in paths {
-        match paused_operations(&path) {
-            Ok(operations) if operations.is_empty() => {}
-            Ok(operations) => {
+        match cleanup_blocker(&path) {
+            Ok(Some(blocker)) => {
                 return Some(WorktreeSkip {
                     path: path.clone(),
                     branch: entry.branch.clone(),
-                    reason: format!(
-                        "a paused {} is in progress; resolve or abort it before cleaning",
-                        operations.join(", ")
-                    ),
+                    reason: blocker.reason(),
                 })
             }
+            Ok(None) => {}
             Err(error) => {
                 return Some(WorktreeSkip {
                     path: path.clone(),
@@ -1117,6 +1200,51 @@ fn paused_operation_skip(entry: &ManagedWorktree) -> Option<WorktreeSkip> {
         }
     }
     None
+}
+
+fn paused_submodule_skip(path: &Path, branch: &Option<String>) -> Option<WorktreeSkip> {
+    match paused_submodule_operation(path) {
+        Ok(Some(reason)) => Some(WorktreeSkip {
+            path: path.to_path_buf(),
+            branch: branch.clone(),
+            reason,
+        }),
+        Err(error) => Some(WorktreeSkip {
+            path: path.to_path_buf(),
+            branch: branch.clone(),
+            reason: format!("submodule cleanup refused: {error:#}"),
+        }),
+        Ok(None) => None,
+    }
+}
+
+fn task_folder_paused_submodule_skip(entry: &ManagedWorktree) -> Option<WorktreeSkip> {
+    let record = entry.task_folder.as_ref()?;
+    for repository in &record.repositories {
+        let path = Path::new(&repository.path);
+        if !path.is_dir() {
+            continue;
+        }
+        if let Some(skip) = paused_submodule_skip(path, &entry.branch) {
+            return Some(skip);
+        }
+    }
+    None
+}
+
+fn missing_project_folder(entry: &ManagedWorktree) -> Option<PathBuf> {
+    if let Some(record) = &entry.task_folder {
+        return record
+            .repositories
+            .iter()
+            .map(|repository| PathBuf::from(&repository.source))
+            .find(|path| !path.is_dir());
+    }
+    entry
+        .repo_root
+        .as_ref()
+        .filter(|root| !root.is_dir())
+        .cloned()
 }
 
 pub fn clean_managed_entry_with_hook(
@@ -1130,6 +1258,14 @@ pub fn clean_managed_entry_with_hook(
         skipped: Vec::new(),
         warnings: Vec::new(),
     };
+    if let Some(root) = missing_project_folder(entry) {
+        cleanup.skipped.push(WorktreeSkip {
+            path: entry.path.clone(),
+            branch: entry.branch.clone(),
+            reason: format!("project folder is missing: {}", root.display()),
+        });
+        return cleanup;
+    }
     if let Some(record) = entry.task_folder.clone() {
         if let Some(error) = &entry.error {
             if !force {
@@ -1161,7 +1297,19 @@ pub fn clean_managed_entry_with_hook(
             cleanup.skipped.push(skip);
             return cleanup;
         }
+        if let Some(skip) = task_folder_paused_submodule_skip(entry) {
+            cleanup.skipped.push(skip);
+            return cleanup;
+        }
         if !run_before_remove(&mut cleanup, entry, before_remove) {
+            return cleanup;
+        }
+        if let Some(skip) = paused_operation_skip(entry) {
+            cleanup.skipped.push(skip);
+            return cleanup;
+        }
+        if let Some(skip) = task_folder_paused_submodule_skip(entry) {
+            cleanup.skipped.push(skip);
             return cleanup;
         }
         match remove_task_folder(&entry.path, &record, force) {
@@ -1237,6 +1385,12 @@ pub fn clean_managed_entry_with_hook(
         });
         return cleanup;
     };
+    if force {
+        if let Some(skip) = paused_submodule_skip(&entry.path, &entry.branch) {
+            cleanup.skipped.push(skip);
+            return cleanup;
+        }
+    }
     let mut submodules_need_force = false;
     if !force {
         match submodule_removal_preflight(&entry.path) {
@@ -1253,6 +1407,16 @@ pub fn clean_managed_entry_with_hook(
     }
     if !run_before_remove(&mut cleanup, entry, before_remove) {
         return cleanup;
+    }
+    if let Some(skip) = paused_operation_skip(entry) {
+        cleanup.skipped.push(skip);
+        return cleanup;
+    }
+    if force || !submodules_need_force {
+        if let Some(skip) = paused_submodule_skip(&entry.path, &entry.branch) {
+            cleanup.skipped.push(skip);
+            return cleanup;
+        }
     }
     if !force && submodules_need_force {
         if let Err(error) = submodule_removal_preflight(&entry.path) {
@@ -1291,9 +1455,53 @@ pub fn clean_managed_entry_with_hook(
     cleanup
 }
 
+fn submodule_status_listing(worktree: &Path) -> Result<String> {
+    // The status marker is a leading space for an initialized checkout, so
+    // this call must not go through the trimming helper.
+    Ok(String::from_utf8_lossy(&git_raw(
+        worktree,
+        &["submodule", "status", "--recursive"],
+        &[],
+        None,
+    )?)
+    .to_string())
+}
+
+fn paused_submodule_operation_in(worktree: &Path, listing: &str) -> Result<Option<String>> {
+    for line in listing.lines() {
+        if line.starts_with('-') {
+            continue;
+        }
+        let relative = submodule_status_path(line)
+            .with_context(|| format!("cannot parse submodule status: {line}"))?;
+        let checkout = worktree.join(relative);
+        if !checkout.join(".git").exists() {
+            continue;
+        }
+        if let Some(blocker) = cleanup_blocker(&checkout)
+            .with_context(|| format!("cannot inspect submodule {relative}"))?
+        {
+            return Ok(Some(format!(
+                "submodule {relative} has {}",
+                blocker.reason()
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn paused_submodule_operation(worktree: &Path) -> Result<Option<String>> {
+    let listing = submodule_status_listing(worktree)?;
+    paused_submodule_operation_in(worktree, &listing)
+}
+
 /// Git refuses to remove a worktree that contains an initialized submodule
 /// unless it is forced. Inspect that work first so the force cannot discard it.
 fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
+    let listing = submodule_status_listing(worktree)?;
+    if let Some(reason) = paused_submodule_operation_in(worktree, &listing)? {
+        bail!("{reason}");
+    }
     let parent_changes = git(
         worktree,
         &[
@@ -1306,15 +1514,6 @@ fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
     if !parent_changes.is_empty() {
         bail!("worktree has uncommitted or untracked changes");
     }
-    // The status marker is a leading space for an initialized checkout, so
-    // this call must not go through the trimming helper.
-    let listing = String::from_utf8_lossy(&git_raw(
-        worktree,
-        &["submodule", "status", "--recursive"],
-        &[],
-        None,
-    )?)
-    .to_string();
     if listing.is_empty() {
         return Ok(false);
     }
@@ -2130,8 +2329,9 @@ pub fn remove_task_folder(
                 record.branch
             );
         }
+        let force_remove = force || submodule_removal_preflight(checkout)?;
         let mut args = vec!["worktree", "remove"];
-        if force {
+        if force_remove {
             args.push("--force");
         }
         args.push(&repo.path);
@@ -3678,6 +3878,267 @@ mod tests {
         assert!(worktree.join(".git").is_file());
     }
 
+    fn marker_path(worktree: &Path, name: &str) -> PathBuf {
+        git_paths(worktree, &[name]).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn cleanup_guard_reads_every_paused_operation_marker() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let wt = create(home.path(), &repo_root, "run-markers", "marker task").unwrap();
+        let markers = [
+            ("rebase-merge", "rebase", true),
+            ("rebase-apply", "rebase", true),
+            ("MERGE_HEAD", "merge", false),
+            ("MERGE_AUTOSTASH", "autostash", false),
+            ("CHERRY_PICK_HEAD", "cherry-pick", false),
+            ("REVERT_HEAD", "revert", false),
+            ("sequencer", "sequencer", true),
+            ("BISECT_LOG", "bisect", false),
+        ];
+        for (marker, expected, directory) in markers {
+            let path = marker_path(&wt.path, marker);
+            if directory {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, "paused\n").unwrap();
+            }
+            let blocker = cleanup_blocker(&wt.path).unwrap().expect("paused blocker");
+            match blocker {
+                CleanupBlocker::Paused(operations) => {
+                    assert!(
+                        operations.contains(&expected),
+                        "{marker} produced {operations:?}"
+                    );
+                }
+                CleanupBlocker::IndexLocked => panic!("{marker} was treated as an index lock"),
+            }
+            if directory {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        assert_eq!(cleanup_blocker(&wt.path).unwrap(), None);
+        remove(&wt).unwrap();
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_worktree_with_a_paused_rebase() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let branch = git(root.path(), &["branch", "--show-current"]).unwrap();
+        let wt = create(home.path(), &repo_root, "run-rebase", "rebase task").unwrap();
+        std::fs::write(wt.path.join("a.txt"), "worker\n").unwrap();
+        commit_changes(&wt.path, "worker change").unwrap().unwrap();
+        std::fs::write(root.path().join("a.txt"), "main\n").unwrap();
+        git(root.path(), &["commit", "-q", "-am", "main change"]).unwrap();
+        assert!(
+            git_optional(&wt.path, &["rebase", &branch]).is_none(),
+            "the rebase must pause on a conflict"
+        );
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused rebase"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        assert!(git_optional(&wt.path, &["rebase", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_worktree_with_a_paused_bisect_and_cherry_pick() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let branch = git(root.path(), &["branch", "--show-current"]).unwrap();
+        let wt = create(home.path(), &repo_root, "run-bisect", "bisect task").unwrap();
+
+        git(&wt.path, &["bisect", "start"]).unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused bisect"),
+            "{cleanup:?}"
+        );
+        git(&wt.path, &["bisect", "reset"]).unwrap();
+
+        assert!(
+            git_optional(&wt.path, &["cherry-pick", &branch]).is_none(),
+            "the empty cherry-pick must pause"
+        );
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused cherry-pick"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        assert!(git_optional(&wt.path, &["cherry-pick", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_worktree_with_a_locked_git_index() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let wt = create(home.path(), &repo_root, "run-lock", "locked index task").unwrap();
+        let mut lock = marker_path(&wt.path, "index").into_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        std::fs::write(&lock, "locked\n").unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("Git index is locked"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        std::fs::remove_file(&lock).unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_reftable_worktree_with_a_paused_cherry_pick() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("reftable");
+        std::fs::create_dir_all(&root).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q", "--ref-format=reftable"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        if !init.status.success() {
+            eprintln!(
+                "skipping reftable test: {}",
+                String::from_utf8_lossy(&init.stderr).trim()
+            );
+            return;
+        }
+        let hooks = std::env::temp_dir().join("baton-test-no-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        git(
+            &root,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .unwrap();
+        git(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(&root, &["config", "user.email", "test@test"]).unwrap();
+        git(&root, &["config", "user.name", "test"]).unwrap();
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        git(&root, &["add", "."]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+        let repo_root = repo_root(&root).unwrap();
+        let branch = git(&root, &["branch", "--show-current"]).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let wt = create(home.path(), &repo_root, "run-reftable", "reftable task").unwrap();
+
+        assert!(git_optional(&wt.path, &["cherry-pick", &branch]).is_none());
+        assert!(
+            !marker_path(&wt.path, "CHERRY_PICK_HEAD").exists(),
+            "reftable stores the paused head as a ref"
+        );
+        assert!(marker_path(&wt.path, "reftable").exists());
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused cherry-pick"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        assert!(git_optional(&wt.path, &["cherry-pick", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_worktree_whose_project_folder_is_missing() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let wt = create(home.path(), &repo_root, "run-moved", "moved project").unwrap();
+        let moved = home.path().join("project-moved");
+        std::fs::rename(root.path(), &moved).unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0]
+                .reason
+                .contains("project folder is missing"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        std::fs::rename(&moved, root.path()).unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn cleanup_rechecks_paused_state_after_teardown() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let wt = create(
+            home.path(),
+            &repo_root,
+            "run-teardown-pause",
+            "teardown pause",
+        )
+        .unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let pause_after_teardown = |_: &ManagedWorktree| -> Result<()> {
+            std::fs::write(marker_path(&wt.path, "BISECT_LOG"), "git bisect\n").unwrap();
+            Ok(())
+        };
+        let cleanup = clean_managed_entry_with_hook(&entry, true, &[], Some(&pause_after_teardown));
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused bisect"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        std::fs::remove_file(marker_path(&wt.path, "BISECT_LOG")).unwrap();
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
     #[test]
     fn force_cleanup_keeps_a_worktree_with_a_paused_merge() {
         let root = repo();
@@ -3735,6 +4196,41 @@ mod tests {
         assert!(Path::new(&record.path).exists());
 
         assert!(git_optional(checkout, &["merge", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!Path::new(&record.path).exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_task_folder_whose_project_folder_is_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-moved-folder",
+            "Moved folder",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let moved = home.path().join("first-moved");
+        std::fs::rename(first.path(), &moved).unwrap();
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0]
+                .reason
+                .contains("project folder is missing"),
+            "{cleanup:?}"
+        );
+        assert!(Path::new(&record.path).exists());
+
+        std::fs::rename(&moved, first.path()).unwrap();
         let entry = list_managed(home.path()).unwrap().pop().unwrap();
         let cleanup = clean_managed_entry(&entry, true, &[]);
         assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
@@ -3807,6 +4303,151 @@ mod tests {
         let cleanup = clean_managed(home.path(), None, false, &[]).unwrap();
         assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
         assert!(cleanup.skipped.is_empty(), "{cleanup:?}");
+        assert!(!worktree.path.exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_task_folder_with_a_paused_submodule_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = submodule_source_with_remote(temp.path(), "folder-sub-source");
+        let parent = repo_in(temp.path(), "folder-sub-parent");
+        add_submodule(&parent, &source);
+        let home = tempfile::tempdir().unwrap();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-folder-sub-paused",
+            "Folder sub paused",
+            &[parent],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let checkout = Path::new(&record.repositories[0].path);
+        init_submodule(checkout);
+        let submodule = checkout.join("deps/sub");
+        let head = git(&submodule, &["rev-parse", "HEAD"]).unwrap();
+        assert!(git_optional(&submodule, &["cherry-pick", &head]).is_none());
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let unforced = clean_managed_entry(&entry, false, &[]);
+        assert!(unforced.removed.is_empty(), "{unforced:?}");
+        assert!(
+            unforced.skipped[0].reason.contains("paused cherry-pick"),
+            "{unforced:?}"
+        );
+        let forced = clean_managed_entry(&entry, true, &[]);
+        assert!(forced.removed.is_empty(), "{forced:?}");
+        assert!(
+            forced.skipped[0].reason.contains("submodule deps/sub"),
+            "{forced:?}"
+        );
+        assert!(
+            forced.skipped[0].reason.contains("paused cherry-pick"),
+            "{forced:?}"
+        );
+        assert!(Path::new(&record.path).exists());
+
+        assert!(git_optional(&submodule, &["cherry-pick", "--abort"]).is_some());
+        let pause_after_teardown = |_: &ManagedWorktree| -> Result<()> {
+            let start = git(&submodule, &["rev-parse", "HEAD"]).unwrap();
+            assert!(git_optional(&submodule, &["cherry-pick", &start]).is_none());
+            Ok(())
+        };
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry_with_hook(&entry, true, &[], Some(&pause_after_teardown));
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused cherry-pick"),
+            "{cleanup:?}"
+        );
+        assert!(Path::new(&record.path).exists());
+
+        assert!(git_optional(&submodule, &["cherry-pick", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, false, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!Path::new(&record.path).exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_submodule_with_a_paused_operation() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = submodule_source_with_remote(temp.path(), "sub-source");
+        let parent = repo_in(temp.path(), "parent");
+        add_submodule(&parent, &source);
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(&parent).unwrap();
+        let worktree = create(
+            home.path(),
+            &repo_root,
+            "run-sub-paused",
+            "submodule paused",
+        )
+        .unwrap();
+        init_submodule(&worktree.path);
+        let submodule = worktree.path.join("deps/sub");
+        let head = git(&submodule, &["rev-parse", "HEAD"]).unwrap();
+        assert!(git_optional(&submodule, &["cherry-pick", &head]).is_none());
+
+        let preflight = submodule_removal_preflight(&worktree.path).unwrap_err();
+        assert!(
+            preflight.to_string().contains("paused cherry-pick"),
+            "unexpected preflight error: {preflight:#}"
+        );
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("submodule deps/sub"),
+            "{cleanup:?}"
+        );
+        assert!(
+            cleanup.skipped[0].reason.contains("paused cherry-pick"),
+            "{cleanup:?}"
+        );
+        assert!(worktree.path.exists());
+
+        assert!(git_optional(&submodule, &["cherry-pick", "--abort"]).is_some());
+
+        git(&submodule, &["config", "user.email", "test@test"]).unwrap();
+        git(&submodule, &["config", "user.name", "test"]).unwrap();
+        git(&submodule, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(&submodule, &["checkout", "-q", "-b", "base"]).unwrap();
+        git(&submodule, &["checkout", "-q", "-b", "topic"]).unwrap();
+        std::fs::write(submodule.join("a.txt"), "topic\n").unwrap();
+        git(&submodule, &["commit", "-q", "-am", "topic"]).unwrap();
+        git(&submodule, &["checkout", "-q", "base"]).unwrap();
+        std::fs::write(submodule.join("a.txt"), "main\n").unwrap();
+        git(&submodule, &["commit", "-q", "-am", "main"]).unwrap();
+        git(&submodule, &["checkout", "-q", "topic"]).unwrap();
+        assert!(
+            git_optional(&submodule, &["rebase", "base"]).is_none(),
+            "the submodule rebase must pause on a conflict"
+        );
+        assert!(marker_path(&submodule, "rebase-merge").exists());
+
+        let preflight = submodule_removal_preflight(&worktree.path).unwrap_err();
+        assert!(
+            preflight.to_string().contains("paused rebase"),
+            "unexpected preflight error: {preflight:#}"
+        );
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("submodule deps/sub"),
+            "{cleanup:?}"
+        );
+        assert!(
+            cleanup.skipped[0].reason.contains("paused rebase"),
+            "{cleanup:?}"
+        );
+        assert!(worktree.path.exists());
+
+        assert!(git_optional(&submodule, &["rebase", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
         assert!(!worktree.path.exists());
     }
 

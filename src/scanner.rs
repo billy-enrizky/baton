@@ -1,7 +1,7 @@
 use anyhow::{bail, Context};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use crate::types::ProviderId;
@@ -38,6 +38,9 @@ const MAX_RECORDS: usize = 4000;
 const MAX_MESSAGES: usize = 200;
 const MAX_SCAN_FILES: usize = 500;
 const MAX_HINT_LINES: usize = 8;
+/// Cap decompressed transcript output so a small `.jsonl.zst` cannot exhaust
+/// CPU or memory. Matches Orca's `MAX_ZSTD_TRANSCRIPT_DECOMPRESSED_BYTES`.
+const MAX_ZSTD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// The newest candidate files per provider the import and picker paths inspect,
 /// and the largest limit one provider can return. The five file-backed
 /// scanners early-stop at the requested limit; OpenCode keeps one 500-row
@@ -105,8 +108,65 @@ fn read_bounded_lines_from(reader: impl BufRead) -> Option<Vec<String>> {
 fn read_bounded_lines(path: &Path) -> Option<Vec<String>> {
     #[cfg(test)]
     counters::read();
+    let mut reader = transcript_reader(path)?;
+    read_bounded_lines_from(&mut *reader)
+}
+
+fn is_transcript_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+}
+
+fn is_zstd_transcript(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+/// Fails once a compressed transcript expands past its budget, so a small
+/// `.jsonl.zst` file cannot drive an unbounded read.
+struct BoundedReader<R> {
+    inner: R,
+    remaining: usize,
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe)? {
+                0 => Ok(0),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "compressed transcript exceeds the decompressed size limit",
+                )),
+            };
+        }
+        let max = buf.len().min(self.remaining);
+        let read = self.inner.read(&mut buf[..max])?;
+        self.remaining -= read;
+        Ok(read)
+    }
+}
+
+/// Opens a transcript, decompressing `.jsonl.zst` rollouts through a pure-Rust
+/// decoder under the shared decompressed-byte budget.
+fn transcript_reader(path: &Path) -> Option<Box<dyn BufRead>> {
     let file = std::fs::File::open(path).ok()?;
-    read_bounded_lines_from(BufReader::new(file))
+    if is_zstd_transcript(path) {
+        let decoder = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file)).ok()?;
+        let bounded = BoundedReader {
+            inner: decoder,
+            remaining: MAX_ZSTD_DECOMPRESSED_BYTES,
+        };
+        Some(Box::new(BufReader::new(bounded)))
+    } else {
+        Some(Box::new(BufReader::new(file)))
+    }
 }
 
 fn is_claude_subagent_path(path: &Path) -> bool {
@@ -119,8 +179,7 @@ fn is_claude_subagent_path(path: &Path) -> bool {
 }
 
 fn claude_session_hint(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let reader = transcript_reader(path)?;
     let stem = path.file_stem().and_then(|stem| stem.to_str());
     let mut seen = 0usize;
     let mut matched_stem = false;
@@ -175,8 +234,7 @@ fn codex_meta_session_id(payload: &Value) -> Option<&str> {
 /// non-empty payload `id` (else `session_id`) wins. Codex rollout filenames
 /// do not encode the session id, so there is no path comparison.
 fn codex_session_hint(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let reader = transcript_reader(path)?;
     let mut seen = 0usize;
     for line in reader.lines() {
         let line = line.ok()?;
@@ -1152,7 +1210,7 @@ fn list_transcript_files(root: &Path, filter: impl Fn(&Path) -> bool) -> Vec<Pat
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") && filter(&path) {
+            } else if is_transcript_path(&path) && filter(&path) {
                 files.push(path);
             }
         }
@@ -1271,6 +1329,35 @@ pub fn scan_codex_sessions(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredS
     scan_codex_sessions_filtered(sessions_dir, &HashSet::new(), limit)
 }
 
+/// Archiving a chat in Codex moves its rollout into a flat `archived_sessions`
+/// beside `sessions`; only a root named `sessions` has that sibling.
+fn codex_archived_sessions_dir(sessions_dir: &Path) -> Option<PathBuf> {
+    if sessions_dir.file_name()? != "sessions" {
+        return None;
+    }
+    let archived = sessions_dir.parent()?.join("archived_sessions");
+    archived.is_dir().then_some(archived)
+}
+
+fn is_codex_rollout_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("rollout-"))
+}
+
+/// Codex archives idle rollouts as `.jsonl.zst` and restores the `.jsonl` on
+/// resume, so both names alias one rollout.
+fn codex_rollout_alias(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_string();
+    name.strip_suffix(".zst")
+        .map(str::to_string)
+        .unwrap_or(name)
+}
+
 fn scan_codex_sessions_filtered(
     sessions_dir: &Path,
     imported: &HashSet<(ProviderId, String)>,
@@ -1279,17 +1366,65 @@ fn scan_codex_sessions_filtered(
     if limit == 0 {
         return Vec::new();
     }
-    let mut files = list_transcript_files(sessions_dir, |path| {
-        path.to_string_lossy().contains("rollout-")
-    })
-    .into_iter()
-    .map(|path| (mtime_ms(&path), path))
-    .collect::<Vec<_>>();
+    struct Candidate {
+        path: PathBuf,
+        mtime_ms: i64,
+        archived: bool,
+        compressed: bool,
+    }
+    let mut candidates = Vec::new();
+    for (root, archived) in std::iter::once((sessions_dir.to_path_buf(), false))
+        .chain(codex_archived_sessions_dir(sessions_dir).map(|archived| (archived, true)))
+    {
+        candidates.extend(
+            list_transcript_files(&root, is_codex_rollout_name)
+                .into_iter()
+                .map(|path| Candidate {
+                    mtime_ms: mtime_ms(&path),
+                    compressed: is_zstd_transcript(&path),
+                    archived,
+                    path,
+                }),
+        );
+    }
+    // A live rollout outranks its archived twin, and a plain `.jsonl` outranks
+    // its `.jsonl.zst` alias, so one rollout is never read twice.
+    candidates.sort_by(|left, right| {
+        left.archived
+            .cmp(&right.archived)
+            .then_with(|| left.compressed.cmp(&right.compressed))
+            .then_with(|| right.mtime_ms.cmp(&left.mtime_ms))
+            .then_with(|| right.path.cmp(&left.path))
+    });
+    let mut seen_aliases = HashSet::new();
+    let mut live = Vec::new();
+    let mut archived = Vec::new();
+    for candidate in candidates {
+        if !seen_aliases.insert(codex_rollout_alias(&candidate.path)) {
+            continue;
+        }
+        let entry = (candidate.mtime_ms, candidate.path);
+        if candidate.archived {
+            archived.push(entry);
+        } else {
+            live.push(entry);
+        }
+    }
     // Newest first. On an mtime tie the later path wins: Codex rollout names
     // sort by start time, and a rewound rollout's `_<rollout id>` sorts after
     // its original's `.jsonl`, so the rewound transcript is the one imported.
-    files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
-    files.truncate(MAX_SCAN_FILES);
+    // Each layout keeps its own candidate window so an older archive is still
+    // reachable once the newer live window is already imported.
+    let newest_first = |left: &(i64, PathBuf), right: &(i64, PathBuf)| {
+        right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1))
+    };
+    live.sort_by(newest_first);
+    archived.sort_by(newest_first);
+    live.truncate(MAX_SCAN_FILES);
+    archived.truncate(MAX_SCAN_FILES);
+    let mut files = live;
+    files.extend(archived);
+    files.sort_by(newest_first);
     scan_transcript_files(files, TranscriptKind::Codex, imported, limit)
 }
 
@@ -3247,6 +3382,230 @@ fi
             recent_sessions(&store, &claude, &sessions_dir, Some(ProviderId::Codex), 1).unwrap();
         assert_eq!(remaining.len(), 1, "{remaining:?}");
         assert_eq!(remaining[0].native_session_id, "older-codex");
+    }
+
+    fn codex_transcript(id: &str, prompt: &str) -> String {
+        claude_transcript(&[
+            json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work"}}),
+            json!({
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": prompt}
+            }),
+        ])
+    }
+
+    fn zstd_transcript(text: &str) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(
+            text.as_bytes(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        )
+    }
+
+    #[test]
+    fn codex_archived_sessions_are_scanned_from_the_sibling_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(
+            archived.join("rollout-2026-10-01T00-00-00-archived-id.jsonl"),
+            codex_transcript("archived-id", "archived prompt"),
+        )
+        .unwrap();
+        std::fs::write(
+            archived.join("notes.jsonl"),
+            codex_transcript("notes-id", "not a rollout"),
+        )
+        .unwrap();
+        let sessions = scan_codex_sessions(&sessions_dir, 10);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "archived-id");
+        assert_eq!(sessions[0].messages[0].text, "archived prompt");
+        assert!(sessions[0].path.starts_with(&archived));
+    }
+
+    #[test]
+    fn codex_compressed_rollouts_are_decompressed_in_both_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let day = sessions_dir.join("2026").join("12").join("01");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let live = day.join("rollout-2026-12-01T00-00-00-live-zst.jsonl.zst");
+        std::fs::write(
+            &live,
+            zstd_transcript(&codex_transcript("live-zst", "compressed live prompt")),
+        )
+        .unwrap();
+        let archived_zst = archived.join("rollout-2026-09-01T00-00-00-archived-zst.jsonl.zst");
+        std::fs::write(
+            &archived_zst,
+            zstd_transcript(&codex_transcript(
+                "archived-zst",
+                "compressed archived prompt",
+            )),
+        )
+        .unwrap();
+        let sessions = scan_codex_sessions(&sessions_dir, 10);
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        let live_session = sessions
+            .iter()
+            .find(|session| session.native_session_id == "live-zst")
+            .unwrap();
+        assert_eq!(live_session.messages[0].text, "compressed live prompt");
+        assert_eq!(live_session.path, live);
+        let archived_session = sessions
+            .iter()
+            .find(|session| session.native_session_id == "archived-zst")
+            .unwrap();
+        assert_eq!(
+            archived_session.messages[0].text,
+            "compressed archived prompt"
+        );
+        assert_eq!(archived_session.path, archived_zst);
+    }
+
+    #[test]
+    fn codex_compressed_rollout_hint_skips_an_imported_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(
+            archived.join("rollout-2026-09-01T00-00-00-archived-zst.jsonl.zst"),
+            zstd_transcript(&codex_transcript(
+                "archived-zst",
+                "compressed archived prompt",
+            )),
+        )
+        .unwrap();
+        let imported: HashSet<(ProviderId, String)> =
+            [(ProviderId::Codex, "archived-zst".to_string())]
+                .into_iter()
+                .collect();
+        counters::reset();
+        let sessions = scan_codex_sessions_filtered(&sessions_dir, &imported, 10);
+        let (parsed, hints, _reads) = counters::snapshot();
+        assert!(sessions.is_empty(), "{sessions:?}");
+        assert_eq!(hints, 1);
+        assert_eq!(parsed, 0);
+    }
+
+    #[test]
+    fn codex_live_rollout_outranks_its_archived_and_compressed_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let day = sessions_dir.join("2026").join("12").join("01");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let live = day.join("rollout-2026-12-01T00-00-00-alias-id.jsonl");
+        std::fs::write(&live, codex_transcript("alias-id", "live prompt")).unwrap();
+        std::fs::write(
+            archived.join("rollout-2026-12-01T00-00-00-alias-id.jsonl.zst"),
+            zstd_transcript(&codex_transcript("alias-id", "archived prompt")),
+        )
+        .unwrap();
+        // Inside the archive a plain `.jsonl` beats its `.jsonl.zst` twin.
+        let plain = archived.join("rollout-2026-11-01T00-00-00-twin-id.jsonl");
+        std::fs::write(&plain, codex_transcript("twin-id", "plain archived prompt")).unwrap();
+        std::fs::write(
+            archived.join("rollout-2026-11-01T00-00-00-twin-id.jsonl.zst"),
+            zstd_transcript(&codex_transcript("twin-id", "compressed twin prompt")),
+        )
+        .unwrap();
+        counters::reset();
+        let sessions = scan_codex_sessions(&sessions_dir, 10);
+        let (parsed, _hints, _reads) = counters::snapshot();
+        assert_eq!(parsed, 2);
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        let live_session = sessions
+            .iter()
+            .find(|session| session.native_session_id == "alias-id")
+            .unwrap();
+        assert_eq!(live_session.messages[0].text, "live prompt");
+        assert_eq!(live_session.path, live);
+        let archived_session = sessions
+            .iter()
+            .find(|session| session.native_session_id == "twin-id")
+            .unwrap();
+        assert_eq!(archived_session.messages[0].text, "plain archived prompt");
+        assert_eq!(archived_session.path, plain);
+    }
+
+    #[test]
+    fn codex_archived_window_survives_a_full_live_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let day = sessions_dir.join("2026").join("12").join("26");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        let now = std::time::SystemTime::now();
+        let mut imported = HashSet::new();
+        for index in 0..=MAX_SCAN_FILES {
+            let id = format!("live-{index}");
+            let path = day.join(format!("rollout-2026-12-26T00-00-00-{id}.jsonl"));
+            std::fs::write(&path, codex_transcript(&id, "live prompt")).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(index as u64))
+                .unwrap();
+            imported.insert((ProviderId::Codex, id));
+        }
+        let archived_path = archived.join("rollout-2026-09-01T00-00-00-archived-old.jsonl");
+        std::fs::write(
+            &archived_path,
+            codex_transcript("archived-old", "archived old prompt"),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&archived_path)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        let sessions = scan_codex_sessions_filtered(&sessions_dir, &imported, 10);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "archived-old");
+    }
+
+    #[test]
+    fn codex_corrupt_compressed_rollout_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archived = dir.path().join("archived_sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        std::fs::create_dir_all(&archived).unwrap();
+        std::fs::write(
+            archived.join("rollout-2026-09-01T00-00-00-corrupt.jsonl.zst"),
+            b"not a zstd frame",
+        )
+        .unwrap();
+        let sessions = scan_codex_sessions(&sessions_dir, 10);
+        assert!(sessions.is_empty(), "{sessions:?}");
+    }
+
+    #[test]
+    fn bounded_reader_rejects_output_past_its_limit() {
+        let mut exact = BoundedReader {
+            inner: std::io::Cursor::new(b"0123456789".to_vec()),
+            remaining: 10,
+        };
+        let mut output = Vec::new();
+        exact.read_to_end(&mut output).unwrap();
+        assert_eq!(output, b"0123456789");
+        let mut over = BoundedReader {
+            inner: std::io::Cursor::new(b"0123456789x".to_vec()),
+            remaining: 10,
+        };
+        let mut output = Vec::new();
+        assert!(over.read_to_end(&mut output).is_err());
     }
 
     #[test]

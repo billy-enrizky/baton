@@ -64312,6 +64312,7 @@ mod tests {
         assert!(matches!(state.overlay, Overlay::None));
 
         for command in ["/memory", "/memory --settings"] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert_eq!(
                 state.notice.as_deref(),
@@ -64340,6 +64341,7 @@ mod tests {
         );
 
         for command in ["/task 7", "/task bogus", "/task linear ENG-1"] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert_eq!(
                 state.notice.as_deref(),
@@ -64353,6 +64355,7 @@ mod tests {
             "/resume bogus",
             "/memory --bogus",
         ] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert!(
                 state
@@ -64409,6 +64412,7 @@ mod tests {
                 "wait for the current turn to finish before editing memory",
             ),
         ] {
+            state.notice = Some("sentinel".into());
             handle_command(&mut state, &store, &sender, command);
             assert_eq!(state.notice.as_deref(), Some(notice), "{command}");
         }

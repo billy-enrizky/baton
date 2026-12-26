@@ -3,10 +3,12 @@
 
 A fake Codex app server holds the first turn in both in-flight phases: it
 receives turn/start while the TUI is submit_pending and waits on an admit file,
-then streams a live delta and waits on a release file. While each phase is
-gated the probe sends /import, /sessions, /resume, /worktree, /worktrees,
-/move, /task, /memory, and /memory --settings and requires the wait notice
-with no overlay, import, gh call, or worktree. After the turn is released,
+then streams a live delta and waits on a release file. While submit_pending is
+gated the probe sends /import and /memory. While the running turn is gated it
+sends /import, /sessions, /resume, /worktree, /worktrees, /move, /task,
+/memory, and /memory --settings, reusing a different-notice command between
+the /task and /memory variants so each notice must be freshly rendered and
+requires no overlay, import, gh call, or worktree. After the turn is released,
 /sessions must open the session browser again and /memory must open the memory
 picker.
 """
@@ -468,22 +470,28 @@ def main() -> int:
                 ("Issues:", "Linear issues:"),
             ),
             (
-                "/task 7",
-                "wait for the current turn to finish before starting a task",
-                "task number",
-                ("Issues:", "Linear issues:"),
-            ),
-            (
                 "/import extra",
                 "wait for the current turn to finish before importing",
                 "invalid import",
                 (),
             ),
             (
+                "/task 7",
+                "wait for the current turn to finish before starting a task",
+                "task number",
+                ("Issues:", "Linear issues:"),
+            ),
+            (
                 "/memory",
                 "wait for the current turn to finish before editing memory",
                 "memory",
                 ("Memory:",),
+            ),
+            (
+                "/sessions",
+                "wait for the current turn to finish before using /sessions",
+                "sessions before memory settings",
+                ("Sessions",),
             ),
             (
                 "/memory --settings",

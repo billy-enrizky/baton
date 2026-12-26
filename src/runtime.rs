@@ -303,6 +303,10 @@ pub enum EngineCommand {
         expected_provider: Option<crate::types::ProviderKey>,
         retry: bool,
         drain_queued: bool,
+        /// Host-assigned identity for a queued drain, echoed on `UserEcho`
+        /// and `TurnRejected` so the host correlates the drain it sent by
+        /// identity instead of message text.
+        drain_id: Option<u64>,
     },
     Steer {
         thread_id: String,
@@ -359,6 +363,7 @@ pub enum EngineEvent {
         text: String,
         provider: crate::types::ProviderKey,
         model: Option<String>,
+        drain_id: Option<u64>,
     },
     TurnQueued {
         thread_id: String,
@@ -418,6 +423,7 @@ pub enum EngineEvent {
         text: String,
         reason: String,
         retry: bool,
+        drain_id: Option<u64>,
     },
     TurnFinished {
         thread_id: String,
@@ -1405,6 +1411,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                             text,
                             provider: provider.into(),
                             model: Some(model),
+                            drain_id: None,
                         });
                     } else {
                         let reason = match outcome {
@@ -1686,6 +1693,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                 expected_provider,
                 retry,
                 drain_queued,
+                drain_id,
             } => {
                 let rejected_text = || display_text.clone().unwrap_or_else(|| text.clone());
                 if let Some(expected_provider) = expected_provider.clone() {
@@ -1704,6 +1712,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                                     thread.provider_key
                                 ),
                                 retry,
+                                drain_id,
                             });
                             continue;
                         }
@@ -1714,6 +1723,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                                 reason: "the thread no longer exists while retry was confirming"
                                     .into(),
                                 retry,
+                                drain_id,
                             });
                             continue;
                         }
@@ -1725,6 +1735,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                                     "cannot read the thread for retry admission: {error}"
                                 ),
                                 retry,
+                                drain_id,
                             });
                             continue;
                         }
@@ -1746,6 +1757,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                         text: rejected_text(),
                         reason: "a turn is already running for this thread".into(),
                         retry,
+                        drain_id,
                     });
                     continue;
                 }
@@ -1771,6 +1783,7 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                     expected_provider,
                     retry,
                     drain_queued,
+                    drain_id,
                     engine_event_sender: engine_event_sender.clone(),
                     turn_event_sender: turn_event_sender.clone(),
                     active_threads: active_threads.clone(),
@@ -1860,6 +1873,7 @@ struct TurnRun {
     expected_provider: Option<crate::types::ProviderKey>,
     retry: bool,
     drain_queued: bool,
+    drain_id: Option<u64>,
     engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: ThreadTurnEventSender,
     active_threads: Arc<Mutex<HashSet<String>>>,
@@ -1883,6 +1897,7 @@ async fn run_turn(run: TurnRun) {
         expected_provider,
         retry,
         drain_queued,
+        drain_id,
         engine_event_sender,
         turn_event_sender,
         active_threads,
@@ -1918,6 +1933,7 @@ async fn run_turn(run: TurnRun) {
         handoff_declined,
         expected_provider,
         drain_queued,
+        drain_id,
         engine_event_sender: &engine_event_sender,
         turn_event_sender: &turn_event_sender,
     })
@@ -1930,6 +1946,7 @@ async fn run_turn(run: TurnRun) {
                 text: rejected_text,
                 reason: refused.to_string(),
                 retry,
+                drain_id,
             });
             return;
         }
@@ -1957,6 +1974,7 @@ async fn run_turn(run: TurnRun) {
             text: rejected_text,
             reason,
             retry,
+            drain_id,
         });
         return;
     };
@@ -2300,6 +2318,7 @@ struct ExecuteTurn<'a> {
     handoff_declined: bool,
     expected_provider: Option<crate::types::ProviderKey>,
     drain_queued: bool,
+    drain_id: Option<u64>,
     engine_event_sender: &'a std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: &'a ThreadTurnEventSender,
 }
@@ -2338,6 +2357,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         handoff_declined,
         expected_provider,
         drain_queued,
+        drain_id,
         engine_event_sender,
         turn_event_sender,
     } = input;
@@ -2585,6 +2605,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         text: stored_text.to_string(),
         provider: key.clone(),
         model: Some(model.clone()),
+        drain_id,
     });
     let _ = Instant::now();
 
@@ -3493,6 +3514,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         let receiver = engine_receiver;
@@ -4311,6 +4333,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await;
         (store, thread.id, result)
@@ -4392,6 +4415,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .unwrap();
@@ -4614,6 +4638,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
     }
@@ -4677,6 +4702,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await;
         assert!(result.is_ok());
@@ -4742,6 +4768,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await;
         assert!(result.is_ok());
@@ -4832,6 +4859,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await;
         assert!(result.is_ok());
@@ -4949,6 +4977,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -5029,6 +5058,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -5134,6 +5164,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -5437,6 +5468,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -5546,6 +5578,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
     }
@@ -6160,6 +6193,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -6397,6 +6431,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -6459,6 +6494,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -6591,6 +6627,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect_err("a broken role config stops the turn");
@@ -6668,6 +6705,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -6755,6 +6793,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -6851,6 +6890,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await
         .expect("turn completes");
@@ -7142,6 +7182,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started).await, thread.id);
@@ -7213,6 +7254,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started).await, thread.id);
@@ -7312,6 +7354,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started_receiver).await, thread.id);
@@ -7441,6 +7484,7 @@ mod tests {
             expected_provider: None,
             retry: false,
             drain_queued: false,
+            drain_id: None,
         };
 
         command_sender.send(submit("first")).unwrap();
@@ -7545,6 +7589,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started_receiver).await, claude_thread.id);
@@ -7656,6 +7701,7 @@ mod tests {
                 expected_provider: Some(key.clone()),
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         wait_engine_event(&event_receiver, |event| {
@@ -7733,6 +7779,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started_receiver).await, first.id);
@@ -7748,6 +7795,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         wait_engine_event(&event_receiver, |event| {
@@ -7879,6 +7927,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started_receiver).await, first.id);
@@ -7893,6 +7942,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         wait_engine_event(&event_receiver, |event| {
@@ -8006,6 +8056,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         assert_eq!(next_started(&mut started_receiver).await, thread.id);
@@ -8318,6 +8369,7 @@ mod tests {
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
+                    drain_id: None,
                 })
                 .unwrap();
         }
@@ -8974,6 +9026,7 @@ mod tests {
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
+                    drain_id: None,
                 })
                 .unwrap();
         }
@@ -9043,6 +9096,7 @@ mod tests {
                 expected_provider: Some(crate::types::ProviderKey::from(ProviderId::Claude)),
                 retry: true,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
 
@@ -9122,6 +9176,7 @@ mod tests {
             expected_provider: None,
             retry,
             drain_queued: false,
+            drain_id: None,
         };
         command_sender.send(submit(false)).unwrap();
         assert_eq!(next_started(&mut started_receiver).await, thread.id);
@@ -9226,6 +9281,7 @@ mod tests {
                     expected_provider: None,
                     retry: false,
                     drain_queued: false,
+                    drain_id: None,
                 })
                 .unwrap();
             let event = wait_engine_event(&event_receiver, |event| {
@@ -9306,6 +9362,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             })
             .unwrap();
         let event = wait_engine_event(&event_receiver, |event| {
@@ -9391,6 +9448,7 @@ mod tests {
                 expected_provider: None,
                 retry: false,
                 drain_queued: true,
+                drain_id: None,
             })
             .unwrap();
         wait_engine_event(&event_receiver, |event| {
@@ -9546,6 +9604,7 @@ mod tests {
                 drain_queued: false,
                 engine_event_sender: &engine_sender,
                 turn_event_sender: &turn_sender,
+                drain_id: None,
             })
             .await
         });
@@ -9791,6 +9850,7 @@ mod tests {
             drain_queued: false,
             engine_event_sender: &engine_sender,
             turn_event_sender: &turn_sender,
+            drain_id: None,
         })
         .await;
         assert!(result.is_err(), "the scripted turn ends in error");

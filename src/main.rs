@@ -909,6 +909,7 @@ fn main_result(started: Instant) -> Result<()> {
                 expected_provider: requested_agent.clone(),
                 retry: false,
                 drain_queued: false,
+                drain_id: None,
             });
 
             let mut stream = exec_events::TurnStreamState::default();

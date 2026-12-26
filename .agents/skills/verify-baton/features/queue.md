@@ -8,6 +8,7 @@
 - Ctrl+Up and Ctrl+Down reorder the selected item and persist the new order.
 - `/queue send <n>`, `/queue edit <n> <text>`, `/queue move <from> <to>`, and `/queue clear` remain for scripts and exact commands.
 - A paired client with the read scope lists the same queue with `baton attach --queue`; the operate scope deletes one stable id with `--delete-queue <id>`.
+- A remote queue drain carries a host-assigned drain id through `UserEcho` and `TurnRejected`, so a late echo or rejection from another submission with the same delivered text cannot clear or restore the drain, and a rejected drain restores the raw queued text once.
 
 ## How to get to it (user POV)
 
@@ -18,6 +19,8 @@ While a turn runs, send a second message. On Codex, Claude, and OpenCode it is s
 `TuiState.queued_messages` mirrors the durable `queued_messages` table. The picker reads that list and writes through `replace_queued_messages`, `take_queued_message`, and `clear_queued_messages`, so a delete, move, send, or clear survives a restart. Sending removes the row before dispatching, which keeps a failed dispatch from duplicating the message. The picker closes when the last item is deleted.
 
 The picker's `e` hands `/queue edit <n> ` to the composer with the cursor at the end. While the composer holds that command, `sync_queue_edit_draft` saves the text and the stable queued row id in `queue_edit_drafts` after every terminal event that changed the composer, so keys, paste, and palette or terminal insertions all persist. The captured row id wins while the row exists, so a consumed head row cannot rebind the draft to the next item, and submit resolves the original row at its current position. A fresh process or a return to the thread restores the line only when the in-memory tab draft is empty; the restored index follows the row, and a draft whose row is gone is discarded. A queue rewrite, clear, rewind, or compact deletes the draft in the same transaction.
+
+Remote queue drains in `src/serve.rs` record each in-flight drain under a monotonic host id and the queue row's raw text. The engine echoes that id on `UserEcho` and on `TurnRejected`; a drain is cleared only by its own echo and restored only by its own rejection on the same thread. Direct submissions, retries, and steers carry no drain id, so an earlier turn with byte-identical goal-prefixed text cannot erase a newer pending drain.
 
 ## Remote queue
 
@@ -56,6 +59,10 @@ A second action picker per item would add a level for four actions that fit in t
 - `tests/serve.rs::attach_deletes_a_queued_follow_up_over_the_socket`
 - `tests/serve.rs::serve_stdin_pair_and_attach_use_the_socket`
 - `remote-queue-delete-state-machine` with five mutants
+- `serve::tests::a_stale_echo_for_an_earlier_submit_keeps_a_pending_drain`
+- `serve::tests::a_refused_goal_prefixed_drain_restores_the_queued_text_and_prefixes_once`
+- `drain_identity_probe.py` against the real host socket: a stale echo with identical goal-prefixed text leaves the pending drain intact and its rejection restores raw `continue` exactly once
+- `goal-queue-drain-state-machine`: host drain identity, stale echo, mismatched rejection id, cross-thread rejection, wrong-text restore, and double restore mutants
 - `remote_queue_delete_probe.py` against the installed binary
 - `claude_adapter::tests::claude_steer_backgrounds_a_foreground_tool_after_delivery`
 - `claude_steer_background_probe.py` against the installed binary

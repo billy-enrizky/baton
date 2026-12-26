@@ -5,6 +5,7 @@
 - `initialize` echoes the requested protocol version and names `baton`
 - `tools/list` exposes 20 tools
 - Read-only tools: status, wait, threads, turns, agents, activity, queue, messages, search, latest diff, doctor, processes, memories, orchestration runs, orchestration wait, and orchestration report
+- `baton_messages` reads a thread's durable stored history, including the summary pair left by a stored compaction: the newest page by default (oldest-first within the page), `before=<message id>` for an older page, and `has_more` plus `next_before` for the next cursor. The live reply is only on the newest page. The tool description and the read-only and full initialize instructions tell agents to page stored history there instead of parsing provider transcript files
 - `baton_orchestration_wait` blocks up to its `timeout_seconds` (positive, default 60, capped at 600) until a run leaves running status, returns `settled`, `timed_out`, `waited_ms`, the status, and the settled report; an id with no row yet is pending, so the wait reports `status: starting` and `timed_out: true` at expiry instead of failing; it is read-only and stays available on a read-only server; over HTTP it runs on a worker thread with a read-only store handle, so the shared server lock stays free and other tools keep answering; the HTTP path cancels its worker when the server stops and caps 16 concurrent waits, while stdio keeps one blocking call
 - The call blocks the stdio loop, so other tools wait until it returns or times out
 - `baton_orchestration_start` starts one durable orchestration run over stdio, requires `confirm: true`, uses the role registry, ignores provider, model, and effort fields, applies the MCP server permission mode, writes an `orchestration.start_request` row whose digest includes that mode, and returns the settled report or a timeout cancellation; `async: true` returns the run id and `status: starting` after the audit, with a detached `baton orchestrate --run-id` process running it after the server exits; a daily accepted-start budget from `mcp.maxStartsPerDay` or `--max-starts-per-day` (1 to 1000; config 0 or missing means no limit) refuses later starts after the cap
@@ -141,6 +142,26 @@ missing-run wait to time out as `starting`. The read-only run lists 16 tools,
 hides start and settle, refuses both, and still serves queue listing. The HTTP
 probes list 19 tools because start is stdio-only, and the token-reload probe
 asserts that start is absent.
+
+The thread read probe seeds a five-message thread with a live reply and a
+second thread holding a stored compaction's summary pair, then pages both over
+a read-only stdio server:
+
+```sh
+.agents/skills/verify-baton/scripts/thread_read_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence
+```
+
+`thread_read_probe.py` creates two threads with `baton new`, inserts five rows
+and a fresh live reply into one and the compacted summary pair plus two later
+rows into the other, starts `baton mcp --read-only`, and calls `baton_messages`
+with `limit: 2` and then `before` cursors. It proves the three pages return
+every row once, `has_more` and `next_before` track the oldest returned id, live
+appears only on the newest page, the stored-compaction transcript is readable,
+a `before` of `0`, `-3`, or `"3"` is refused, omitting `thread` uses the newest
+thread in the cwd, the JSON schema exposes `before`, and the description and
+initialize instructions name paging and transcript files.
 
 The focused start probe spends one small Codex API turn:
 

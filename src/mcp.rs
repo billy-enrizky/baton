@@ -278,9 +278,9 @@ impl McpServer {
         let result = match method {
             "initialize" => {
                 let mut instructions = if self.access == McpAccess::ReadOnly {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork, baton_send, baton_orchestration_settle, baton_orchestration_start, and queue clearing are disabled.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_messages pages through a thread's stored history with before=<oldest message id>; read that history there instead of parsing provider transcript files. This server is read-only; baton_fork, baton_send, baton_orchestration_settle, baton_orchestration_start, and queue clearing are disabled.".to_string()
                 } else {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_messages pages through a thread's stored history with before=<oldest message id>; read that history there instead of parsing provider transcript files. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
                 };
                 if self.transport == McpTransport::Http {
                     instructions.push_str(
@@ -1142,26 +1142,55 @@ impl McpServer {
                     .and_then(Value::as_u64)
                     .unwrap_or(20)
                     .clamp(1, 200) as usize;
-                let messages = self.store.list_recent_messages(&thread.id, limit)?;
+                let before = match arguments.get("before") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        Some(value.as_i64().filter(|before| *before > 0).ok_or_else(|| {
+                            anyhow::anyhow!("before must be a positive message id")
+                        })?)
+                    }
+                };
+                let messages = match before {
+                    Some(before) => self.store.list_messages_before(&thread.id, before, limit)?,
+                    None => self.store.list_recent_messages(&thread.id, limit)?,
+                };
+                let has_more = match messages.first() {
+                    Some(first) => !self
+                        .store
+                        .list_messages_before(&thread.id, first.id, 1)?
+                        .is_empty(),
+                    None => false,
+                };
+                let next_before = if has_more {
+                    messages.first().map(|message| message.id)
+                } else {
+                    None
+                };
                 // A host publishes the partial reply for a running turn. One
                 // store read returns the text and its metadata, so a turn that
                 // starts between queries cannot mix the rows.
-                let live = self.store.live_reply_record(&thread.id)?.map(|record| {
-                    json!({
-                        "thread_id": thread.id.clone(),
-                        "turn": record.turn,
-                        "provider": record.provider,
-                        "model": record.model,
-                        "text": record.text,
-                        "streaming": true,
+                let live = if before.is_none() {
+                    self.store.live_reply_record(&thread.id)?.map(|record| {
+                        json!({
+                            "thread_id": thread.id.clone(),
+                            "turn": record.turn,
+                            "provider": record.provider,
+                            "model": record.model,
+                            "text": record.text,
+                            "streaming": true,
+                        })
                     })
-                });
+                } else {
+                    None
+                };
                 Ok(json!({
                     "schema_version": status::SCHEMA_VERSION,
                     "thread_id": thread.id,
                     "title": thread.title,
                     "count": messages.len(),
                     "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+                    "has_more": has_more,
+                    "next_before": next_before,
                     "live": live,
                 }))
             }
@@ -1929,12 +1958,13 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
         json!({
             "name": "baton_messages",
-            "description": "Read the newest conversation rows for a thread, including user, assistant, tool, and diff rows.",
+            "description": "Read a page of stored conversation rows for a thread, including user, assistant, tool, and diff rows. Returns the newest page by default (oldest first within the page); pass before=<oldest id from the previous page> to page back through earlier stored history. Use this instead of reading provider transcript files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread": { "type": "string", "description": "Thread id or unique prefix." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                    "before": { "type": "integer", "minimum": 1, "description": "Message id cursor. Return messages older than this id." }
                 },
                 "additionalProperties": false
             },
@@ -5730,6 +5760,91 @@ mod tests {
         server.store.clear_live_reply(&thread_id).unwrap();
         let after = tool_json(&server, "baton_messages", json!({}));
         assert!(after["live"].is_null());
+    }
+
+    #[test]
+    fn messages_page_back_through_compacted_history() {
+        let server = server();
+        let status = tool_json(&server, "baton_status", json!({}));
+        let thread_id = status["thread_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            server
+                .store
+                .compact_thread(&thread_id, "earlier transcript summary")
+                .unwrap(),
+            2
+        );
+        for (turn, role, text) in [
+            (3, "user", "after one"),
+            (3, "assistant", "after two"),
+            (4, "user", "after three"),
+        ] {
+            server
+                .store
+                .add_message(&thread_id, turn, role, Some("codex"), Some("model-1"), text)
+                .unwrap();
+        }
+
+        let first = tool_json(&server, "baton_messages", json!({ "limit": 2 }));
+        assert_eq!(first["count"], 2);
+        assert_eq!(first["has_more"], true);
+        assert_eq!(first["messages"][0]["text"], "after two");
+        assert_eq!(first["messages"][1]["text"], "after three");
+        let cursor = first["next_before"].as_i64().unwrap();
+        assert_eq!(first["messages"][0]["id"], cursor);
+
+        let second = tool_json(
+            &server,
+            "baton_messages",
+            json!({ "limit": 2, "before": cursor }),
+        );
+        assert_eq!(second["count"], 2);
+        assert_eq!(second["has_more"], true);
+        assert_eq!(second["messages"][0]["text"], "earlier transcript summary");
+        assert_eq!(second["messages"][1]["text"], "after one");
+        let cursor = second["next_before"].as_i64().unwrap();
+
+        let third = tool_json(
+            &server,
+            "baton_messages",
+            json!({ "limit": 2, "before": cursor }),
+        );
+        assert_eq!(third["count"], 1);
+        assert_eq!(third["has_more"], false);
+        assert_eq!(third["next_before"], Value::Null);
+        assert_eq!(third["messages"][0]["text"], "compact");
+    }
+
+    #[test]
+    fn messages_keep_the_live_reply_on_the_newest_page_and_reject_a_bad_cursor() {
+        let server = server();
+        let status = tool_json(&server, "baton_status", json!({}));
+        let thread_id = status["thread_id"].as_str().unwrap().to_string();
+        server
+            .store
+            .set_live_reply(&thread_id, "partial answer")
+            .unwrap();
+        let newest = tool_json(&server, "baton_messages", json!({}));
+        assert_eq!(newest["live"]["text"], "partial answer");
+        let older = tool_json(&server, "baton_messages", json!({ "before": 2 }));
+        assert!(
+            older["live"].is_null(),
+            "older pages do not carry the live reply"
+        );
+
+        for bad in [
+            json!({ "before": 0 }),
+            json!({ "before": -3 }),
+            json!({ "before": "3" }),
+        ] {
+            let (is_error, payload) = tool_result(&server, "baton_messages", bad);
+            assert!(is_error);
+            assert!(payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("positive message id"));
+        }
+        server.store.clear_live_reply(&thread_id).unwrap();
     }
 
     #[test]

@@ -136,7 +136,7 @@ pub fn prompt_for_provider(provider: ProviderId, prompt: &str) -> String {
 pub fn current_message(prompt: &str) -> &str {
     prompt
         .strip_prefix("[goal: ")
-        .and_then(|rest| rest.split_once('\n').map(|(_, message)| message))
+        .and_then(|rest| rest.split_once("]\n").map(|(_, message)| message))
         .unwrap_or(prompt)
 }
 
@@ -230,6 +230,17 @@ mod tests {
         assert_eq!(
             rewrite_claude_prompt_from(prompt, &known, current_start),
             "/new history $old\ncurrent"
+        );
+    }
+
+    #[test]
+    fn a_legacy_multiline_goal_prefix_is_stripped_whole() {
+        let prompt = "[goal: Ship release\nuse $review later]\ncontinue";
+        assert_eq!(current_message(prompt), "continue");
+        let current_start = prompt.find(current_message(prompt)).unwrap();
+        assert_eq!(
+            rewrite_claude_prompt_from(prompt, &["review".to_string()], current_start),
+            prompt
         );
     }
 

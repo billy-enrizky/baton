@@ -4,13 +4,17 @@ import { GoalBanner } from "../src/workspace/GoalBanner";
 import { GoalChip } from "../src/workspace/GoalChip";
 import {
   formatGoalElapsed,
+  GOAL_OBJECTIVE_MAX_CHARS,
   goalBannerModel,
   goalChipAttribute,
   goalChipLabel,
   goalElapsedSeconds,
+  goalObjectiveError,
   goalStateFromThread,
   goalStatusLabel,
+  mergeThreadConfigResponse,
 } from "../src/workspace/goalModel";
+import type { Thread } from "../src/workspace/catalog";
 
 const NOW = Date.parse("2026-12-25T12:05:00.000Z");
 
@@ -110,6 +114,78 @@ describe("goal state", () => {
   });
 });
 
+describe("goal objective validation", () => {
+  test("accepts a one-line objective inside the host limit", () => {
+    expect(goalObjectiveError("Ship the release")).toBeNull();
+    expect(goalObjectiveError("  ship it  ")).toBeNull();
+    expect(goalObjectiveError("x".repeat(GOAL_OBJECTIVE_MAX_CHARS))).toBeNull();
+    expect(goalObjectiveError("🚀".repeat(GOAL_OBJECTIVE_MAX_CHARS))).toBeNull();
+  });
+
+  test("rejects empty, multiline, and oversized objectives", () => {
+    expect(goalObjectiveError("")).toMatch(/Enter a goal/);
+    expect(goalObjectiveError("   ")).toMatch(/Enter a goal/);
+    expect(goalObjectiveError("ship\nnow")).toMatch(/one line/);
+    expect(goalObjectiveError("ship\rnow")).toMatch(/one line/);
+    expect(goalObjectiveError("x".repeat(GOAL_OBJECTIVE_MAX_CHARS + 1))).toMatch(/2000/);
+    expect(goalObjectiveError("🚀".repeat(GOAL_OBJECTIVE_MAX_CHARS + 1))).toMatch(/2000/);
+  });
+});
+
+describe("thread-config merge", () => {
+  const current: Thread = {
+    id: "thread-1",
+    title: "Goal thread",
+    cwd: "/tmp/project",
+    provider: "codex",
+    model: "gpt-5",
+    effort: "high",
+    permission_mode: "acceptEdits",
+    goal: "Ship the release",
+    goal_paused: false,
+    goal_started_at: "2026-12-25T12:00:00.000Z",
+    goal_paused_at: null,
+  };
+
+  test("an older host response keeps the goal and permission the client knows", () => {
+    const merged = mergeThreadConfigResponse(current, {
+      id: "thread-1",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      effort: "medium",
+    });
+    expect(merged.provider).toBe("claude");
+    expect(merged.model).toBe("claude-opus-5-5");
+    expect(merged.effort).toBe("medium");
+    expect(merged.permission_mode).toBe("acceptEdits");
+    expect(merged.goal).toBe("Ship the release");
+    expect(merged.goal_paused).toBe(false);
+    expect(merged.goal_started_at).toBe("2026-12-25T12:00:00.000Z");
+    expect(merged.goal_paused_at).toBeNull();
+  });
+
+  test("host-returned goal fields replace the local ones, including a clear", () => {
+    const paused = mergeThreadConfigResponse(current, {
+      id: "thread-1",
+      goal: "Ship the release",
+      goal_paused: true,
+      goal_started_at: "2026-12-25T12:00:00.000Z",
+      goal_paused_at: "2026-12-25T12:05:00.000Z",
+    });
+    expect(paused.goal_paused).toBe(true);
+    expect(paused.goal_paused_at).toBe("2026-12-25T12:05:00.000Z");
+    const cleared = mergeThreadConfigResponse(current, {
+      id: "thread-1",
+      goal: null,
+      goal_paused: false,
+      goal_started_at: null,
+      goal_paused_at: null,
+    });
+    expect(cleared.goal).toBeNull();
+    expect(cleared.goal_started_at).toBeNull();
+  });
+});
+
 describe("goal banner markup", () => {
   const model = goalBannerModel(source(), NOW);
 
@@ -177,6 +253,7 @@ describe("goal chip markup", () => {
     );
     expect(html).toContain("data-goal-menu");
     expect(html).toContain("data-goal-input");
+    expect(html).toContain("One line, sent with each turn until paused or cleared.");
     expect(html).toContain("Update goal");
     expect(html).toContain("Pause goal");
     expect(html).toContain("Clear goal");

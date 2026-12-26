@@ -75,7 +75,12 @@ import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
 import { GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
-import { goalBannerModel, goalStateFromThread, type GoalAction } from "./goalModel";
+import {
+  goalBannerModel,
+  goalStateFromThread,
+  mergeThreadConfigResponse,
+  type GoalAction,
+} from "./goalModel";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { parseRailHidden, toggleRailHidden } from "./rail";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
@@ -1273,8 +1278,10 @@ export function App() {
     };
   }, []);
 
+  const pollThreadId = thread?.id;
+
   useEffect(() => {
-    if (!polling || !thread) return;
+    if (!polling || !pollThreadId) return;
     let active = true;
     let timer = 0;
     let sawActivity = false;
@@ -1282,7 +1289,7 @@ export function App() {
     const tick = async () => {
       try {
         const page = await request<MessagesPage>("messages", {
-          thread: thread.id,
+          thread: pollThreadId,
           after: cursor.current,
           limit: 200,
         });
@@ -1294,14 +1301,14 @@ export function App() {
         const activity =
           page.messages.length > 0 || page.running_turns > 0 || Boolean(page.live);
         const pending = pendingSubmit.current;
-        if (activity && pending?.threadId === thread.id) {
+        if (activity && pending?.threadId === pollThreadId) {
           pendingSubmit.current = null;
         }
         if (
           rejection &&
           !activity &&
           pending &&
-          pending.threadId === thread.id
+          pending.threadId === pollThreadId
         ) {
           pendingSubmit.current = null;
           setTurnRunning(false);
@@ -1313,11 +1320,11 @@ export function App() {
             promptLatest.current = pending.text;
             setPrompt(pending.text);
             setComposerExpanded(true);
-            saveDraft(thread.id, pending.text);
+            saveDraft(pollThreadId, pending.text);
           }
           setError(turnRejectionNotice(rejection, restored));
           void refreshThreads();
-          void refreshRetryable(thread.id);
+          void refreshRetryable(pollThreadId);
           return;
         }
         if (page.messages.length > 0) {
@@ -1325,22 +1332,22 @@ export function App() {
           setMessages((current) => [...current, ...page.messages]);
           cursor.current = page.cursor;
         }
-        void refreshInteractions(thread.id);
+        void refreshInteractions(pollThreadId);
         const running = page.running_turns > 0 || Boolean(page.live);
         setTurnRunning(running);
         setTurnStartedAt(running ? (page.turn_started_at ?? null) : null);
         if (running) {
           sawActivity = true;
-          void refreshSubagents(thread.id);
+          void refreshSubagents(pollThreadId);
         }
         setLive(page.live?.text ?? "");
         const inDrainGrace = Date.now() < drainGraceUntil.current;
         if (!running && (sawActivity || inDrainGrace)) {
-          const queued = await request<QueuePage>("queue", { thread: thread.id });
+          const queued = await request<QueuePage>("queue", { thread: pollThreadId });
           if (!active) return;
           setQueue(queued.queue);
           if (queued.queue.length > 0) {
-            const outcome = await drainNext(thread.id);
+            const outcome = await drainNext(pollThreadId);
             if (!active) return;
             if (outcome === "drained") {
               sawActivity = false;
@@ -1354,21 +1361,21 @@ export function App() {
               setPolling(false);
               setTurnRunning(false);
               setPolling(false);
-              void refreshRetryable(thread.id);
-              void refreshChanges(thread.id);
-              void refreshUsage(thread.id);
-              void refreshWorktrees(thread.id);
-              void refreshSubagents(thread.id);
+              void refreshRetryable(pollThreadId);
+              void refreshChanges(pollThreadId);
+              void refreshUsage(pollThreadId);
+              void refreshWorktrees(pollThreadId);
+              void refreshSubagents(pollThreadId);
               return;
             }
           } else if (sawActivity) {
             setTurnRunning(false);
             setPolling(false);
-            void refreshRetryable(thread.id);
-            void refreshChanges(thread.id);
-            void refreshUsage(thread.id);
-            void refreshWorktrees(thread.id);
-            void refreshSubagents(thread.id);
+            void refreshRetryable(pollThreadId);
+            void refreshChanges(pollThreadId);
+            void refreshUsage(pollThreadId);
+            void refreshWorktrees(pollThreadId);
+            void refreshSubagents(pollThreadId);
             return;
           }
         }
@@ -1390,7 +1397,7 @@ export function App() {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [polling, thread]);
+  }, [polling, pollThreadId]);
 
   useEffect(() => {
     if (!turnRunning) return;
@@ -1405,6 +1412,28 @@ export function App() {
     const timer = window.setInterval(() => setGoalClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [thread?.goal, thread?.goal_paused, thread?.goal_started_at]);
+
+  // Another client or harness can pause, resume, or replace the goal while this
+  // workspace sits idle. Reconcile on focus, visibility, returning to the
+  // threads workspace, and a bounded interval so the banner stays honest.
+  useEffect(() => {
+    if (homeView || workspaceSection !== "threads" || !thread?.id) return;
+    const refresh = () => {
+      void refreshThreads();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", onVisibility);
+    const timer = window.setInterval(refresh, 20000);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(timer);
+    };
+  }, [homeView, workspaceSection, thread?.id]);
 
   useEffect(() => {
     promptLatest.current = prompt;
@@ -3505,10 +3534,12 @@ export function App() {
         thread: thread.id,
         ...patch,
       });
-      setThread((current) =>
-        current && current.id === result.thread.id ? result.thread : current,
-      );
-      void chrome.storage.local.set({ thread: result.thread });
+      setThread((current) => {
+        if (!current || current.id !== result.thread.id) return current;
+        const next = mergeThreadConfigResponse(current, result.thread);
+        void chrome.storage.local.set({ thread: next });
+        return next;
+      });
       void refreshThreads();
     } catch (caught) {
       setError(String(caught));
@@ -3596,6 +3627,10 @@ export function App() {
         thread: thread.id,
         action,
         ...(objective === undefined ? {} : { goal: objective }),
+        expected_goal: thread.goal ?? null,
+        expected_goal_paused: Boolean(thread.goal_paused),
+        expected_goal_started_at: thread.goal_started_at ?? null,
+        expected_goal_paused_at: thread.goal_paused_at ?? null,
       });
       setThread((current) => {
         if (!current || current.id !== result.thread.id) return current;
@@ -3614,6 +3649,9 @@ export function App() {
       return true;
     } catch (caught) {
       setError(String(caught));
+      // A stale-write conflict means another writer moved the goal; pull the
+      // host state so the banner and chip show the current objective.
+      void refreshThreads();
       return false;
     } finally {
       setGoalBusy(false);

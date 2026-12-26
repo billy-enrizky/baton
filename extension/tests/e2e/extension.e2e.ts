@@ -770,6 +770,50 @@ async function composerTrigger(
   return value ?? "";
 }
 
+async function activeThreadId(page: import("playwright").Page): Promise<string> {
+  const id = await page.evaluate(
+    () =>
+      document
+        .querySelector('.sidebar .thread-row[aria-current="true"]')
+        ?.getAttribute("data-thread-id") ?? "",
+  );
+  if (!id) throw new Error("active thread id is missing from the sidebar");
+  return id;
+}
+
+type GoalHostReply = {
+  ok?: boolean;
+  response?: { ok?: boolean; error?: { message?: string }; result?: unknown };
+};
+
+async function hostGoalRequest(
+  page: import("playwright").Page,
+  threadId: string,
+  action: string,
+  goal?: string,
+): Promise<GoalHostReply | null> {
+  return page.evaluate(
+    async ({ thread, verb, text }) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id: 9921,
+          command: "thread-goal",
+          args: {
+            thread,
+            action: verb,
+            ...(text === undefined ? {} : { goal: text }),
+          },
+        },
+      });
+      return (reply ?? null) as GoalHostReply | null;
+    },
+    { thread: threadId, verb: action, text: goal },
+  );
+}
+
 async function selectHarness(page: import("playwright").Page, id: string) {
   await openComposerPicker(page);
   const option = page.locator(`[data-picker-harness="${id}"]`);
@@ -1952,6 +1996,11 @@ try {
     { timeout: 15000 },
   );
   await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.activeElement?.getAttribute("data-action") === "open-goal-menu",
+    undefined,
+    { timeout: 5000 },
+  );
   if (process.env.BATON_E2E_GOAL_SCREENSHOT) {
     await workspace.screenshot({ path: process.env.BATON_E2E_GOAL_SCREENSHOT });
   }
@@ -1963,6 +2012,55 @@ try {
     (await workspace.locator("[data-goal-elapsed]").textContent())?.trim() ?? "";
   if (!/^•\s*\d+[smh]/.test(elapsedBefore)) {
     throw new Error(`unexpected goal elapsed: ${elapsedBefore}`);
+  }
+  // Changing effort through the composer picker persists a thread-config
+  // response; the goal must survive that round trip without waiting for a
+  // refreshed thread list.
+  await openComposerPicker(workspace);
+  const goalEffortBefore = await composerTrigger(workspace, "effort");
+  const goalEffortOptions = await workspace
+    .locator("[data-picker-effort]")
+    .evaluateAll((options) =>
+      options.map((option) => option.getAttribute("data-picker-effort") ?? ""),
+    );
+  const goalEffortNext =
+    goalEffortOptions.find(
+      (effort) => effort !== goalEffortBefore && effort !== "default",
+    ) ?? "";
+  if (!goalEffortNext) {
+    throw new Error(`composer picker has no alternate effort: ${goalEffortOptions}`);
+  }
+  await workspace.locator(`[data-picker-effort="${goalEffortNext}"]`).click();
+  await workspace.keyboard.press("Escape");
+  await workspace.waitForFunction(
+    (expected) =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-effort") === expected,
+    goalEffortNext,
+    { timeout: 15000 },
+  );
+  const goalAfterConfig = await workspace.locator("[data-goal-objective]").textContent();
+  if (goalAfterConfig?.trim() !== "Ship the Orca goal banner") {
+    throw new Error(`thread-config dropped the goal banner: ${goalAfterConfig}`);
+  }
+  if ((await goalTrigger.getAttribute("data-goal")) !== "active") {
+    throw new Error("thread-config dropped the goal chip state");
+  }
+  const storedGoalThread = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("thread");
+    return (stored.thread ?? null) as {
+      goal?: string | null;
+      permission_mode?: string;
+    } | null;
+  });
+  if (
+    storedGoalThread?.goal !== "Ship the Orca goal banner" ||
+    storedGoalThread?.permission_mode !== "default"
+  ) {
+    throw new Error(
+      `thread-config dropped stored goal or permission state: ${JSON.stringify(storedGoalThread)}`,
+    );
   }
   await workspace.locator('[data-goal-banner] [data-goal-action="pause"]').click();
   await workspace.waitForFunction(
@@ -2019,6 +2117,208 @@ try {
     undefined,
     { timeout: 15000 },
   );
+
+  // The objective is one line: a newline marks the field invalid, disables
+  // submit, and Enter does not send the goal.
+  await goalTrigger.click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  const goalInput = workspace.locator("[data-goal-input]");
+  await goalInput.fill("Ship the release\nuse $review later");
+  await workspace.locator("[data-goal-error]").waitFor({ timeout: 5000 });
+  const goalErrorText =
+    (await workspace.locator("[data-goal-error]").textContent())?.trim() ?? "";
+  if (!goalErrorText.includes("one line")) {
+    throw new Error(`unexpected goal validation error: ${goalErrorText}`);
+  }
+  if ((await goalInput.getAttribute("aria-invalid")) !== "true") {
+    throw new Error("multiline goal input is missing aria-invalid");
+  }
+  const goalSubmit = workspace.locator('[data-goal-menu] [data-goal-action="set"]');
+  if (!(await goalSubmit.isDisabled())) {
+    throw new Error("multiline goal submit is not disabled");
+  }
+  await goalInput.press("Enter");
+  await workspace.waitForTimeout(200);
+  if ((await workspace.locator("[data-goal-menu]").count()) !== 1) {
+    throw new Error("Enter on a multiline goal closed the popover");
+  }
+  const goalObjectiveAfterInvalid = await workspace
+    .locator("[data-goal-objective]")
+    .textContent();
+  if (goalObjectiveAfterInvalid?.trim() !== "Ship the Orca goal banner") {
+    throw new Error(`multiline goal reached the banner: ${goalObjectiveAfterInvalid}`);
+  }
+
+  // At a 320px viewport the popover clamps inside the viewport instead of
+  // overflowing to the right from the chip's position.
+  const goalViewportBefore = workspace.viewportSize();
+  await workspace.setViewportSize({ width: 320, height: 640 });
+  await workspace.waitForTimeout(200);
+  const goalMenuBox = await workspace.evaluate(() => {
+    const menu = document.querySelector("[data-goal-menu]")?.getBoundingClientRect();
+    if (!menu) return null;
+    return {
+      left: menu.left,
+      top: menu.top,
+      right: menu.right,
+      bottom: menu.bottom,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    };
+  });
+  if (!goalMenuBox) throw new Error("goal popover is missing at 320px");
+  if (
+    goalMenuBox.left < -0.5 ||
+    goalMenuBox.top < -0.5 ||
+    goalMenuBox.right > goalMenuBox.viewportWidth + 0.5 ||
+    goalMenuBox.bottom > goalMenuBox.viewportHeight + 0.5
+  ) {
+    throw new Error(
+      `goal popover overflows the 320px viewport: ${JSON.stringify(goalMenuBox)}`,
+    );
+  }
+  if (goalViewportBefore) await workspace.setViewportSize(goalViewportBefore);
+  await workspace.keyboard.press("Escape");
+  await workspace.locator("[data-goal-menu]").waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () => document.activeElement?.getAttribute("data-action") === "open-goal-menu",
+    undefined,
+    { timeout: 5000 },
+  );
+
+  const goalThreadId = await activeThreadId(workspace);
+
+  // A goal written by another client while this workspace sits idle appears
+  // when the window regains focus and again when visibility returns.
+  await workspace.evaluate(
+    async ({ thread, goal }) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id: 9922,
+          command: "thread-goal",
+          args: { thread, action: "set", goal },
+        },
+      });
+      if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+      window.dispatchEvent(new Event("focus"));
+    },
+    { thread: goalThreadId, goal: "Goal from another client" },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-objective]")?.textContent?.trim() ===
+      "Goal from another client",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(
+    async ({ thread }) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id: 9923,
+          command: "thread-goal",
+          args: { thread, action: "pause" },
+        },
+      });
+      if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+      document.dispatchEvent(new Event("visibilitychange"));
+    },
+    { thread: goalThreadId },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+      "paused",
+    undefined,
+    { timeout: 15000 },
+  );
+
+  // A stale banner action (the host moved the goal first) reports the
+  // conflict and refreshes the banner from the host.
+  const staleGoal = await workspace.evaluate(
+    async ({ thread, goal }) => {
+      const reply = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id: 9924,
+          command: "thread-goal",
+          args: { thread, action: "set", goal },
+        },
+      });
+      if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+      document
+        .querySelector<HTMLButtonElement>('[data-goal-banner] [data-goal-action="resume"]')
+        ?.click();
+      return true;
+    },
+    { thread: goalThreadId, goal: "Goal moved by host" },
+  );
+  if (!staleGoal) throw new Error("stale goal action did not run");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-objective]")?.textContent?.trim() ===
+        "Goal moved by host" &&
+      document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ===
+        "active",
+    undefined,
+    { timeout: 15000 },
+  );
+  const conflictNotice =
+    (await workspace.locator(".workspace__error").textContent())?.trim() ?? "";
+  if (!conflictNotice.includes("goal changed")) {
+    throw new Error(`stale goal action did not report a conflict: ${conflictNotice}`);
+  }
+
+  // Returning to the threads workspace from another section reconciles again.
+  await workspace.locator('[data-rail="usage"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(".workspace-shell")?.getAttribute("data-section") === "usage",
+    undefined,
+    { timeout: 15000 },
+  );
+  const usageGoal = await hostGoalRequest(
+    workspace,
+    goalThreadId,
+    "set",
+    "Goal after section switch",
+  );
+  if (usageGoal?.response?.ok !== true) {
+    throw new Error(`host goal write during usage failed: ${JSON.stringify(usageGoal)}`);
+  }
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector(".workspace-shell")?.getAttribute("data-section") === "threads",
+    undefined,
+    { timeout: 15000 },
+  );
+  try {
+    await workspace.waitForFunction(
+      () =>
+        document.querySelector("[data-goal-objective]")?.textContent?.trim() ===
+        "Goal after section switch",
+      undefined,
+      { timeout: 15000 },
+    );
+  } catch (caught) {
+    const debug = await workspace.evaluate(async () => ({
+      objective: document.querySelector("[data-goal-objective]")?.textContent ?? null,
+      banner: document.querySelector("[data-goal-banner]")?.getAttribute("data-goal-state") ?? null,
+      section: document.querySelector(".workspace-shell")?.getAttribute("data-section") ?? null,
+      stored: (await chrome.storage.local.get("thread")).thread ?? null,
+    }));
+    throw new Error(`section-switch goal refresh failed: ${JSON.stringify(debug)} (${caught})`);
+  }
+
   // `/goal` in the composer opens the same goal popover.
   await workspace.locator('textarea[name="prompt"]').fill("/g");
   await workspace
@@ -2055,6 +2355,11 @@ try {
         ?.getAttribute("data-goal") === "none",
     undefined,
     { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () => document.activeElement?.getAttribute("data-action") === "open-goal-menu",
+    undefined,
+    { timeout: 5000 },
   );
   const goalAudit = await workspace.evaluate(async () => {
     const reply = await chrome.runtime.sendMessage({
@@ -3162,6 +3467,18 @@ try {
     { timeout: 15000 },
   );
   await waitForSendState(workspace, "ready");
+  // An active goal reaches both the direct turn and the drained queued turn.
+  await workspace.locator('[data-action="open-goal-menu"]').click();
+  await workspace.locator("[data-goal-menu]").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-goal-input]").fill("Queue goal prefix");
+  await workspace.locator('[data-goal-menu] [data-goal-action="set"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-goal-objective]")?.textContent?.trim() ===
+      "Queue goal prefix",
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace.locator('textarea[name="prompt"]').fill("slow queue target");
   await workspace.locator('[data-action="send"]').click();
   await workspace.waitForFunction(
@@ -3270,6 +3587,29 @@ try {
     undefined,
     { timeout: 30000 },
   );
+  const goalQueueDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  try {
+    const readUserText = (needle: string) =>
+      goalQueueDb
+        .query(
+          "select text from messages where role = 'user' and text like ? order by id desc limit 1",
+        )
+        .get(`%${needle}%`) as { text: string } | null;
+    const drainedText = readUserText("queued follow-up")?.text ?? "";
+    if (drainedText !== "[goal: Queue goal prefix]\nqueued follow-up") {
+      throw new Error(`drained queued turn lost the goal prefix: ${drainedText}`);
+    }
+    const directText = readUserText("slow queue target")?.text ?? "";
+    if (directText !== "[goal: Queue goal prefix]\nslow queue target") {
+      throw new Error(`direct turn lost the goal prefix: ${directText}`);
+    }
+  } finally {
+    goalQueueDb.close();
+  }
+  await workspace.locator('[data-goal-banner] [data-goal-action="clear"]').click();
+  await workspace
+    .locator("[data-goal-banner]")
+    .waitFor({ state: "detached", timeout: 15000 });
 
   // Steer and interrupt controls act on the running turn.
   await workspace.waitForFunction(

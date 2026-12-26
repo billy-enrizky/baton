@@ -448,7 +448,11 @@ struct SteerOutcomeRecord {
 
 type SteerOutcomes = Arc<Mutex<Vec<SteerOutcomeRecord>>>;
 
-type PendingDrains = Arc<Mutex<std::collections::HashSet<(String, String)>>>;
+/// Drained turns in flight, keyed by `(thread_id, delivered_text)`. The value is
+/// the queued row's original text: the goal prefix is applied at drain time, so a
+/// refused drain must restore the original text or the next drain would prefix it
+/// a second time.
+type PendingDrains = Arc<Mutex<std::collections::HashMap<(String, String), String>>>;
 
 /// The most recent turn the engine refused before a turn record existed.
 /// `messages` exposes it so a client stops waiting for a turn that will never
@@ -707,19 +711,23 @@ impl EngineLink {
     pub fn submit_queued(
         &self,
         thread_id: &str,
-        text: &str,
+        delivered_text: &str,
+        queued_text: &str,
         permission_mode: crate::types::PermissionMode,
     ) -> bool {
         self.clear_live(thread_id);
         self.clear_turn_rejection(thread_id);
         if let Ok(mut pending) = self.pending_drains.lock() {
-            pending.insert((thread_id.to_string(), text.to_string()));
+            pending.insert(
+                (thread_id.to_string(), delivered_text.to_string()),
+                queued_text.to_string(),
+            );
         }
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
                 display_text: None,
                 thread_id: thread_id.to_string(),
-                text: text.to_string(),
+                text: delivered_text.to_string(),
                 permission_mode,
                 skip_handoff: false,
                 handoff_declined: false,
@@ -1258,14 +1266,14 @@ fn handle_engine_event(sinks: &EngineEventSinks, event: crate::runtime::EngineEv
             reason,
             retry,
         } => {
-            let was_pending = sinks
+            let restored_text = sinks
                 .pending_drains
                 .lock()
                 .map(|mut pending| pending.remove(&(thread_id.clone(), text.clone())))
-                .unwrap_or(false);
-            if was_pending {
+                .unwrap_or(None);
+            if let Some(queued_text) = restored_text {
                 if let Ok(store) = sinks.store.lock() {
-                    let _ = store.enqueue_message(&thread_id, &text);
+                    let _ = store.enqueue_message(&thread_id, &queued_text);
                     let installation = crate::claim::installation_id(&sinks.home)
                         .unwrap_or_else(|| "unclaimed".into());
                     if let Ok(event) = crate::audit::event(
@@ -4359,6 +4367,11 @@ fn thread_config_request(
                 "provider": provider_key.as_str(),
                 "model": model,
                 "effort": effort,
+                "permission_mode": thread.permission_mode.as_str(),
+                "goal": thread.goal.clone(),
+                "goal_paused": thread.goal_paused,
+                "goal_started_at": thread.goal_started_at.clone(),
+                "goal_paused_at": thread.goal_paused_at.clone(),
             }
         }),
     )
@@ -4946,6 +4959,13 @@ fn thread_goal_request(
                 format!("thread-goal args.goal must be at most {MAX_GOAL_CHARS} characters"),
             );
         }
+        if goal.contains(['\r', '\n']) {
+            return error_response(
+                id,
+                "malformed_line",
+                "thread-goal args.goal must be a single line",
+            );
+        }
         Some(goal.to_string())
     } else {
         None
@@ -4963,6 +4983,84 @@ fn thread_goal_request(
             id,
             "not_permitted",
             format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    let Some(ceiling) = crate::types::PermissionMode::parse(&grant.permission_ceiling) else {
+        return error_response(
+            id,
+            "ceiling",
+            "the grant carries an unknown permission ceiling",
+        );
+    };
+    if !thread.permission_mode.within_ceiling(ceiling) {
+        return error_response(
+            id,
+            "ceiling",
+            format!(
+                "thread {} runs with {} above the grant ceiling {ceiling}",
+                thread.id, thread.permission_mode
+            ),
+        );
+    }
+    let mut precondition_mismatch = false;
+    if let Some(expected) = args.get("expected_goal") {
+        precondition_mismatch |= match expected {
+            Value::Null => thread.goal.is_some(),
+            Value::String(goal) => thread.goal.as_deref() != Some(goal.as_str()),
+            _ => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "thread-goal args.expected_goal must be a string or null",
+                )
+            }
+        };
+    }
+    if let Some(expected) = args.get("expected_goal_paused") {
+        precondition_mismatch |= match expected.as_bool() {
+            Some(paused) => thread.goal_paused != paused,
+            None => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "thread-goal args.expected_goal_paused must be a boolean",
+                )
+            }
+        };
+    }
+    if let Some(expected) = args.get("expected_goal_started_at") {
+        precondition_mismatch |= match expected {
+            Value::Null => thread.goal_started_at.is_some(),
+            Value::String(started) => thread.goal_started_at.as_deref() != Some(started.as_str()),
+            _ => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "thread-goal args.expected_goal_started_at must be a string or null",
+                )
+            }
+        };
+    }
+    if let Some(expected) = args.get("expected_goal_paused_at") {
+        precondition_mismatch |= match expected {
+            Value::Null => thread.goal_paused_at.is_some(),
+            Value::String(paused_at) => {
+                thread.goal_paused_at.as_deref() != Some(paused_at.as_str())
+            }
+            _ => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "thread-goal args.expected_goal_paused_at must be a string or null",
+                )
+            }
+        };
+    }
+    if precondition_mismatch {
+        return error_response(
+            id,
+            "conflict",
+            "the goal changed; refresh the thread and try again",
         );
     }
     let (next_goal, next_paused) = match action {
@@ -4989,33 +5087,34 @@ fn thread_goal_request(
         },
         _ => (None, false),
     };
-    let changed = thread.goal != next_goal || thread.goal_paused != next_paused;
-    let clock = match store.set_thread_goal(&thread.id, next_goal.as_deref(), next_paused) {
-        Ok(clock) => clock,
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    let (clock, changed) = match store.set_thread_goal_with_audit(
+        &thread.id,
+        next_goal.as_deref(),
+        next_paused,
+        |previous_goal, previous_paused| {
+            crate::audit::grant_event(
+                &grant.grant_id,
+                &environment,
+                Some(&thread.id),
+                Some(&thread.id),
+                crate::audit::AuditAction::ThreadGoal,
+                &json!({
+                    "thread_id": thread.id,
+                    "action": action,
+                    "previous_goal": previous_goal,
+                    "previous_paused": previous_paused,
+                    "goal": next_goal,
+                    "paused": next_paused,
+                }),
+            )
+        },
+    ) {
+        Ok(result) => result,
         Err(error) => return error_response(id, "internal", error.to_string()),
     };
-    if changed {
-        let environment = engine
-            .map(EnginePool::environment)
-            .unwrap_or_else(|| "unclaimed".into());
-        if let Ok(event) = crate::audit::grant_event(
-            &grant.grant_id,
-            &environment,
-            Some(&thread.id),
-            Some(&thread.id),
-            crate::audit::AuditAction::ThreadGoal,
-            &json!({
-                "thread_id": thread.id,
-                "action": action,
-                "previous_goal": thread.goal,
-                "previous_paused": thread.goal_paused,
-                "goal": next_goal,
-                "paused": next_paused,
-            }),
-        ) {
-            let _ = store.append_audit_event(&event);
-        }
-    }
     response(
         id,
         json!({
@@ -6081,8 +6180,14 @@ fn queue_drain_request(
         &event,
     ) {
         Ok(crate::store::QueueDeleteOutcome::Deleted { message, .. }) => {
-            if !engine.submit_queued(&thread.id, &message.text, thread.permission_mode) {
-                engine.cancel_pending_drain(&thread.id, &message.text);
+            let delivered_text = goal_prefixed_text(&thread, &message.text);
+            if !engine.submit_queued(
+                &thread.id,
+                &delivered_text,
+                &message.text,
+                thread.permission_mode,
+            ) {
+                engine.cancel_pending_drain(&thread.id, &delivered_text);
                 let remaining = store.list_queued_messages(&thread.id).unwrap_or_default();
                 let mut restored = vec![message.text.clone()];
                 restored.extend(remaining.iter().cloned());
@@ -6115,6 +6220,7 @@ fn queue_drain_request(
                     "queue_id": message.id,
                     "drain": true,
                     "text_len": message.text.chars().count(),
+                    "goal": thread.goal.is_some() && !thread.goal_paused,
                 }),
             ) {
                 let _ = store.append_audit_event(&audit);
@@ -10393,6 +10499,7 @@ mod tests {
         assert!(link.submit_queued(
             &thread.id,
             "queued follow-up",
+            "queued follow-up",
             crate::types::PermissionMode::Default
         ));
         assert!(receiver.try_recv().is_ok());
@@ -11057,6 +11164,16 @@ mod tests {
             }),
         );
         assert_eq!(long_goal["error"]["code"], "malformed_line");
+        let multiline_goal = request(
+            &operate,
+            22,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "set", "goal": "ship\nnow"}),
+        );
+        assert_eq!(multiline_goal["error"]["code"], "malformed_line");
+        assert!(multiline_goal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("single line")));
         let unknown = request(
             &operate,
             7,
@@ -11103,6 +11220,30 @@ mod tests {
             unchanged["result"]["thread"]["goal_started_at"],
             set["result"]["thread"]["goal_started_at"]
         );
+        let stale = request(
+            &operate,
+            19,
+            "thread-goal",
+            json!({
+                "thread": &thread.id,
+                "action": "pause",
+                "expected_goal": "an older objective",
+                "expected_goal_paused": false,
+                "expected_goal_started_at": set["result"]["thread"]["goal_started_at"],
+                "expected_goal_paused_at": null,
+            }),
+        );
+        assert_eq!(stale["error"]["code"], "conflict");
+        assert!(stale["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("goal changed")));
+        let bad_expected = request(
+            &operate,
+            23,
+            "thread-goal",
+            json!({"thread": &thread.id, "action": "pause", "expected_goal": 7}),
+        );
+        assert_eq!(bad_expected["error"]["code"], "malformed_line");
 
         let listed = request(&operate, 12, "threads", json!({}));
         let row = listed["result"]["threads"]
@@ -11123,7 +11264,14 @@ mod tests {
             &operate,
             13,
             "thread-goal",
-            json!({"thread": &thread.id, "action": "pause"}),
+            json!({
+                "thread": &thread.id,
+                "action": "pause",
+                "expected_goal": "ship the release",
+                "expected_goal_paused": false,
+                "expected_goal_started_at": set["result"]["thread"]["goal_started_at"],
+                "expected_goal_paused_at": null,
+            }),
         );
         assert_eq!(paused["ok"], true, "{paused}");
         assert_eq!(paused["result"]["thread"]["goal_paused"], true);
@@ -11193,12 +11341,38 @@ mod tests {
         let audit = store.list_audit_events(40).unwrap();
         let goal_events: Vec<_> = audit
             .iter()
-            .filter(|event| event.action == "thread.goal")
+            .filter(|event| {
+                event.action == "thread.goal" && event.thread_id.as_deref() == Some(&thread.id)
+            })
             .collect();
         assert_eq!(goal_events.len(), 4, "{goal_events:?}");
-        assert!(goal_events
-            .iter()
-            .all(|event| event.thread_id.as_deref() == Some(&thread.id)));
+
+        let elevated = scheduled_thread(&store, work.path());
+        store
+            .set_thread_permission_mode(&elevated.id, crate::types::PermissionMode::AcceptEdits)
+            .unwrap();
+        let above_ceiling = request(
+            &operate,
+            20,
+            "thread-goal",
+            json!({"thread": &elevated.id, "action": "set", "goal": "ship it"}),
+        );
+        assert_eq!(above_ceiling["error"]["code"], "ceiling");
+        let mut accept_request = GrantRequest::new(vec![Scope::Read, Scope::Operate]);
+        accept_request.permission_ceiling = crate::types::PermissionMode::AcceptEdits;
+        let accept = mint(&store, home.path(), &accept_request).unwrap();
+        let allowed = request(
+            &accept,
+            21,
+            "thread-goal",
+            json!({"thread": &elevated.id, "action": "set", "goal": "ship it"}),
+        );
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        let audit = store.list_audit_events(40).unwrap();
+        assert!(audit.iter().any(|event| {
+            event.action == "thread.goal"
+                && event.thread_id.as_deref() == Some(elevated.id.as_str())
+        }));
     }
 
     #[test]
@@ -11217,6 +11391,11 @@ mod tests {
             .unwrap();
         let paused = store.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(goal_prefixed_text(&paused, "next"), "next");
+        let error = store
+            .set_thread_goal(&thread.id, Some("two\nlines"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("single line"), "{error}");
     }
 
     #[cfg(unix)]
@@ -12003,6 +12182,10 @@ exit 1
             )
         };
 
+        store
+            .set_thread_goal(&thread.id, Some("ship the release"), false)
+            .unwrap();
+
         let denied = request(
             &read,
             1,
@@ -12049,6 +12232,11 @@ exit 1
         assert_eq!(switched["result"]["thread"]["provider"], "claude");
         assert_eq!(switched["result"]["thread"]["model"], "claude-opus-5-5");
         assert_eq!(switched["result"]["thread"]["effort"], "high");
+        assert_eq!(switched["result"]["thread"]["permission_mode"], "default");
+        assert_eq!(switched["result"]["thread"]["goal"], "ship the release");
+        assert_eq!(switched["result"]["thread"]["goal_paused"], false);
+        assert!(switched["result"]["thread"]["goal_started_at"].is_string());
+        assert!(switched["result"]["thread"]["goal_paused_at"].is_null());
         let stored = store.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(stored.provider_key.as_str(), "claude");
         assert_eq!(stored.current_model.as_deref(), Some("claude-opus-5-5"));
@@ -13638,6 +13826,309 @@ exit 1
                 .count(),
             2
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queue_drain_prefixes_an_active_goal_and_keeps_the_queued_text() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "goal queue".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let pending_drains = link.pending_drains.clone();
+        let engine = EnginePool::from_link(link);
+        let request = |id: u64, command: &str, args: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                operate.summary.grant_id, operate.secret
+            )
+        };
+
+        let add = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                1,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"follow up","idempotency_key":"goal-queue-add"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(add["ok"], true, "{add}");
+        store
+            .set_thread_goal(&thread.id, Some("ship the release"), false)
+            .unwrap();
+
+        let drained = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                2,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"goal-queue-drain"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(drained["ok"], true, "{drained}");
+        assert_eq!(drained["result"]["drained"], true);
+        assert_eq!(
+            drained["result"]["text"], "follow up",
+            "the response reports the queued text, not the delivered prefix"
+        );
+        assert!(
+            store.list_queued_messages(&thread.id).unwrap().is_empty(),
+            "a drain removes the queued row once"
+        );
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit { text, .. }) => {
+                assert_eq!(text, "[goal: ship the release]\nfollow up");
+            }
+            other => panic!(
+                "expected a queued submit, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
+        assert_eq!(
+            pending_drains
+                .lock()
+                .unwrap()
+                .get(&(
+                    thread.id.clone(),
+                    "[goal: ship the release]\nfollow up".to_string(),
+                ))
+                .map(String::as_str),
+            Some("follow up"),
+            "the pending drain keeps the queued text so a refused drain restores it"
+        );
+
+        store
+            .set_thread_goal(&thread.id, Some("ship the release"), true)
+            .unwrap();
+        let add_paused = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                3,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"paused follow up","idempotency_key":"goal-queue-add-paused"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(add_paused["ok"], true, "{add_paused}");
+        let drained_paused = handle_socket_line(
+            &store,
+            home.path(),
+            &request(
+                4,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"goal-queue-drain-paused"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(drained_paused["ok"], true, "{drained_paused}");
+        assert_eq!(drained_paused["result"]["text"], "paused follow up");
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit { text, .. }) => {
+                assert_eq!(text, "paused follow up", "a paused goal adds no prefix");
+            }
+            other => panic!(
+                "expected a queued submit, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_goal_prefixed_drain_restores_the_queued_text_and_prefixes_once() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (home_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = home_dir.path();
+        let root = tempfile::tempdir().unwrap();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "goal queue retry".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let operate = mint(
+            &store.lock().unwrap(),
+            home,
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let sinks = EngineEventSinks {
+            steer_outcomes: link.steer_outcomes.clone(),
+            pending_drains: link.pending_drains.clone(),
+            turn_rejections: link.turn_rejections.clone(),
+            store: store.clone(),
+            home: home.to_path_buf(),
+        };
+        let engine = EnginePool::from_link(link);
+        let request = |id: u64, command: &str, args: &str| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                operate.summary.grant_id, operate.secret
+            )
+        };
+
+        let add = handle_socket_line(
+            &store.lock().unwrap(),
+            home,
+            &request(
+                1,
+                "queue-add",
+                &format!(
+                    r#"{{"thread":"{}","text":"follow up","idempotency_key":"goal-queue-retry-add"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(add["ok"], true, "{add}");
+        store
+            .lock()
+            .unwrap()
+            .set_thread_goal(&thread.id, Some("ship the release"), false)
+            .unwrap();
+
+        let first = handle_socket_line(
+            &store.lock().unwrap(),
+            home,
+            &request(
+                2,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"goal-queue-retry-drain-1"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(first["result"]["drained"], true, "{first}");
+        let delivered = match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit { text, .. }) => text,
+            other => panic!(
+                "expected a queued submit, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        };
+        assert_eq!(delivered, "[goal: ship the release]\nfollow up");
+
+        // The engine refused the drained turn (for example, the previous turn
+        // still owns the thread). The queue must get its original text back.
+        handle_engine_event(
+            &sinks,
+            crate::runtime::EngineEvent::TurnRejected {
+                thread_id: thread.id.clone(),
+                text: delivered,
+                reason: "a turn is already running for this thread".into(),
+                retry: false,
+            },
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread.id)
+                .unwrap(),
+            vec!["follow up".to_string()],
+            "the refused drain restores the queued text without the goal prefix"
+        );
+
+        let second = handle_socket_line(
+            &store.lock().unwrap(),
+            home,
+            &request(
+                3,
+                "queue-drain",
+                &format!(
+                    r#"{{"thread":"{}","idempotency_key":"goal-queue-retry-drain-2"}}"#,
+                    thread.id
+                ),
+            ),
+            Some(&engine),
+        );
+        assert_eq!(second["result"]["drained"], true, "{second}");
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit { text, .. }) => {
+                assert_eq!(
+                    text, "[goal: ship the release]\nfollow up",
+                    "the second drain prefixes the restored text exactly once"
+                );
+            }
+            other => panic!(
+                "expected a queued submit, got {}",
+                if other.is_ok() {
+                    "another command"
+                } else {
+                    "no command"
+                }
+            ),
+        }
     }
 
     #[cfg(unix)]

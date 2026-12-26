@@ -138,6 +138,17 @@ pub enum ArchiveOutcome {
     NotFound,
 }
 
+/// Why a delete did or did not remove a thread. A thread with live work is
+/// refused before any row is touched, because another process is writing to
+/// it. Queued messages do not block: nothing should run after the user deletes
+/// the session, so they are deleted with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    Deleted { ids: Vec<String> },
+    NotFound,
+    OpenWork(ThreadOpenWork),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinMoveOutcome {
     Moved,
@@ -3998,6 +4009,126 @@ impl BatonStore {
         };
         transaction.commit()?;
         Ok(outcome)
+    }
+
+    /// Permanently deletes a thread and every saved side chat below it, with
+    /// every row those threads own. The open-work check, the deletes, and the
+    /// optional audit row share one immediate transaction, so another process
+    /// cannot start a turn on a thread halfway through its deletion.
+    pub fn delete_thread(&self, id: &str) -> Result<DeleteOutcome> {
+        self.delete_thread_in(id, None)
+    }
+
+    /// Same as `delete_thread`, and records `event` in the same transaction.
+    /// A refused or missing thread records nothing.
+    pub fn delete_thread_with_audit(
+        &self,
+        id: &str,
+        event: &NewAuditEvent,
+    ) -> Result<DeleteOutcome> {
+        self.delete_thread_in(id, Some(event))
+    }
+
+    fn delete_thread_in(&self, id: &str, event: Option<&NewAuditEvent>) -> Result<DeleteOutcome> {
+        let transaction = self.write()?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            transaction.commit()?;
+            return Ok(DeleteOutcome::NotFound);
+        }
+
+        // Saved side chats go with their source. Follow sources transitively
+        // and keep a visited set so a corrupt cycle cannot loop forever.
+        let mut ids = vec![id.to_string()];
+        let mut index = 0;
+        while index < ids.len() {
+            let current = ids[index].clone();
+            index += 1;
+            let children: Vec<String> = transaction
+                .prepare("SELECT thread_id FROM side_chats WHERE source_thread_id = ?")?
+                .query_map(params![current], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for child in children {
+                if !ids.contains(&child) {
+                    ids.push(child);
+                }
+            }
+        }
+
+        for target in &ids {
+            if let Some(work) = Self::thread_open_work_on(&transaction, target, true)? {
+                transaction.commit()?;
+                return Ok(DeleteOutcome::OpenWork(work));
+            }
+        }
+
+        let mut cwds = Vec::new();
+        for target in &ids {
+            let cwd: Option<String> = transaction
+                .query_row(
+                    "SELECT cwd FROM threads WHERE id = ?",
+                    params![target],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(cwd) = cwd {
+                cwds.push((target.clone(), cwd));
+            }
+            // Orchestration tasks keep their history; the link to a deleted
+            // thread must not point at nothing.
+            transaction.execute(
+                "UPDATE orchestration_tasks SET thread_id = NULL WHERE thread_id = ?",
+                params![target],
+            )?;
+            for table in [
+                "turns",
+                "provider_sessions",
+                "thread_profiles",
+                "live_replies",
+                "messages",
+                "review_notes",
+                "review_viewed",
+                "queued_messages",
+                "queue_edit_drafts",
+                "subagents",
+                "notifications",
+                "side_chats",
+                "checkpoints",
+                "native_rewinds",
+                "usage",
+                "plans",
+                "idempotent_requests",
+                "schedules",
+                "schedule_runs",
+                "pending_resumes",
+                "turn_auto_continuations",
+            ] {
+                transaction.execute(
+                    &format!("DELETE FROM {table} WHERE thread_id = ?"),
+                    params![target],
+                )?;
+            }
+            transaction.execute("DELETE FROM threads WHERE id = ?", params![target])?;
+        }
+
+        if let Some(event) = event {
+            let created_at = now_iso();
+            Self::insert_audit_event_in(&transaction, event, &created_at)?;
+        }
+        transaction.commit()?;
+
+        // Git refs live outside the database transaction. Cleanup is best
+        // effort so a deleted checkout or repository cannot keep a session
+        // alive after the row is gone.
+        for (target, cwd) in &cwds {
+            crate::checkpoints::remove_thread_checkpoint_refs(Path::new(cwd), target);
+        }
+
+        Ok(DeleteOutcome::Deleted { ids })
     }
 
     pub fn clear_thread_snooze(&self, id: &str) -> Result<bool> {
@@ -13654,6 +13785,503 @@ CREATE TABLE audit_events (
         let archived = store.list_threads_all(None).unwrap().remove(0);
         assert_eq!(archived.id, thread_id);
         assert!(archived.archived_at.is_some());
+    }
+
+    const THREAD_OWNED_TABLES: &[&str] = &[
+        "turns",
+        "provider_sessions",
+        "thread_profiles",
+        "live_replies",
+        "messages",
+        "review_notes",
+        "review_viewed",
+        "queued_messages",
+        "queue_edit_drafts",
+        "subagents",
+        "notifications",
+        "side_chats",
+        "checkpoints",
+        "usage",
+        "plans",
+        "idempotent_requests",
+        "schedules",
+        "schedule_runs",
+        "pending_resumes",
+        "turn_auto_continuations",
+    ];
+
+    fn seed_thread_owned_rows(store: &BatonStore, id: &str) {
+        let now = "2026-01-01T00:00:00Z";
+        let db = &store.db;
+        db.execute(
+            "INSERT INTO turns (thread_id, turn, provider, phase, started_at) VALUES (?1, 1, 'codex', 'completed', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO provider_sessions (thread_id, provider, native_session_id, updated_at) VALUES (?1, 'codex', 'native', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO thread_profiles (thread_id, provider, profile, updated_at) VALUES (?1, 'codex', 'default', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO live_replies (thread_id, text, updated_at) VALUES (?1, 'live', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages (thread_id, turn, role, text, created_at) VALUES (?1, 1, 'user', 'hi', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO review_notes (thread_id, turn, path, line, added, body, diff_fingerprint, created_at) VALUES (?1, 1, 'a.rs', 1, 1, 'note', 'fp', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO review_viewed (thread_id, turn, path, diff_fingerprint, viewed_at) VALUES (?1, 1, 'a.rs', 'fp', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO queued_messages (thread_id, text, created_at) VALUES (?1, 'queued', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO queue_edit_drafts (thread_id, queue_id, body, updated_at) VALUES (?1, 1, 'draft', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO subagents (thread_id, turn, provider, name, status, started_at) VALUES (?1, 1, 'codex', 'worker', 'done', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO notifications (thread_id, kind, message, created_at) VALUES (?1, 'done', 'finished', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO side_chats (thread_id, source_thread_id, created_at) VALUES (?1, 'source', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO checkpoints (thread_id, turn, git_ref, created_at) VALUES (?1, 1, 'refs/baton/checkpoints/x/1', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO usage (thread_id, turn, provider, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, created_at) VALUES (?1, 1, 'codex', 1, 2, 0, 0, ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO plans (thread_id, provider, entries, updated_at) VALUES (?1, 'codex', '[]', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO idempotent_requests (key, operation, thread_id, response, created_at) VALUES (?1 || '-key', 'turn.submit', ?1, '{}', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO schedules (id, thread_id, prompt, expression, next_run_at, created_at) VALUES (?1 || '-sched', ?1, 'run', '0 * * * *', ?2, ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO schedule_runs (id, schedule_id, thread_id, trigger, status, created_at) VALUES (?1 || '-run', ?1 || '-sched', ?1, 'manual', 'ok', ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pending_resumes (thread_id, turn, provider, prompt, due_at, reset_stamp, created_at) VALUES (?1, 1, 'codex', 'resume', 1, 1, ?2)",
+            params![id, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO turn_auto_continuations (thread_id, turn, created_at) VALUES (?1, 1, ?2)",
+            params![id, now],
+        )
+        .unwrap();
+    }
+
+    fn count_thread_rows(store: &BatonStore, table: &str, id: &str) -> i64 {
+        store
+            .db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE thread_id = ?"),
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn delete_thread_removes_every_owned_row_and_keeps_unrelated_threads() {
+        let store = BatonStore::memory().unwrap();
+        let doomed = thread_for_archive(&store, "doomed");
+        let kept = thread_for_archive(&store, "kept");
+        let side = store
+            .create_thread_with_id(
+                NewThread {
+                    title: "side".to_string(),
+                    cwd: "/tmp/archive-test".to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                },
+                "side-child".to_string(),
+            )
+            .unwrap();
+        seed_thread_owned_rows(&store, &doomed.id);
+        seed_thread_owned_rows(&store, &kept.id);
+        store.mark_side_chat(&side.id, &doomed.id).unwrap();
+
+        // Shared, non-thread-owned rows must survive deletion.
+        store
+            .db
+            .execute(
+                "INSERT INTO prompt_history (cwd, text, created_at) VALUES ('/tmp/archive-test', 'prompt', 'now')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO memories (scope, cwd, text, created_at, updated_at) VALUES ('project', '/tmp/archive-test', 'memory', 'now', 'now')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO recent_files (project_path, path, picked_at) VALUES ('/tmp/archive-test', 'a.rs', 'now')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO projects (root, name, added_at, last_opened_at) VALUES ('/tmp/archive-test', 'test', 'now', 'now')",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.delete_thread(&doomed.id).unwrap(),
+            DeleteOutcome::Deleted {
+                ids: vec![doomed.id.clone(), side.id.clone()],
+            }
+        );
+        assert!(store.get_thread(&doomed.id).unwrap().is_none());
+        assert!(store.get_thread(&side.id).unwrap().is_none());
+        assert!(store.get_thread(&kept.id).unwrap().is_some());
+        for table in THREAD_OWNED_TABLES {
+            assert_eq!(
+                count_thread_rows(&store, table, &doomed.id),
+                0,
+                "{table} kept a deleted thread row"
+            );
+            assert_eq!(
+                count_thread_rows(&store, table, &kept.id),
+                1,
+                "{table} deleted an unrelated thread row"
+            );
+        }
+        assert_eq!(count_thread_rows(&store, "side_chats", &side.id), 0);
+        // Native rewinds are open work, so the refusal test owns that path.
+        assert_eq!(count_thread_rows(&store, "native_rewinds", &doomed.id), 0);
+        assert!(store.list_audit_events(10).unwrap().is_empty());
+
+        let count = |table: &str| -> i64 {
+            store
+                .db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count("prompt_history"), 1);
+        assert_eq!(count("memories"), 1);
+        assert_eq!(count("recent_files"), 1);
+        assert_eq!(count("projects"), 1);
+        assert_eq!(
+            store.delete_thread(&doomed.id).unwrap(),
+            DeleteOutcome::NotFound,
+            "a deleted thread cannot be deleted twice"
+        );
+    }
+
+    #[test]
+    fn delete_thread_removes_side_chats_transitively_and_tolerates_cycles() {
+        let store = BatonStore::memory().unwrap();
+        let parent = thread_for_archive(&store, "parent");
+        let child = thread_for_archive(&store, "child");
+        let grandchild = thread_for_archive(&store, "grandchild");
+        let elsewhere = thread_for_archive(&store, "elsewhere");
+        let source = thread_for_archive(&store, "source");
+        let kept_side = thread_for_archive(&store, "kept-side");
+        store.mark_side_chat(&child.id, &parent.id).unwrap();
+        store.mark_side_chat(&grandchild.id, &child.id).unwrap();
+        // Corrupt cycle: parent is also recorded as a side chat of its own
+        // grandchild. The deletion walk must still terminate.
+        store.mark_side_chat(&parent.id, &grandchild.id).unwrap();
+        store.mark_side_chat(&kept_side.id, &elsewhere.id).unwrap();
+
+        let outcome = store.delete_thread(&parent.id).unwrap();
+        let DeleteOutcome::Deleted { ids } = outcome else {
+            panic!("expected deletion, got {outcome:?}");
+        };
+        assert_eq!(
+            ids,
+            vec![parent.id.clone(), child.id.clone(), grandchild.id.clone()]
+        );
+        assert!(store.get_thread(&elsewhere.id).unwrap().is_some());
+        assert!(store.get_thread(&source.id).unwrap().is_some());
+        assert!(store.get_thread(&kept_side.id).unwrap().is_some());
+        assert_eq!(count_thread_rows(&store, "side_chats", &kept_side.id), 1);
+
+        // Deleting a side chat leaves its source alone.
+        assert_eq!(
+            store.delete_thread(&kept_side.id).unwrap(),
+            DeleteOutcome::Deleted {
+                ids: vec![kept_side.id.clone()],
+            }
+        );
+        assert!(store.get_thread(&elsewhere.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_thread_refuses_open_work_but_purges_queued_messages() {
+        let store = BatonStore::memory().unwrap();
+
+        let queued = thread_for_archive(&store, "queued");
+        store.enqueue_message(&queued.id, "later").unwrap();
+        assert!(matches!(
+            store.delete_thread(&queued.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+
+        let running = thread_for_archive(&store, "running");
+        store
+            .start_turn_record(&running.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        assert_eq!(
+            store.delete_thread(&running.id).unwrap(),
+            DeleteOutcome::OpenWork(ThreadOpenWork::Turn)
+        );
+        assert!(store.get_thread(&running.id).unwrap().is_some());
+        store
+            .finish_turn_record(&running.id, 1, crate::types::TurnPhase::Completed, None)
+            .unwrap();
+        assert!(matches!(
+            store.delete_thread(&running.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+
+        let rewind = thread_for_archive(&store, "rewind");
+        store
+            .db
+            .execute(
+                "INSERT INTO native_rewinds (thread_id, provider, turn, created_at) VALUES (?1, 'codex', 1, 'now')",
+                params![rewind.id],
+            )
+            .unwrap();
+        assert_eq!(
+            store.delete_thread(&rewind.id).unwrap(),
+            DeleteOutcome::OpenWork(ThreadOpenWork::NativeRewind)
+        );
+        store
+            .db
+            .execute(
+                "DELETE FROM native_rewinds WHERE thread_id = ?",
+                params![rewind.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.delete_thread(&rewind.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+
+        let orchestrated = thread_for_archive(&store, "orchestrated");
+        store
+            .db
+            .execute(
+                "INSERT INTO orchestration_runs (id, goal, coordinator_provider, coordinator_model, plan_json, status, created_at) VALUES ('run-1', 'goal', 'codex', 'gpt', '{}', 'running', 'now')",
+                [],
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO orchestration_tasks (id, run_id, title, provider, model, prompt, thread_id, status, created_at) VALUES ('task-1', 'run-1', 'task', 'codex', 'gpt', 'do it', ?1, 'running', 'now')",
+                params![orchestrated.id],
+            )
+            .unwrap();
+        assert_eq!(
+            store.delete_thread(&orchestrated.id).unwrap(),
+            DeleteOutcome::OpenWork(ThreadOpenWork::Orchestration)
+        );
+        store
+            .db
+            .execute(
+                "UPDATE orchestration_runs SET status = 'completed' WHERE id = 'run-1'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.delete_thread(&orchestrated.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+        let linked: Option<String> = store
+            .db
+            .query_row(
+                "SELECT thread_id FROM orchestration_tasks WHERE id = 'task-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            linked.is_none(),
+            "the task keeps history without a dangling thread link"
+        );
+        assert_eq!(
+            store.delete_thread("missing").unwrap(),
+            DeleteOutcome::NotFound
+        );
+    }
+
+    fn delete_event(thread_id: &str) -> NewAuditEvent {
+        crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "test-env",
+            Some(thread_id),
+            Some(thread_id),
+            crate::audit::AuditAction::ThreadDelete,
+            &serde_json::json!({"title": "doomed"}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn delete_thread_with_audit_is_atomic() {
+        let store = BatonStore::memory().unwrap();
+        let doomed = thread_for_archive(&store, "doomed");
+        let outcome = store
+            .delete_thread_with_audit(&doomed.id, &delete_event(&doomed.id))
+            .unwrap();
+        assert!(matches!(outcome, DeleteOutcome::Deleted { .. }));
+        let events = store.list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "thread.delete");
+        assert_eq!(events[0].scope, "operate");
+        assert_eq!(events[0].actor, crate::audit::TUI_ACTOR);
+        assert_eq!(events[0].target.as_deref(), Some(doomed.id.as_str()));
+        assert_eq!(events[0].thread_id.as_deref(), Some(doomed.id.as_str()));
+
+        let busy = thread_for_archive(&store, "busy");
+        store
+            .start_turn_record(&busy.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .delete_thread_with_audit(&busy.id, &delete_event(&busy.id))
+                .unwrap(),
+            DeleteOutcome::OpenWork(ThreadOpenWork::Turn)
+        );
+        assert_eq!(
+            store
+                .delete_thread_with_audit("missing", &delete_event("missing"))
+                .unwrap(),
+            DeleteOutcome::NotFound
+        );
+        assert_eq!(
+            store.list_audit_events(10).unwrap().len(),
+            1,
+            "a refused delete records no audit row"
+        );
+        assert!(store.get_thread(&busy.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_thread_removes_checkpoint_refs_from_the_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let store = BatonStore::memory().unwrap();
+        let doomed = store
+            .create_thread(NewThread {
+                title: "doomed".to_string(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let kept = store
+            .create_thread(NewThread {
+                title: "kept".to_string(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        crate::checkpoints::capture_checkpoint(root.path(), &doomed.id, 1).unwrap();
+        let start = crate::checkpoints::checkpoint_start_ref(&doomed.id, 1);
+        crate::checkpoints::capture_checkpoint_at(root.path(), &start, "start").unwrap();
+        crate::checkpoints::capture_checkpoint(root.path(), &kept.id, 1).unwrap();
+
+        assert!(matches!(
+            store.delete_thread(&doomed.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+        let refs = std::process::Command::new("git")
+            .args([
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/baton/checkpoints/",
+            ])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        let refs = String::from_utf8_lossy(&refs.stdout);
+        assert!(!refs.contains(&doomed.id), "{refs}");
+        assert!(refs.contains(&kept.id), "{refs}");
+    }
+
+    #[test]
+    fn delete_thread_outside_a_repository_still_deletes() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "no-repo".to_string(),
+                cwd: "/nonexistent/baton-delete-test/repo".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            store.delete_thread(&thread.id).unwrap(),
+            DeleteOutcome::Deleted { .. }
+        ));
+        assert!(store.get_thread(&thread.id).unwrap().is_none());
     }
 
     #[test]

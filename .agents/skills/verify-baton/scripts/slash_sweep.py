@@ -29,6 +29,7 @@ COMMANDS = [
     ("/help", ["Type what you want to do"]),
     ("/archive", ["send a message before archiving this thread"]),
     ("/unarchive", ["send a message before unarchiving this thread"]),
+    ("/delete", ["send a message before deleting this thread"]),
     ("/snooze", ["send a message before snoozing this thread"]),
     ("/changes", ["no diff recorded yet"]),
     ("/limits", ["no rate-limit data"]),

@@ -87,6 +87,7 @@ import {
   withAttachmentMarkers,
   type PendingAttachment,
 } from "./attachments";
+import { SurfaceIcon } from "./SurfaceIcon";
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
 import { filterProjects } from "./projects";
@@ -127,6 +128,7 @@ import {
   checkStatusTone,
   formatGhAuthSummary,
   formatPushTargetLabel,
+  overallChecksTone,
   summarizeChecks,
 } from "./checksModel";
 import { freshTurnRejection, turnRejectionNotice } from "./turnRejection";
@@ -769,7 +771,9 @@ export function App() {
   const [openBrowserMessage, setOpenBrowserMessage] = useState<string | null>(null);
   const [browserError, setBrowserError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const rightTabListRef = useRef<HTMLDivElement>(null);
   const workerRun = runs.find((run) => run.id === workerRunId) ?? null;
+  const checksTabTone = overallChecksTone(checksReport?.checks);
   const rightTabs = [
     ...RIGHT_TABS,
     ...(sideThread
@@ -3058,6 +3062,10 @@ export function App() {
     if (event.key === "ArrowRight") next = (index + 1) % rightTabs.length;
     else if (event.key === "ArrowLeft") {
       next = (index - 1 + rightTabs.length) % rightTabs.length;
+    } else if (event.key === "Home") {
+      next = 0;
+    } else if (event.key === "End") {
+      next = rightTabs.length - 1;
     } else {
       return;
     }
@@ -3065,10 +3073,19 @@ export function App() {
     const tab = rightTabs[next];
     if (!tab) return;
     openRightTab(tab.id);
-    document
-      .querySelector<HTMLButtonElement>(`[data-right-tab="${tab.id}"]`)
-      ?.focus();
+    const target = rightTabListRef.current?.querySelector<HTMLButtonElement>(
+      `[data-right-tab="${tab.id}"]`,
+    );
+    target?.focus();
+    target?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
+
+  useEffect(() => {
+    if (!rightPanelOpen) return;
+    rightTabListRef.current
+      ?.querySelector<HTMLButtonElement>(`[data-right-tab="${rightPanelTab}"]`)
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [rightPanelOpen, rightPanelTab]);
 
   function beginRightResize(event: PointerEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -4406,10 +4423,13 @@ export function App() {
             </div>
             <button
               type="button"
+              className="icon-button workers__close"
               data-action="close-workers"
+              aria-label="Close workers"
+              title="Close workers"
               onClick={closeWorkerRun}
             >
-              Close
+              <Cross2Icon aria-hidden width={14} height={14} />
             </button>
           </div>
           {workerPaneTasks(workerRun.tasks).length === 0 ? (
@@ -4479,10 +4499,13 @@ export function App() {
             <h2 id="side-thread-heading">{sideThread.title || "Side chat"}</h2>
             <button
               type="button"
+              className="icon-button"
               data-action="close-side-thread"
+              aria-label="Close side chat"
+              title="Close side chat"
               onClick={closeSideThread}
             >
-              Close
+              <Cross2Icon aria-hidden width={14} height={14} />
             </button>
           </div>
           {sideBusy ? (
@@ -4782,7 +4805,10 @@ export function App() {
           <pre data-checkpoint-diff>{checkpointDiff.diff || "No changes."}</pre>
         ) : null}
         <details className="commit-box" data-commit-section>
-          <summary>Commit changes</summary>
+          <summary>
+            <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
+            <span>Commit changes</span>
+          </summary>
           <div className="commit-box__body">
             <label>
               Commit message
@@ -4860,7 +4886,10 @@ export function App() {
           </div>
         </details>
         <details className="commit-box" data-push-pr-section>
-          <summary>Push and Pull Request</summary>
+          <summary>
+            <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
+            <span>Push and Pull Request</span>
+          </summary>
           <div className="commit-box__body">
             <label>
               Remote target
@@ -5091,7 +5120,10 @@ export function App() {
         {checksReport?.pr ? (
           <div className="checks__actions">
             <details className="commit-box" data-pr-review-section>
-              <summary>Review pull request</summary>
+              <summary>
+                <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
+                <span>Review pull request</span>
+              </summary>
               <div className="commit-box__body">
                 <label>
                   Decision
@@ -5181,7 +5213,10 @@ export function App() {
               </div>
             </details>
             <details className="commit-box" data-pr-merge-section>
-              <summary>Merge pull request</summary>
+              <summary>
+                <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
+                <span>Merge pull request</span>
+              </summary>
               <div className="commit-box__body">
                 <label>
                   Merge method
@@ -6226,6 +6261,7 @@ export function App() {
       {!homeView && workspaceSection === "threads" && localImport && hasLocalImport ? (
         <details className="local-import" data-local-details>
           <summary>
+            <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
             <span className="local-import__summary-row">
               <span>Local import</span>
               <span className="local-import__summary" data-local-import>
@@ -6926,7 +6962,8 @@ export function App() {
                 {localImport.mcp_skipped.length > 0 ? (
                   <details className="skills-mcp__more" data-mcp-skipped>
                     <summary>
-                      {countLabel(localImport.mcp_skipped.length, "skipped server")}
+                      <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
+                      <span>{countLabel(localImport.mcp_skipped.length, "skipped server")}</span>
                     </summary>
                     <ul className="skills-mcp__list">
                       {localImport.mcp_skipped.map((entry) => (
@@ -8496,6 +8533,7 @@ export function App() {
       {!homeView && workspaceSection === "threads" ? (
         <details className="quick-commands" data-quick-commands>
           <summary>
+            <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
             <span className="quick-commands__summary-row">
               <span>Quick commands</span>
               <span className="quick-commands__summary">
@@ -8574,379 +8612,402 @@ export function App() {
         onDrop={handleComposerDrop}
       >
         <h2 id="composer-heading">New turn</h2>
-        {composerDragActive ? (
-          <p className="composer__drop-hint" data-drop-hint role="status">
-            Drop files to attach
-          </p>
-        ) : null}
-        {authNotice ? (
-          <div
-            className="composer__auth-banner"
-            role="status"
-            data-auth-banner={authNotice.kind}
-          >
-            <ExclamationTriangleIcon aria-hidden width={14} height={14} />
-            <span className="composer__auth-message">{authNotice.message}</span>
-            <button
-              type="button"
-              data-action="auth-banner-action"
-              onClick={() => resolveAuthNotice(authNotice)}
+        <div className="composer__inner">
+          {authNotice ? (
+            <div
+              className="composer__auth-banner"
+              role="status"
+              data-auth-banner={authNotice.kind}
             >
-              {authNotice.actionLabel}
-            </button>
-          </div>
-        ) : null}
-        {attachments.length > 0 ? (
-          <ul className="composer__attachments" data-attachments aria-label="Attachments">
-            {attachments.map((attachment) => (
-              <li
-                key={attachment.path}
-                className="composer__attachment"
-                data-attachment={attachment.kind}
-                title={attachment.path}
+              <ExclamationTriangleIcon aria-hidden width={14} height={14} />
+              <span className="composer__auth-message">{authNotice.message}</span>
+              <button
+                type="button"
+                data-action="auth-banner-action"
+                onClick={() => resolveAuthNotice(authNotice)}
               >
-                {attachment.kind === "image" ? (
-                  <ImageIcon aria-hidden width={12} height={12} />
-                ) : (
-                  <FileTextIcon aria-hidden width={12} height={12} />
-                )}
-                <span className="composer__attachment-name">{attachment.name}</span>
-                <button
-                  type="button"
-                  className="composer__attachment-remove"
-                  data-action="remove-attachment"
-                  aria-label={`Remove ${attachment.name}`}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => removeAttachment(attachment.path)}
-                >
-                  <Cross2Icon aria-hidden width={10} height={10} />
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        {!homeView && thread ? (
-          <WorkerDock
-            key={thread.id}
-            subagents={subagents}
-            threadId={thread.id}
-            nowMs={turnClock}
-            selectedKey={selectedSubagent ? subagentKey(selectedSubagent) : null}
-            onOpen={(subagent) => setSelectedSubagent(subagent)}
-          />
-        ) : null}
-        <label className="composer__prompt">
-          <span className="sr-only">Prompt</span>
-          <div
-            className="composer__field"
-            data-composer-input
-            data-expanded={composerExpanded ? "true" : "false"}
-          >
-            <textarea
-              ref={promptRef}
-              name="prompt"
-              rows={composerFieldRows(composerExpanded, prompt)}
-              value={prompt}
-              placeholder="Ask anything, @ files, $ skills, / commands"
-              onFocus={() => setComposerExpanded(true)}
-              onClick={(event) => {
-                setComposerExpanded(true);
-                setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
-              }}
-              onSelect={(event) => {
-                setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
-              }}
-              onKeyUp={(event) => {
-                setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
-              }}
-              onBlur={() => {
-                if (!prompt.trim() && attachments.length === 0) setComposerExpanded(false);
-              }}
-              onChange={(event) => {
-                const text = event.target.value;
-                setPrompt(text);
-                setPromptCursor(event.target.selectionStart ?? text.length);
-                saveDraft(thread?.id ?? "new", text);
-              }}
-              onKeyDown={(event) => {
-                if (mentionOpen && mentionFiles.length > 0) {
-                  if (event.key === "ArrowDown") {
-                    event.preventDefault();
-                    setMentionIndex((index) => (index + 1) % mentionFiles.length);
-                    return;
-                  }
-                  if (event.key === "ArrowUp") {
-                    event.preventDefault();
-                    setMentionIndex(
-                      (index) => (index - 1 + mentionFiles.length) % mentionFiles.length,
-                    );
-                    return;
-                  }
-                  if (event.key === "Enter" || event.key === "Tab") {
-                    const target = mentionFiles[mentionIndex];
-                    if (target) {
+                {authNotice.actionLabel}
+              </button>
+            </div>
+          ) : null}
+          {retryFirst && !turnRunning ? (
+            <div className="composer__retry" role="alert">
+              <ExclamationTriangleIcon
+                aria-hidden
+                width={14}
+                height={14}
+                className="composer__retry-icon"
+              />
+              <span className="composer__retry-text">
+                {retryFirst.error_preview ?? retryFirst.phase}
+              </span>
+              <button
+                type="button"
+                data-action="retry-turn"
+                onClick={() => void retryTurn(retryFirst.turn)}
+              >
+                Retry turn {retryFirst.turn}
+              </button>
+            </div>
+          ) : null}
+          {turnRunning ? (
+            <div className="composer__turn-actions">
+              <button
+                type="button"
+                data-action="steer"
+                onClick={() => void steerRunning()}
+                disabled={!prompt.trim() || steerBusy}
+              >
+                Steer running turn
+              </button>
+              <button
+                type="button"
+                data-action="interrupt"
+                onClick={() => void interruptRunning()}
+                disabled={steerBusy}
+              >
+                Interrupt
+              </button>
+            </div>
+          ) : null}
+          {!homeView && thread ? (
+            <WorkerDock
+              key={thread.id}
+              subagents={subagents}
+              threadId={thread.id}
+              nowMs={turnClock}
+              selectedKey={selectedSubagent ? subagentKey(selectedSubagent) : null}
+              onOpen={(subagent) => setSelectedSubagent(subagent)}
+            />
+          ) : null}
+          <div className="composer__card" data-composer-card>
+            {composerDragActive ? (
+              <p className="composer__drop-hint" data-drop-hint role="status">
+                Drop files to attach
+              </p>
+            ) : null}
+            {attachments.length > 0 ? (
+              <ul className="composer__attachments" data-attachments aria-label="Attachments">
+                {attachments.map((attachment) => (
+                  <li
+                    key={attachment.path}
+                    className="composer__attachment"
+                    data-attachment={attachment.kind}
+                    title={attachment.path}
+                  >
+                    {attachment.kind === "image" ? (
+                      <ImageIcon aria-hidden width={12} height={12} />
+                    ) : (
+                      <FileTextIcon aria-hidden width={12} height={12} />
+                    )}
+                    <span className="composer__attachment-name">{attachment.name}</span>
+                    <button
+                      type="button"
+                      className="composer__attachment-remove"
+                      data-action="remove-attachment"
+                      aria-label={`Remove ${attachment.name}`}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => removeAttachment(attachment.path)}
+                    >
+                      <Cross2Icon aria-hidden width={10} height={10} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <label className="composer__prompt">
+              <span className="sr-only">Prompt</span>
+              <div
+                className="composer__field"
+                data-composer-input
+                data-expanded={composerExpanded ? "true" : "false"}
+              >
+                <textarea
+                  ref={promptRef}
+                  name="prompt"
+                  rows={composerFieldRows(composerExpanded, prompt)}
+                  value={prompt}
+                  placeholder="Ask anything, @ files, $ skills, / commands"
+                  onFocus={() => setComposerExpanded(true)}
+                  onClick={(event) => {
+                    setComposerExpanded(true);
+                    setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
+                  }}
+                  onSelect={(event) => {
+                    setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
+                  }}
+                  onKeyUp={(event) => {
+                    setPromptCursor(event.currentTarget.selectionStart ?? prompt.length);
+                  }}
+                  onBlur={() => {
+                    if (!prompt.trim() && attachments.length === 0) setComposerExpanded(false);
+                  }}
+                  onChange={(event) => {
+                    const text = event.target.value;
+                    setPrompt(text);
+                    setPromptCursor(event.target.selectionStart ?? text.length);
+                    saveDraft(thread?.id ?? "new", text);
+                  }}
+                  onKeyDown={(event) => {
+                    if (mentionOpen && mentionFiles.length > 0) {
+                      if (event.key === "ArrowDown") {
+                        event.preventDefault();
+                        setMentionIndex((index) => (index + 1) % mentionFiles.length);
+                        return;
+                      }
+                      if (event.key === "ArrowUp") {
+                        event.preventDefault();
+                        setMentionIndex(
+                          (index) => (index - 1 + mentionFiles.length) % mentionFiles.length,
+                        );
+                        return;
+                      }
+                      if (event.key === "Enter" || event.key === "Tab") {
+                        const target = mentionFiles[mentionIndex];
+                        if (target) {
+                          event.preventDefault();
+                          insertMention(target);
+                          return;
+                        }
+                      }
+                      if (event.key === "Escape" && activeMention) {
+                        event.preventDefault();
+                        setMentionDismissedAt(activeMention.start);
+                        return;
+                      }
+                    } else if (mentionOpen && event.key === "Escape" && activeMention) {
                       event.preventDefault();
-                      insertMention(target);
+                      setMentionDismissedAt(activeMention.start);
                       return;
                     }
-                  }
-                  if (event.key === "Escape" && activeMention) {
-                    event.preventDefault();
-                    setMentionDismissedAt(activeMention.start);
-                    return;
-                  }
-                } else if (mentionOpen && event.key === "Escape" && activeMention) {
-                  event.preventDefault();
-                  setMentionDismissedAt(activeMention.start);
-                  return;
-                }
-                if (event.key === "ArrowDown" && slashMatches.length > 0) {
-                  event.preventDefault();
-                  focusSlashSuggestion(0);
-                } else if (event.key === "Escape" && slashMatches.length > 0) {
-                  event.preventDefault();
-                  setPrompt("");
-                  clearDraft(thread?.id ?? "new");
-                } else if (event.key === "Escape" && composerExpanded) {
-                  event.preventDefault();
-                  setComposerExpanded(false);
-                }
-              }}
-              aria-expanded={slashMatches.length > 0 || mentionOpen}
-              aria-controls={
-                slashMatches.length > 0
-                  ? "slash-suggestions"
-                  : mentionOpen
-                    ? "mention-suggestions"
-                    : undefined
-              }
-            />
-          </div>
-        </label>
-        {mentionOpen ? (
-          <ul
-            id="mention-suggestions"
-            className="suggestions suggestions--mentions"
-            role="listbox"
-            aria-label="File mentions"
-            data-mention-suggestions
-          >
-            {mentionBusy && mentionFiles.length === 0 ? (
-              <li className="suggestions__empty">Searching files...</li>
-            ) : mentionFiles.length === 0 ? (
-              <li className="suggestions__empty">No matching files</li>
-            ) : (
-              mentionFiles.map((filePath, index) => (
-                <li
-                  key={filePath}
-                  role="option"
-                  aria-selected={index === mentionIndex}
-                >
-                  <button
-                    type="button"
-                    className="suggestions__mention"
-                    data-action="mention-file"
-                    data-mention-file={filePath}
-                    data-active={index === mentionIndex ? "true" : undefined}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => insertMention(filePath)}
-                  >
-                    <FileTextIcon aria-hidden width={12} height={12} />
-                    <span>{filePath}</span>
-                  </button>
-                </li>
-              ))
-            )}
-          </ul>
-        ) : null}
-        {slashMatches.length > 0 ? (
-          <ul
-            id="slash-suggestions"
-            className="suggestions"
-            aria-label="Slash commands"
-            data-suggestions
-          >
-            {slashMatches.map((command) => (
-              <li key={command.id}>
-                <button
-                  type="button"
-                  data-action="slash-command"
-                  data-slash-command
-                  data-command={command.id}
-                  onKeyDown={slashSuggestionKey}
-                  onClick={() => {
-                    command.action();
-                    setPrompt("");
-                    clearDraft(thread?.id ?? "new");
+                    if (event.key === "ArrowDown" && slashMatches.length > 0) {
+                      event.preventDefault();
+                      focusSlashSuggestion(0);
+                    } else if (event.key === "Escape" && slashMatches.length > 0) {
+                      event.preventDefault();
+                      setPrompt("");
+                      clearDraft(thread?.id ?? "new");
+                    } else if (event.key === "Escape" && composerExpanded) {
+                      event.preventDefault();
+                      setComposerExpanded(false);
+                    }
                   }}
-                >
-                  {command.label}
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        <div className="composer__footer">
-          <button
-            type="button"
-            className="composer__attach"
-            data-action="attach-file"
-            aria-label="Attach a file"
-            title="Attach a file"
-            onClick={() => attachInputRef.current?.click()}
-            disabled={attachBusy}
-          >
-            <PlusIcon aria-hidden width={16} height={16} />
-          </button>
-          <input
-            ref={attachInputRef}
-            type="file"
-            multiple
-            hidden
-            data-attachment-input
-            aria-label="Choose files to attach"
-            onChange={(event) => void stageAttachments(event.target.files)}
-          />
-          <div className="composer__end">
-            <div className="composer__controls">
-              <ComposerPicker
-                harnesses={harnesses}
-                harness={selected}
-                model={model}
-                models={models}
-                effort={effort}
-                efforts={efforts}
-                effortSupported={selectedHarness?.effort.supported ?? true}
-                onHarness={(harness) => void switchHarness(harness)}
-                onModel={changeModel}
-                onEffort={changeEffort}
-              />
-            </div>
-            <button
-              type="button"
-              className="composer__send"
-              data-action="send"
-              data-send-state={sendControl.state}
-              aria-label={sendControl.label}
-              title={sendControl.label}
-              onClick={() => void send()}
-              disabled={sendControl.disabled}
-            >
-              {sendControl.state === "sending" || sendControl.state === "handoff" ? (
-                <span className="composer__send-spinner" aria-hidden="true" />
-              ) : (
-                <ArrowUpIcon aria-hidden width={16} height={16} />
-              )}
-              <span className="sr-only">{sendControl.label}</span>
-            </button>
-          </div>
-        </div>
-        <div className="composer__meta">
-          <PermissionChip
-            mode={thread?.permission_mode ?? draftPermission}
-            ceiling={grantCeiling}
-            busy={permissionBusy}
-            onSelect={(mode) => void changePermission(mode)}
-          />
-        </div>
-        {!homeView ? (
-          <details
-            className="session-settings"
-            data-session-settings
-            open={sessionSettingsOpen}
-          >
-            <summary
-              onClick={(event) => {
-                event.preventDefault();
-                toggleSessionSettings();
-              }}
-            >
-              <span className="session-settings__summary-row">
-                <span>Session settings</span>
-                <span
-                  className="session-settings__summary"
-                  title={cwd || "Host current directory"}
-                >
-                  {cwd || "Host current directory"}
-                </span>
-              </span>
-            </summary>
-            <div className="session-settings__body">
-              <p className="session-settings__auth" data-harness-auth>
-                {selectedHarness?.auth.description ?? "Harness details unavailable."}
-              </p>
-              <div className="session-settings__fields">
-                <label>
-                  Working directory
-                  <input
-                    name="cwd"
-                    type="text"
-                    value={cwd}
-                    onChange={(event) => setCwd(event.target.value)}
-                    placeholder="Host current directory"
-                  />
-                </label>
-                <label>
-                  API key
-                  <input
-                    name="apiKey"
-                    type="password"
-                    value={apiKey}
-                    onChange={(event) => setApiKey(event.target.value)}
-                    autoComplete="off"
-                  />
-                </label>
+                  aria-expanded={slashMatches.length > 0 || mentionOpen}
+                  aria-controls={
+                    slashMatches.length > 0
+                      ? "slash-suggestions"
+                      : mentionOpen
+                        ? "mention-suggestions"
+                        : undefined
+                  }
+                />
+              </div>
+            </label>
+            {mentionOpen ? (
+              <ul
+                id="mention-suggestions"
+                className="suggestions suggestions--mentions"
+                role="listbox"
+                aria-label="File mentions"
+                data-mention-suggestions
+              >
+                {mentionBusy && mentionFiles.length === 0 ? (
+                  <li className="suggestions__empty">Searching files...</li>
+                ) : mentionFiles.length === 0 ? (
+                  <li className="suggestions__empty">No matching files</li>
+                ) : (
+                  mentionFiles.map((filePath, index) => (
+                    <li
+                      key={filePath}
+                      role="option"
+                      aria-selected={index === mentionIndex}
+                    >
+                      <button
+                        type="button"
+                        className="suggestions__mention"
+                        data-action="mention-file"
+                        data-mention-file={filePath}
+                        data-active={index === mentionIndex ? "true" : undefined}
+                        onMouseDown={(event) => event.preventDefault()}
+                        onClick={() => insertMention(filePath)}
+                      >
+                        <FileTextIcon aria-hidden width={12} height={12} />
+                        <span>{filePath}</span>
+                      </button>
+                    </li>
+                  ))
+                )}
+              </ul>
+            ) : null}
+            {slashMatches.length > 0 ? (
+              <ul
+                id="slash-suggestions"
+                className="suggestions"
+                aria-label="Slash commands"
+                data-suggestions
+              >
+                {slashMatches.map((command) => (
+                  <li key={command.id}>
+                    <button
+                      type="button"
+                      data-action="slash-command"
+                      data-slash-command
+                      data-command={command.id}
+                      onKeyDown={slashSuggestionKey}
+                      onClick={() => {
+                        command.action();
+                        setPrompt("");
+                        clearDraft(thread?.id ?? "new");
+                      }}
+                    >
+                      {command.label}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <div className="composer__footer">
+              <div className="composer__start">
                 <button
                   type="button"
-                  data-action="save-api-key"
-                  onClick={() => void saveApiKey()}
-                  disabled={!apiKey}
+                  className="composer__attach"
+                  data-action="attach-file"
+                  aria-label="Attach a file"
+                  title="Attach a file"
+                  onClick={() => attachInputRef.current?.click()}
+                  disabled={attachBusy}
                 >
-                  Save key
+                  <PlusIcon aria-hidden width={16} height={16} />
+                </button>
+                <input
+                  ref={attachInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  data-attachment-input
+                  aria-label="Choose files to attach"
+                  onChange={(event) => void stageAttachments(event.target.files)}
+                />
+                {!homeView ? (
+                  <PermissionChip
+                    mode={thread?.permission_mode ?? draftPermission}
+                    ceiling={grantCeiling}
+                    busy={permissionBusy}
+                    onSelect={(mode) => void changePermission(mode)}
+                  />
+                ) : null}
+              </div>
+              <div className="composer__end">
+                <div className="composer__controls">
+                  <ComposerPicker
+                    harnesses={harnesses}
+                    harness={selected}
+                    model={model}
+                    models={models}
+                    effort={effort}
+                    efforts={efforts}
+                    effortSupported={selectedHarness?.effort.supported ?? true}
+                    onHarness={(harness) => void switchHarness(harness)}
+                    onModel={changeModel}
+                    onEffort={changeEffort}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="composer__send"
+                  data-action="send"
+                  data-send-state={sendControl.state}
+                  aria-label={sendControl.label}
+                  title={sendControl.label}
+                  onClick={() => void send()}
+                  disabled={sendControl.disabled}
+                >
+                  {sendControl.state === "sending" || sendControl.state === "handoff" ? (
+                    <span className="composer__send-spinner" aria-hidden="true" />
+                  ) : (
+                    <ArrowUpIcon aria-hidden width={16} height={16} />
+                  )}
+                  <span className="sr-only">{sendControl.label}</span>
                 </button>
               </div>
             </div>
-          </details>
-        ) : null}
-        {retryFirst && !turnRunning ? (
-          <div className="composer__retry">
-            <button
-              type="button"
-              data-action="retry-turn"
-              onClick={() => void retryTurn(retryFirst.turn)}
-            >
-              Retry turn {retryFirst.turn}
-            </button>
-            <span className="workspace__detail">
-              {retryFirst.error_preview ?? retryFirst.phase}
-            </span>
           </div>
-        ) : null}
-        {turnRunning ? (
-          <div className="composer__turn-actions">
-            <button
-              type="button"
-              data-action="steer"
-              onClick={() => void steerRunning()}
-              disabled={!prompt.trim() || steerBusy}
+          {homeView ? (
+            <div className="composer__meta">
+              <PermissionChip
+                mode={draftPermission}
+                ceiling={grantCeiling}
+                busy={permissionBusy}
+                onSelect={(mode) => void changePermission(mode)}
+              />
+            </div>
+          ) : null}
+          {turnNotice ? (
+            <p className="composer__notice" role="status" data-turn-notice>
+              {turnNotice}
+            </p>
+          ) : null}
+          {!homeView ? (
+            <details
+              className="session-settings"
+              data-session-settings
+              open={sessionSettingsOpen}
             >
-              Steer running turn
-            </button>
-            <button
-              type="button"
-              data-action="interrupt"
-              onClick={() => void interruptRunning()}
-              disabled={steerBusy}
-            >
-              Interrupt
-            </button>
-          </div>
-        ) : null}
-        {turnNotice ? (
-          <p className="workspace__detail" role="status" data-turn-notice>
-            {turnNotice}
-          </p>
-        ) : null}
+              <summary
+                onClick={(event) => {
+                  event.preventDefault();
+                  toggleSessionSettings();
+                }}
+              >
+                <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
+                <span className="session-settings__summary-row">
+                  <span>Session settings</span>
+                  <span
+                    className="session-settings__summary"
+                    title={cwd || "Host current directory"}
+                  >
+                    {cwd || "Host current directory"}
+                  </span>
+                </span>
+              </summary>
+              <div className="session-settings__body">
+                <p className="session-settings__auth" data-harness-auth>
+                  {selectedHarness?.auth.description ?? "Harness details unavailable."}
+                </p>
+                <div className="session-settings__fields">
+                  <label>
+                    Working directory
+                    <input
+                      name="cwd"
+                      type="text"
+                      value={cwd}
+                      onChange={(event) => setCwd(event.target.value)}
+                      placeholder="Host current directory"
+                    />
+                  </label>
+                  <label>
+                    API key
+                    <input
+                      name="apiKey"
+                      type="password"
+                      value={apiKey}
+                      onChange={(event) => setApiKey(event.target.value)}
+                      autoComplete="off"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    data-action="save-api-key"
+                    onClick={() => void saveApiKey()}
+                    disabled={!apiKey}
+                  >
+                    Save key
+                  </button>
+                </div>
+              </div>
+            </details>
+          ) : null}
+        </div>
       </section>
       )}
       {!homeView &&
@@ -8971,41 +9032,67 @@ export function App() {
           }
         >
           <div className="right-panel__header">
-            <button
-              type="button"
-              className="right-panel__launcher"
-              data-action="open-surface-launcher"
-              aria-label="Open a surface"
-              aria-expanded={surfaceLauncherOpen}
-              aria-controls="right-panel-body"
-              title="Open a surface"
-              onClick={() => setSurfaceLauncherOpen((open) => !open)}
+            <div
+              ref={rightTabListRef}
+              className="right-panel__tabs"
+              role="tablist"
+              aria-label="Surfaces"
             >
-              <PlusIcon aria-hidden width={14} height={14} />
-            </button>
-            <div className="right-panel__tabs" role="tablist" aria-label="Surfaces">
-              {rightTabs.map((tab, index) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={rightPanelTab === tab.id}
-                  data-right-tab={tab.id}
-                  onClick={() => openRightTab(tab.id)}
-                  onKeyDown={(event) => rightTabKey(event, index)}
-                >
-                  {tab.label}
-                </button>
-              ))}
+              {rightTabs.map((tab, index) => {
+                const active = rightPanelTab === tab.id;
+                const dotTone = tab.id === "checks" ? checksTabTone : null;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    className="right-panel__tab"
+                    aria-selected={active}
+                    aria-label={tab.label}
+                    title={`${tab.label} (${tab.badge})`}
+                    data-right-tab={tab.id}
+                    onClick={() => openRightTab(tab.id)}
+                    onKeyDown={(event) => rightTabKey(event, index)}
+                  >
+                    <SurfaceIcon id={tab.id} size={14} />
+                    {active ? (
+                      <span className="right-panel__tab-label">{tab.label}</span>
+                    ) : null}
+                    {dotTone ? (
+                      <span
+                        className={`right-panel__tab-dot right-panel__tab-dot--${dotTone}`}
+                        aria-hidden="true"
+                        data-checks-dot={dotTone}
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
-            <button
-              type="button"
-              data-action="close-right-panel"
-              aria-label="Close right panel"
-              onClick={toggleRightPanel}
-            >
-              Close
-            </button>
+            <div className="right-panel__actions">
+              <button
+                type="button"
+                className="right-panel__action right-panel__launcher"
+                data-action="open-surface-launcher"
+                aria-label="Open a surface"
+                aria-expanded={surfaceLauncherOpen}
+                aria-controls="right-panel-body"
+                title="Open a surface"
+                onClick={() => setSurfaceLauncherOpen((open) => !open)}
+              >
+                <PlusIcon aria-hidden width={14} height={14} />
+              </button>
+              <button
+                type="button"
+                className="right-panel__action right-panel__close"
+                data-action="close-right-panel"
+                aria-label="Close right panel"
+                title="Close right panel"
+                onClick={toggleRightPanel}
+              >
+                <Cross2Icon aria-hidden width={14} height={14} />
+              </button>
+            </div>
           </div>
           <div
             id="right-panel-body"

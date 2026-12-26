@@ -60,6 +60,23 @@ export function summarizeChecks(checks: GitCheckRow[]) {
   return { total: checks.length, passed, failed, pending };
 }
 
+export function overallChecksTone(
+  checks: readonly GitCheckRow[] | undefined,
+): "pass" | "fail" | "pending" | null {
+  if (!checks || checks.length === 0) return null;
+  let hasPending = false;
+  let hasPass = false;
+  for (const check of checks) {
+    const tone = checkStatusTone(check);
+    if (tone === "fail") return "fail";
+    if (tone === "pending") hasPending = true;
+    else if (tone === "pass") hasPass = true;
+  }
+  if (hasPending) return "pending";
+  if (hasPass) return "pass";
+  return null;
+}
+
 export function canSaveQueuedEdit(draft: string, original: string, busy: boolean): boolean {
   if (busy) return false;
   const trimmed = draft.trim();

@@ -1,39 +1,11 @@
 import { useEffect, useRef } from "react";
-import {
-  ActivityLogIcon,
-  BarChartIcon,
-  ChatBubbleIcon,
-  CodeIcon,
-  FileIcon,
-  InputIcon,
-  LayersIcon,
-} from "@radix-ui/react-icons";
+import { SurfaceIcon } from "./SurfaceIcon";
 
 export type SurfaceLauncherEntry = {
   id: string;
   label: string;
   badge: string;
 };
-
-function SurfaceIcon({ id }: { id: string }) {
-  const props = { "aria-hidden": true, width: 14, height: 14 } as const;
-  switch (id) {
-    case "files":
-      return <FileIcon {...props} />;
-    case "changes":
-      return <CodeIcon {...props} />;
-    case "terminal":
-      return <InputIcon {...props} />;
-    case "worktrees":
-      return <LayersIcon {...props} />;
-    case "usage":
-      return <BarChartIcon {...props} />;
-    case "activity":
-      return <ActivityLogIcon {...props} />;
-    default:
-      return <ChatBubbleIcon {...props} />;
-  }
-}
 
 type SurfaceLauncherProps = {
   entries: SurfaceLauncherEntry[];

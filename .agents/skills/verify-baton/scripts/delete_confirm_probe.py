@@ -4,8 +4,9 @@
 The fake Codex app server completes the first turn and holds the second open
 until `turn/interrupt`. The probe lists the `/delete` completion choices during
 the live turn, proves a shell running on the session blocks the delete from
-another tab, opens the confirmation, proves the default No and a typed `y`
-leave the turn untouched, then confirms: one `turn/interrupt` is sent, the row
+another tab, closes that draft tab, opens the confirmation, proves the default
+No and a typed `y` leave the turn untouched, then confirms: one
+`turn/interrupt` is sent, the row
 survives until the interrupted `turn/completed` settles, and the delete then
 removes the thread rows, writes the `thread.delete` audit row, and starts a new
 draft. An idle thread is deleted by id prefix, a fresh draft refuses bare
@@ -500,10 +501,13 @@ def main() -> int:
                 ),
             )
         )
-        os.write(master, b"\t")
+        for character in "/tab close":
+            os.write(master, character.encode())
+            pump(master, 0.01, transcript)
+        os.write(master, b"\r")
         checks.append(
             (
-                "tab returns to the victim session",
+                "closing the draft tab returns to the victim session",
                 wait_for_screen(
                     master,
                     "FIRST_DELETE_PROBE",
@@ -511,7 +515,9 @@ def main() -> int:
                     transcript,
                     args.width,
                     args.height,
-                ),
+                )
+                and "closed New thread"
+                in screen_text(transcript, args.width, args.height),
             )
         )
         pump(master, 0.2, transcript)

@@ -6,6 +6,7 @@ import {
   formatGoalElapsed,
   GOAL_OBJECTIVE_MAX_CHARS,
   goalBannerModel,
+  goalCheckCountLabel,
   goalChipAttribute,
   goalChipLabel,
   goalElapsedSeconds,
@@ -72,11 +73,44 @@ describe("goal state", () => {
       status: "active",
       startedAt: "2026-12-25T12:00:00.000Z",
       pausedAt: null,
+      checks: 0,
+      lastCheck: null,
     });
     expect(goalStateFromThread(source({ goal_paused: true, goal_status: "paused" }))?.status).toBe(
       "paused",
     );
     expect(goalStateFromThread(source({ goal_status: "blocked" }))?.status).toBe("blocked");
+  });
+
+  test("reads goal checks and the last check reason", () => {
+    expect(goalStateFromThread(source())?.checks).toBe(0);
+    expect(goalStateFromThread(source())?.lastCheck).toBeNull();
+    expect(
+      goalStateFromThread(source({ goal_checks: 3, goal_last_check: "Verify the test result." })),
+    ).toEqual({
+      objective: "Ship the release",
+      status: "active",
+      startedAt: "2026-12-25T12:00:00.000Z",
+      pausedAt: null,
+      checks: 3,
+      lastCheck: "Verify the test result.",
+    });
+    expect(goalStateFromThread(source({ goal_checks: -2 }))?.checks).toBe(0);
+    expect(goalStateFromThread(source({ goal_checks: 2.9 }))?.checks).toBe(2);
+    expect(goalStateFromThread(source({ goal_checks: Number.NaN }))?.checks).toBe(0);
+    expect(goalStateFromThread(source({ goal_last_check: "   " }))?.lastCheck).toBeNull();
+    expect(
+      goalStateFromThread(source({ goal_checks: 2, goal_last_check: "  Trim me  " }))?.lastCheck,
+    ).toBe("Trim me");
+  });
+
+  test("formats the check count like Orca", () => {
+    expect(goalCheckCountLabel(0)).toBeNull();
+    expect(goalCheckCountLabel(-1)).toBeNull();
+    expect(goalCheckCountLabel(Number.NaN)).toBeNull();
+    expect(goalCheckCountLabel(1)).toBe("1 check");
+    expect(goalCheckCountLabel(2)).toBe("2 checks");
+    expect(goalCheckCountLabel(12.7)).toBe("12 checks");
   });
 
   test("parses host and provider status spellings and falls back to the legacy flag", () => {
@@ -144,6 +178,18 @@ describe("goal state", () => {
       objective: "Ship the release",
       elapsed: "5m 0s",
       status: "active",
+      checks: 0,
+      lastCheck: null,
+    });
+    expect(
+      goalBannerModel(source({ goal_checks: 2, goal_last_check: "Verify the test result." }), NOW),
+    ).toEqual({
+      label: "Goal",
+      objective: "Ship the release",
+      elapsed: "5m 0s",
+      status: "active",
+      checks: 2,
+      lastCheck: "Verify the test result.",
     });
     expect(
       goalBannerModel(
@@ -159,12 +205,16 @@ describe("goal state", () => {
       objective: "Ship the release",
       elapsed: "2m 0s",
       status: "paused",
+      checks: 0,
+      lastCheck: null,
     });
     expect(goalBannerModel(source({ goal_status: "blocked" }), NOW)).toEqual({
       label: "Goal blocked",
       objective: "Ship the release",
       elapsed: "5m 0s",
       status: "blocked",
+      checks: 0,
+      lastCheck: null,
     });
     expect(goalBannerModel(source({ goal_status: "usage_limited" }), NOW)?.label).toBe(
       "Goal limited",
@@ -178,6 +228,8 @@ describe("goal state", () => {
       objective: "Ship the release",
       elapsed: null,
       status: "active",
+      checks: 0,
+      lastCheck: null,
     });
   });
 });
@@ -263,6 +315,32 @@ describe("thread-config merge", () => {
     expect(cleared.goal_started_at).toBeNull();
   });
 
+  test("goal checks survive a host response that omits them and update when returned", () => {
+    const withChecks: Thread = {
+      ...current,
+      goal_checks: 2,
+      goal_last_check: "Verify the test result.",
+    };
+    const omitted = mergeThreadConfigResponse(withChecks, { id: "thread-1", provider: "claude" });
+    expect(omitted.goal_checks).toBe(2);
+    expect(omitted.goal_last_check).toBe("Verify the test result.");
+    const updated = mergeThreadConfigResponse(withChecks, {
+      id: "thread-1",
+      goal_checks: 3,
+      goal_last_check: "One more fix.",
+    });
+    expect(updated.goal_checks).toBe(3);
+    expect(updated.goal_last_check).toBe("One more fix.");
+    const cleared = mergeThreadConfigResponse(withChecks, {
+      id: "thread-1",
+      goal: null,
+      goal_checks: 0,
+      goal_last_check: null,
+    });
+    expect(cleared.goal_checks).toBe(0);
+    expect(cleared.goal_last_check).toBeNull();
+  });
+
   test("a host that omits goal_status still updates the status from goal_paused", () => {
     const active = mergeThreadConfigResponse(
       { ...current, goal_paused: false, goal_status: "active" },
@@ -297,6 +375,30 @@ describe("goal banner markup", () => {
     expect(html).toContain('aria-label="Show full goal"');
     expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('aria-label="Resume goal"');
+  });
+
+  test("a goal with checks shows the Orca count, singular or plural", () => {
+    const one = goalBannerModel(source({ goal_checks: 1, goal_last_check: "Verify the test result." }), NOW);
+    if (!one) throw new Error("expected a banner model");
+    const oneHtml = renderToStaticMarkup(
+      <GoalBanner model={one} onPause={() => {}} onResume={() => {}} onClear={() => {}} />,
+    );
+    expect(oneHtml).toContain("data-goal-checks");
+    expect(oneHtml).toContain("1 check");
+    expect(oneHtml).not.toContain("1 checks");
+    const two = goalBannerModel(source({ goal_checks: 2 }), NOW);
+    if (!two) throw new Error("expected a banner model");
+    const twoHtml = renderToStaticMarkup(
+      <GoalBanner model={two} onPause={() => {}} onResume={() => {}} onClear={() => {}} />,
+    );
+    expect(twoHtml).toContain("2 checks");
+    const plain = goalBannerModel(source(), NOW);
+    if (!plain) throw new Error("expected a banner model");
+    const none = renderToStaticMarkup(
+      <GoalBanner model={plain} onPause={() => {}} onResume={() => {}} onClear={() => {}} />,
+    );
+    expect(none).not.toContain("data-goal-checks");
+    expect(none).not.toContain("data-goal-last-check");
   });
 
   test("a paused banner offers Resume instead of Pause", () => {

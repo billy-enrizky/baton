@@ -567,6 +567,144 @@ fn is_root_claude_frame(value: &Value) -> bool {
     matches!(value.get("parent_tool_use_id"), None | Some(Value::Null))
 }
 
+fn is_claude_injected_user_message(frame: &Value) -> bool {
+    frame.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || frame.get("isSynthetic").and_then(Value::as_bool) == Some(true)
+        || frame.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        || frame
+            .get("origin")
+            .and_then(Value::as_object)
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            == Some("task-notification")
+}
+
+fn claude_single_user_text(frame: &Value) -> Option<&str> {
+    let content = frame.get("message")?.get("content")?;
+    if let Some(text) = content.as_str() {
+        return (!text.trim().is_empty()).then_some(text);
+    }
+    let blocks = content.as_array()?;
+    if blocks.len() != 1 {
+        return None;
+    }
+    let block = &blocks[0];
+    if block.get("type").and_then(Value::as_str) != Some("text") {
+        return None;
+    }
+    let text = block.get("text").and_then(Value::as_str)?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn bounded_goal_check_reason(reason: &str) -> String {
+    reason
+        .trim()
+        .chars()
+        .take(crate::store::MAX_GOAL_CHECK_REASON_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Claude injects a blocking Stop hook's reason as a meta user turn and a
+/// `/goal` check-in as a synthetic user turn. Orca marks only the goal's own
+/// check as a goal check: a check-in names the objective in guillemets, while
+/// Stop hook feedback names it in the first `[objective]:` label and must not
+/// carry a second hook's feedback.
+fn claude_goal_check_feedback(text: &str) -> Option<(String, String)> {
+    const CHECK_IN_PREFIX: &str = "Goal check-in: «";
+    const CHECK_IN_MIDDLE: &str = "» is still active";
+    const STOP_HOOK_PREFIX: &str = "Stop hook feedback:\n";
+
+    if let Some(rest) = text.strip_prefix(CHECK_IN_PREFIX) {
+        let end = check_in_header_end(rest)?;
+        let objective = &rest[..end];
+        if objective.is_empty() {
+            return None;
+        }
+        let tail = &rest[end + CHECK_IN_MIDDLE.len()..];
+        let reason_start = tail
+            .strip_prefix(", and ")
+            .or_else(|| tail.strip_prefix(". "))?;
+        let line = reason_start.split('\n').next().unwrap_or("").trim();
+        // Orca strips one trailing colon or period, then capitalizes the reason.
+        let reason = line
+            .strip_suffix(':')
+            .or_else(|| line.strip_suffix('.'))
+            .unwrap_or(line);
+        if reason.is_empty() {
+            return None;
+        }
+        let mut chars = reason.chars();
+        let first = chars.next()?;
+        let reason = format!("{}{}.", first.to_uppercase(), chars.as_str());
+        return Some((objective.to_string(), bounded_goal_check_reason(&reason)));
+    }
+
+    let body = text.strip_prefix(STOP_HOOK_PREFIX)?;
+    if !body.starts_with('[') {
+        return None;
+    }
+    let close = stop_hook_label_close(body)?;
+    let label = &body[1..close];
+    if label.trim().is_empty() || label.contains('\n') {
+        return None;
+    }
+    let remainder = &body[close + 3..];
+    if remainder
+        .lines()
+        .skip(1)
+        .any(|line| line.starts_with('[') && line.contains("]: "))
+    {
+        return None;
+    }
+    let reason = bounded_goal_check_reason(remainder);
+    if reason.is_empty() {
+        return None;
+    }
+    Some((label.to_string(), reason))
+}
+
+/// Finds the `» is still active` header terminator followed by a reason
+/// separator. An objective can contain the phrase itself, so the bare phrase
+/// is not a boundary until `, and ` or `. ` follows it.
+fn check_in_header_end(rest: &str) -> Option<usize> {
+    const CHECK_IN_MIDDLE: &str = "» is still active";
+    let mut search = 0;
+    while let Some(offset) = rest[search..].find(CHECK_IN_MIDDLE) {
+        let end = search + offset;
+        let tail = &rest[end + CHECK_IN_MIDDLE.len()..];
+        if tail.starts_with(", and ") || tail.starts_with(". ") {
+            return Some(end);
+        }
+        search = end + CHECK_IN_MIDDLE.len();
+    }
+    None
+}
+
+/// Finds the closing bracket of a Stop hook's `[label]: reason` line. Brackets
+/// inside the objective (`[P1] ship`, Orca's `… [+N chars]` label) nest, so
+/// the outer close is the one that returns the depth to zero; an unbalanced
+/// objective falls back to the first `]: ` on the line.
+fn stop_hook_label_close(body: &str) -> Option<usize> {
+    let line_end = body.find('\n').unwrap_or(body.len());
+    let line = &body[..line_end];
+    let mut depth = 0usize;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '[' => depth += 1,
+            ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && line[index + 1..].starts_with(": ") {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    line.find("]: ")
+}
+
 /// The fallback a Claude `model_refusal_fallback` frame reports: the model the
 /// session moved to, whether it applies past this query, and the frame's own
 /// notice. A frame about a different query's original model is ignored.
@@ -1461,6 +1599,13 @@ impl BatonAdapter for ClaudeAdapter {
                     }
                 }
                 "user" => {
+                    if is_root_claude_frame(&message) && is_claude_injected_user_message(&message) {
+                        if let Some(text) = claude_single_user_text(&message) {
+                            if let Some((objective, reason)) = claude_goal_check_feedback(text) {
+                                let _ = emit.send(TurnEvent::GoalCheck { objective, reason });
+                            }
+                        }
+                    }
                     if let Some(inner) = message.get("message") {
                         if let Some(content) = inner.get("content").and_then(Value::as_array) {
                             for block in content {
@@ -2263,5 +2408,268 @@ mod tests {
         assert_eq!(denied["behavior"], "deny");
         assert_eq!(denied["decisionClassification"], "user_reject");
         assert_eq!(denied["message"], "User declined tool execution.");
+    }
+
+    #[test]
+    fn a_goal_check_in_names_the_objective_and_reason() {
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Goal check-in: «ship the parser» is still active, and tests are still failing."
+            ),
+            Some((
+                "ship the parser".to_string(),
+                "Tests are still failing.".to_string()
+            ))
+        );
+        // The `. ` form trims one trailing colon or period, then capitalizes.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Goal check-in: «ship the parser» is still active. evaluation has been deferred for 89 min"
+            ),
+            Some((
+                "ship the parser".to_string(),
+                "Evaluation has been deferred for 89 min.".to_string()
+            ))
+        );
+        // Only the header line's reason is kept.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Goal check-in: «ship the parser» is still active, and wait:\nextra details"
+            ),
+            Some(("ship the parser".to_string(), "Wait.".to_string()))
+        );
+        // A check-in without a reason or with the wrong shape is not a check.
+        assert_eq!(
+            claude_goal_check_feedback("Goal check-in: «ship the parser» is still active, and   "),
+            None
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Goal check-in: «ship the parser» is still active"),
+            None
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Goal check-in: «» is still active, and waiting"),
+            None
+        );
+        assert_eq!(claude_goal_check_feedback("Goal check-in: ship it"), None);
+        // The header phrase can appear inside the objective itself.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Goal check-in: «explain » is still active syntax» is still active, and tests fail."
+            ),
+            Some((
+                "explain » is still active syntax".to_string(),
+                "Tests fail.".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn stop_hook_feedback_becomes_a_goal_check_unless_another_hook_rode_along() {
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Stop hook feedback:\n[ship the parser]: tests are still failing\nfix them"
+            ),
+            Some((
+                "ship the parser".to_string(),
+                "tests are still failing\nfix them".to_string()
+            ))
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[ship the parser]:   "),
+            None
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\nplain text"),
+            None
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[]: plain"),
+            None
+        );
+        // A second hook's `[label]: ` line means this is not this goal's check alone.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Stop hook feedback:\n[ship the parser]: tests fail\n[lint]: fix warnings"
+            ),
+            None
+        );
+        // A blank first reason line does not hide a second hook.
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Stop hook feedback:\n[ship the parser]: \n[lint]: fix warnings"
+            ),
+            None
+        );
+        // Brackets inside the objective stay part of the label.
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[[P1] ship the parser]: tests fail"),
+            Some(("[P1] ship the parser".to_string(), "tests fail".to_string()))
+        );
+        assert_eq!(
+            claude_goal_check_feedback(
+                "Stop hook feedback:\n[ship the par… [+100 chars]]: tests fail"
+            ),
+            Some((
+                "ship the par… [+100 chars]".to_string(),
+                "tests fail".to_string()
+            ))
+        );
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[ship [urgent]: parser]: tests fail"),
+            Some((
+                "ship [urgent]: parser".to_string(),
+                "tests fail".to_string()
+            ))
+        );
+        // An unbalanced bracket in the objective still finds the outer close.
+        assert_eq!(
+            claude_goal_check_feedback("Stop hook feedback:\n[use [x]: tests fail"),
+            Some(("use [x".to_string(), "tests fail".to_string()))
+        );
+    }
+
+    async fn goal_check_events(frames: Vec<Value>) -> Vec<TurnEvent> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (halves, server_read, mut server_write) = crate::adapters::duplex_halves(64 * 1024);
+        let slot = Arc::new(std::sync::Mutex::new(Some(halves)));
+        let spawner: ClaudeSpawner = Arc::new(move |_, _| {
+            slot.lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("spawned twice"))
+        });
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let input = TurnStartInput {
+            thread_id: "thread-goal-check".into(),
+            turn: 1,
+            cwd: "/work".into(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            prompt: "hello".into(),
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+        };
+        let driver = async move {
+            let mut server_read = tokio::io::BufReader::new(server_read);
+            let mut line = String::new();
+            server_read.read_line(&mut line).await.unwrap();
+            for frame in frames {
+                server_write
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            server_write
+                .write_all(b"{\"type\":\"result\",\"result\":\"done\"}\n")
+                .await
+                .unwrap();
+            server_write.flush().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(adapter.start_turn(input, None, sender), driver);
+        result.unwrap();
+        receiver.try_iter().collect()
+    }
+
+    #[tokio::test]
+    async fn injected_goal_check_frames_become_one_goal_check_event() {
+        let check_in = json!({
+            "type": "user",
+            "isSynthetic": true,
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Goal check-in: «ship the parser» is still active, and tests are still failing."
+                }]
+            }
+        });
+        let stop_hook = json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "role": "user",
+                "content": "Stop hook feedback:\n[ship the parser]: coverage is below target"
+            }
+        });
+        let events = goal_check_events(vec![check_in, stop_hook]).await;
+        let checks: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::GoalCheck { objective, reason } => {
+                    Some((objective.as_str(), reason.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            vec![
+                ("ship the parser", "Tests are still failing."),
+                ("ship the parser", "coverage is below target"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_check_frames_must_be_injected_single_text_root_frames() {
+        let plain_user = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Goal check-in: «ship the parser» is still active, and tests are still failing."
+                }]
+            }
+        });
+        let multi_block = json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Goal check-in: «ship the parser» is still active, and tests are still failing."
+                    },
+                    {"type": "text", "text": "second block"}
+                ]
+            }
+        });
+        let child_frame = json!({
+            "type": "user",
+            "isMeta": true,
+            "parent_tool_use_id": "tool-1",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Goal check-in: «ship the parser» is still active, and tests are still failing."
+                }]
+            }
+        });
+        let tool_result = json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tool-1",
+                    "content": "Goal check-in: «ship the parser» is still active, and tests are still failing."
+                }]
+            }
+        });
+        let events =
+            goal_check_events(vec![plain_user, multi_block, child_frame, tool_result]).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::GoalCheck { .. })),
+            "{events:?}"
+        );
     }
 }

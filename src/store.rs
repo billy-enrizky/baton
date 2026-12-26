@@ -92,6 +92,12 @@ pub struct ThreadRow {
     /// Set while the goal clock is frozen (paused, blocked, limited, or
     /// complete); the elapsed span ends here.
     pub goal_paused_at: Option<String>,
+    /// Number of goal checks observed for the current objective. Incremented
+    /// by the Claude adapter's goal check frames and reset on a new objective.
+    pub goal_checks: i64,
+    /// The newest goal check reason, kept with the objective for `/goal`,
+    /// `/status`, and the extension banner.
+    pub goal_last_check: Option<String>,
     pub session_mode: SessionMode,
     pub pinned: bool,
     pub pin_order_key: Option<String>,
@@ -116,6 +122,16 @@ pub struct ThreadRow {
 pub struct GoalClock {
     pub started_at: Option<String>,
     pub paused_at: Option<String>,
+}
+
+/// The goal fields one update leaves stored. Returned from the same
+/// transaction so a caller never reports defaults after a failed read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalUpdate {
+    pub clock: GoalClock,
+    pub changed: bool,
+    pub checks: i64,
+    pub last_check: Option<String>,
 }
 
 impl GoalClock {
@@ -990,6 +1006,55 @@ fn validate_goal(goal: Option<&str>) -> Result<Option<&str>> {
     Ok(goal)
 }
 
+pub(crate) const MAX_GOAL_CHECK_REASON_CHARS: usize = 4000;
+
+fn normalize_goal_check_reason(reason: &str) -> Option<String> {
+    let cleaned = crate::sanitize::strip_terminal_sequences(reason.trim());
+    let cleaned = crate::sanitize::sanitize_terminal_text(cleaned.as_ref());
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded: String = trimmed.chars().take(MAX_GOAL_CHECK_REASON_CHARS).collect();
+    let bounded = bounded.trim_end();
+    (!bounded.is_empty()).then(|| bounded.to_string())
+}
+
+fn code_unit_slice(text: &str, max_units: usize) -> &str {
+    let mut units = 0;
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let width = ch.len_utf16();
+        if units + width > max_units {
+            break;
+        }
+        units += width;
+        end = index + ch.len_utf8();
+    }
+    &text[..end]
+}
+
+/// Matches the full objective or Orca's shortened label
+/// `"<first 500 UTF-16 units>… [+N chars]"`.
+fn goal_label_matches(label: &str, goal: &str) -> bool {
+    if label == goal {
+        return true;
+    }
+    let Some(rest) = label.strip_suffix(" chars]") else {
+        return false;
+    };
+    let Some((shortened, count)) = rest.rsplit_once("… [+") else {
+        return false;
+    };
+    let Ok(count) = count.parse::<usize>() else {
+        return false;
+    };
+    let prefix = code_unit_slice(goal, 500);
+    let total_units = goal.encode_utf16().count();
+    let prefix_units = prefix.encode_utf16().count();
+    prefix_units < total_units && count == total_units - prefix_units && shortened == prefix
+}
+
 /// Folds newlines to spaces so an objective supplied by an external source (an
 /// ACP goal frame, an orchestration prompt) fits the single-line goal field.
 pub fn single_line_goal(goal: &str) -> String {
@@ -1044,6 +1109,38 @@ fn goal_clock_transition(
     (clock, changed)
 }
 
+/// One stored goal's lifecycle, clock, and check bookkeeping, read inside a
+/// goal-changing transaction.
+struct StoredGoalState {
+    goal: Option<String>,
+    paused: i64,
+    status: String,
+    started_at: Option<String>,
+    paused_at: Option<String>,
+    checks: i64,
+    last_check: Option<String>,
+}
+
+fn stored_goal_state(write: &Connection, id: &str) -> Result<StoredGoalState> {
+    write
+        .query_row(
+            "SELECT goal, goal_paused, goal_status, goal_started_at, goal_paused_at, goal_checks, goal_last_check FROM threads WHERE id = ?",
+            params![id],
+            |row| {
+                Ok(StoredGoalState {
+                    goal: row.get(0)?,
+                    paused: row.get(1)?,
+                    status: row.get(2)?,
+                    started_at: row.get(3)?,
+                    paused_at: row.get(4)?,
+                    checks: row.get(5)?,
+                    last_check: row.get(6)?,
+                })
+            },
+        )
+        .map_err(Into::into)
+}
+
 fn idempotency_cutoff() -> String {
     (chrono::Utc::now() - chrono::Duration::days(IDEMPOTENCY_RETENTION_DAYS))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -1055,7 +1152,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 40;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1547,6 +1644,8 @@ SELECT
     threads.goal_status,
     threads.goal_started_at,
     threads.goal_paused_at,
+    threads.goal_checks,
+    threads.goal_last_check,
     threads.session_mode,
     threads.pinned,
     threads.pin_order_key,
@@ -1628,6 +1727,8 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("threads", "goal"),
     ("threads", "goal_paused"),
     ("threads", "goal_status"),
+    ("threads", "goal_checks"),
+    ("threads", "goal_last_check"),
     ("threads", "session_mode"),
     ("threads", "pinned"),
     ("threads", "pin_order_key"),
@@ -1849,6 +1950,8 @@ fn ensure_thread_columns(db: &Connection) -> Result<()> {
     )?;
     ensure_column(db, "threads", "goal_started_at", "TEXT")?;
     ensure_column(db, "threads", "goal_paused_at", "TEXT")?;
+    ensure_column(db, "threads", "goal_checks", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(db, "threads", "goal_last_check", "TEXT")?;
     ensure_column(
         db,
         "threads",
@@ -2094,6 +2197,8 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         role: row.get(18)?,
         goal_started_at: row.get(19)?,
         goal_paused_at: row.get(20)?,
+        goal_checks: row.get(23)?,
+        goal_last_check: row.get(24)?,
     })
 }
 
@@ -2147,11 +2252,11 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
     })
 }
 
-const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at, model_explicit, goal_status";
+const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role, goal_started_at, goal_paused_at, model_explicit, goal_status, goal_checks, goal_last_check";
 
 /// The same list with table aliases, for queries that join another table.
 /// Keep the order identical to `THREAD_COLUMNS`: `map_thread` reads positions.
-const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at, t.model_explicit, t.goal_status";
+const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role, t.goal_started_at, t.goal_paused_at, t.model_explicit, t.goal_status, t.goal_checks, t.goal_last_check";
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
@@ -2418,6 +2523,8 @@ impl BatonStore {
             goal_status: GoalStatus::Active,
             goal_started_at: None,
             goal_paused_at: None,
+            goal_checks: 0,
+            goal_last_check: None,
             session_mode,
             pinned: false,
             pin_order_key: None,
@@ -2871,7 +2978,7 @@ impl BatonStore {
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
         tx.execute(
-            "INSERT INTO threads (id, title, cwd, current_provider, current_model, model_explicit, reasoning_effort, permission_mode, goal, goal_paused, goal_status, goal_started_at, goal_paused_at, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO threads (id, title, cwd, current_provider, current_model, model_explicit, reasoning_effort, permission_mode, goal, goal_paused, goal_status, goal_started_at, goal_paused_at, goal_checks, goal_last_check, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 title,
@@ -2886,6 +2993,8 @@ impl BatonStore {
                 source.goal_status.as_str(),
                 source.goal_started_at,
                 source.goal_paused_at,
+                source.goal_checks,
+                source.goal_last_check,
                 source.session_mode.as_str(),
                 source.role,
                 now,
@@ -3801,6 +3910,8 @@ impl BatonStore {
             goal_status: GoalStatus::Active,
             goal_started_at: None,
             goal_paused_at: None,
+            goal_checks: 0,
+            goal_last_check: None,
             session_mode: SessionMode::Single,
             pinned: false,
             pin_order_key: None,
@@ -4561,25 +4672,20 @@ impl BatonStore {
         status: GoalStatus,
     ) -> Result<GoalClock> {
         let write = self.write()?;
-        let (current_goal, current_paused, current_status, current_started, current_paused_at): (
-            Option<String>,
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-        ) = write.query_row(
-            "SELECT goal, goal_paused, goal_status, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
-        if current_goal.as_deref() != goal {
-            validate_goal(goal)?;
-        }
-        let current_status = GoalStatus::parse(&current_status).unwrap_or(if current_paused != 0 {
+        let stored = stored_goal_state(&write, id)?;
+        let current_goal = stored.goal;
+        let current_status = GoalStatus::parse(&stored.status).unwrap_or(if stored.paused != 0 {
             GoalStatus::Paused
         } else {
             GoalStatus::Active
         });
+        let current_started = stored.started_at;
+        let current_paused_at = stored.paused_at;
+        let current_checks = stored.checks;
+        let current_last_check = stored.last_check;
+        if current_goal.as_deref() != goal {
+            validate_goal(goal)?;
+        }
         let next_status = if goal.is_some() {
             status
         } else {
@@ -4595,14 +4701,19 @@ impl BatonStore {
             next_status,
             &now,
         );
+        let same_goal = goal.is_some() && current_goal.as_deref() == goal;
+        let next_checks = if same_goal { current_checks } else { 0 };
+        let next_last_check = if same_goal { current_last_check } else { None };
         write.execute(
-            "UPDATE threads SET goal = ?, goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET goal = ?, goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, goal_checks = ?, goal_last_check = ?, updated_at = ? WHERE id = ?",
             params![
                 goal,
                 i64::from(next_status.is_paused()),
                 next_status.as_str(),
                 clock.started_at,
                 clock.paused_at,
+                next_checks,
+                next_last_check,
                 now,
                 id
             ],
@@ -4621,7 +4732,7 @@ impl BatonStore {
         goal: Option<&str>,
         paused: bool,
         build_event: F,
-    ) -> Result<(GoalClock, bool)>
+    ) -> Result<GoalUpdate>
     where
         F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
     {
@@ -4641,30 +4752,25 @@ impl BatonStore {
         goal: Option<&str>,
         status: GoalStatus,
         build_event: F,
-    ) -> Result<(GoalClock, bool)>
+    ) -> Result<GoalUpdate>
     where
         F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
     {
         let write = self.write()?;
-        let (current_goal, current_paused, current_status, current_started, current_paused_at): (
-            Option<String>,
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-        ) = write.query_row(
-            "SELECT goal, goal_paused, goal_status, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
-        if current_goal.as_deref() != goal {
-            validate_goal(goal)?;
-        }
-        let current_status = GoalStatus::parse(&current_status).unwrap_or(if current_paused != 0 {
+        let stored = stored_goal_state(&write, id)?;
+        let current_goal = stored.goal;
+        let current_status = GoalStatus::parse(&stored.status).unwrap_or(if stored.paused != 0 {
             GoalStatus::Paused
         } else {
             GoalStatus::Active
         });
+        let current_started = stored.started_at;
+        let current_paused_at = stored.paused_at;
+        let current_checks = stored.checks;
+        let current_last_check = stored.last_check;
+        if current_goal.as_deref() != goal {
+            validate_goal(goal)?;
+        }
         let next_status = if goal.is_some() {
             status
         } else {
@@ -4680,14 +4786,19 @@ impl BatonStore {
             next_status,
             &now,
         );
+        let same_goal = goal.is_some() && current_goal.as_deref() == goal;
+        let next_checks = if same_goal { current_checks } else { 0 };
+        let next_last_check = if same_goal { current_last_check } else { None };
         write.execute(
-            "UPDATE threads SET goal = ?, goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
+            "UPDATE threads SET goal = ?, goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, goal_checks = ?, goal_last_check = ?, updated_at = ? WHERE id = ?",
             params![
                 goal,
                 i64::from(next_status.is_paused()),
                 next_status.as_str(),
                 clock.started_at,
                 clock.paused_at,
+                next_checks,
+                next_last_check,
                 now,
                 id
             ],
@@ -4697,7 +4808,85 @@ impl BatonStore {
             Self::insert_audit_event_in(&write, &event, &now)?;
         }
         write.commit()?;
-        Ok((clock, changed))
+        Ok(GoalUpdate {
+            clock,
+            changed,
+            checks: next_checks,
+            last_check: next_last_check,
+        })
+    }
+
+    /// Records one goal check for the current objective. A check only counts
+    /// when its label names the stored objective, matching either the full
+    /// objective or Orca's shortened `... [+N chars]` label. Checks survive
+    /// status changes, reset when the objective changes or clears, and a
+    /// check on a completed goal reopens it to active with the same clock
+    /// continuity as a resume.
+    pub fn record_thread_goal_check(&self, id: &str, label: &str, reason: &str) -> Result<bool> {
+        let Some(reason) = normalize_goal_check_reason(reason) else {
+            return Ok(false);
+        };
+        let write = self.write()?;
+        let row = write
+            .query_row(
+                "SELECT goal, goal_paused, goal_status, goal_started_at, goal_paused_at, goal_checks FROM threads WHERE id = ?",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((goal, paused, status, started, paused_at, checks)) = row else {
+            return Ok(false);
+        };
+        let Some(goal) = goal else {
+            return Ok(false);
+        };
+        if !goal_label_matches(label, &goal) {
+            return Ok(false);
+        }
+        let status = GoalStatus::parse(&status).unwrap_or(if paused != 0 {
+            GoalStatus::Paused
+        } else {
+            GoalStatus::Active
+        });
+        let next_status = if status == GoalStatus::Complete {
+            GoalStatus::Active
+        } else {
+            status
+        };
+        let now = now_iso();
+        let (clock, _) = goal_clock_transition(
+            Some(&goal),
+            status,
+            started,
+            paused_at,
+            Some(&goal),
+            next_status,
+            &now,
+        );
+        write.execute(
+            "UPDATE threads SET goal_paused = ?, goal_status = ?, goal_started_at = ?, goal_paused_at = ?, goal_checks = ?, goal_last_check = ?, updated_at = ? WHERE id = ?",
+            params![
+                i64::from(next_status.is_paused()),
+                next_status.as_str(),
+                clock.started_at,
+                clock.paused_at,
+                checks.saturating_add(1),
+                reason,
+                now,
+                id
+            ],
+        )?;
+        write.commit()?;
+        Ok(true)
     }
 
     /// Records a submitted prompt for a project, keeping the newest
@@ -5875,6 +6064,8 @@ impl BatonStore {
                             .unwrap_or_default(),
                         goal_started_at: row.get(19)?,
                         goal_paused_at: row.get(20)?,
+                        goal_checks: row.get(23)?,
+                        goal_last_check: row.get(24)?,
                         session_mode: SessionMode::parse(&session_mode)
                             .unwrap_or(SessionMode::Single),
                         pinned: row.get::<_, i64>(12)? != 0,
@@ -15967,7 +16158,7 @@ CREATE TABLE audit_events (
             .expect("a set goal starts its clock");
         assert!(active.paused_at.is_none());
 
-        let (same, changed) = store
+        let update = store
             .set_thread_goal_status_with_audit(
                 &thread.id,
                 Some("ship it"),
@@ -15975,8 +16166,9 @@ CREATE TABLE audit_events (
                 event,
             )
             .unwrap();
-        assert!(!changed, "the same status is not a change");
-        assert_eq!(same, active);
+        assert!(!update.changed, "the same status is not a change");
+        assert_eq!(update.clock, active);
+        assert_eq!(update.checks, 0);
 
         let mut frozen_at: Option<String> = None;
         for status in [
@@ -15986,12 +16178,19 @@ CREATE TABLE audit_events (
             GoalStatus::BudgetLimited,
             GoalStatus::Complete,
         ] {
-            let (clock, changed) = store
+            let update = store
                 .set_thread_goal_status_with_audit(&thread.id, Some("ship it"), status, event)
                 .unwrap();
-            assert!(changed, "{status} with the same objective is a change");
-            assert_eq!(clock.started_at.as_deref(), Some(started_at.as_str()));
-            let instant = clock
+            assert!(
+                update.changed,
+                "{status} with the same objective is a change"
+            );
+            assert_eq!(
+                update.clock.started_at.as_deref(),
+                Some(started_at.as_str())
+            );
+            let instant = update
+                .clock
                 .paused_at
                 .clone()
                 .expect("a frozen status freezes the clock");
@@ -16040,6 +16239,243 @@ CREATE TABLE audit_events (
         assert!(stored.goal.is_none());
         assert_eq!(stored.goal_status, GoalStatus::Active);
         assert!(!stored.goal_paused);
+    }
+
+    #[test]
+    fn a_goal_check_counts_only_for_the_current_objective() {
+        use crate::types::GoalStatus;
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "checks".into(),
+                cwd: "/tmp/checks".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_goal_status(&thread.id, Some("ship the parser"), GoalStatus::Active)
+            .unwrap();
+
+        // A check for another objective is ignored entirely.
+        assert!(!store
+            .record_thread_goal_check(&thread.id, "ship the compiler", "still working")
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_checks, 0);
+        assert!(stored.goal_last_check.is_none());
+
+        // A matching check counts once and remembers the reason.
+        assert!(store
+            .record_thread_goal_check(&thread.id, "ship the parser", "  tests are still failing  ")
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_checks, 1);
+        assert_eq!(
+            stored.goal_last_check.as_deref(),
+            Some("tests are still failing")
+        );
+        assert_eq!(stored.goal_status, GoalStatus::Active);
+
+        // The newest reason replaces the previous one and the count grows.
+        assert!(store
+            .record_thread_goal_check(&thread.id, "ship the parser", "coverage is below target")
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_checks, 2);
+        assert_eq!(
+            stored.goal_last_check.as_deref(),
+            Some("coverage is below target")
+        );
+
+        // A status change keeps the count, and a check keeps the status.
+        store
+            .set_thread_goal_status(&thread.id, Some("ship the parser"), GoalStatus::Blocked)
+            .unwrap();
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_checks, 2);
+        assert_eq!(
+            stored.goal_last_check.as_deref(),
+            Some("coverage is below target")
+        );
+        assert!(store
+            .record_thread_goal_check(&thread.id, "ship the parser", "blocked on review")
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_status, GoalStatus::Blocked);
+        assert_eq!(stored.goal_checks, 3);
+
+        // A completed goal reopens as active on the next matching check.
+        store
+            .set_thread_goal_status(&thread.id, Some("ship the parser"), GoalStatus::Complete)
+            .unwrap();
+        assert!(store
+            .record_thread_goal_check(&thread.id, "ship the parser", "one more fix")
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_status, GoalStatus::Active);
+        assert_eq!(stored.goal_checks, 4);
+        assert_eq!(stored.goal_last_check.as_deref(), Some("one more fix"));
+        assert!(!stored.goal_paused);
+        assert!(stored.goal_paused_at.is_none());
+
+        // A blank reason is not a check.
+        assert!(!store
+            .record_thread_goal_check(&thread.id, "ship the parser", "   ")
+            .unwrap());
+        assert_eq!(
+            store.get_thread(&thread.id).unwrap().unwrap().goal_checks,
+            4
+        );
+
+        // A new objective resets the count and the last check.
+        store
+            .set_thread_goal_status(&thread.id, Some("write the docs"), GoalStatus::Active)
+            .unwrap();
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_checks, 0);
+        assert!(stored.goal_last_check.is_none());
+        assert!(!store
+            .record_thread_goal_check(&thread.id, "ship the parser", "stale objective")
+            .unwrap());
+
+        // A fork copies the count and latest reason independently.
+        assert!(store
+            .record_thread_goal_check(&thread.id, "write the docs", "drafted")
+            .unwrap());
+        let fork = store.fork_thread(&thread.id, "checks fork").unwrap();
+        assert_eq!(fork.goal_checks, 1);
+        assert_eq!(fork.goal_last_check.as_deref(), Some("drafted"));
+        assert!(store
+            .record_thread_goal_check(&fork.id, "write the docs", "reviewed")
+            .unwrap());
+        assert_eq!(
+            store.get_thread(&thread.id).unwrap().unwrap().goal_checks,
+            1
+        );
+        assert_eq!(store.get_thread(&fork.id).unwrap().unwrap().goal_checks, 2);
+
+        // Clearing resets both fields and drops later checks.
+        store
+            .set_thread_goal_status(&thread.id, None, GoalStatus::Active)
+            .unwrap();
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal_checks, 0);
+        assert!(stored.goal_last_check.is_none());
+        assert!(!store
+            .record_thread_goal_check(&thread.id, "write the docs", "after clear")
+            .unwrap());
+    }
+
+    #[test]
+    fn a_goal_check_accepts_orca_shortened_label() {
+        use crate::types::GoalStatus;
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "short".into(),
+                cwd: "/tmp/short".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let goal = "objective ".repeat(60);
+        assert_eq!(goal.encode_utf16().count(), 600);
+        store
+            .set_thread_goal_status(&thread.id, Some(&goal), GoalStatus::Active)
+            .unwrap();
+        let prefix: String = goal.chars().take(500).collect();
+        let label = format!("{prefix}… [+100 chars]");
+
+        // A wrong removed-code-unit count, a wrong prefix, and a bare prefix are ignored.
+        assert!(!store
+            .record_thread_goal_check(&thread.id, &format!("{prefix}… [+1 chars]"), "wrong count")
+            .unwrap());
+        let other_prefix = "x".repeat(500);
+        assert!(!store
+            .record_thread_goal_check(
+                &thread.id,
+                &format!("{other_prefix}… [+100 chars]"),
+                "wrong prefix"
+            )
+            .unwrap());
+        assert!(!store
+            .record_thread_goal_check(&thread.id, &prefix, "prefix only")
+            .unwrap());
+        assert!(store
+            .record_thread_goal_check(&thread.id, &label, "still active")
+            .unwrap());
+        assert_eq!(
+            store.get_thread(&thread.id).unwrap().unwrap().goal_checks,
+            1
+        );
+
+        // Orca counts UTF-16 code units, so a slice that would split a surrogate
+        // pair stops before the emoji and reports the remainder in code units.
+        let emoji_goal = format!("{}😀{}", "a".repeat(499), "b".repeat(10));
+        assert_eq!(emoji_goal.encode_utf16().count(), 511);
+        let emoji_thread = store
+            .create_thread(NewThread {
+                title: "emoji".into(),
+                cwd: "/tmp/emoji".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_goal_status(&emoji_thread.id, Some(&emoji_goal), GoalStatus::Active)
+            .unwrap();
+        let emoji_label = format!("{}… [+12 chars]", "a".repeat(499));
+        assert!(store
+            .record_thread_goal_check(&emoji_thread.id, &emoji_label, "still active")
+            .unwrap());
+        assert_eq!(
+            store
+                .get_thread(&emoji_thread.id)
+                .unwrap()
+                .unwrap()
+                .goal_checks,
+            1
+        );
+    }
+
+    #[test]
+    fn a_goal_check_reason_is_sanitized_and_bounded() {
+        use crate::types::GoalStatus;
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "reason".into(),
+                cwd: "/tmp/reason".into(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_goal_status(&thread.id, Some("ship it"), GoalStatus::Active)
+            .unwrap();
+        let long = "x".repeat(crate::store::MAX_GOAL_CHECK_REASON_CHARS + 50);
+        assert!(store
+            .record_thread_goal_check(&thread.id, "ship it", &long)
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(
+            stored.goal_last_check.as_deref().unwrap().chars().count(),
+            crate::store::MAX_GOAL_CHECK_REASON_CHARS
+        );
+        assert!(store
+            .record_thread_goal_check(&thread.id, "ship it", "bad \u{1b}[31mred\u{1b}[0m")
+            .unwrap());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert!(!stored
+            .goal_last_check
+            .as_deref()
+            .unwrap()
+            .contains('\u{1b}'));
     }
 
     #[test]
@@ -16154,11 +16590,11 @@ CREATE TABLE audit_events (
             )
         };
 
-        let (clock, changed) = store
+        let update = store
             .set_thread_goal_with_audit(&thread.id, Some("ship it"), false, event)
             .unwrap();
-        assert!(changed);
-        assert!(clock.started_at.is_some());
+        assert!(update.changed);
+        assert!(update.clock.started_at.is_some());
         let stored = store.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(stored.goal.as_deref(), Some("ship it"));
         assert_eq!(
@@ -16172,11 +16608,11 @@ CREATE TABLE audit_events (
         );
 
         // Repeating the same state writes no audit row.
-        let (again, changed) = store
+        let again = store
             .set_thread_goal_with_audit(&thread.id, Some("ship it"), false, event)
             .unwrap();
-        assert!(!changed);
-        assert_eq!(again.started_at, clock.started_at);
+        assert!(!again.changed);
+        assert_eq!(again.clock.started_at, update.clock.started_at);
         assert_eq!(
             store
                 .list_audit_events(10)

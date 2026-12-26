@@ -64,6 +64,11 @@ export function mergeThreadConfigResponse(
       configured.goal_paused_at !== undefined
         ? configured.goal_paused_at
         : current.goal_paused_at,
+    goal_checks: configured.goal_checks ?? current.goal_checks,
+    goal_last_check:
+      configured.goal_last_check !== undefined
+        ? configured.goal_last_check
+        : current.goal_last_check,
   };
 }
 
@@ -72,6 +77,10 @@ export type GoalState = {
   status: GoalStatus;
   startedAt: string | null;
   pausedAt: string | null;
+  /** Goal checks observed for the current objective; Orca shows this as `N checks`. */
+  checks: number;
+  /** The newest check reason, shown in the collapsible `Last goal check`. */
+  lastCheck: string | null;
 };
 
 export type GoalBannerModel = {
@@ -79,11 +88,19 @@ export type GoalBannerModel = {
   objective: string;
   elapsed: string | null;
   status: GoalStatus;
+  checks: number;
+  lastCheck: string | null;
 };
 
 type GoalSource = Pick<
   Thread,
-  "goal" | "goal_paused" | "goal_status" | "goal_started_at" | "goal_paused_at"
+  | "goal"
+  | "goal_paused"
+  | "goal_status"
+  | "goal_started_at"
+  | "goal_paused_at"
+  | "goal_checks"
+  | "goal_last_check"
 >;
 
 /** Accepts the host spelling plus the provider spellings a host may pass through. */
@@ -121,12 +138,27 @@ export function goalStateFromThread(
 ): GoalState | null {
   const objective = thread?.goal?.trim();
   if (!objective) return null;
+  const rawChecks = thread?.goal_checks;
+  const checks =
+    typeof rawChecks === "number" && Number.isFinite(rawChecks)
+      ? Math.max(0, Math.floor(rawChecks))
+      : 0;
+  const lastCheck = thread?.goal_last_check?.trim() || null;
   return {
     objective,
     status: goalStatusFromThread(thread),
     startedAt: thread?.goal_started_at ?? null,
     pausedAt: thread?.goal_paused_at ?? null,
+    checks,
+    lastCheck,
   };
+}
+
+/** Orca `{{count}} check` / `{{count}} checks`; null hides the count. */
+export function goalCheckCountLabel(checks: number): string | null {
+  if (!Number.isFinite(checks) || checks < 1) return null;
+  const count = Math.floor(checks);
+  return count === 1 ? "1 check" : `${count} checks`;
 }
 
 /** Orca `formatAgentSessionThreadGoalElapsed`: Xs, Xm Ys, Xh Ym. */
@@ -208,6 +240,8 @@ export function goalBannerModel(
     objective: state.objective,
     elapsed: seconds === null ? null : formatGoalElapsed(seconds),
     status: state.status,
+    checks: state.checks,
+    lastCheck: state.lastCheck,
   };
 }
 

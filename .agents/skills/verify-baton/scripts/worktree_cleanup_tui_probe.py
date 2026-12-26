@@ -97,6 +97,11 @@ def main() -> int:
         help="start a bisect in a teardown hook and prove forced and TUI cleanup recheck after teardown",
     )
     modes.add_argument(
+        "--stale-error-paused",
+        action="store_true",
+        help="pause a rebase and corrupt the index so worktree status fails, prove forced CLI cleanup keeps it, then restore and clean",
+    )
+    modes.add_argument(
         "--missing-project",
         action="store_true",
         help="move the project folder and prove forced CLI cleanup keeps the worktree",
@@ -278,6 +283,18 @@ def main() -> int:
             assert result.returncode == 0, result.stderr[-2000:]
             return json.loads(result.stdout)
 
+        def run_list(cwd: Path) -> dict[str, object]:
+            result = subprocess.run(
+                [binary, "worktrees", "--json"],
+                env=env,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert result.returncode == 0, result.stderr[-2000:]
+            return json.loads(result.stdout)
+
         if args.missing_project:
             moved = repo_parent / "repo-moved"
             repo.rename(moved)
@@ -323,7 +340,7 @@ def main() -> int:
 
         paused_label = None
         resolve_paused = None
-        if args.paused:
+        if args.paused or args.stale_error_paused:
             git_at(worktree, "config", "user.email", "probe@example.com")
             git_at(worktree, "config", "user.name", "probe")
             git_at(worktree, "config", "commit.gpgsign", "false")
@@ -340,6 +357,20 @@ def main() -> int:
             assert conflict.returncode != 0, conflict.stdout + conflict.stderr
             assert git_path(worktree, "rebase-merge").exists()
             paused_label = "paused rebase"
+            index_path = None
+            original_index = None
+            if args.stale_error_paused:
+                index_path = git_path(worktree, "index")
+                original_index = index_path.read_bytes()
+                index_path.write_bytes(b"not a git index\n")
+                listed = run_list(repo)
+                (evidence / "stale-error-list.json").write_text(
+                    json.dumps(listed, indent=2)
+                )
+                metrics["stale_error_seen"] = any(
+                    row.get("error") for row in listed.get("worktrees", [])
+                )
+                assert metrics["stale_error_seen"] is True, "corrupt index did not fail status"
 
             started = time.time()
             forced = run_clean(repo)
@@ -359,6 +390,8 @@ def main() -> int:
             assert metrics["force_teardown_gate"] is True, "teardown ran before pause"
 
             def resolve_paused() -> None:
+                if index_path is not None and original_index is not None:
+                    index_path.write_bytes(original_index)
                 git_at(worktree, "rebase", "--abort")
                 git_at(repo, "reset", "--hard", base)
                 git_at(
@@ -370,6 +403,31 @@ def main() -> int:
                     "-m",
                     "merge worker",
                 )
+
+            if args.stale_error_paused:
+                resolve_paused()
+                started = time.time()
+                after = run_clean(repo)
+                metrics["stale_error_recovered_ms"] = int((time.time() - started) * 1000)
+                metrics["stale_error_removed"] = len(after.get("removed", [])) == 1
+                metrics["worktree_gone"] = not target.exists()
+                metrics["teardown_marker"] = (
+                    marker.exists() and marker.read_text() == "cleaned"
+                )
+                (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
+                (Path(args.evidence_dir) / "worktree-cleanup-tui-latest.path").write_text(
+                    str(evidence)
+                )
+                print(json.dumps(metrics))
+                return 0 if (
+                    metrics.get("stale_error_seen") is True
+                    and metrics.get("force_paused_seen") is True
+                    and metrics.get("force_paused_kept") is True
+                    and metrics.get("force_teardown_gate") is True
+                    and metrics.get("stale_error_removed") is True
+                    and metrics.get("worktree_gone") is True
+                    and metrics.get("teardown_marker") is True
+                ) else 1
         elif args.teardown_paused:
             started = time.time()
             forced = run_clean(repo)
@@ -388,6 +446,9 @@ def main() -> int:
             assert metrics["force_paused_seen"] is True, forced
             assert metrics["force_paused_kept"] is True, forced
             assert metrics["force_teardown_gate"] is True, "teardown did not run"
+            git_at(worktree, "bisect", "reset")
+            marker.unlink(missing_ok=True)
+            pause_once.unlink(missing_ok=True)
 
             def resolve_paused() -> None:
                 git_at(worktree, "bisect", "reset")

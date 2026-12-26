@@ -974,6 +974,65 @@ fn shift_start(started: &str, paused_at: &str, now: &str) -> String {
     }
 }
 
+fn validate_goal(goal: Option<&str>) -> Result<Option<&str>> {
+    if goal.is_some_and(|goal| goal.contains(['\r', '\n'])) {
+        anyhow::bail!("a goal must be a single line");
+    }
+    Ok(goal)
+}
+
+/// Folds newlines to spaces so an objective supplied by an external source (an
+/// ACP goal frame, an orchestration prompt) fits the single-line goal field.
+pub fn single_line_goal(goal: &str) -> String {
+    goal.replace(['\r', '\n'], " ")
+}
+
+fn goal_clock_transition(
+    current_goal: Option<&str>,
+    current_paused: bool,
+    current_started: Option<String>,
+    current_paused_at: Option<String>,
+    goal: Option<&str>,
+    paused: bool,
+    now: &str,
+) -> (GoalClock, bool) {
+    let changed = current_goal != goal || current_paused != paused;
+    let clock = match goal {
+        None => GoalClock::default(),
+        Some(goal) => {
+            let same_goal = current_goal == Some(goal);
+            if !same_goal {
+                GoalClock {
+                    started_at: Some(now.to_string()),
+                    paused_at: paused.then(|| now.to_string()),
+                }
+            } else if current_paused == paused {
+                GoalClock {
+                    started_at: current_started,
+                    paused_at: current_paused_at,
+                }
+            } else if paused {
+                GoalClock {
+                    started_at: current_started.or_else(|| Some(now.to_string())),
+                    paused_at: Some(now.to_string()),
+                }
+            } else {
+                let started_at = match (current_started, current_paused_at) {
+                    (Some(started), Some(paused_at)) => {
+                        Some(shift_start(&started, &paused_at, now))
+                    }
+                    _ => Some(now.to_string()),
+                };
+                GoalClock {
+                    started_at,
+                    paused_at: None,
+                }
+            }
+        }
+    };
+    (clock, changed)
+}
+
 fn idempotency_cutoff() -> String {
     (chrono::Utc::now() - chrono::Duration::days(IDEMPOTENCY_RETENTION_DAYS))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -4463,49 +4522,75 @@ impl BatonStore {
             params![id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+        if current_goal.as_deref() != goal {
+            validate_goal(goal)?;
+        }
         let now = now_iso();
-        let clock = match goal {
-            None => GoalClock {
-                started_at: None,
-                paused_at: None,
-            },
-            Some(goal) => {
-                let same_goal = current_goal.as_deref() == Some(goal);
-                if !same_goal {
-                    GoalClock {
-                        started_at: Some(now.clone()),
-                        paused_at: paused.then(|| now.clone()),
-                    }
-                } else if (current_paused != 0) == paused {
-                    GoalClock {
-                        started_at: current_started,
-                        paused_at: current_paused_at,
-                    }
-                } else if paused {
-                    GoalClock {
-                        started_at: current_started.or_else(|| Some(now.clone())),
-                        paused_at: Some(now.clone()),
-                    }
-                } else {
-                    let started_at = match (current_started, current_paused_at) {
-                        (Some(started), Some(paused_at)) => {
-                            Some(shift_start(&started, &paused_at, &now))
-                        }
-                        _ => Some(now.clone()),
-                    };
-                    GoalClock {
-                        started_at,
-                        paused_at: None,
-                    }
-                }
-            }
-        };
+        let (clock, _) = goal_clock_transition(
+            current_goal.as_deref(),
+            current_paused != 0,
+            current_started,
+            current_paused_at,
+            goal,
+            paused,
+            &now,
+        );
         write.execute(
             "UPDATE threads SET goal = ?, goal_paused = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
             params![goal, if paused { 1 } else { 0 }, clock.started_at, clock.paused_at, now, id],
         )?;
         write.commit()?;
         Ok(clock)
+    }
+
+    /// Sets the goal and records its audit row in the same transaction. The
+    /// event builder sees the state inside that transaction and runs only when
+    /// the stored goal or pause flag actually changes, so a failed audit insert
+    /// rolls the goal update back and a no-op writes no audit row.
+    pub fn set_thread_goal_with_audit<F>(
+        &self,
+        id: &str,
+        goal: Option<&str>,
+        paused: bool,
+        build_event: F,
+    ) -> Result<(GoalClock, bool)>
+    where
+        F: FnOnce(Option<&str>, bool) -> Result<NewAuditEvent>,
+    {
+        let write = self.write()?;
+        let (current_goal, current_paused, current_started, current_paused_at): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+        ) = write.query_row(
+            "SELECT goal, goal_paused, goal_started_at, goal_paused_at FROM threads WHERE id = ?",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        if current_goal.as_deref() != goal {
+            validate_goal(goal)?;
+        }
+        let now = now_iso();
+        let (clock, changed) = goal_clock_transition(
+            current_goal.as_deref(),
+            current_paused != 0,
+            current_started,
+            current_paused_at,
+            goal,
+            paused,
+            &now,
+        );
+        write.execute(
+            "UPDATE threads SET goal = ?, goal_paused = ?, goal_started_at = ?, goal_paused_at = ?, updated_at = ? WHERE id = ?",
+            params![goal, if paused { 1 } else { 0 }, clock.started_at, clock.paused_at, now, id],
+        )?;
+        if changed {
+            let event = build_event(current_goal.as_deref(), current_paused != 0)?;
+            Self::insert_audit_event_in(&write, &event, &now)?;
+        }
+        write.commit()?;
+        Ok((clock, changed))
     }
 
     /// Records a submitted prompt for a project, keeping the newest
@@ -15738,6 +15823,140 @@ CREATE TABLE audit_events (
         assert!(stored.goal.is_none());
         assert!(stored.goal_started_at.is_none());
         assert!(stored.goal_paused_at.is_none());
+    }
+
+    #[test]
+    fn a_goal_change_and_its_audit_row_commit_or_roll_back_together() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "goal audit".into(),
+                cwd: "/tmp/goal-audit".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let event = |goal: Option<&str>, paused: bool| {
+            crate::audit::event(
+                crate::audit::TUI_ACTOR,
+                "test-env",
+                Some(&thread.id),
+                Some(&thread.id),
+                crate::audit::AuditAction::ThreadGoal,
+                &serde_json::json!({ "goal": goal, "paused": paused }),
+            )
+        };
+
+        let (clock, changed) = store
+            .set_thread_goal_with_audit(&thread.id, Some("ship it"), false, event)
+            .unwrap();
+        assert!(changed);
+        assert!(clock.started_at.is_some());
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(stored.goal.as_deref(), Some("ship it"));
+        assert_eq!(
+            store
+                .list_audit_events(10)
+                .unwrap()
+                .iter()
+                .filter(|row| row.action == "thread.goal")
+                .count(),
+            1
+        );
+
+        // Repeating the same state writes no audit row.
+        let (again, changed) = store
+            .set_thread_goal_with_audit(&thread.id, Some("ship it"), false, event)
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(again.started_at, clock.started_at);
+        assert_eq!(
+            store
+                .list_audit_events(10)
+                .unwrap()
+                .iter()
+                .filter(|row| row.action == "thread.goal")
+                .count(),
+            1
+        );
+
+        // A failed audit insert rolls the goal update back.
+        let error = store
+            .set_thread_goal_with_audit(&thread.id, Some("new goal"), false, |_, _| {
+                anyhow::bail!("audit insert refused")
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("audit insert refused"), "{error}");
+        let stored = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(
+            stored.goal.as_deref(),
+            Some("ship it"),
+            "a failed audit insert must roll the goal update back"
+        );
+        assert_eq!(
+            store
+                .list_audit_events(10)
+                .unwrap()
+                .iter()
+                .filter(|row| row.action == "thread.goal")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_legacy_multiline_goal_can_still_pause_and_clear() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "legacy goal".into(),
+                cwd: "/tmp/legacy-goal".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .write_execute(
+                "UPDATE threads SET goal = ?, goal_paused = 0, goal_started_at = ? WHERE id = ?",
+                params!["old\nmultiline", "2026-12-25T00:00:00.000Z", thread.id],
+            )
+            .unwrap();
+        let paused = store
+            .set_thread_goal(&thread.id, Some("old\nmultiline"), true)
+            .unwrap();
+        assert!(paused.paused_at.is_some());
+        let cleared = store.set_thread_goal(&thread.id, None, false).unwrap();
+        assert_eq!(cleared, GoalClock::default());
+    }
+
+    #[test]
+    fn goal_changes_refuse_internal_newlines() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "goal lines".into(),
+                cwd: "/tmp/goal-lines".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for goal in ["two\nlines", "two\rlines"] {
+            let error = store
+                .set_thread_goal(&thread.id, Some(goal), false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("single line"), "{error}");
+            assert!(store
+                .get_thread(&thread.id)
+                .unwrap()
+                .unwrap()
+                .goal
+                .is_none());
+        }
     }
 
     #[test]

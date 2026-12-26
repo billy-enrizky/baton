@@ -2,6 +2,51 @@ import type { Thread } from "./catalog";
 
 export type GoalAction = "set" | "pause" | "resume" | "clear";
 
+/** Matches the host's `MAX_GOAL_CHARS` limit. */
+export const GOAL_OBJECTIVE_MAX_CHARS = 2000;
+
+/**
+ * Client-side gate for the goal form. The host rejects the same inputs, this
+ * keeps the popover from sending a request it knows will fail.
+ */
+export function goalObjectiveError(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return "Enter a goal to set.";
+  if (/[\r\n]/.test(trimmed)) return "Keep the goal on one line.";
+  if (Array.from(trimmed).length > GOAL_OBJECTIVE_MAX_CHARS) {
+    return `Keep the goal under ${GOAL_OBJECTIVE_MAX_CHARS} characters.`;
+  }
+  return null;
+}
+
+export type ThreadConfigResponse = Partial<Thread> & { id: string };
+
+/**
+ * Applies a `thread-config` response without dropping fields an older host
+ * omits from that response (goal and permission state). The host returns them;
+ * merging keeps the banner and chip correct if it does not.
+ */
+export function mergeThreadConfigResponse(
+  current: Thread,
+  configured: ThreadConfigResponse,
+): Thread {
+  return {
+    ...current,
+    ...configured,
+    permission_mode: configured.permission_mode ?? current.permission_mode,
+    goal: configured.goal !== undefined ? configured.goal : current.goal,
+    goal_paused: configured.goal_paused ?? current.goal_paused,
+    goal_started_at:
+      configured.goal_started_at !== undefined
+        ? configured.goal_started_at
+        : current.goal_started_at,
+    goal_paused_at:
+      configured.goal_paused_at !== undefined
+        ? configured.goal_paused_at
+        : current.goal_paused_at,
+  };
+}
+
 export type GoalState = {
   objective: string;
   paused: boolean;

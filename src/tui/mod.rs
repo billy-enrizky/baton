@@ -8556,19 +8556,22 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             }
         }
         TurnEvent::ThreadGoal { goal, paused } => {
-            state.goal = goal;
-            state.goal_paused = paused;
-            state.thread.goal = state.goal.clone();
-            state.thread.goal_paused = paused;
-            if let Ok(store) = state.store.lock() {
-                if let Ok(clock) = store.set_thread_goal(
-                    &state.thread.id,
-                    state.goal.as_deref(),
-                    state.goal_paused,
-                ) {
+            let goal = goal.as_deref().map(crate::store::single_line_goal);
+            let persisted = state.store.lock().ok().and_then(|store| {
+                store
+                    .set_thread_goal(&state.thread.id, goal.as_deref(), paused)
+                    .ok()
+            });
+            match persisted {
+                Some(clock) => {
+                    state.goal = goal;
+                    state.goal_paused = paused;
+                    state.thread.goal = state.goal.clone();
+                    state.thread.goal_paused = paused;
                     state.thread.goal_started_at = clock.started_at;
                     state.thread.goal_paused_at = clock.paused_at;
                 }
+                None => state.notice = Some("the goal could not be saved".into()),
             }
         }
         TurnEvent::ToolStarted { id, tool, detail } => {
@@ -8793,7 +8796,7 @@ fn background_queue_advance(
     state.clear_plans_for(thread_id);
     let preview: String = next.chars().take(60).collect();
     let text = match (&thread.goal, thread.goal_paused) {
-        (Some(goal), false) => format!("[goal: {goal}]\n{next}"),
+        (Some(goal), false) => format!("{}{next}", crate::skill_dispatch::goal_prefix(goal)),
         _ => next,
     };
     let run = state
@@ -25301,7 +25304,7 @@ fn dispatch_message_with_drain(
             if state.goal_paused {
                 text
             } else {
-                format!("[goal: {goal}]\n{text}")
+                format!("{}{text}", crate::skill_dispatch::goal_prefix(goal))
             }
         } else {
             text
@@ -26580,7 +26583,7 @@ fn submit_with_drain(
         if state.goal_paused {
             text
         } else {
-            format!("[goal: {goal}]\n{text}")
+            format!("{}{text}", crate::skill_dispatch::goal_prefix(goal))
         }
     } else {
         text
@@ -47158,7 +47161,7 @@ fn submit_question_follow_up(
 /// The goal line a follow-up carries, matching an ordinary send.
 fn follow_up_goal_prefix(goal: Option<&str>, paused: bool) -> String {
     match (goal, paused) {
-        (Some(goal), false) => format!("[goal: {goal}]\n"),
+        (Some(goal), false) => crate::skill_dispatch::goal_prefix(goal),
         _ => String::new(),
     }
 }
@@ -60932,6 +60935,30 @@ mod tests {
             .unwrap()
             .goal
             .is_none());
+    }
+
+    #[test]
+    fn a_multiline_harness_goal_is_folded_to_one_line() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ThreadGoal {
+                goal: Some("ship it\nand then some".into()),
+                paused: false,
+            },
+        );
+        assert_eq!(state.goal.as_deref(), Some("ship it and then some"));
+        assert!(!state.goal_paused);
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.goal.as_deref(), Some("ship it and then some"));
     }
 
     #[test]

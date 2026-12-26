@@ -2816,8 +2816,6 @@ textarea:focus-visible {
 }
 
 .composer__start .goal-chip__menu {
-  left: 0;
-  right: auto;
   transform-origin: bottom left;
 }
 
@@ -2921,14 +2919,16 @@ textarea:focus-visible {
 }
 
 .goal-chip__menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 8px);
+  position: fixed;
+  top: 0;
+  left: 0;
   z-index: 40;
   display: grid;
   gap: 8px;
   width: 320px;
   max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
   border: 1px solid var(--border-strong);
   border-radius: 14px;
   background: var(--surface);
@@ -2972,6 +2972,13 @@ textarea:focus-visible {
   flex: 1 1 auto;
   min-width: 0;
   color: var(--muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.goal-chip__error {
+  margin: 0;
+  color: var(--diff-del);
   font-size: 11px;
   line-height: 15px;
 }

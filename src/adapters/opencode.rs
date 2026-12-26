@@ -554,14 +554,21 @@ fn statusless_file_operation(
 /// Summarize an OpenCode file tool result. OpenCode 2 reports each changed
 /// file's unified patch and counts under metadata.files; OpenCode 1 uses
 /// write.exists or an edit's oldString to name a statusless operation.
-fn edit_summary(tool: &str, input: Option<&Value>, data: &Value) -> Option<String> {
+fn edit_summary(
+    tool: &str,
+    input: Option<&Value>,
+    data: &Value,
+    succeeded: bool,
+) -> Option<String> {
     if !matches!(tool, "edit" | "patch" | "apply_patch" | "write") {
         return None;
     }
     let metadata = tool_result_metadata(data);
     let input_path = input_file_path(input);
     let metadata_path = metadata_file_path(metadata);
-    let statusless = statusless_file_operation(tool, input, metadata);
+    // A failed edit never changed the file, so only explicit result metadata
+    // may name its operation; the called input still supplies the path.
+    let statusless = statusless_file_operation(tool, input.filter(|_| succeeded), metadata);
     let mut changes = metadata_file_changes(metadata, input_path);
     let has_change = changes.iter().any(|change| {
         change.patch.is_some()
@@ -651,7 +658,7 @@ fn edit_summary(tool: &str, input: Option<&Value>, data: &Value) -> Option<Strin
 /// The unified patches an OpenCode edit or patch tool reported, joined in
 /// file order with the Git headers the review renderer needs. A missing or
 /// non-edit shape returns None.
-fn patch_text(tool: &str, input: Option<&Value>, data: &Value) -> Option<String> {
+fn patch_text(tool: &str, input: Option<&Value>, data: &Value) -> Option<(String, bool)> {
     if !matches!(tool, "edit" | "patch" | "apply_patch") {
         return None;
     }
@@ -687,7 +694,17 @@ fn patch_text(tool: &str, input: Option<&Value>, data: &Value) -> Option<String>
             text.push('\n');
         }
     }
-    (!text.trim().is_empty()).then_some(text)
+    if text.trim().is_empty() {
+        return None;
+    }
+    // Patches from `metadata.files` were reviewable before OpenCode 1's
+    // provider-format fallback was accepted, so the runtime keeps them ahead
+    // of fallback patches under the diff line cap.
+    let fallback = !metadata
+        .and_then(|metadata| metadata.get("files"))
+        .and_then(Value::as_array)
+        .is_some_and(|files| !files.is_empty());
+    Some((text, fallback))
 }
 
 /// A progress line redraws with carriage returns; the visible state is the
@@ -1511,7 +1528,12 @@ fn handle_event(
                 if let Some(input) = tool_input.and_then(stored_tool_input) {
                     sessions.tool_inputs.insert(call_id.to_string(), input);
                 }
-                let input = tool_input.and_then(tool_input_json);
+                // Legacy frames only feed the completion cache: the merge base
+                // published no structured input for them, and a legacy write
+                // payload can carry the whole file body.
+                let input = tool_input
+                    .filter(|_| event_type == "session.next.tool.called")
+                    .and_then(tool_input_json);
                 emit_tool_started(emit, Some(call_id.to_string()), tool, detail, input);
             }
             false
@@ -1539,8 +1561,9 @@ fn handle_event(
             let started_detail = call_id
                 .and_then(|call_id| sessions.tool_details.get(call_id))
                 .cloned();
-            let tool_input = call_id.and_then(|call_id| sessions.tool_inputs.get(call_id));
-            let detail = edit_summary(&name, tool_input, data)
+            let failed = event_type.ends_with("failed");
+            let tool_input = call_id.and_then(|call_id| sessions.tool_inputs.remove(call_id));
+            let detail = edit_summary(&name, tool_input.as_ref(), data, !failed)
                 .or_else(|| {
                     shell_output_summary(&name, data).map(|output| match &started_detail {
                         Some(command) => format!("{command} | {output}"),
@@ -1548,8 +1571,8 @@ fn handle_event(
                     })
                 })
                 .or(started_detail);
-            if let Some(text) = patch_text(&name, tool_input, data) {
-                let _ = emit.send(TurnEvent::DiffPatch { text });
+            if let Some((text, fallback)) = patch_text(&name, tool_input.as_ref(), data) {
+                let _ = emit.send(TurnEvent::DiffPatch { text, fallback });
             }
             if let Some(output) = opencode_tool_output(data) {
                 let _ = emit.send(TurnEvent::ToolOutput {
@@ -1561,7 +1584,7 @@ fn handle_event(
                 id,
                 tool: name,
                 detail,
-                exit_code: Some(if event_type.ends_with("failed") { 1 } else { 0 }),
+                exit_code: Some(if failed { 1 } else { 0 }),
                 declined: false,
             });
             false
@@ -2384,9 +2407,10 @@ impl BatonAdapter for OpenCodeAdapter {
                     | "session.next.text.ended"
                     | "session.tool.input.started"
                     | "session.next.tool.input.started"
-                    | "session.tool.called"
                     | "session.next.tool.called"
-            ) {
+            ) || (event_type == "session.tool.called"
+                && data.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str()))
+            {
                 started = true;
             }
             let mut finished = handle_event(
@@ -3089,12 +3113,12 @@ mod tests {
         ]);
         let data = json!({"metadata": {"files": files.clone()}});
         assert_eq!(
-            edit_summary("edit", None, &data).as_deref(),
+            edit_summary("edit", None, &data, true).as_deref(),
             Some("2 files +2 -1")
         );
         let next = json!({"provider": {"metadata": {"files": files}}});
         assert_eq!(
-            edit_summary("edit", None, &next).as_deref(),
+            edit_summary("edit", None, &next, true).as_deref(),
             Some("2 files +2 -1")
         );
     }
@@ -3126,7 +3150,7 @@ mod tests {
         let patches: Vec<_> = receiver
             .try_iter()
             .filter_map(|event| match event {
-                TurnEvent::DiffPatch { text } => Some(text),
+                TurnEvent::DiffPatch { text, .. } => Some(text),
                 _ => None,
             })
             .collect();
@@ -3156,7 +3180,8 @@ mod tests {
             "status": "added",
             "patch": "Index: src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -0,0 +1 @@\n+x\n"
         }]}});
-        let text = patch_text("edit", None, &data).unwrap();
+        let (text, fallback) = patch_text("edit", None, &data).unwrap();
+        assert!(!fallback, "metadata.files patches stay primary");
         assert_eq!(text.matches("diff --git ").count(), 1, "{text}");
         assert_eq!(text.matches("+++ ").count(), 1, "{text}");
         assert!(
@@ -3173,7 +3198,8 @@ mod tests {
             "movePath": "src/new.rs",
             "patch": "@@ -1 +1 @@\n-a\n+b\n"
         }]}});
-        let text = patch_text("apply_patch", None, &data).unwrap();
+        let (text, fallback) = patch_text("apply_patch", None, &data).unwrap();
+        assert!(!fallback);
         assert!(
             text.starts_with("diff --git a/src/new.rs b/src/new.rs\n"),
             "{text}"
@@ -3190,7 +3216,7 @@ mod tests {
             {"filePath": "src/old.rs", "movePath": "src/new.rs", "patch": "@@", "additions": 3, "deletions": 2}
         ]}});
         assert_eq!(
-            edit_summary("apply_patch", None, &data).as_deref(),
+            edit_summary("apply_patch", None, &data, true).as_deref(),
             Some("src/new.rs +3 -2")
         );
     }
@@ -3205,7 +3231,7 @@ mod tests {
                 "deletions": deletions,
             });
             file[key] = json!(operation);
-            edit_summary("edit", None, &json!({"metadata": {"files": [file]}}))
+            edit_summary("edit", None, &json!({"metadata": {"files": [file]}}), true)
         };
         assert_eq!(
             summary("status", "added", 1, 0).as_deref(),
@@ -3240,7 +3266,7 @@ mod tests {
             {"filePath": "src/b.rs", "patch": "@@", "additions": 1, "deletions": 0, "status": "modified"}
         ]}});
         assert_eq!(
-            edit_summary("edit", None, &data).as_deref(),
+            edit_summary("edit", None, &data, true).as_deref(),
             Some("2 files +2 -1")
         );
     }
@@ -3252,6 +3278,7 @@ mod tests {
                 "write",
                 Some(&json!({"filePath": "src/a.rs", "content": "new\n"})),
                 &json!({"provider": {"metadata": {"filepath": "/repo/src/a.rs", "exists": exists}}}),
+                true,
             )
         };
         assert_eq!(write(false).as_deref(), Some("created src/a.rs"));
@@ -3259,7 +3286,7 @@ mod tests {
 
         let edit = json!({"filePath": "src/b.rs", "oldString": "old\n", "newString": "new\n"});
         assert_eq!(
-            edit_summary("edit", Some(&edit), &json!({})).as_deref(),
+            edit_summary("edit", Some(&edit), &json!({}), true).as_deref(),
             Some("updated src/b.rs")
         );
         assert_eq!(
@@ -3267,6 +3294,7 @@ mod tests {
                 "edit",
                 Some(&json!({"filePath": "src/b.rs", "oldString": ""})),
                 &json!({}),
+                true,
             ),
             None
         );
@@ -3275,6 +3303,7 @@ mod tests {
                 "write",
                 None,
                 &json!({"metadata": {"filepath": "src/c.rs", "exists": false}}),
+                true,
             )
             .as_deref(),
             Some("created src/c.rs")
@@ -3295,10 +3324,11 @@ mod tests {
         }}});
         let input = json!({"filePath": "src/a.rs", "oldString": "old", "newString": "new"});
         assert_eq!(
-            edit_summary("edit", Some(&input), &data).as_deref(),
+            edit_summary("edit", Some(&input), &data, true).as_deref(),
             Some("updated src/a.rs +1 -1")
         );
-        let text = patch_text("edit", Some(&input), &data).unwrap();
+        let (text, fallback) = patch_text("edit", Some(&input), &data).unwrap();
+        assert!(fallback, "a provider filediff is a fallback patch");
         assert_eq!(
             text,
             concat!(
@@ -3319,7 +3349,7 @@ mod tests {
             "provider": {"metadata": {"filepath": "src/a.rs", "exists": false}}
         });
         assert_eq!(
-            edit_summary("write", Some(&json!({"filePath": "src/a.rs"})), &data).as_deref(),
+            edit_summary("write", Some(&json!({"filePath": "src/a.rs"})), &data, true).as_deref(),
             Some("created src/a.rs")
         );
         let top = json!({
@@ -3327,7 +3357,7 @@ mod tests {
             "provider": {"metadata": {"filepath": "src/b.rs", "exists": true}}
         });
         assert_eq!(
-            edit_summary("write", Some(&json!({"filePath": "src/a.rs"})), &top).as_deref(),
+            edit_summary("write", Some(&json!({"filePath": "src/a.rs"})), &top, true).as_deref(),
             Some("updated src/a.rs +1 -0")
         );
     }
@@ -3336,7 +3366,7 @@ mod tests {
     fn a_statusless_result_uses_the_files_entry_path_when_no_input_path_exists() {
         let data = json!({"metadata": {"files": [{"filePath": "src/a.rs"}], "exists": true}});
         assert_eq!(
-            edit_summary("edit", Some(&json!({"oldString": "old"})), &data).as_deref(),
+            edit_summary("edit", Some(&json!({"oldString": "old"})), &data, true).as_deref(),
             Some("updated src/a.rs")
         );
     }
@@ -3357,7 +3387,7 @@ mod tests {
         let data = json!({"metadata": {"files": [{"filePath": "src/a.rs"}]}});
         let input = json!({"filePath": "src/a.rs", "oldString": "old"});
         assert_eq!(
-            edit_summary("edit", Some(&input), &data).as_deref(),
+            edit_summary("edit", Some(&input), &data, true).as_deref(),
             Some("updated src/a.rs")
         );
     }
@@ -3428,6 +3458,13 @@ mod tests {
             &mut usage,
             &mut sessions,
         );
+        let started: Vec<_> = receiver.try_iter().collect();
+        assert!(
+            !started
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ToolInput { .. })),
+            "a legacy call does not publish its raw arguments: {started:?}"
+        );
         handle_event(
             "session.tool.success",
             &json!({
@@ -3450,6 +3487,91 @@ mod tests {
             })
             .collect();
         assert_eq!(details, vec![Some("updated src/b.rs".into())]);
+        assert!(
+            sessions.tool_inputs.is_empty(),
+            "the cache releases the input"
+        );
+    }
+
+    #[test]
+    fn a_failed_edit_does_not_claim_an_update_from_its_input() {
+        let input = json!({"filePath": "src/a.rs", "oldString": "old"});
+        assert_eq!(edit_summary("edit", Some(&input), &json!({}), false), None);
+        assert_eq!(
+            edit_summary(
+                "edit",
+                Some(&input),
+                &json!({"metadata": {"files": [{
+                    "filePath": "src/a.rs",
+                    "patch": "@@",
+                    "additions": 1,
+                    "deletions": 0,
+                    "status": "modified"
+                }]}}),
+                false,
+            )
+            .as_deref(),
+            Some("updated src/a.rs +1 -0")
+        );
+        assert_eq!(
+            edit_summary(
+                "write",
+                None,
+                &json!({"metadata": {"filepath": "src/a.rs", "exists": false}}),
+                false,
+            )
+            .as_deref(),
+            Some("created src/a.rs")
+        );
+    }
+
+    #[test]
+    fn a_failed_edit_completion_keeps_the_path_and_releases_input() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sessions = TurnSessions::default();
+        let mut final_text = String::new();
+        let mut usage = None;
+        handle_event(
+            "session.next.tool.called",
+            &json!({
+                "sessionID": "ses",
+                "callID": "call_3",
+                "tool": "edit",
+                "input": {"filePath": "src/a.rs", "oldString": "old", "newString": "new"}
+            }),
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        handle_event(
+            "session.next.tool.failed",
+            &json!({"sessionID": "ses", "callID": "call_3"}),
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        let completed: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::ToolCompleted {
+                    detail, exit_code, ..
+                } => Some((detail, exit_code)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completed,
+            vec![(Some("src/a.rs".into()), Some(1))],
+            "a failed edit keeps the path without claiming an update"
+        );
+        assert!(
+            sessions.tool_inputs.is_empty(),
+            "the cache releases the input"
+        );
     }
 
     #[test]
@@ -3473,23 +3595,25 @@ mod tests {
     #[test]
     fn edit_summary_ignores_other_tools_and_files_without_patches() {
         assert_eq!(
-            edit_summary("bash", None, &json!({"metadata": {"files": []}})),
+            edit_summary("bash", None, &json!({"metadata": {"files": []}}), true),
             None
         );
         assert_eq!(
             edit_summary(
                 "edit",
                 None,
-                &json!({"metadata": {"files": [{"filePath": "src/a.rs"}]}})
+                &json!({"metadata": {"files": [{"filePath": "src/a.rs"}]}}),
+                true,
             ),
             None
         );
-        assert_eq!(edit_summary("edit", None, &json!({})), None);
+        assert_eq!(edit_summary("edit", None, &json!({}), true), None);
         assert_eq!(
             edit_summary(
                 "write",
                 None,
-                &json!({"metadata": {"filepath": "src/a.rs"}})
+                &json!({"metadata": {"filepath": "src/a.rs"}}),
+                true,
             ),
             None
         );

@@ -177,7 +177,7 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "id": id,
             "label": label,
         }),
-        TurnEvent::DiffPatch { text } => json!({
+        TurnEvent::DiffPatch { text, .. } => json!({
             "type": "diff_patch",
             "text": text,
         }),

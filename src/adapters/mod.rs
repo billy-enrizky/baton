@@ -719,8 +719,11 @@ pub enum TurnEvent {
     },
     /// A unified patch the harness reported for this turn. The engine stores
     /// it as the turn diff only when the checkpoint has no diff of its own.
+    /// `fallback` marks an OpenCode provider-format patch: the engine appends
+    /// it after native and `metadata.files` patches under the diff line cap.
     DiffPatch {
         text: String,
+        fallback: bool,
     },
     /// The current background command and monitor roster for a turn. The
     /// adapter sends a replacement level on every roster change.

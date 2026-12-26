@@ -101,6 +101,8 @@ class Handler(BaseHTTPRequestHandler):
             send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_6", "provider": {"executed": True}}})
             called("call_7", "write", {"filePath": "src/prec.rs", "content": "hello\n"})
             send({"type": "session.next.tool.success", "data": {"sessionID": "ses_probe", "callID": "call_7", "metadata": {"output": "written"}, "provider": {"executed": True, "metadata": {"filepath": "/repo/src/prec.rs", "exists": False}}}})
+            called("call_8", "edit", {"filePath": "src/fail.rs", "oldString": "old", "newString": "new"})
+            send({"type": "session.next.tool.failed", "data": {"sessionID": "ses_probe", "callID": "call_8"}})
             send({"type": "session.next.text.ended", "data": {"sessionID": "ses_probe", "text": "EDIT_DONE"}})
             send({"type": "session.next.step.ended", "data": {"sessionID": "ses_probe", "finish": "stop", "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}}})
             time.sleep(5)
@@ -204,6 +206,7 @@ def main() -> int:
             ("patchless edit summary", "edit updated src/c.rs"),
             ("unknown edit stays plain", "edit src/unknown.rs"),
             ("write ignores unrelated top-level metadata", "write created src/prec.rs"),
+            ("failed edit keeps its path", "edit src/fail.rs"),
         ]
         seen: dict[str, float] = {}
         screen = ""
@@ -224,8 +227,24 @@ def main() -> int:
         checks.append(("turn text visible", done_at is not None))
         checks.append(
             (
-                "unknown edit is not summarized",
-                "updated src/unknown.rs" not in screen,
+                "unknown edit is not labeled",
+                not any(
+                    label in screen
+                    for label in [
+                        "updated src/unknown.rs",
+                        "created src/unknown.rs",
+                        "deleted src/unknown.rs",
+                    ]
+                ),
+            )
+        )
+        checks.append(
+            (
+                "failed edit does not claim an update",
+                not any(
+                    label in screen
+                    for label in ["updated src/fail.rs", "created src/fail.rs", "deleted src/fail.rs"]
+                ),
             )
         )
         (evidence / "screen.txt").write_text(screen + "\n")

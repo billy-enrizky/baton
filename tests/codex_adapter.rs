@@ -1780,7 +1780,7 @@ async fn codex_adapter_runs_a_full_turn() {
     assert!(
         !events.iter().any(|event| matches!(
             event,
-            baton::adapters::TurnEvent::DiffPatch { text }
+            baton::adapters::TurnEvent::DiffPatch { text, .. }
                 if text.contains("src/declined.rs")
         )),
         "a declined patch must not join the turn diff"

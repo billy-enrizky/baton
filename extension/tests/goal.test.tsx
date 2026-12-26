@@ -11,8 +11,11 @@ import {
   goalElapsedSeconds,
   goalObjectiveError,
   goalStateFromThread,
+  goalStatusChange,
+  goalStatusFromThread,
   goalStatusLabel,
   mergeThreadConfigResponse,
+  parseGoalStatus,
 } from "../src/workspace/goalModel";
 import type { Thread } from "../src/workspace/catalog";
 
@@ -22,6 +25,7 @@ function source(overrides: Record<string, unknown> = {}) {
   return {
     goal: "Ship the release",
     goal_paused: false,
+    goal_status: "active",
     goal_started_at: "2026-12-25T12:00:00.000Z",
     goal_paused_at: null,
     ...overrides,
@@ -65,22 +69,72 @@ describe("goal state", () => {
     expect(goalStateFromThread(source({ goal: "   " }))).toBeNull();
     expect(goalStateFromThread(source({ goal: "  Trim me  " }))).toEqual({
       objective: "Trim me",
-      paused: false,
+      status: "active",
       startedAt: "2026-12-25T12:00:00.000Z",
       pausedAt: null,
     });
-    expect(goalStateFromThread(source({ goal_paused: true }))?.paused).toBe(true);
+    expect(goalStateFromThread(source({ goal_paused: true, goal_status: "paused" }))?.status).toBe(
+      "paused",
+    );
+    expect(goalStateFromThread(source({ goal_status: "blocked" }))?.status).toBe("blocked");
   });
 
-  test("labels active and paused goals like Orca", () => {
-    expect(goalStatusLabel(false)).toBe("Goal");
-    expect(goalStatusLabel(true)).toBe("Goal paused");
+  test("parses host and provider status spellings and falls back to the legacy flag", () => {
+    expect(parseGoalStatus("active")).toBe("active");
+    expect(parseGoalStatus("paused")).toBe("paused");
+    expect(parseGoalStatus("blocked")).toBe("blocked");
+    expect(parseGoalStatus("usage_limited")).toBe("usage_limited");
+    expect(parseGoalStatus("usageLimited")).toBe("usage_limited");
+    expect(parseGoalStatus("limited")).toBe("usage_limited");
+    expect(parseGoalStatus("budget_limited")).toBe("budget_limited");
+    expect(parseGoalStatus("budgetLimited")).toBe("budget_limited");
+    expect(parseGoalStatus("complete")).toBe("complete");
+    expect(parseGoalStatus("completed")).toBe("complete");
+    expect(parseGoalStatus("unknown")).toBe("active");
+    expect(goalStatusFromThread(source({ goal_paused: true, goal_status: undefined }))).toBe(
+      "paused",
+    );
+    expect(goalStatusFromThread(source({ goal_status: undefined }))).toBe("active");
+  });
+
+  test("labels every goal status like Orca and hides a completed banner", () => {
+    expect(goalStatusLabel("active")).toBe("Goal");
+    expect(goalStatusLabel("paused")).toBe("Goal paused");
+    expect(goalStatusLabel("blocked")).toBe("Goal blocked");
+    expect(goalStatusLabel("usage_limited")).toBe("Goal limited");
+    expect(goalStatusLabel("budget_limited")).toBe("Goal limited");
+    expect(goalStatusLabel("complete")).toBeNull();
     expect(goalChipLabel(null)).toBe("Goal");
     expect(goalChipLabel(goalStateFromThread(source()))).toBe("Goal");
-    expect(goalChipLabel(goalStateFromThread(source({ goal_paused: true })))).toBe("Goal paused");
+    expect(goalChipLabel(goalStateFromThread(source({ goal_paused: true, goal_status: "paused" })))).toBe(
+      "Goal paused",
+    );
+    expect(goalChipLabel(goalStateFromThread(source({ goal_status: "blocked" })))).toBe(
+      "Goal blocked",
+    );
+    expect(goalChipLabel(goalStateFromThread(source({ goal_status: "budget_limited" })))).toBe(
+      "Goal limited",
+    );
+    expect(goalChipLabel(goalStateFromThread(source({ goal_status: "complete" })))).toBe(
+      "Goal complete",
+    );
     expect(goalChipAttribute(null)).toBe("none");
     expect(goalChipAttribute(goalStateFromThread(source()))).toBe("active");
-    expect(goalChipAttribute(goalStateFromThread(source({ goal_paused: true })))).toBe("paused");
+    expect(goalChipAttribute(goalStateFromThread(source({ goal_paused: true, goal_status: "paused" })))).toBe(
+      "paused",
+    );
+    expect(goalChipAttribute(goalStateFromThread(source({ goal_status: "blocked" })))).toBe(
+      "blocked",
+    );
+  });
+
+  test("offers the same status change as Orca for each state", () => {
+    expect(goalStatusChange("active")).toBe("pause");
+    expect(goalStatusChange("paused")).toBe("resume");
+    expect(goalStatusChange("blocked")).toBe("resume");
+    expect(goalStatusChange("usage_limited")).toBe("resume");
+    expect(goalStatusChange("budget_limited")).toBeNull();
+    expect(goalStatusChange("complete")).toBeNull();
   });
 
   test("builds the banner model and omits a missing clock", () => {
@@ -89,12 +143,13 @@ describe("goal state", () => {
       label: "Goal",
       objective: "Ship the release",
       elapsed: "5m 0s",
-      paused: false,
+      status: "active",
     });
     expect(
       goalBannerModel(
         source({
           goal_paused: true,
+          goal_status: "paused",
           goal_paused_at: "2026-12-25T12:02:00.000Z",
         }),
         NOW,
@@ -103,13 +158,26 @@ describe("goal state", () => {
       label: "Goal paused",
       objective: "Ship the release",
       elapsed: "2m 0s",
-      paused: true,
+      status: "paused",
     });
+    expect(goalBannerModel(source({ goal_status: "blocked" }), NOW)).toEqual({
+      label: "Goal blocked",
+      objective: "Ship the release",
+      elapsed: "5m 0s",
+      status: "blocked",
+    });
+    expect(goalBannerModel(source({ goal_status: "usage_limited" }), NOW)?.label).toBe(
+      "Goal limited",
+    );
+    expect(goalBannerModel(source({ goal_status: "budget_limited" }), NOW)?.label).toBe(
+      "Goal limited",
+    );
+    expect(goalBannerModel(source({ goal_status: "complete" }), NOW)).toBeNull();
     expect(goalBannerModel(source({ goal_started_at: null }), NOW)).toEqual({
       label: "Goal",
       objective: "Ship the release",
       elapsed: null,
-      paused: false,
+      status: "active",
     });
   });
 });
@@ -143,6 +211,7 @@ describe("thread-config merge", () => {
     permission_mode: "acceptEdits",
     goal: "Ship the release",
     goal_paused: false,
+    goal_status: "active",
     goal_started_at: "2026-12-25T12:00:00.000Z",
     goal_paused_at: null,
   };
@@ -160,6 +229,7 @@ describe("thread-config merge", () => {
     expect(merged.permission_mode).toBe("acceptEdits");
     expect(merged.goal).toBe("Ship the release");
     expect(merged.goal_paused).toBe(false);
+    expect(merged.goal_status).toBe("active");
     expect(merged.goal_started_at).toBe("2026-12-25T12:00:00.000Z");
     expect(merged.goal_paused_at).toBeNull();
   });
@@ -169,15 +239,23 @@ describe("thread-config merge", () => {
       id: "thread-1",
       goal: "Ship the release",
       goal_paused: true,
+      goal_status: "paused",
       goal_started_at: "2026-12-25T12:00:00.000Z",
       goal_paused_at: "2026-12-25T12:05:00.000Z",
     });
     expect(paused.goal_paused).toBe(true);
+    expect(paused.goal_status).toBe("paused");
     expect(paused.goal_paused_at).toBe("2026-12-25T12:05:00.000Z");
+    const blocked = mergeThreadConfigResponse(current, {
+      id: "thread-1",
+      goal_status: "blocked",
+    });
+    expect(blocked.goal_status).toBe("blocked");
     const cleared = mergeThreadConfigResponse(current, {
       id: "thread-1",
       goal: null,
       goal_paused: false,
+      goal_status: "active",
       goal_started_at: null,
       goal_paused_at: null,
     });
@@ -207,7 +285,7 @@ describe("goal banner markup", () => {
   });
 
   test("a paused banner offers Resume instead of Pause", () => {
-    const paused = goalBannerModel(source({ goal_paused: true }), NOW);
+    const paused = goalBannerModel(source({ goal_paused: true, goal_status: "paused" }), NOW);
     if (!paused) throw new Error("expected a banner model");
     const html = renderToStaticMarkup(
       <GoalBanner model={paused} onPause={() => {}} onResume={() => {}} onClear={() => {}} />,
@@ -215,6 +293,28 @@ describe("goal banner markup", () => {
     expect(html).toContain('data-goal-state="paused"');
     expect(html).toContain("Goal paused");
     expect(html).toContain('aria-label="Resume goal"');
+    expect(html).not.toContain('aria-label="Pause goal"');
+  });
+
+  test("blocked and usage-limited banners resume; a spent budget only clears", () => {
+    for (const status of ["blocked", "usage_limited"] as const) {
+      const model = goalBannerModel(source({ goal_status: status }), NOW);
+      if (!model) throw new Error(`expected a banner model for ${status}`);
+      const html = renderToStaticMarkup(
+        <GoalBanner model={model} onPause={() => {}} onResume={() => {}} onClear={() => {}} />,
+      );
+      expect(html).toContain(`data-goal-state="${status}"`);
+      expect(html).toContain('aria-label="Resume goal"');
+      expect(html).not.toContain('aria-label="Pause goal"');
+    }
+    const limited = goalBannerModel(source({ goal_status: "budget_limited" }), NOW);
+    if (!limited) throw new Error("expected a banner model");
+    const html = renderToStaticMarkup(
+      <GoalBanner model={limited} onPause={() => {}} onResume={() => {}} onClear={() => {}} />,
+    );
+    expect(html).toContain("Goal limited");
+    expect(html).toContain('aria-label="Clear goal"');
+    expect(html).not.toContain('aria-label="Resume goal"');
     expect(html).not.toContain('aria-label="Pause goal"');
   });
 });
@@ -277,7 +377,7 @@ describe("goal chip markup", () => {
     expect(empty).not.toContain("Clear goal");
     const paused = renderToStaticMarkup(
       <GoalChip
-        goal={goalStateFromThread(source({ goal_paused: true }))}
+        goal={goalStateFromThread(source({ goal_paused: true, goal_status: "paused" }))}
         open
         onOpenChange={noop}
         onSet={noop}
@@ -288,5 +388,39 @@ describe("goal chip markup", () => {
     );
     expect(paused).toContain('data-goal="paused"');
     expect(paused).toContain("Resume goal");
+  });
+
+  test("a blocked chip resumes, and a completed chip only clears or replaces", () => {
+    const blocked = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source({ goal_status: "blocked" }))}
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(blocked).toContain('data-goal="blocked"');
+    expect(blocked).toContain("Goal blocked");
+    expect(blocked).toContain("Resume goal");
+    const complete = renderToStaticMarkup(
+      <GoalChip
+        goal={goalStateFromThread(source({ goal_status: "complete" }))}
+        open
+        onOpenChange={noop}
+        onSet={noop}
+        onPause={noop}
+        onResume={noop}
+        onClear={noop}
+      />,
+    );
+    expect(complete).toContain('data-goal="complete"');
+    expect(complete).toContain("Goal complete");
+    expect(complete).toContain("Clear goal");
+    expect(complete).toContain("Update goal");
+    expect(complete).not.toContain("Pause goal");
+    expect(complete).not.toContain("Resume goal");
   });
 });

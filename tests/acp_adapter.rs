@@ -4,7 +4,7 @@ use baton::adapters::{
     WarmInput,
 };
 use baton::types::{
-    ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
+    ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -379,6 +379,8 @@ async fn fake_acp_goal_agent(read: tokio::io::DuplexStream, mut write: tokio::io
                 for goal in [
                     json!({ "id": "g1", "objective": "ship it", "status": "active" }),
                     json!({ "id": "g1", "objective": "ship it", "status": "paused" }),
+                    json!({ "id": "g1", "objective": "ship it", "status": "complete" }),
+                    json!({ "id": "g1", "objective": "ship it", "status": "mystery" }),
                     Value::Null,
                 ] {
                     send(
@@ -1352,7 +1354,7 @@ async fn acp_drops_updates_queued_after_the_previous_reply() {
     assert!(
         first.iter().any(|event| matches!(
             event,
-            TurnEvent::ThreadGoal { goal: Some(goal), paused: false }
+            TurnEvent::ThreadGoal { goal: Some(goal), status: GoalStatus::Active }
                 if goal == "ship the stale drain"
         )),
         "the goal reported during the first turn reaches the thread: {first:?}"
@@ -1882,11 +1884,11 @@ async fn acp_goal_updates_reach_the_thread_goal() {
     .expect("the goal turn completes")
     .expect("the goal turn succeeds");
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
-    let goals: Vec<(Option<String>, bool)> = events
+    let goals: Vec<(Option<String>, GoalStatus)> = events
         .iter()
         .filter_map(|event| match event {
-            baton::adapters::TurnEvent::ThreadGoal { goal, paused } => {
-                Some((goal.clone(), *paused))
+            baton::adapters::TurnEvent::ThreadGoal { goal, status } => {
+                Some((goal.clone(), *status))
             }
             _ => None,
         })
@@ -1894,10 +1896,183 @@ async fn acp_goal_updates_reach_the_thread_goal() {
     assert_eq!(
         goals,
         vec![
-            (Some("ship it".into()), false),
-            (Some("ship it".into()), true),
-            (None, false)
+            (Some("ship it".into()), GoalStatus::Active),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Complete),
+            (None, GoalStatus::Active),
         ]
+    );
+    adapter.dispose().await.unwrap();
+}
+
+async fn fake_acp_grok_goal_agent(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "grok-goal-session", "modes": { "currentModeId": "default" }, "configOptions": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                for status in [
+                    "active",
+                    "user_paused",
+                    "back_off_paused",
+                    "no_progress_paused",
+                    "infra_paused",
+                    "doom_loop_paused",
+                    "blocked",
+                    "budget_limited",
+                    "usage_limited",
+                    "complete",
+                    "cleared",
+                    "mystery",
+                ] {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "grok-goal-session",
+                                "update": {
+                                    "sessionUpdate": "goal_updated",
+                                    "goal_id": "g1",
+                                    "objective": "ship it",
+                                    "status": status
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "grok-goal-session",
+                            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "grok-goal-session",
+                            "update": { "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_grok_goal_updates_map_every_status() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_grok_goal_agent(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "grok-build".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the goal turn completes")
+    .expect("the goal turn succeeds");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let goals: Vec<(Option<String>, GoalStatus)> = events
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::ThreadGoal { goal, status } => {
+                Some((goal.clone(), *status))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        goals,
+        vec![
+            (Some("ship it".into()), GoalStatus::Active),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Blocked),
+            (Some("ship it".into()), GoalStatus::BudgetLimited),
+            (Some("ship it".into()), GoalStatus::UsageLimited),
+            (Some("ship it".into()), GoalStatus::Complete),
+            (None, GoalStatus::Active),
+        ],
+        "one event per known status, cleared clears, unknown ignored: {goals:?}"
     );
     adapter.dispose().await.unwrap();
 }

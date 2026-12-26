@@ -101,10 +101,11 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "kind": kind.as_str(),
             "message": message,
         }),
-        TurnEvent::ThreadGoal { goal, paused } => json!({
+        TurnEvent::ThreadGoal { goal, status } => json!({
             "type": "thread_goal",
             "goal": goal,
-            "paused": paused,
+            "status": status.as_str(),
+            "paused": status.is_paused(),
         }),
         TurnEvent::ModelKept { model } => json!({
             "type": "model_kept",

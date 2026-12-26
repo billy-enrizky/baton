@@ -7,7 +7,7 @@ import {
   TargetIcon,
   TrashIcon,
 } from "@radix-ui/react-icons";
-import type { GoalBannerModel } from "./goalModel";
+import { goalStatusChange, type GoalBannerModel } from "./goalModel";
 
 type GoalBannerProps = {
   model: GoalBannerModel;
@@ -20,11 +20,12 @@ type GoalBannerProps = {
 export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: GoalBannerProps) {
   const [expanded, setExpanded] = useState(false);
   const expandLabel = expanded ? "Hide full goal" : "Show full goal";
+  const statusChange = goalStatusChange(model.status);
   return (
     <section
       className="goal-banner"
       data-goal-banner
-      data-goal-state={model.paused ? "paused" : "active"}
+      data-goal-state={model.status}
       aria-label="Thread goal"
     >
       <TargetIcon aria-hidden width={14} height={14} className="goal-banner__icon" />
@@ -51,7 +52,7 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
         >
           <TrashIcon aria-hidden width={14} height={14} />
         </button>
-        {model.paused ? (
+        {statusChange === "resume" ? (
           <button
             type="button"
             className="goal-banner__action"
@@ -63,7 +64,7 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
           >
             <PlayIcon aria-hidden width={14} height={14} />
           </button>
-        ) : (
+        ) : statusChange === "pause" ? (
           <button
             type="button"
             className="goal-banner__action"
@@ -75,7 +76,7 @@ export function GoalBanner({ model, busy = false, onPause, onResume, onClear }: 
           >
             <PauseIcon aria-hidden width={14} height={14} />
           </button>
-        )}
+        ) : null}
         <button
           type="button"
           className="goal-banner__action"

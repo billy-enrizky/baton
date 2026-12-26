@@ -37,8 +37,8 @@ use crate::store::{
 use crate::sync;
 use crate::terminal_reopen::TerminalEnvironmentSource;
 use crate::types::{
-    normalize_reasoning_effort, ApprovalChoice, ApprovalDecision, PermissionMode, ProviderId,
-    QuestionAnswer, QuestionPrompt, SessionMode, TurnPhase,
+    normalize_reasoning_effort, ApprovalChoice, ApprovalDecision, GoalStatus, PermissionMode,
+    ProviderId, QuestionAnswer, QuestionPrompt, SessionMode, TurnPhase,
 };
 use crate::usage::{
     cache_hit_rate, format_token_count, format_usage_line, group_usage, sum_usage, UsageGroup,
@@ -2958,7 +2958,7 @@ pub struct TuiState {
     /// open picker, used by the `/switch` effort step.
     model_efforts: std::collections::BTreeMap<String, Vec<String>>,
     goal: Option<String>,
-    goal_paused: bool,
+    goal_status: GoalStatus,
     custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
     keychain: Option<crate::keychain::Keychain>,
@@ -3434,7 +3434,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         None => requested_mode,
     };
     let goal = thread.goal.clone();
-    let goal_paused = thread.goal_paused;
+    let goal_status = thread.goal_status;
     let reconciled = if client_refusal.is_some() {
         Vec::new()
     } else {
@@ -3562,7 +3562,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         switch_flow: None,
         model_efforts: Default::default(),
         goal,
-        goal_paused,
+        goal_status,
         custom_commands,
         home,
         keychain: crate::keychain::Keychain::system(),
@@ -3942,8 +3942,11 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                 {
                     let guard = store.lock().unwrap();
                     let _ = guard.set_thread_permission_mode(&thread_id, state.permission_mode);
-                    let _ =
-                        guard.set_thread_goal(&thread_id, state.goal.as_deref(), state.goal_paused);
+                    let _ = guard.set_thread_goal_status(
+                        &thread_id,
+                        state.goal.as_deref(),
+                        state.goal_status,
+                    );
                 }
                 dispatch_message(&mut state, &store, &engine_command_sender, prompt, false);
             }
@@ -8486,6 +8489,48 @@ fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntr
     });
 }
 
+/// Persists a provider goal frame for the thread it belongs to and mirrors it
+/// into the active state, an open tab, and the store. A null goal clears the
+/// status; otherwise the provider status is kept as reported.
+fn apply_thread_goal_event(
+    state: &mut TuiState,
+    thread_id: &str,
+    goal: Option<String>,
+    status: GoalStatus,
+) {
+    let goal = goal.as_deref().map(crate::store::single_line_goal);
+    let status = if goal.is_some() {
+        status
+    } else {
+        GoalStatus::Active
+    };
+    let persisted = state.store.lock().ok().and_then(|store| {
+        store
+            .set_thread_goal_status(thread_id, goal.as_deref(), status)
+            .ok()
+    });
+    let Some(clock) = persisted else {
+        state.notice = Some("the goal could not be saved".into());
+        return;
+    };
+    if thread_id == state.thread.id {
+        state.goal = goal.clone();
+        state.goal_status = status;
+        state.thread.goal = goal.clone();
+        state.thread.goal_paused = status.is_paused();
+        state.thread.goal_status = status;
+        state.thread.goal_started_at = clock.started_at.clone();
+        state.thread.goal_paused_at = clock.paused_at.clone();
+    }
+    if let Some(tab) = state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id) {
+        tab.thread.goal = goal;
+        tab.thread.goal_paused = status.is_paused();
+        tab.thread.goal_status = status;
+        tab.thread.goal_started_at = clock.started_at;
+        tab.thread.goal_paused_at = clock.paused_at;
+    }
+}
+
 fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
     match event {
         TurnEvent::PlanUpdated {
@@ -8555,24 +8600,9 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 let _ = store.set_thread_model(&state.thread.id, &model);
             }
         }
-        TurnEvent::ThreadGoal { goal, paused } => {
-            let goal = goal.as_deref().map(crate::store::single_line_goal);
-            let persisted = state.store.lock().ok().and_then(|store| {
-                store
-                    .set_thread_goal(&state.thread.id, goal.as_deref(), paused)
-                    .ok()
-            });
-            match persisted {
-                Some(clock) => {
-                    state.goal = goal;
-                    state.goal_paused = paused;
-                    state.thread.goal = state.goal.clone();
-                    state.thread.goal_paused = paused;
-                    state.thread.goal_started_at = clock.started_at;
-                    state.thread.goal_paused_at = clock.paused_at;
-                }
-                None => state.notice = Some("the goal could not be saved".into()),
-            }
+        TurnEvent::ThreadGoal { goal, status } => {
+            let thread_id = state.thread.id.clone();
+            apply_thread_goal_event(state, &thread_id, goal, status);
         }
         TurnEvent::ToolStarted { id, tool, detail } => {
             state.provider_finished = false;
@@ -8795,8 +8825,10 @@ fn background_queue_advance(
     let _ = store.lock().unwrap().record_prompt(&thread.cwd, &next);
     state.clear_plans_for(thread_id);
     let preview: String = next.chars().take(60).collect();
-    let text = match (&thread.goal, thread.goal_paused) {
-        (Some(goal), false) => format!("{}{next}", crate::skill_dispatch::goal_prefix(goal)),
+    let text = match (&thread.goal, thread.goal_status) {
+        (Some(goal), GoalStatus::Active) => {
+            format!("{}{next}", crate::skill_dispatch::goal_prefix(goal))
+        }
         _ => next,
     };
     let run = state
@@ -9097,6 +9129,9 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                 thread_id,
                 usage.input_tokens + usage.cache_read_tokens + usage.cache_creation_tokens,
             );
+        }
+        TurnEvent::ThreadGoal { goal, status } => {
+            apply_thread_goal_event(state, &thread_id, goal, status);
         }
         event @ (TurnEvent::TurnCompleted { .. }
         | TurnEvent::TurnFailed { .. }
@@ -9676,7 +9711,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .unwrap_or(0);
     state.permission_mode = state.capped_permission(thread.permission_mode);
     state.goal = thread.goal.clone();
-    state.goal_paused = thread.goal_paused;
+    state.goal_status = thread.goal_status;
     state.thread = thread.clone();
     state.thread.permission_mode = state.permission_mode;
     state.git_cwd = None;
@@ -14062,7 +14097,7 @@ fn activate_thread(
         .unwrap_or(0);
     state.permission_mode = state.capped_permission(thread.permission_mode);
     state.goal = thread.goal.clone();
-    state.goal_paused = thread.goal_paused;
+    state.goal_status = thread.goal_status;
     state.thread = thread.clone();
     state.thread.permission_mode = state.permission_mode;
     refresh_rate_limits_for_thread(state, &store.lock().unwrap(), &thread);
@@ -20136,7 +20171,7 @@ fn handle_key(
                 }
                 1 => match state.goal.clone() {
                     Some(goal) => {
-                        state.set_goal_for_project(store, Some(goal), true);
+                        state.set_goal_for_project(store, Some(goal), GoalStatus::Paused);
                         state.notice = Some("goal paused for this project's harnesses".into());
                     }
                     None => {
@@ -20146,7 +20181,7 @@ fn handle_key(
                 },
                 2 => match state.goal.clone() {
                     Some(goal) => {
-                        state.set_goal_for_project(store, Some(goal), false);
+                        state.set_goal_for_project(store, Some(goal), GoalStatus::Active);
                         state.notice = Some("goal resumed for this project's harnesses".into());
                     }
                     None => {
@@ -20155,7 +20190,7 @@ fn handle_key(
                     }
                 },
                 _ => {
-                    state.set_goal_for_project(store, None, false);
+                    state.set_goal_for_project(store, None, GoalStatus::Active);
                     state.notice = Some("goal cleared for this project's harnesses".into());
                 }
             },
@@ -24220,9 +24255,10 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
     state.queued_messages.clear();
     state.thread.reasoning_effort = None;
     state.goal = None;
-    state.goal_paused = false;
+    state.goal_status = GoalStatus::Active;
     state.thread.goal = None;
     state.thread.goal_paused = false;
+    state.thread.goal_status = GoalStatus::Active;
     state.branch_label = None;
     clear_diff_views(state);
     state.shell_output = None;
@@ -25301,10 +25337,10 @@ fn dispatch_message_with_drain(
         }
         remember_prompt(state, store, &text);
         let text = if let Some(goal) = &state.goal {
-            if state.goal_paused {
-                text
-            } else {
+            if state.goal_status.is_active() {
                 format!("{}{text}", crate::skill_dispatch::goal_prefix(goal))
+            } else {
+                text
             }
         } else {
             text
@@ -26580,10 +26616,10 @@ fn submit_with_drain(
     drain_queued: bool,
 ) {
     let text = if let Some(goal) = &state.goal {
-        if state.goal_paused {
-            text
-        } else {
+        if state.goal_status.is_active() {
             format!("{}{text}", crate::skill_dispatch::goal_prefix(goal))
+        } else {
+            text
         }
     } else {
         text
@@ -28302,7 +28338,7 @@ fn start_draft_thread(
     let inherited_goal = (cwd == state.thread.cwd)
         .then(|| state.goal.clone())
         .flatten();
-    let inherited_paused = state.goal_paused;
+    let inherited_status = state.goal_status;
     state.thread = {
         let guard = store.lock().unwrap();
         guard.draft_thread(NewThread {
@@ -28321,9 +28357,14 @@ fn start_draft_thread(
     state.queued_messages.clear();
     state.thread.reasoning_effort = None;
     state.goal = inherited_goal;
-    state.goal_paused = state.goal.is_some() && inherited_paused;
+    state.goal_status = if state.goal.is_some() {
+        inherited_status
+    } else {
+        GoalStatus::Active
+    };
     state.thread.goal = state.goal.clone();
-    state.thread.goal_paused = state.goal_paused;
+    state.thread.goal_paused = state.goal_status.is_paused();
+    state.thread.goal_status = state.goal_status;
     state.branch_label = None;
     clear_diff_views(state);
     state.shell_output = None;
@@ -28498,7 +28539,7 @@ fn handle_command(
             if let Some(action) = args.first().map(String::as_str) {
                 match action {
                     "clear" => {
-                        state.set_goal_for_project(store, None, false);
+                        state.set_goal_for_project(store, None, GoalStatus::Active);
                         state.notice = Some("goal cleared for this project's harnesses".into());
                     }
                     "pause" => {
@@ -28507,7 +28548,7 @@ fn handle_command(
                                 Some("no goal to pause; set one with /goal <criteria>".into());
                         } else {
                             let goal = state.goal.clone();
-                            state.set_goal_for_project(store, goal, true);
+                            state.set_goal_for_project(store, goal, GoalStatus::Paused);
                             state.notice =
                                 Some("goal paused for this project's harnesses".into());
                         }
@@ -28518,13 +28559,13 @@ fn handle_command(
                                 Some("no goal to resume; set one with /goal <criteria>".into());
                         } else {
                             let goal = state.goal.clone();
-                            state.set_goal_for_project(store, goal, false);
+                            state.set_goal_for_project(store, goal, GoalStatus::Active);
                             state.notice = Some("goal resumed for this project's harnesses".into());
                         }
                     }
                     _ => {
                         let goal = args.join(" ");
-                        state.set_goal_for_project(store, Some(goal.clone()), false);
+                        state.set_goal_for_project(store, Some(goal.clone()), GoalStatus::Active);
                         state.notice = Some(format!(
                             "goal set for this project's harnesses: {goal}"
                         ));
@@ -28718,8 +28759,11 @@ fn handle_command(
                     // engine looks the thread up immediately, so create it now.
                     let _ = ensure_persisted(&guard, &mut thread);
                     let _ = guard.set_thread_permission_mode(&thread.id, state.permission_mode);
-                    let _ =
-                        guard.set_thread_goal(&thread.id, state.goal.as_deref(), state.goal_paused);
+                    let _ = guard.set_thread_goal_status(
+                        &thread.id,
+                        state.goal.as_deref(),
+                        state.goal_status,
+                    );
                     thread
                 };
                 threads.push(thread);
@@ -28926,11 +28970,13 @@ fn handle_command(
                     let elapsed = clock
                         .elapsed_seconds(chrono::Utc::now())
                         .map(format_goal_elapsed);
-                    let suffix = match (state.goal_paused, elapsed) {
-                        (true, Some(elapsed)) => format!(" (paused, {elapsed})"),
-                        (true, None) => " (paused)".to_string(),
-                        (false, Some(elapsed)) => format!(" ({elapsed})"),
-                        (false, None) => String::new(),
+                    let suffix = match (state.goal_status, elapsed) {
+                        (GoalStatus::Active, Some(elapsed)) => format!(" ({elapsed})"),
+                        (GoalStatus::Active, None) => String::new(),
+                        (status, Some(elapsed)) => {
+                            format!(" ({}, {elapsed})", goal_status_word(status))
+                        }
+                        (status, None) => format!(" ({})", goal_status_word(status)),
                     };
                     text.push_str(&format!("\ngoal: {goal}{suffix}"));
                 }
@@ -40999,11 +41045,13 @@ fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
     let elapsed = clock
         .elapsed_seconds(chrono::Utc::now())
         .map(format_goal_elapsed);
-    let current = match (&state.goal, state.goal_paused, elapsed) {
-        (Some(goal), true, Some(elapsed)) => format!("{goal} (paused, {elapsed})"),
-        (Some(goal), true, None) => format!("{goal} (paused)"),
-        (Some(goal), false, Some(elapsed)) => format!("{goal} ({elapsed})"),
-        (Some(goal), false, None) => goal.clone(),
+    let current = match (&state.goal, state.goal_status, elapsed) {
+        (Some(goal), GoalStatus::Active, Some(elapsed)) => format!("{goal} ({elapsed})"),
+        (Some(goal), GoalStatus::Active, None) => goal.clone(),
+        (Some(goal), status, Some(elapsed)) => {
+            format!("{goal} ({}, {elapsed})", goal_status_word(status))
+        }
+        (Some(goal), status, None) => format!("{goal} ({})", goal_status_word(status)),
         (None, _, _) => "none".to_string(),
     };
     let rows = [
@@ -47088,7 +47136,7 @@ fn submit_question_follow_up(
         }
     }
     if question.thread_id == state.thread.id {
-        let prefix = follow_up_goal_prefix(state.goal.as_deref(), state.goal_paused);
+        let prefix = follow_up_goal_prefix(state.goal.as_deref(), state.goal_status);
         prompt.provider_text = format!("{prefix}{}", prompt.provider_text);
         prompt.display_text = format!("{prefix}{}", prompt.display_text);
         return dispatch_submit(
@@ -47116,7 +47164,7 @@ fn submit_question_follow_up(
             }
         }
     };
-    let prefix = follow_up_goal_prefix(thread.goal.as_deref(), thread.goal_paused);
+    let prefix = follow_up_goal_prefix(thread.goal.as_deref(), thread.goal_status);
     prompt.provider_text = format!("{prefix}{}", prompt.provider_text);
     prompt.display_text = format!("{prefix}{}", prompt.display_text);
     if let Err(error) = store
@@ -47158,10 +47206,11 @@ fn submit_question_follow_up(
     true
 }
 
-/// The goal line a follow-up carries, matching an ordinary send.
-fn follow_up_goal_prefix(goal: Option<&str>, paused: bool) -> String {
-    match (goal, paused) {
-        (Some(goal), false) => crate::skill_dispatch::goal_prefix(goal),
+/// The goal line a follow-up carries, matching an ordinary send. Only an
+/// active goal is injected; paused, blocked, limited, and complete stay out.
+fn follow_up_goal_prefix(goal: Option<&str>, status: GoalStatus) -> String {
+    match (goal, status) {
+        (Some(goal), GoalStatus::Active) => crate::skill_dispatch::goal_prefix(goal),
         _ => String::new(),
     }
 }
@@ -49300,10 +49349,28 @@ fn format_goal_elapsed(seconds: i64) -> String {
     }
 }
 
+fn goal_status_word(status: GoalStatus) -> &'static str {
+    match status {
+        GoalStatus::Active => "active",
+        GoalStatus::Paused => "paused",
+        GoalStatus::Blocked => "blocked",
+        GoalStatus::UsageLimited | GoalStatus::BudgetLimited => "limited",
+        GoalStatus::Complete => "complete",
+    }
+}
+
 /// The goal indicator for the status bar. A goal set before the clock existed
-/// shows its name without a time rather than a made-up number.
+/// shows its name without a time rather than a made-up number. A completed
+/// goal hides like Orca's banner.
 fn goal_status_label(state: &TuiState) -> Option<(String, ratatui::style::Color)> {
     state.goal.as_ref()?;
+    let (base, color) = match state.goal_status {
+        GoalStatus::Active => ("goal", COLORS.secondary),
+        GoalStatus::Paused => ("goal paused", COLORS.warning),
+        GoalStatus::Blocked => ("goal blocked", COLORS.warning),
+        GoalStatus::UsageLimited | GoalStatus::BudgetLimited => ("goal limited", COLORS.warning),
+        GoalStatus::Complete => return None,
+    };
     let clock = crate::store::GoalClock {
         started_at: state.thread.goal_started_at.clone(),
         paused_at: state.thread.goal_paused_at.clone(),
@@ -49311,19 +49378,11 @@ fn goal_status_label(state: &TuiState) -> Option<(String, ratatui::style::Color)
     let elapsed = clock
         .elapsed_seconds(chrono::Utc::now())
         .map(format_goal_elapsed);
-    if state.goal_paused {
-        let label = match elapsed {
-            Some(elapsed) => format!("goal paused {elapsed}"),
-            None => "goal paused".to_string(),
-        };
-        Some((label, COLORS.warning))
-    } else {
-        let label = match elapsed {
-            Some(elapsed) => format!("goal {elapsed}"),
-            None => "goal".to_string(),
-        };
-        Some((label, COLORS.secondary))
-    }
+    let label = match elapsed {
+        Some(elapsed) => format!("{base} {elapsed}"),
+        None => base.to_string(),
+    };
+    Some((label, color))
 }
 
 fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
@@ -49687,7 +49746,8 @@ impl TuiState {
             return;
         }
         let _ = guard.set_thread_permission_mode(&self.thread.id, self.permission_mode);
-        let _ = guard.set_thread_goal(&self.thread.id, self.goal.as_deref(), self.goal_paused);
+        let _ =
+            guard.set_thread_goal_status(&self.thread.id, self.goal.as_deref(), self.goal_status);
     }
 
     fn apply_permission_mode(&mut self, store: &Arc<Mutex<BatonStore>>, mode: PermissionMode) {
@@ -50225,23 +50285,29 @@ impl TuiState {
         &mut self,
         store: &Arc<Mutex<BatonStore>>,
         goal: Option<String>,
-        paused: bool,
+        status: GoalStatus,
     ) {
+        let status = if goal.is_some() {
+            status
+        } else {
+            GoalStatus::Active
+        };
         // A draft thread has no row yet, so the clock stays in memory until
         // the first turn persists the goal.
         if let Ok(clock) =
             store
                 .lock()
                 .unwrap()
-                .set_thread_goal(&self.thread.id, goal.as_deref(), paused)
+                .set_thread_goal_status(&self.thread.id, goal.as_deref(), status)
         {
             self.thread.goal_started_at = clock.started_at;
             self.thread.goal_paused_at = clock.paused_at;
         }
         self.goal = goal;
-        self.goal_paused = paused;
+        self.goal_status = status;
         self.thread.goal = self.goal.clone();
-        self.thread.goal_paused = paused;
+        self.thread.goal_paused = status.is_paused();
+        self.thread.goal_status = status;
         self.sync_active_tab();
     }
 
@@ -50252,18 +50318,25 @@ impl TuiState {
         &mut self,
         store: &Arc<Mutex<BatonStore>>,
         goal: Option<String>,
-        paused: bool,
+        status: GoalStatus,
     ) {
+        let status = if goal.is_some() {
+            status
+        } else {
+            GoalStatus::Active
+        };
         let project = thread_project_root(&self.thread);
-        self.set_goal_state(store, goal.clone(), paused);
+        self.set_goal_state(store, goal.clone(), status);
         let guard = store.lock().unwrap();
         for tab in &mut self.open_tabs {
             if tab.thread.id == self.thread.id || thread_project_root(&tab.thread) != project {
                 continue;
             }
             tab.thread.goal = goal.clone();
-            tab.thread.goal_paused = paused;
-            if let Ok(clock) = guard.set_thread_goal(&tab.thread.id, goal.as_deref(), paused) {
+            tab.thread.goal_paused = status.is_paused();
+            tab.thread.goal_status = status;
+            if let Ok(clock) = guard.set_thread_goal_status(&tab.thread.id, goal.as_deref(), status)
+            {
                 tab.thread.goal_started_at = clock.started_at;
                 tab.thread.goal_paused_at = clock.paused_at;
             }
@@ -51053,7 +51126,7 @@ mod tests {
             switch_flow: None,
             model_efforts: Default::default(),
             goal: None,
-            goal_paused: false,
+            goal_status: GoalStatus::Active,
             custom_commands: Vec::new(),
             home: home.to_path_buf(),
             keychain: None,
@@ -60887,11 +60960,11 @@ mod tests {
             &mut state,
             TurnEvent::ThreadGoal {
                 goal: Some("ship it".into()),
-                paused: false,
+                status: GoalStatus::Active,
             },
         );
         assert_eq!(state.goal.as_deref(), Some("ship it"));
-        assert!(!state.goal_paused);
+        assert_eq!(state.goal_status, GoalStatus::Active);
         let stored = store
             .lock()
             .unwrap()
@@ -60899,42 +60972,51 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.goal.as_deref(), Some("ship it"));
+        assert_eq!(stored.goal_status, GoalStatus::Active);
         assert!(!stored.goal_paused);
 
-        apply_turn_event(
-            &mut state,
-            TurnEvent::ThreadGoal {
-                goal: Some("ship it".into()),
-                paused: true,
-            },
-        );
-        assert!(state.goal_paused);
-        assert!(
-            store
+        for status in [
+            GoalStatus::Paused,
+            GoalStatus::Blocked,
+            GoalStatus::UsageLimited,
+            GoalStatus::BudgetLimited,
+            GoalStatus::Complete,
+        ] {
+            apply_turn_event(
+                &mut state,
+                TurnEvent::ThreadGoal {
+                    goal: Some("ship it".into()),
+                    status,
+                },
+            );
+            assert_eq!(state.goal_status, status);
+            let stored = store
                 .lock()
                 .unwrap()
                 .get_thread(&thread_id)
                 .unwrap()
-                .unwrap()
-                .goal_paused
-        );
+                .unwrap();
+            assert_eq!(stored.goal_status, status);
+            assert_eq!(stored.goal_paused, status == GoalStatus::Paused);
+        }
 
         apply_turn_event(
             &mut state,
             TurnEvent::ThreadGoal {
                 goal: None,
-                paused: false,
+                status: GoalStatus::Complete,
             },
         );
         assert!(state.goal.is_none());
-        assert!(store
+        assert_eq!(state.goal_status, GoalStatus::Active);
+        let stored = store
             .lock()
             .unwrap()
             .get_thread(&thread_id)
             .unwrap()
-            .unwrap()
-            .goal
-            .is_none());
+            .unwrap();
+        assert!(stored.goal.is_none());
+        assert_eq!(stored.goal_status, GoalStatus::Active);
     }
 
     #[test]
@@ -60947,11 +61029,11 @@ mod tests {
             &mut state,
             TurnEvent::ThreadGoal {
                 goal: Some("ship it\nand then some".into()),
-                paused: false,
+                status: GoalStatus::Active,
             },
         );
         assert_eq!(state.goal.as_deref(), Some("ship it and then some"));
-        assert!(!state.goal_paused);
+        assert_eq!(state.goal_status, GoalStatus::Active);
         let stored = store
             .lock()
             .unwrap()
@@ -70215,12 +70297,27 @@ JSON
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         assert!(goal_status_label(&state).is_none());
-        state.set_goal_state(&store, Some("ship".into()), false);
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::Active);
         let (label, _) = goal_status_label(&state).expect("an active goal has a label");
         assert_eq!(label, "goal 0s");
-        state.set_goal_state(&store, Some("ship".into()), true);
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::Paused);
         let (label, _) = goal_status_label(&state).expect("a paused goal has a label");
         assert_eq!(label, "goal paused 0s");
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::Blocked);
+        let (label, _) = goal_status_label(&state).expect("a blocked goal has a label");
+        assert_eq!(label, "goal blocked 0s");
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::UsageLimited);
+        let (label, _) = goal_status_label(&state).expect("a limited goal has a label");
+        assert_eq!(label, "goal limited 0s");
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::BudgetLimited);
+        let (label, _) = goal_status_label(&state).expect("a budget-limited goal has a label");
+        assert_eq!(label, "goal limited 0s");
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::Complete);
+        assert!(
+            goal_status_label(&state).is_none(),
+            "a completed goal hides like Orca's banner"
+        );
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::Paused);
         // A goal stored before the clock existed shows no invented time.
         state.thread.goal_started_at = None;
         state.thread.goal_paused_at = None;
@@ -70235,7 +70332,7 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         state.apply_permission_mode(&store, PermissionMode::Plan);
-        state.set_goal_state(&store, Some("ship".into()), true);
+        state.set_goal_state(&store, Some("ship".into()), GoalStatus::Paused);
         enqueue_message(&mut state, &store, "later".into());
         let lifecycle = AdapterLifecycle::new();
         lifecycle.starting("thread-1");
@@ -70734,7 +70831,7 @@ JSON
         assert_eq!(state.thread.id, other.id);
         assert_eq!(state.permission_mode, PermissionMode::BypassPermissions);
         assert_eq!(state.goal.as_deref(), Some("other goal"));
-        assert!(state.goal_paused);
+        assert_eq!(state.goal_status, GoalStatus::Paused);
         assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
     }
 
@@ -80660,7 +80757,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.goal = Some("ship the reviewer gate".to_string());
-        state.goal_paused = false;
+        state.goal_status = GoalStatus::Active;
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/goal".to_string();
 
@@ -80695,7 +80792,7 @@ exit 1
             key(KeyCode::Enter),
         );
         assert!(matches!(state.overlay, Overlay::None));
-        assert!(state.goal_paused);
+        assert_eq!(state.goal_status, GoalStatus::Paused);
         assert_eq!(state.goal.as_deref(), Some("ship the reviewer gate"));
     }
 

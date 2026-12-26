@@ -4,7 +4,7 @@ use baton::adapters::{
     RevertSessionInput, SteerOutcome, SteerRequest, TransportHalves,
 };
 use baton::types::{
-    ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
+    ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -508,6 +508,116 @@ async fn fake_server_plan(read: tokio::io::DuplexStream, mut write: tokio::io::D
                         "params": {
                             "threadId": "native-plan",
                             "turn": { "id": "turn-plan", "status": "completed", "items": [] }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn fake_server_goals(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "thread/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "thread": { "id": "native-goal", "path": null } }
+                    }),
+                )
+                .await;
+            }
+            "turn/start" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-goal", "status": "inProgress" } }
+                    }),
+                )
+                .await;
+                for status in [
+                    "active",
+                    "paused",
+                    "blocked",
+                    "usageLimited",
+                    "budgetLimited",
+                    "complete",
+                    "mystery",
+                ] {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "thread/goal/updated",
+                            "params": {
+                                "threadId": "native-goal",
+                                "goal": {
+                                    "objective": "ship it",
+                                    "status": status,
+                                    "tokenBudget": null,
+                                    "tokensUsed": 0,
+                                    "timeUsedSeconds": 0
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/goal/updated",
+                        "params": {
+                            "threadId": "native-goal",
+                            "goal": { "objective": "   ", "status": "active" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "thread/goal/cleared",
+                        "params": { "threadId": "native-goal" }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-goal",
+                            "turn": { "id": "turn-goal", "status": "completed", "items": [] }
                         }
                     }),
                 )
@@ -1791,6 +1901,64 @@ async fn codex_adapter_maps_plan_updates() {
                     && entries[1].status == "in_progress"
         )),
         "plan event missing: {events:?}"
+    );
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_maps_goal_notifications() {
+    let spawner = Arc::new(
+        |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_goals(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "gpt-6.1-sol".into(),
+                effort: None,
+                prompt: "goal".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("goal turn completes")
+    .expect("goal turn succeeds");
+
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let goals: Vec<(Option<String>, GoalStatus)> = events
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::ThreadGoal { goal, status } => {
+                Some((goal.clone(), *status))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        goals,
+        vec![
+            (Some("ship it".into()), GoalStatus::Active),
+            (Some("ship it".into()), GoalStatus::Paused),
+            (Some("ship it".into()), GoalStatus::Blocked),
+            (Some("ship it".into()), GoalStatus::UsageLimited),
+            (Some("ship it".into()), GoalStatus::BudgetLimited),
+            (Some("ship it".into()), GoalStatus::Complete),
+            (None, GoalStatus::Active),
+        ],
+        "every Codex goal status maps, unknown and blank are ignored, cleared clears: {goals:?}"
     );
     adapter.dispose().await.unwrap();
 }

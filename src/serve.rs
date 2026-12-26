@@ -4370,6 +4370,7 @@ fn thread_config_request(
                 "permission_mode": thread.permission_mode.as_str(),
                 "goal": thread.goal.clone(),
                 "goal_paused": thread.goal_paused,
+                "goal_status": thread.goal_status.as_str(),
                 "goal_started_at": thread.goal_started_at.clone(),
                 "goal_paused_at": thread.goal_paused_at.clone(),
             }
@@ -5016,6 +5017,18 @@ fn thread_goal_request(
             }
         };
     }
+    if let Some(expected) = args.get("expected_goal_status") {
+        precondition_mismatch |= match expected.as_str() {
+            Some(status) => thread.goal_status.as_str() != status,
+            None => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "thread-goal args.expected_goal_status must be a string",
+                )
+            }
+        };
+    }
     if let Some(expected) = args.get("expected_goal_paused") {
         precondition_mismatch |= match expected.as_bool() {
             Some(paused) => thread.goal_paused != paused,
@@ -5063,10 +5076,10 @@ fn thread_goal_request(
             "the goal changed; refresh the thread and try again",
         );
     }
-    let (next_goal, next_paused) = match action {
-        "set" => (objective, false),
+    let (next_goal, next_status) = match action {
+        "set" => (objective, crate::types::GoalStatus::Active),
         "pause" => match thread.goal.clone() {
-            Some(goal) => (Some(goal), true),
+            Some(goal) => (Some(goal), crate::types::GoalStatus::Paused),
             None => {
                 return error_response(
                     id,
@@ -5076,7 +5089,7 @@ fn thread_goal_request(
             }
         },
         "resume" => match thread.goal.clone() {
-            Some(goal) => (Some(goal), false),
+            Some(goal) => (Some(goal), crate::types::GoalStatus::Active),
             None => {
                 return error_response(
                     id,
@@ -5085,15 +5098,16 @@ fn thread_goal_request(
                 )
             }
         },
-        _ => (None, false),
+        _ => (None, crate::types::GoalStatus::Active),
     };
+    let next_paused = next_status.is_paused();
     let environment = engine
         .map(EnginePool::environment)
         .unwrap_or_else(|| "unclaimed".into());
-    let (clock, changed) = match store.set_thread_goal_with_audit(
+    let (clock, changed) = match store.set_thread_goal_status_with_audit(
         &thread.id,
         next_goal.as_deref(),
-        next_paused,
+        next_status,
         |previous_goal, previous_paused| {
             crate::audit::grant_event(
                 &grant.grant_id,
@@ -5122,6 +5136,7 @@ fn thread_goal_request(
                 "id": thread.id,
                 "goal": next_goal,
                 "goal_paused": next_paused,
+                "goal_status": next_status.as_str(),
                 "goal_started_at": clock.started_at,
                 "goal_paused_at": clock.paused_at,
             },
@@ -5133,8 +5148,10 @@ fn thread_goal_request(
 /// Prefixes a prompt with the thread's active goal the way the TUI and
 /// schedule triggers do. A paused goal is not injected.
 fn goal_prefixed_text(thread: &crate::store::ThreadRow, text: &str) -> String {
-    match (&thread.goal, thread.goal_paused) {
-        (Some(goal), false) => format!("{}{text}", crate::skill_dispatch::goal_prefix(goal)),
+    match (&thread.goal, thread.goal_status) {
+        (Some(goal), crate::types::GoalStatus::Active) => {
+            format!("{}{text}", crate::skill_dispatch::goal_prefix(goal))
+        }
         _ => text.to_string(),
     }
 }
@@ -5369,7 +5386,7 @@ fn submit_request(
         Ok(None) => {}
         Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
     }
-    let goal_prefix = thread.goal.is_some() && !thread.goal_paused;
+    let goal_prefix = thread.goal.is_some() && thread.goal_status.is_active();
     let text = goal_prefixed_text(&thread, text);
     let audit = match crate::audit::grant_event(
         &grant.grant_id,
@@ -6220,7 +6237,7 @@ fn queue_drain_request(
                     "queue_id": message.id,
                     "drain": true,
                     "text_len": message.text.chars().count(),
-                    "goal": thread.goal.is_some() && !thread.goal_paused,
+                    "goal": thread.goal.is_some() && thread.goal_status.is_active(),
                 }),
             ) {
                 let _ = store.append_audit_event(&audit);
@@ -8493,6 +8510,7 @@ fn threads(
             "permission_mode": row.permission_mode.as_str(),
             "goal": row.goal,
             "goal_paused": row.goal_paused,
+            "goal_status": row.goal_status.as_str(),
             "goal_started_at": row.goal_started_at,
             "goal_paused_at": row.goal_paused_at,
             "running_turns": store.count_open_turns(Some(&row.id))?,
@@ -11205,6 +11223,7 @@ mod tests {
         assert_eq!(set["ok"], true, "{set}");
         assert_eq!(set["result"]["thread"]["goal"], "ship the release");
         assert_eq!(set["result"]["thread"]["goal_paused"], false);
+        assert_eq!(set["result"]["thread"]["goal_status"], "active");
         assert_eq!(set["result"]["changed"], true);
         let started = stamp(&set["result"]["thread"]["goal_started_at"]);
         assert!(set["result"]["thread"]["goal_paused_at"].is_null());
@@ -11254,6 +11273,7 @@ mod tests {
             .expect("thread row");
         assert_eq!(row["goal"], "ship the release");
         assert_eq!(row["goal_paused"], false);
+        assert_eq!(row["goal_status"], "active");
         assert_eq!(
             row["goal_started_at"],
             set["result"]["thread"]["goal_started_at"]
@@ -11275,6 +11295,7 @@ mod tests {
         );
         assert_eq!(paused["ok"], true, "{paused}");
         assert_eq!(paused["result"]["thread"]["goal_paused"], true);
+        assert_eq!(paused["result"]["thread"]["goal_status"], "paused");
         assert_eq!(paused["result"]["changed"], true);
         let paused_at = stamp(&paused["result"]["thread"]["goal_paused_at"]);
         assert!(paused_at > started);
@@ -11303,6 +11324,7 @@ mod tests {
         );
         assert_eq!(resumed["ok"], true, "{resumed}");
         assert_eq!(resumed["result"]["thread"]["goal_paused"], false);
+        assert_eq!(resumed["result"]["thread"]["goal_status"], "active");
         assert_eq!(resumed["result"]["changed"], true);
         let shifted = stamp(&resumed["result"]["thread"]["goal_started_at"]);
         assert!(shifted > started, "{shifted} {started}");
@@ -11327,6 +11349,7 @@ mod tests {
         );
         assert_eq!(cleared["ok"], true, "{cleared}");
         assert!(cleared["result"]["thread"]["goal"].is_null());
+        assert_eq!(cleared["result"]["thread"]["goal_status"], "active");
         assert!(cleared["result"]["thread"]["goal_started_at"].is_null());
         assert!(cleared["result"]["thread"]["goal_paused_at"].is_null());
         assert_eq!(cleared["result"]["changed"], true);
@@ -11375,8 +11398,113 @@ mod tests {
         }));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn thread_goal_tracks_a_provider_status_and_resumes_it() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use crate::types::GoalStatus;
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &operate.summary.grant_id,
+                    "secret": &operate.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        store
+            .set_thread_goal_status(&thread.id, Some("ship it"), GoalStatus::Blocked)
+            .unwrap();
+        let blocked = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(blocked.goal_status, GoalStatus::Blocked);
+        assert!(!blocked.goal_paused);
+        assert!(
+            blocked.goal_paused_at.is_some(),
+            "blocked freezes the clock"
+        );
+        assert_eq!(
+            goal_prefixed_text(&blocked, "next"),
+            "next",
+            "a blocked goal is not injected"
+        );
+
+        let listed = request(30, "threads", json!({}));
+        let row = listed["result"]["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == thread.id.as_str())
+            .expect("thread row");
+        assert_eq!(row["goal_status"], "blocked");
+        assert_eq!(row["goal_paused"], false);
+
+        let stale = request(
+            31,
+            "thread-goal",
+            json!({
+                "thread": &thread.id,
+                "action": "pause",
+                "expected_goal_status": "active",
+            }),
+        );
+        assert_eq!(stale["error"]["code"], "conflict");
+        let malformed = request(
+            32,
+            "thread-goal",
+            json!({
+                "thread": &thread.id,
+                "action": "pause",
+                "expected_goal_status": 7,
+            }),
+        );
+        assert_eq!(malformed["error"]["code"], "malformed_line");
+
+        let resumed = request(
+            33,
+            "thread-goal",
+            json!({
+                "thread": &thread.id,
+                "action": "resume",
+                "expected_goal_status": "blocked",
+            }),
+        );
+        assert_eq!(resumed["ok"], true, "{resumed}");
+        assert_eq!(resumed["result"]["thread"]["goal_status"], "active");
+        assert_eq!(resumed["result"]["thread"]["goal_paused"], false);
+        assert!(resumed["result"]["thread"]["goal_paused_at"].is_null());
+        let active = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(active.goal_status, GoalStatus::Active);
+        assert_eq!(goal_prefixed_text(&active, "next"), "[goal: ship it]\nnext");
+
+        let configured = request(34, "thread-config", json!({"thread": &thread.id}));
+        assert_eq!(configured["result"]["thread"]["goal_status"], "active");
+    }
+
     #[test]
     fn browser_submit_prefixes_an_active_goal_and_skips_a_paused_goal() {
+        use crate::types::GoalStatus;
         let (_dir, store) = claimed_store();
         let work = tempfile::tempdir().unwrap();
         let thread = scheduled_thread(&store, work.path());
@@ -11391,6 +11519,22 @@ mod tests {
             .unwrap();
         let paused = store.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(goal_prefixed_text(&paused, "next"), "next");
+        for status in [
+            GoalStatus::Blocked,
+            GoalStatus::UsageLimited,
+            GoalStatus::BudgetLimited,
+            GoalStatus::Complete,
+        ] {
+            store
+                .set_thread_goal_status(&thread.id, Some("ship it"), status)
+                .unwrap();
+            let row = store.get_thread(&thread.id).unwrap().unwrap();
+            assert_eq!(
+                goal_prefixed_text(&row, "next"),
+                "next",
+                "{status} must not inject the goal"
+            );
+        }
         let error = store
             .set_thread_goal(&thread.id, Some("two\nlines"), false)
             .unwrap_err()

@@ -71,6 +71,7 @@ export type Thread = {
   permission_mode?: string;
   goal?: string | null;
   goal_paused?: boolean;
+  goal_status?: string;
   goal_started_at?: string | null;
   goal_paused_at?: string | null;
 };
@@ -85,6 +86,7 @@ export type ThreadSummary = {
   permission_mode?: string;
   goal?: string | null;
   goal_paused?: boolean;
+  goal_status?: string;
   goal_started_at?: string | null;
   goal_paused_at?: string | null;
   running_turns: number;

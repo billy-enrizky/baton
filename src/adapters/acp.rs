@@ -18,8 +18,8 @@ use crate::adapters::{
 use crate::config::auth_signature;
 use crate::models::{antigravity_model_family, antigravity_model_level};
 use crate::types::{
-    ApprovalChoice, ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
-    QuestionOption, QuestionPrompt, RateLimitInfo, RateLimitWindow, TurnUsage,
+    ApprovalChoice, ApprovalDecision, GoalStatus, NativeSessionRef, PermissionMode, ProviderId,
+    QuestionAnswer, QuestionOption, QuestionPrompt, RateLimitInfo, RateLimitWindow, TurnUsage,
 };
 
 struct AcpRuntime {
@@ -2954,19 +2954,56 @@ fn handle_session_update(
                 return;
             };
             let reported = if goal.is_null() {
-                Some((None, false))
+                Some((None, GoalStatus::Active))
             } else {
-                goal.get("objective")
+                let objective = goal
+                    .get("objective")
                     .and_then(Value::as_str)
-                    .filter(|objective| !objective.trim().is_empty())
-                    .map(|objective| {
-                        let paused = goal.get("status").and_then(Value::as_str) == Some("paused");
-                        (Some(objective.to_string()), paused)
-                    })
+                    .map(str::trim)
+                    .filter(|objective| !objective.is_empty());
+                let status = match goal.get("status").and_then(Value::as_str) {
+                    Some(value) => GoalStatus::parse(value),
+                    None => Some(GoalStatus::Active),
+                };
+                objective
+                    .zip(status)
+                    .map(|(objective, status)| (Some(objective.to_string()), status))
             };
-            if let Some((goal, paused)) = reported {
-                let _ = emit.send(TurnEvent::ThreadGoal { goal, paused });
+            if let Some((goal, status)) = reported {
+                let _ = emit.send(TurnEvent::ThreadGoal { goal, status });
             }
+        }
+        "goal_updated" => {
+            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+            if status == "cleared" {
+                let _ = emit.send(TurnEvent::ThreadGoal {
+                    goal: None,
+                    status: GoalStatus::Active,
+                });
+                return;
+            }
+            let Some(objective) = update
+                .get("objective")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|objective| !objective.is_empty())
+            else {
+                return;
+            };
+            let status = match status {
+                "active" => GoalStatus::Active,
+                "user_paused" | "back_off_paused" | "no_progress_paused" | "infra_paused"
+                | "doom_loop_paused" => GoalStatus::Paused,
+                "blocked" => GoalStatus::Blocked,
+                "budget_limited" => GoalStatus::BudgetLimited,
+                "usage_limited" => GoalStatus::UsageLimited,
+                "complete" => GoalStatus::Complete,
+                _ => return,
+            };
+            let _ = emit.send(TurnEvent::ThreadGoal {
+                goal: Some(objective.to_string()),
+                status,
+            });
         }
         "usage_update" => {
             if let Some(used) = update

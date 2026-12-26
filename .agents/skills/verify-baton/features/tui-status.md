@@ -4,7 +4,7 @@
 - Thread id and title
 - Provider and model
 - Effective permissions, the selected permission mode, and the provider default
-- Goal and paused state
+- Goal lifecycle state and its elapsed clock: active, paused, blocked, limited, or complete
 - Turn count and latest phase
 - Queue count
 - Adapter lifecycle states

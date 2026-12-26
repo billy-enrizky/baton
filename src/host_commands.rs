@@ -27,6 +27,7 @@ pub fn thread_json(thread: &ThreadRow) -> Value {
         "permission_mode": thread.permission_mode.as_str(),
         "goal": thread.goal,
         "goal_paused": thread.goal_paused,
+        "goal_status": thread.goal_status.as_str(),
         "goal_started_at": thread.goal_started_at,
         "goal_paused_at": thread.goal_paused_at,
         "running_turns": 0,

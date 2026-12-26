@@ -1611,7 +1611,7 @@ impl McpServer {
             permission_mode: thread.permission_mode,
             session_mode: thread.session_mode,
             goal: thread.goal.clone(),
-            goal_paused: thread.goal_paused,
+            goal_status: thread.goal_status,
             latest_turn,
             turn_count,
             queued: self.store.list_queued_messages(&thread.id)?,

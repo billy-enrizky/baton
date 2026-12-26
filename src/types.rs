@@ -282,6 +282,67 @@ impl fmt::Display for SessionMode {
     }
 }
 
+/// The lifecycle a thread goal is in. Baton's local `/goal` command only
+/// produces active, paused, or cleared; a provider goal frame can also report
+/// blocked, limited, or complete. A completed goal stays stored until cleared
+/// or replaced, but the banner hides it like Orca.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    Paused,
+    Blocked,
+    UsageLimited,
+    BudgetLimited,
+    Complete,
+}
+
+impl GoalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GoalStatus::Active => "active",
+            GoalStatus::Paused => "paused",
+            GoalStatus::Blocked => "blocked",
+            GoalStatus::UsageLimited => "usage_limited",
+            GoalStatus::BudgetLimited => "budget_limited",
+            GoalStatus::Complete => "complete",
+        }
+    }
+
+    /// Accepts Baton's stored spelling, Orca's camelCase provider spelling,
+    /// and a bare `limited` for a provider that does not split the cause.
+    pub fn parse(value: &str) -> Option<GoalStatus> {
+        match value.trim() {
+            "active" => Some(GoalStatus::Active),
+            "paused" => Some(GoalStatus::Paused),
+            "blocked" => Some(GoalStatus::Blocked),
+            "usageLimited" | "usage_limited" | "limited" => Some(GoalStatus::UsageLimited),
+            "budgetLimited" | "budget_limited" => Some(GoalStatus::BudgetLimited),
+            "complete" | "completed" => Some(GoalStatus::Complete),
+            _ => None,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, GoalStatus::Active)
+    }
+
+    pub fn is_paused(self) -> bool {
+        matches!(self, GoalStatus::Paused)
+    }
+
+    /// The goal clock freezes for every state except active.
+    pub fn freezes_clock(self) -> bool {
+        !self.is_active()
+    }
+}
+
+impl fmt::Display for GoalStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthMode {

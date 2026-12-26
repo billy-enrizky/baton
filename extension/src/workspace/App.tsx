@@ -78,6 +78,7 @@ import { GoalChip } from "./GoalChip";
 import {
   goalBannerModel,
   goalStateFromThread,
+  goalStatusFromThread,
   mergeThreadConfigResponse,
   type GoalAction,
 } from "./goalModel";
@@ -1407,12 +1408,14 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [turnRunning, turnStartedAt]);
 
+  const goalActive = Boolean(thread?.goal) && goalStatusFromThread(thread) === "active";
+
   useEffect(() => {
-    if (!thread?.goal || thread.goal_paused) return;
+    if (!goalActive) return;
     setGoalClock(Date.now());
     const timer = window.setInterval(() => setGoalClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [thread?.goal, thread?.goal_paused, thread?.goal_started_at]);
+  }, [goalActive, thread?.goal_started_at]);
 
   // Another client or harness can pause, resume, or replace the goal while this
   // workspace sits idle. Reconcile on focus, visibility, returning to the
@@ -1648,11 +1651,14 @@ export function App() {
         if (!summary) return current;
         const goal = summary.goal ?? null;
         const paused = summary.goal_paused ?? false;
+        const status =
+          summary.goal_status ?? (paused ? "paused" : "active");
         const startedAt = summary.goal_started_at ?? null;
         const pausedAt = summary.goal_paused_at ?? null;
         if (
           (current.goal ?? null) === goal &&
           Boolean(current.goal_paused) === paused &&
+          goalStatusFromThread(current) === status &&
           (current.goal_started_at ?? null) === startedAt &&
           (current.goal_paused_at ?? null) === pausedAt
         ) {
@@ -1662,6 +1668,7 @@ export function App() {
           ...current,
           goal,
           goal_paused: paused,
+          goal_status: status,
           goal_started_at: startedAt,
           goal_paused_at: pausedAt,
         };
@@ -3339,6 +3346,7 @@ export function App() {
       permission_mode: summary.permission_mode ?? "default",
       goal: summary.goal ?? null,
       goal_paused: summary.goal_paused ?? false,
+      goal_status: summary.goal_status ?? (summary.goal_paused ? "paused" : "active"),
       goal_started_at: summary.goal_started_at ?? null,
       goal_paused_at: summary.goal_paused_at ?? null,
     };
@@ -3623,6 +3631,7 @@ export function App() {
           id: string;
           goal: string | null;
           goal_paused: boolean;
+          goal_status: string;
           goal_started_at: string | null;
           goal_paused_at: string | null;
         };
@@ -3633,6 +3642,7 @@ export function App() {
         ...(objective === undefined ? {} : { goal: objective }),
         expected_goal: thread.goal ?? null,
         expected_goal_paused: Boolean(thread.goal_paused),
+        expected_goal_status: goalStatusFromThread(thread),
         expected_goal_started_at: thread.goal_started_at ?? null,
         expected_goal_paused_at: thread.goal_paused_at ?? null,
       });
@@ -3642,6 +3652,7 @@ export function App() {
           ...current,
           goal: result.thread.goal,
           goal_paused: result.thread.goal_paused,
+          goal_status: result.thread.goal_status,
           goal_started_at: result.thread.goal_started_at,
           goal_paused_at: result.thread.goal_paused_at,
         };

@@ -142,6 +142,199 @@ async fn fake_acp_agent(read: tokio::io::DuplexStream, mut write: tokio::io::Dup
     }
 }
 
+async fn fake_acp_agent_stale_updates(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    second_prompt_seen: Arc<tokio::sync::Notify>,
+    release_second_reply: Arc<tokio::sync::Notify>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut prompts = 0;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } }),
+                )
+                .await;
+            }
+            "session/resume" | "session/load" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                prompts += 1;
+                if prompts == 1 {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "_meta": {
+                                        "opencode/goal": {
+                                            "objective": "ship the stale drain",
+                                            "status": "active"
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "first reply" }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "STALE_AFTER_REPLY" }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "end_turn"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "session_info_update",
+                                    "_meta": { "opencode/goal": null }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "used": 1234,
+                                    "size": 200000
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                } else {
+                    second_prompt_seen.notify_one();
+                    release_second_reply.notified().await;
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "acp-session-1",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "second reply" }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                    )
+                    .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn fake_acp_goal_agent(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();
@@ -1107,6 +1300,128 @@ async fn a_cancelled_acp_state_update_is_an_interrupted_turn() {
             .iter()
             .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
         "an idle state update with a cancelled stop reason is not completed: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_drops_updates_queued_after_the_previous_reply() {
+    let second_prompt_seen = Arc::new(tokio::sync::Notify::new());
+    let release_second_reply = Arc::new(tokio::sync::Notify::new());
+    let spawner: HalvesSpawner = {
+        let second_prompt_seen = second_prompt_seen.clone();
+        let release_second_reply = release_second_reply.clone();
+        Arc::new(move |_auth_env: &[(String, String)]| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_stale_updates(
+                server_read,
+                server_write,
+                second_prompt_seen.clone(),
+                release_second_reply.clone(),
+            ));
+            Ok(halves)
+        })
+    };
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let input = |turn: i64| baton::adapters::TurnStartInput {
+        turn,
+        thread_id: "thread".into(),
+        cwd: "/work".into(),
+        model: "model".into(),
+        effort: None,
+        prompt: "hello".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+    };
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(input(1), None, event_sender),
+    )
+    .await
+    .expect("the first turn returns")
+    .expect("the first turn completes");
+    let first: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "first reply"
+        )),
+        "the first turn completes on its own reply: {first:?}"
+    );
+    assert!(
+        first.iter().any(|event| matches!(
+            event,
+            TurnEvent::ThreadGoal { goal: Some(goal), paused: false }
+                if goal == "ship the stale drain"
+        )),
+        "the goal reported during the first turn reaches the thread: {first:?}"
+    );
+
+    // The fake sends its trailing updates after the first turn's reply drain.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let turn_two = tokio::spawn(async move {
+        let result = adapter
+            .start_turn(
+                input(2),
+                Some(NativeSessionRef {
+                    native_session_id: "acp-session-1".into(),
+                    rollout_path: None,
+                }),
+                event_sender,
+            )
+            .await;
+        (result, event_receiver)
+    });
+    tokio::time::timeout(Duration::from_secs(5), second_prompt_seen.notified())
+        .await
+        .expect("the agent sees the second prompt");
+    // The stale idle arrived before this prompt: it must not settle turn 2.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !turn_two.is_finished(),
+        "turn 2 settled on the stale idle before the agent replied"
+    );
+    release_second_reply.notify_one();
+    let (result, event_receiver) = tokio::time::timeout(Duration::from_secs(5), turn_two)
+        .await
+        .expect("the second turn returns")
+        .expect("the second turn task did not panic");
+    result.expect("the second turn completes");
+    let second: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        second.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnCompleted { final_text, .. } if final_text == "second reply"
+        )),
+        "the second turn completes on its own reply: {second:?}"
+    );
+    assert!(
+        !second.iter().any(|event| matches!(
+            event,
+            TurnEvent::TextDelta { text } if text.contains("STALE_AFTER_REPLY")
+        )),
+        "a trailing chunk from the finished turn does not join the next turn: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ThreadGoal { goal: None, .. })),
+        "a goal clear queued after the previous reply survives the drain: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextUsed { tokens: 1234 })),
+        "a context reading queued after the previous reply survives the drain: {second:?}"
+    );
+    assert!(
+        second
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ContextWindow { tokens: 200000 })),
+        "a context window queued after the previous reply survives the drain: {second:?}"
     );
 }
 

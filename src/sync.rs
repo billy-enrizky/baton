@@ -1455,15 +1455,37 @@ fn sync_mcp_to_codex_at(
 pub fn harness_mcp_server_present(name: &str) -> Vec<(&'static str, bool)> {
     let claude = read_json_mcp_servers(&claude_global_state_path(), "mcpServers");
     let codex = read_codex_mcp_servers(&crate::paths::codex_global_home().join("config.toml"));
-    let opencode = read_opencode_mcp_servers(&opencode_config_path());
+    let opencode = opencode_mcp_server_names(&opencode_config_path());
     vec![
         ("claude", claude.iter().any(|(server, _)| server == name)),
         ("codex", codex.iter().any(|(server, _)| server == name)),
-        (
-            "opencode",
-            opencode.iter().any(|(server, _)| server == name),
-        ),
+        ("opencode", opencode.iter().any(|server| server == name)),
     ]
+}
+
+/// OpenCode configs written by Baton keep servers under `mcp.servers`, while
+/// older files and hand edits put them directly under `mcp`. Presence checks
+/// must see both shapes or an install looks missing right after it ran.
+fn opencode_mcp_server_names(path: &Path) -> Vec<String> {
+    let Some(value) = read_json_file(path) else {
+        return Vec::new();
+    };
+    let Some(mcp) = value.get("mcp").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = mcp
+        .iter()
+        .filter(|(key, value)| key.as_str() != "servers" && opencode_mcp_server(value).is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
+    if let Some(nested) = mcp.get("servers").and_then(Value::as_object) {
+        for (name, value) in nested {
+            if opencode_mcp_server(value).is_some() && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
 }
 
 pub fn opencode_config_path() -> PathBuf {
@@ -1484,6 +1506,43 @@ pub fn sync_mcp_to_opencode(
     preserve: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     sync_mcp_to_opencode_at(&opencode_config_path(), registry, preserve)
+}
+
+/// Adds or replaces one server in Claude's global `~/.claude.json` mcpServers
+/// map while preserving every other key and server.
+pub fn upsert_claude_mcp_server(name: &str, server: &McpServerConfig) -> Result<PathBuf> {
+    upsert_claude_mcp_server_at(&claude_global_state_path(), name, server)
+}
+
+fn upsert_claude_mcp_server_at(
+    path: &Path,
+    name: &str,
+    server: &McpServerConfig,
+) -> Result<PathBuf> {
+    let mut state = if path.is_file() {
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_str(&contents)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let Some(object) = state.as_object_mut() else {
+        anyhow::bail!("{} is not a JSON object", path.display());
+    };
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(servers) = servers.as_object_mut() else {
+        anyhow::bail!("{} mcpServers is not an object", path.display());
+    };
+    servers.insert(name.to_string(), mcp_server_json(server));
+    let contents = format!("{}\n", serde_json::to_string_pretty(&state)?);
+    if backup_agent_config(path, contents.as_bytes())? == BackupOutcome::Unchanged {
+        return Ok(path.to_path_buf());
+    }
+    write_json_mode_0600(path, &state)?;
+    Ok(path.to_path_buf())
 }
 
 /// Adds or replaces one OpenCode MCP server while preserving every other
@@ -2566,6 +2625,42 @@ mod tests {
 
     fn server(command: &str) -> McpServerConfig {
         McpServerConfig::stdio(command)
+    }
+
+    #[test]
+    fn claude_global_mcp_upsert_preserves_other_state_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","mcpServers":{"existing":{"command":"echo","args":["hi"]}}}"#,
+        )
+        .unwrap();
+        let openbrowser = McpServerConfig {
+            args: vec!["openbrowser-ai".to_string(), "--mcp".to_string()],
+            ..server("uvx")
+        };
+        upsert_claude_mcp_server_at(&path, "openbrowser", &openbrowser).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "dark");
+        assert_eq!(value["mcpServers"]["existing"]["command"], "echo");
+        assert_eq!(
+            value["mcpServers"]["openbrowser"]["args"],
+            serde_json::json!(["openbrowser-ai", "--mcp"])
+        );
+        let before = std::fs::read_to_string(&path).unwrap();
+        upsert_claude_mcp_server_at(&path, "openbrowser", &openbrowser).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn claude_global_mcp_upsert_refuses_broken_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let error = upsert_claude_mcp_server_at(&path, "openbrowser", &server("uvx")).unwrap_err();
+        assert!(error.to_string().contains("not valid JSON"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
     }
 
     #[test]

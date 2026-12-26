@@ -2223,6 +2223,9 @@ fn handle_socket_line_with_pty(
             | "mcp-restore"
             | "skill-publish"
             | "openbrowser-install"
+            | "openbrowser-ensure"
+            | "project-create"
+            | "project-pick-folder"
             | "schedule-add"
             | "schedule-trigger"
             | "schedule-pause"
@@ -2330,6 +2333,201 @@ fn handle_socket_line_with_pty(
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| home.to_path_buf());
         return response(id, crate::openbrowser::status(&cwd));
+    }
+    if command == "openbrowser-ensure" {
+        let grant = grant.expect("openbrowser-ensure requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let cwd = args
+            .and_then(|args| args.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|cwd| !cwd.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(crate::paths::user_home);
+        let targets: Vec<String> = args
+            .and_then(|args| args.get("targets"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let result = crate::openbrowser::ensure(&cwd, &targets);
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let ok = result["ok"].as_bool().unwrap_or(false);
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            None,
+            None,
+            crate::audit::AuditAction::OpenBrowserInstall,
+            &json!({"kind": "ensure", "ok": ok, "targets": result["mcp"]}),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        return response(id, result);
+    }
+    if command == "project-list" {
+        let limit = value
+            .get("args")
+            .and_then(|args| args.get("limit"))
+            .and_then(Value::as_u64)
+            .map(|limit| limit as usize)
+            .unwrap_or(crate::projects::DEFAULT_LIMIT);
+        return match crate::projects::list(store, limit) {
+            Ok(rows) => {
+                let projects: Vec<Value> = rows
+                    .into_iter()
+                    .map(|row| {
+                        json!({
+                            "root": row.root,
+                            "name": row.name,
+                            "threads": row.threads,
+                            "last_active": row.last_active,
+                            "latest_thread": row.latest_thread,
+                            "latest_title": row.latest_title,
+                            "trusted": row.trusted,
+                        })
+                    })
+                    .collect();
+                response(id, json!({"projects": projects}))
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "project-choice" {
+        let args = value.get("args").and_then(Value::as_object);
+        let input = args
+            .and_then(|args| args.get("input"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let home_dir = crate::paths::user_home();
+        return match crate::projects::resolve_choice(&home_dir, input) {
+            Ok(choice) => response(
+                id,
+                json!({
+                    "path": choice.path.to_string_lossy(),
+                    "name": choice.name,
+                    "exists": choice.exists,
+                    "will_create": choice.will_create,
+                    "is_git": choice.is_git,
+                }),
+            ),
+            Err(message) => error_response(id, "invalid_project", message),
+        };
+    }
+    if command == "project-pick-folder" {
+        let grant = grant.expect("project-pick-folder requires a verified grant");
+        return match crate::folder_picker::start("Choose a project folder") {
+            Ok(pick_id) => {
+                let environment = engine
+                    .map(EnginePool::environment)
+                    .unwrap_or_else(|| "unclaimed".into());
+                if let Ok(event) = crate::audit::grant_event(
+                    &grant.grant_id,
+                    &environment,
+                    None,
+                    None,
+                    crate::audit::AuditAction::FolderPick,
+                    &json!({"pick_id": pick_id}),
+                ) {
+                    let _ = store.append_audit_event(&event);
+                }
+                response(id, json!({"pick_id": pick_id}))
+            }
+            Err(message) => error_response(id, "folder_picker_unavailable", message),
+        };
+    }
+    if command == "project-pick-status" {
+        let Some(pick_id) = value
+            .get("args")
+            .and_then(|args| args.get("pick_id"))
+            .and_then(Value::as_str)
+        else {
+            return error_response(id, "malformed_line", "project-pick-status args.pick_id is required");
+        };
+        return match crate::folder_picker::poll(pick_id) {
+            Some(crate::folder_picker::PickOutcome::Pending) => {
+                response(id, json!({"state": "pending"}))
+            }
+            Some(crate::folder_picker::PickOutcome::Done(path)) => {
+                response(id, json!({"state": "done", "path": path}))
+            }
+            Some(crate::folder_picker::PickOutcome::Cancelled) => {
+                response(id, json!({"state": "cancelled"}))
+            }
+            Some(crate::folder_picker::PickOutcome::Error(message)) => {
+                response(id, json!({"state": "error", "message": message}))
+            }
+            None => error_response(id, "not_found", "folder pick is unknown or expired"),
+        };
+    }
+    if command == "project-create" {
+        let grant = grant.expect("project-create requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let input = args
+            .and_then(|args| args.get("input"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let home_dir = crate::paths::user_home();
+        let choice = match crate::projects::resolve_choice(&home_dir, input) {
+            Ok(choice) => choice,
+            Err(message) => return error_response(id, "invalid_project", message),
+        };
+        let created = if choice.will_create {
+            if let Err(error) = std::fs::create_dir_all(&choice.path) {
+                return error_response(
+                    id,
+                    "invalid_project",
+                    format!("cannot create {}: {error}", choice.path.display()),
+                );
+            }
+            true
+        } else {
+            false
+        };
+        let root = match crate::projects::add_root(&choice.path) {
+            Ok(root) => root,
+            Err(error) => return error_response(id, "invalid_project", error.to_string()),
+        };
+        let root_text = root.to_string_lossy().to_string();
+        let name = crate::projects::project_name(&root_text);
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let registered = match store.upsert_project(&root_text, &name, &now) {
+            Ok(registered) => registered,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        if let Ok(event) = crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&root_text),
+            None,
+            crate::audit::AuditAction::ProjectCreate,
+            &json!({
+                "path": root_text,
+                "name": name,
+                "created": created,
+                "registered": registered,
+            }),
+        ) {
+            let _ = store.append_audit_event(&event);
+        }
+        return response(
+            id,
+            json!({
+                "path": root_text,
+                "name": name,
+                "created": created,
+                "registered": registered,
+            }),
+        );
     }
     if command == "openbrowser-install" {
         let grant = grant.expect("openbrowser-install requires a verified grant");
@@ -10933,6 +11131,279 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_choice_create_and_list_round_trip() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let target = work.path().join("new-project");
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let preview = request(
+            &read,
+            1,
+            "project-choice",
+            json!({"input": target.to_string_lossy()}),
+        );
+        assert_eq!(preview["ok"], true, "{preview}");
+        assert_eq!(preview["result"]["will_create"], true, "{preview}");
+        assert_eq!(preview["result"]["exists"], false, "{preview}");
+        assert_eq!(preview["result"]["name"], "new-project", "{preview}");
+
+        let refused = request(
+            &read,
+            2,
+            "project-create",
+            json!({"input": target.to_string_lossy()}),
+        );
+        assert_eq!(refused["error"]["code"], "not_permitted", "{refused}");
+
+        let traversal = request(&operate, 3, "project-create", json!({"input": "../escape"}));
+        assert_eq!(traversal["error"]["code"], "invalid_project", "{traversal}");
+        assert!(!work.path().parent().unwrap().join("escape").exists());
+
+        let file = work.path().join("plain.txt");
+        std::fs::write(&file, "x").unwrap();
+        let file_refused = request(
+            &operate,
+            4,
+            "project-choice",
+            json!({"input": file.to_string_lossy()}),
+        );
+        assert_eq!(
+            file_refused["error"]["code"], "invalid_project",
+            "{file_refused}"
+        );
+
+        let created = request(
+            &operate,
+            5,
+            "project-create",
+            json!({"input": target.to_string_lossy()}),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["created"], true, "{created}");
+        assert_eq!(created["result"]["registered"], true, "{created}");
+        assert!(target.is_dir());
+
+        let again = request(
+            &operate,
+            6,
+            "project-create",
+            json!({"input": target.to_string_lossy()}),
+        );
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["result"]["created"], false, "{again}");
+
+        let listed = request(&read, 7, "project-list", json!({}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        let roots: Vec<&str> = listed["result"]["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|project| project["root"].as_str())
+            .collect();
+        assert!(
+            roots.contains(&created["result"]["path"].as_str().unwrap()),
+            "{listed}"
+        );
+        assert!(store
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "project.create"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_pick_folder_starts_polls_and_audits() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous = std::env::var_os("BATON_FOLDER_PICKER_COMMAND");
+        std::env::set_var(
+            "BATON_FOLDER_PICKER_COMMAND",
+            "printf '/tmp/baton-picked-folder\\n'",
+        );
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, "project-pick-folder", json!({}));
+        let started = request(&operate, 2, "project-pick-folder", json!({}));
+        let pick_id = started["result"]["pick_id"].as_str().unwrap_or_default().to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let outcome = loop {
+            let polled = request(&read, 3, "project-pick-status", json!({"pick_id": pick_id}));
+            if polled["result"]["state"] != "pending" || std::time::Instant::now() >= deadline {
+                break polled;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let unknown = request(&read, 4, "project-pick-status", json!({"pick_id": "pick-nope"}));
+        match previous {
+            Some(value) => std::env::set_var("BATON_FOLDER_PICKER_COMMAND", value),
+            None => std::env::remove_var("BATON_FOLDER_PICKER_COMMAND"),
+        }
+
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(outcome["result"]["state"], "done", "{outcome}");
+        assert_eq!(outcome["result"]["path"], "/tmp/baton-picked-folder");
+        assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+        assert!(store
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "folder.pick"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openbrowser_ensure_configures_missing_mcp_targets_only() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let previous = [
+            ("CLAUDE_CONFIG_DIR", std::env::var_os("CLAUDE_CONFIG_DIR")),
+            ("CODEX_HOME", std::env::var_os("CODEX_HOME")),
+            ("XDG_CONFIG_HOME", std::env::var_os("XDG_CONFIG_HOME")),
+            (
+                "BATON_OPENBROWSER_INSTALL_COMMAND",
+                std::env::var_os("BATON_OPENBROWSER_INSTALL_COMMAND"),
+            ),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let xdg = root.path().join("xdg");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::set_permissions(
+            root.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &claude);
+        std::env::set_var("CODEX_HOME", &codex);
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("BATON_OPENBROWSER_INSTALL_COMMAND", "true");
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let call = |id: u64| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "openbrowser-ensure",
+                    "grant_id": &operate.summary.grant_id,
+                    "secret": &operate.secret,
+                    "args": {"cwd": root.path().to_string_lossy(), "targets": ["claude_global", "codex", "opencode"]},
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+        let first = call(1);
+        let claude_state = std::fs::read_to_string(claude.join(".claude.json")).unwrap();
+        let codex_toml = std::fs::read_to_string(codex.join("config.toml")).unwrap();
+        let opencode = std::fs::read_to_string(xdg.join("opencode/opencode.json")).unwrap();
+        let second = call(2);
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        assert_eq!(first["ok"], true, "{first}");
+        let actions: Vec<&str> = first["result"]["mcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(actions, ["configured", "configured", "configured"], "{first}");
+        assert!(claude_state.contains("openbrowser-ai"), "{claude_state}");
+        assert!(codex_toml.contains("openbrowser"), "{codex_toml}");
+        assert!(opencode.contains("openbrowser-ai"), "{opencode}");
+        let second_actions: Vec<&str> = second["result"]["mcp"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["action"].as_str())
+            .collect();
+        assert_eq!(second_actions, ["present", "present", "present"], "{second}");
+        assert!(store
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "openbrowser.install"));
     }
 
     #[cfg(unix)]

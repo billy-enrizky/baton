@@ -99,7 +99,7 @@ import {
 import { SurfaceIcon } from "./SurfaceIcon";
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
-import { filterProjects } from "./projects";
+import { filterProjects, projectChoiceView } from "./projects";
 import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
@@ -194,8 +194,14 @@ import {
   type McpSyncResult,
   type ModelCatalog,
   type OrchestrationRun,
+  type FolderPickStart,
+  type FolderPickStatus,
+  type OpenBrowserEnsureResult,
   type OpenBrowserInstallResult,
   type OpenBrowserStatus,
+  type ProjectChoice,
+  type ProjectCreateResult,
+  type ProjectListRow,
   type ProfileCatalog,
   type InterruptResult,
   type QueueDrainResult,
@@ -636,6 +642,13 @@ export function App() {
   const [themeText, setThemeText] = useState("#000000");
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [defaultCwd, setDefaultCwd] = useState("");
+  const [projectInput, setProjectInput] = useState("");
+  const [projectChoice, setProjectChoice] = useState<ProjectChoice | null>(null);
+  const [projectChoiceError, setProjectChoiceError] = useState<string | null>(null);
+  const [projectChoiceChecking, setProjectChoiceChecking] = useState(false);
+  const [projectCreating, setProjectCreating] = useState(false);
+  const [projectPickerBusy, setProjectPickerBusy] = useState(false);
+  const [projectList, setProjectList] = useState<ProjectListRow[]>([]);
   const [projectSettings, setProjectSettings] = useState<
     Record<string, ProjectSettings>
   >({});
@@ -830,8 +843,21 @@ export function App() {
   const projectScopeLabel = projectScope
     ? projectLabelFor(projectScope)
     : "All projects";
-  const homeView = !workspaceOpen && !thread && messages.length === 0;
-  const workspaceTitle = homeView
+  const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
+  const openBrowserState = !openBrowser
+    ? "checking"
+    : openBrowser.cli.installed &&
+        openBrowser.mcp.every(
+          (entry) => entry.target === "claude_project" || entry.configured,
+        )
+      ? "ready"
+      : "pending";
+  const projectChoiceState = projectChoiceView(
+    projectChoice,
+    projectChoiceError,
+    projectChoiceChecking,
+  );
+  const workspaceTitle = chooseProjectView
     ? "Baton"
     : thread?.title?.trim() || "New thread";
   const selectedHarness = harnesses.find((entry) => entry.id === selected);
@@ -1259,9 +1285,67 @@ export function App() {
           .catch((caught) => {
             if (active) setError(String(caught));
           });
+        void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
+          .then((page) => {
+            if (active) setProjectList(page.projects);
+          })
+          .catch(() => {
+            // The recent list is optional; the chooser still accepts typed paths.
+          });
         void request<OpenBrowserStatus>("openbrowser-status", {})
           .then((status) => {
-            if (active) setOpenBrowser(status);
+            if (!active) return;
+            setOpenBrowser(status);
+            const missing = status.mcp.some(
+              (entry) => entry.target !== "claude_project" && !entry.configured,
+            );
+            if (status.cli.installed && !missing) return;
+            void request<OpenBrowserEnsureResult>("openbrowser-ensure", {})
+              .then((result) => {
+                if (!active) return;
+                setOpenBrowser(result.status);
+                void request<LocalImportReport>("local-import", {})
+                  .then((report) => {
+                    if (!active) return;
+                    setLocalImport((current) => {
+                      if (!current) return report;
+                      const threads = new Map(
+                        current.threads.map((entry) => [entry.id, entry]),
+                      );
+                      for (const entry of report.threads) threads.set(entry.id, entry);
+                      return {
+                        ...report,
+                        sessions_found: current.sessions_found + report.sessions_found,
+                        sessions_imported:
+                          current.sessions_imported + report.sessions_imported,
+                        sessions_failed: [
+                          ...current.sessions_failed,
+                          ...report.sessions_failed,
+                        ],
+                        threads: Array.from(threads.values()).slice(0, 200),
+                      };
+                    });
+                  })
+                  .catch(() => {
+                    // The next rescan refreshes the list if this one is dropped.
+                  });
+                if (result.ok) {
+                  setOpenBrowserMessage("OpenBrowser CLI and MCP are ready.");
+                  return;
+                }
+                const failed = result.mcp
+                  .filter((entry) => !entry.ok)
+                  .map((entry) => `${entry.target}: ${entry.message ?? "failed"}`)
+                  .join("; ");
+                setOpenBrowserMessage(
+                  failed
+                    ? `OpenBrowser setup needs attention (${failed}).`
+                    : "OpenBrowser CLI install did not finish.",
+                );
+              })
+              .catch((caught) => {
+                if (active) setOpenBrowserMessage(String(caught));
+              });
           })
           .catch((caught) => {
             if (active) setError(String(caught));
@@ -1279,6 +1363,39 @@ export function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!chooseProjectView) return;
+    const input = projectInput.trim();
+    if (!input) {
+      setProjectChoice(null);
+      setProjectChoiceError(null);
+      setProjectChoiceChecking(false);
+      return;
+    }
+    let active = true;
+    setProjectChoiceChecking(true);
+    const timer = window.setTimeout(() => {
+      void request<ProjectChoice>("project-choice", { input })
+        .then((choice) => {
+          if (!active) return;
+          setProjectChoice(choice);
+          setProjectChoiceError(null);
+        })
+        .catch((caught) => {
+          if (!active) return;
+          setProjectChoice(null);
+          setProjectChoiceError(String(caught));
+        })
+        .finally(() => {
+          if (active) setProjectChoiceChecking(false);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [projectInput, chooseProjectView]);
 
   const pollThreadId = thread?.id;
 
@@ -1421,7 +1538,7 @@ export function App() {
   // workspace sits idle. Reconcile on focus, visibility, returning to the
   // threads workspace, and a bounded interval so the banner stays honest.
   useEffect(() => {
-    if (homeView || workspaceSection !== "threads" || !thread?.id) return;
+    if (chooseProjectView || workspaceSection !== "threads" || !thread?.id) return;
     const refresh = () => {
       void refreshThreads();
     };
@@ -1437,14 +1554,14 @@ export function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.clearInterval(timer);
     };
-  }, [homeView, workspaceSection, thread?.id]);
+  }, [chooseProjectView, workspaceSection, thread?.id]);
 
   useEffect(() => {
     promptLatest.current = prompt;
   }, [prompt]);
 
   useEffect(() => {
-    if (homeView || workspaceSection !== "automations") return;
+    if (chooseProjectView || workspaceSection !== "automations") return;
     if (automationTab === "runs" && !allRunsLoaded && !allRunsBusy) {
       void refreshAllScheduleRuns();
     }
@@ -1457,7 +1574,7 @@ export function App() {
       setScheduleForm((current) => ({ ...current, thread: defaultThread }));
     }
   }, [
-    homeView,
+    chooseProjectView,
     workspaceSection,
     schedulesLoaded,
     schedulesBusy,
@@ -1482,17 +1599,17 @@ export function App() {
   }, [projectPopoverOpen]);
 
   useEffect(() => {
-    if (homeView || workspaceSection !== "tasks" || !taskCwd) return;
+    if (chooseProjectView || workspaceSection !== "tasks" || !taskCwd) return;
     if (tasksLoadedCwd === taskCwd) return;
     void refreshTasks();
-  }, [homeView, workspaceSection, taskCwd, tasksLoadedCwd]);
+  }, [chooseProjectView, workspaceSection, taskCwd, tasksLoadedCwd]);
 
   useEffect(() => {
-    if (homeView || workspaceSection !== "skills") return;
+    if (chooseProjectView || workspaceSection !== "skills") return;
     if (skillTargets === null) {
       void refreshSkillTargets();
     }
-  }, [homeView, workspaceSection, skillTargets]);
+  }, [chooseProjectView, workspaceSection, skillTargets]);
 
   function applyProfiles(catalog: ProfileCatalog) {
     setProfileCatalog(catalog);
@@ -3051,7 +3168,7 @@ export function App() {
   }
 
   function resolveAuthNotice(notice: HarnessAuthNotice) {
-    if (notice.action === "api-key" && !homeView) {
+    if (notice.action === "api-key" && !chooseProjectView) {
       setSessionSettingsOpen(true);
       void chrome.storage.local.set({ sessionSettingsOpen: true });
       requestAnimationFrame(() =>
@@ -3128,8 +3245,71 @@ export function App() {
     window.history.pushState({ batonThread: null }, "");
   }
 
-  function goHome() {
-    window.scrollTo({ top: 0 });
+  async function pickProjectFolder(apply: (path: string) => void = setProjectInput) {
+    if (projectPickerBusy) return;
+    setProjectPickerBusy(true);
+    setProjectChoiceError(null);
+    try {
+      const started = await request<FolderPickStart>("project-pick-folder", {});
+      const deadline = Date.now() + 9 * 60 * 1000;
+      for (;;) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        let status: FolderPickStatus;
+        try {
+          status = await request<FolderPickStatus>("project-pick-status", {
+            pick_id: started.pick_id,
+          });
+        } catch (caught) {
+          setProjectChoiceError(String(caught));
+          break;
+        }
+        if (status.state === "pending") {
+          if (Date.now() > deadline) {
+            setProjectChoiceError("The folder picker did not answer in time.");
+            break;
+          }
+          continue;
+        }
+        if (status.state === "done") apply(status.path);
+        else if (status.state === "error") {
+          setProjectChoiceError(status.message ?? "The folder picker failed.");
+        }
+        break;
+      }
+    } catch (caught) {
+      setProjectChoiceError(String(caught));
+    } finally {
+      setProjectPickerBusy(false);
+    }
+  }
+
+  async function chooseProject() {
+    const input = projectInput.trim();
+    if (!input || projectCreating || !projectChoiceState.canSubmit) return;
+    setProjectCreating(true);
+    setProjectChoiceError(null);
+    try {
+      const created = await request<ProjectCreateResult>("project-create", { input });
+      setCwd(created.path);
+      setDefaultCwd(created.path);
+      void chrome.storage.local.set({ defaultCwd: created.path });
+      setProjectScope("");
+      setProjectInput("");
+      setProjectChoice(null);
+      setProjectChoiceChecking(false);
+      openWorkspace();
+      void refreshThreads();
+      void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
+        .then((page) => setProjectList(page.projects))
+        .catch(() => {
+          // The chooser still accepts typed paths when the recent list is unavailable.
+        });
+    } catch (caught) {
+      setProjectChoice(null);
+      setProjectChoiceError(String(caught));
+    } finally {
+      setProjectCreating(false);
+    }
   }
 
   function closePalette(restoreFocus: boolean) {
@@ -3167,7 +3347,7 @@ export function App() {
   }
 
   function openTerminalPanel() {
-    if (homeView) revealWorkspace("threads");
+    if (chooseProjectView) revealWorkspace("threads");
     if (!terminalOpen) {
       setTerminalOpen(true);
       void chrome.storage.local.set({ terminalOpen: true });
@@ -4169,7 +4349,7 @@ export function App() {
 
   useEffect(() => {
     const viewingChanges =
-      (!homeView && workspaceSection === "changes") ||
+      (!chooseProjectView && workspaceSection === "changes") ||
       (rightPanelOpen && (rightPanelTab === "changes" || rightPanelTab === "checks"));
     if (!viewingChanges) return;
     const cleanCwd = (thread?.cwd ?? cwd).trim();
@@ -4177,7 +4357,7 @@ export function App() {
     if (gitWorkflowLoadedKey === targetKey || gitWorkflowBusy) return;
     void refreshGitWorkflowStatus(cleanCwd);
   }, [
-    homeView,
+    chooseProjectView,
     workspaceSection,
     rightPanelOpen,
     rightPanelTab,
@@ -5888,13 +6068,14 @@ export function App() {
   return (
     <div
       className="workspace-shell"
-      data-home={homeView ? "true" : "false"}
+      data-choose-project={chooseProjectView ? "true" : "false"}
+      data-openbrowser-state={openBrowserState}
       data-rail-auto-hide={railAutoHide ? "true" : "false"}
       data-section={workspaceSection}
       data-panel={rightPanelOpen ? "open" : "closed"}
       style={{ "--right-panel-width": `${rightPanelWidth}px` } as CSSProperties}
     >
-      {!homeView ? (
+      {!chooseProjectView ? (
         <nav
           className="app-rail"
           aria-label="Workspace sections"
@@ -6002,18 +6183,12 @@ export function App() {
       >
         <div className="sidebar__scroll">
         <div className="sidebar__header">
-          <button
-            type="button"
-            className="sidebar__brand"
-            data-action="home"
-            aria-label="Baton home"
-            onClick={goHome}
-          >
+          <div className="sidebar__brand">
             <span className="brand-mark" aria-hidden="true">
               B
             </span>
             <span>Baton</span>
-          </button>
+          </div>
           <span
             className="environment-pill"
             data-environment={bridge.kind}
@@ -6488,7 +6663,7 @@ export function App() {
             <HamburgerMenuIcon aria-hidden width={16} height={16} />
             <span className="sr-only">Threads</span>
           </button>
-          {homeView ? (
+          {chooseProjectView ? (
             <h1 title={workspaceTitle}>{workspaceTitle}</h1>
           ) : (
             <div className="workspace__crumbs">
@@ -6507,7 +6682,7 @@ export function App() {
               <h1 title={workspaceTitle}>{workspaceTitle}</h1>
             </div>
           )}
-          {!homeView ? (
+          {!chooseProjectView ? (
             <div className="workspace__actions">
               <span className="workspace__version sr-only">v{version}</span>
               <button
@@ -6545,16 +6720,84 @@ export function App() {
             </div>
           ) : null}
         </header>
-      {homeView ? (
-        <section className="home-hero" aria-labelledby="home-heading">
-          <h2 id="home-heading">What should we work on?</h2>
-          <button
-            type="button"
-            data-action="open-workspace"
-            onClick={() => openWorkspace()}
+      {chooseProjectView ? (
+        <section className="project-chooser" aria-labelledby="choose-project-heading">
+          <header className="project-chooser__intro">
+            <h2 id="choose-project-heading">Choose a project</h2>
+            <p>
+              Type a folder path or name, or select a folder on this computer.
+            </p>
+          </header>
+          <form
+            className="project-chooser__form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void chooseProject();
+            }}
           >
-            Open workspace
-          </button>
+            <div className="project-chooser__row">
+              <label className="project-chooser__field">
+                <span className="sr-only">Project folder</span>
+                <input
+                  name="projectPath"
+                  type="text"
+                  value={projectInput}
+                  placeholder="Type a path or choose a folder"
+                  autoComplete="off"
+                  spellCheck={false}
+                  autoFocus
+                  onChange={(event) => setProjectInput(event.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="project-chooser__pick"
+                data-action="pick-project-folder"
+                onClick={() => void pickProjectFolder()}
+                disabled={projectPickerBusy}
+              >
+                {projectPickerBusy ? "Waiting for folder..." : "Select folder"}
+              </button>
+            </div>
+            <p
+              className="project-chooser__preview"
+              data-project-preview
+              data-state={projectChoiceState.state}
+              role="status"
+            >
+              {projectChoiceState.message}
+            </p>
+            <div className="project-chooser__actions">
+              <button
+                type="submit"
+                className="project-chooser__submit"
+                data-action="choose-project"
+                disabled={!projectChoiceState.canSubmit || projectCreating}
+              >
+                {projectCreating ? "Opening..." : projectChoiceState.actionLabel}
+              </button>
+            </div>
+          </form>
+          {projectList.length > 0 ? (
+            <div className="project-chooser__recent">
+              <h3>Recent projects</h3>
+              <ul>
+                {projectList.map((project) => (
+                  <li key={project.root}>
+                    <button
+                      type="button"
+                      data-action="pick-recent-project"
+                      data-project-root={project.root}
+                      onClick={() => setProjectInput(project.root)}
+                    >
+                      <span className="project-chooser__recent-name">{project.name}</span>
+                      <span className="project-chooser__recent-path">{project.root}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </section>
       ) : null}
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
@@ -6574,7 +6817,7 @@ export function App() {
           </div>
         ) : null}
       </section>
-      {!homeView && workspaceSection === "threads" && localImport && hasLocalImport ? (
+      {!chooseProjectView && workspaceSection === "threads" && localImport && hasLocalImport ? (
         <details className="local-import" data-local-details>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
@@ -6686,7 +6929,7 @@ export function App() {
           {error}
         </p>
       ) : null}
-      {!homeView ? (
+      {!chooseProjectView ? (
         <div className="thread-inspector" data-thread-inspector>
           {workspaceSection === "threads" ? (
             <aside
@@ -6869,7 +7112,7 @@ export function App() {
           ) : null}
         </div>
       ) : null}
-      {!homeView && workspaceSection === "skills" ? (
+      {!chooseProjectView && workspaceSection === "skills" ? (
       <section className="skills-mcp" aria-labelledby="skills-mcp-heading" data-skills-mcp>
         <div className="section-header">
           <h2 id="skills-mcp-heading">Skills &amp; MCP</h2>
@@ -7379,7 +7622,7 @@ export function App() {
         )}
       </section>
       ) : null}
-      {!homeView && workspaceSection === "automations" ? (
+      {!chooseProjectView && workspaceSection === "automations" ? (
       <section className="automations" aria-labelledby="automations-heading" data-automations>
         <div className="section-header">
           <h2 id="automations-heading">Automations</h2>
@@ -7818,7 +8061,7 @@ export function App() {
         </p>
       </section>
       ) : null}
-      {!homeView && workspaceSection === "tasks" ? (
+      {!chooseProjectView && workspaceSection === "tasks" ? (
         <TasksPage
           report={currentTaskReport}
           busy={tasksBusy}
@@ -7830,7 +8073,7 @@ export function App() {
           onStart={(target) => void startTask(target)}
         />
       ) : null}
-      {!homeView && workspaceSection === "settings" ? (
+      {!chooseProjectView && workspaceSection === "settings" ? (
       <section className="settings" aria-labelledby="settings-heading" data-settings>
         <div className="section-header">
           <h2 id="settings-heading">Settings</h2>
@@ -7988,6 +8231,14 @@ export function App() {
               onChange={(event) => setDefaultCwd(event.target.value)}
             />
           </label>
+          <button
+            type="button"
+            data-action="pick-default-cwd"
+            onClick={() => void pickProjectFolder(setDefaultCwd)}
+            disabled={projectPickerBusy}
+          >
+            {projectPickerBusy ? "Waiting for folder..." : "Select folder"}
+          </button>
           <button
             type="button"
             data-action="save-default-cwd"
@@ -8293,7 +8544,7 @@ export function App() {
         </ul>
       </section>
       ) : null}
-      {!homeView && workspaceSection === "openbrowser" ? (
+      {!chooseProjectView && workspaceSection === "openbrowser" ? (
       <section className="openbrowser" aria-labelledby="openbrowser-heading">
         <div className="section-header">
           <h2 id="openbrowser-heading">OpenBrowser</h2>
@@ -8395,7 +8646,7 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!homeView && workspaceSection === "browser" ? (
+      {!chooseProjectView && workspaceSection === "browser" ? (
       <section className="browser-tabs" aria-labelledby="tabs-heading">
         <div className="section-header">
           <h2 id="tabs-heading">Browser tabs</h2>
@@ -8604,7 +8855,7 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!homeView && workspaceSection === "threads" ? (
+      {!chooseProjectView && workspaceSection === "threads" ? (
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading" className="sr-only">Transcript</h2>
         {findOpen ? (
@@ -8704,7 +8955,7 @@ export function App() {
         ) : null}
       </section>
       ) : null}
-      {!homeView && workspaceSection === "threads" ? (
+      {!chooseProjectView && workspaceSection === "threads" ? (
         <>
       {handoff ? (
         <section className="handoff" aria-label="Handoff preview" data-handoff>
@@ -8846,7 +9097,7 @@ export function App() {
       ) : null}
         </>
       ) : null}
-      {!homeView && workspaceSection === "threads" ? (
+      {!chooseProjectView && workspaceSection === "threads" ? (
         <details className="quick-commands" data-quick-commands>
           <summary>
             <ChevronRightIcon aria-hidden width={12} height={12} className="disclosure-chevron" />
@@ -8917,9 +9168,9 @@ export function App() {
           </div>
         </details>
       ) : null}
-      {!homeView && workspaceSection !== "threads" ? null : (
+      {chooseProjectView || workspaceSection !== "threads" ? null : (
       <section
-        className={homeView ? "composer composer--home" : "composer"}
+        className="composer"
         aria-labelledby="composer-heading"
         data-drag-active={composerDragActive ? "true" : undefined}
         onDragEnter={handleComposerDragEnter}
@@ -8995,7 +9246,7 @@ export function App() {
               </button>
             </div>
           ) : null}
-          {!homeView && thread ? (
+          {thread ? (
             <WorkerDock
               key={thread.id}
               subagents={subagents}
@@ -9213,15 +9464,13 @@ export function App() {
                   aria-label="Choose files to attach"
                   onChange={(event) => void stageAttachments(event.target.files)}
                 />
-                {!homeView ? (
-                  <PermissionChip
-                    mode={thread?.permission_mode ?? draftPermission}
-                    ceiling={grantCeiling}
-                    busy={permissionBusy}
-                    onSelect={(mode) => void changePermission(mode)}
-                  />
-                ) : null}
-                {!homeView && thread ? (
+                <PermissionChip
+                  mode={thread?.permission_mode ?? draftPermission}
+                  ceiling={grantCeiling}
+                  busy={permissionBusy}
+                  onSelect={(mode) => void changePermission(mode)}
+                />
+                {thread ? (
                   <GoalChip
                     goal={goalState}
                     busy={goalBusy}
@@ -9277,27 +9526,16 @@ export function App() {
               </div>
             </div>
           </div>
-          {homeView ? (
-            <div className="composer__meta">
-              <PermissionChip
-                mode={draftPermission}
-                ceiling={grantCeiling}
-                busy={permissionBusy}
-                onSelect={(mode) => void changePermission(mode)}
-              />
-            </div>
-          ) : null}
           {turnNotice ? (
             <p className="composer__notice" role="status" data-turn-notice>
               {turnNotice}
             </p>
           ) : null}
-          {!homeView ? (
-            <details
-              className="session-settings"
-              data-session-settings
-              open={sessionSettingsOpen}
-            >
+          <details
+            className="session-settings"
+            data-session-settings
+            open={sessionSettingsOpen}
+          >
               <summary
                 onClick={(event) => {
                   event.preventDefault();
@@ -9350,12 +9588,11 @@ export function App() {
                   </button>
                 </div>
               </div>
-            </details>
-          ) : null}
+          </details>
         </div>
       </section>
       )}
-      {!homeView &&
+      {!chooseProjectView &&
       !rightPanelOpen &&
       (workspaceSection === "activity" ||
         workspaceSection === "changes" ||
@@ -9505,7 +9742,7 @@ export function App() {
           </ul>
         </aside>
       ) : null}
-      {!homeView ? (
+      {!chooseProjectView ? (
       <footer className="status-bar" data-status-bar>
         {usageChip ? (
           <button

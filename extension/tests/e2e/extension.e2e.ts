@@ -70,6 +70,9 @@ echo installed
 `,
 );
 chmodSync(openBrowserInstaller, 0o755);
+const pickFolderScript = join(fakeBin, "pick-folder.sh");
+writeFileSync(pickFolderScript, `#!/bin/sh\nprintf '%s\\n' '${projectDir}'\n`);
+chmodSync(pickFolderScript, 0o755);
 writeFileSync(
   join(fakeBin, "npx"),
   `#!/bin/sh
@@ -549,6 +552,7 @@ const forwardedEnv = {
   XDG_CONFIG_HOME: join(localHome, ".config"),
   BATON_OPENCODE_BIN: openCodeBin,
   BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
+  BATON_FOLDER_PICKER_COMMAND: `sh ${pickFolderScript}`,
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
   BATON_DEMO_SLOW_SECONDS: "14",
@@ -1010,53 +1014,66 @@ try {
       `connected host status should be visually hidden: ${JSON.stringify(statusBox)}`,
     );
   }
-  const openWorkspace = workspace.locator('[data-action="open-workspace"]');
-  if ((await openWorkspace.count()) > 0) {
-    if ((await workspace.locator('[data-home="true"]').count()) !== 1) {
-      throw new Error("the empty workspace did not start in the home composer");
-    }
-    if (await workspace.locator("[data-session-settings]").count()) {
-      throw new Error("the home composer exposed session settings");
-    }
-    if (await workspace.locator(".sidebar").isVisible()) {
-      throw new Error("the home sidebar did not start collapsed");
-    }
-    const homePrompt = workspace.locator('textarea[name="prompt"]');
-    await homePrompt.evaluate((element) => (element as HTMLTextAreaElement).blur());
-    await workspace.waitForFunction(
-      () =>
-        document
-          .querySelector("[data-composer-input]")
-          ?.getAttribute("data-expanded") === "false",
-      undefined,
-      { timeout: 5000 },
-    );
-    const homeCompactHeight = await homePrompt.evaluate(
-      (element) => element.getBoundingClientRect().height,
-    );
-    if (homeCompactHeight > 40) {
-      throw new Error(`home composer is not compact: ${homeCompactHeight}px`);
-    }
-    await homePrompt.click();
-    await workspace.waitForFunction(
-      () =>
-        document
-          .querySelector("[data-composer-input]")
-          ?.getAttribute("data-expanded") === "true",
-      undefined,
-      { timeout: 5000 },
-    );
-    const homeExpandedHeight = await homePrompt.evaluate(
-      (element) => element.getBoundingClientRect().height,
-    );
-    if (homeExpandedHeight < 100) {
-      throw new Error(`home composer did not expand: ${homeExpandedHeight}px`);
-    }
-    await openWorkspace.click();
-    await workspace.locator("[data-session-settings]").waitFor({ timeout: 15000 });
-    await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
-  }
   budgets.startupMs = Date.now() - startupStarted;
+  await workspace.waitForFunction(
+    () => document.querySelector('[data-openbrowser-state="ready"]') !== null,
+    undefined,
+    { timeout: 15000 },
+  );
+  // The first page is the project chooser: no home page, no home icon, no
+  // composer until a project is chosen.
+  if ((await workspace.locator('[data-choose-project="true"]').count()) !== 1) {
+    throw new Error("the first page is not the project chooser");
+  }
+  if ((await workspace.locator('[data-action="home"]').count()) !== 0) {
+    throw new Error("a home action is still in the sidebar");
+  }
+  if ((await workspace.locator('[data-action="open-workspace"]').count()) !== 0) {
+    throw new Error("the old Open workspace button is still shown");
+  }
+  if ((await workspace.locator('textarea[name="prompt"]').count()) !== 0) {
+    throw new Error("the chooser page still shows the composer");
+  }
+  if (await workspace.locator(".sidebar").isVisible()) {
+    throw new Error("the chooser sidebar did not start collapsed");
+  }
+  const chooserInput = workspace.locator('input[name="projectPath"]');
+  await chooserInput.waitFor({ timeout: 15000 });
+  if ((await workspace.locator('[data-action="validate-project"]').count()) !== 0) {
+    throw new Error("the chooser has a manual validate control");
+  }
+  // Typing validates automatically after a debounce.
+  await chooserInput.fill(projectDir);
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-project-preview]")
+        ?.getAttribute("data-state") === "existing",
+    undefined,
+    { timeout: 15000 },
+  );
+  // Select folder asks the host to open the native picker. The e2e host runs
+  // a scripted stand-in that answers the way the file manager would.
+  await chooserInput.fill("");
+  await workspace.locator('[data-action="pick-project-folder"]').click();
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('input[name="projectPath"]') as HTMLInputElement | null)
+        ?.value === expected,
+    projectDir,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-project-preview]")
+        ?.getAttribute("data-state") === "existing",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="choose-project"]').click();
+  await workspace.locator("[data-session-settings]").waitFor({ timeout: 15000 });
+  await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
   const sessionSettings = workspace.locator("[data-session-settings]");
   if ((await sessionSettings.getAttribute("open")) !== null) {
     throw new Error("session settings did not start collapsed");
@@ -1158,6 +1175,7 @@ try {
     "grok-fixture",
     "antigravity-fixture",
     "opencode-fixture",
+    "openbrowser",
   ]) {
     if (!importedMcpNames.includes(name)) {
       throw new Error(`missing adopted MCP server ${name}: ${importedMcpNames}`);
@@ -1192,6 +1210,14 @@ try {
   if (JSON.stringify(localImportReply).includes("fixture-secret")) {
     throw new Error("local import exposed a harness API key");
   }
+  await workspace.waitForFunction(
+    (expected) =>
+      document
+        .querySelector("[data-local-details]")
+        ?.textContent?.includes(`MCP servers (${expected})`) ?? false,
+    localImportReply.mcp_servers_found,
+    { timeout: 15000 },
+  );
   await workspace.locator("[data-local-details] summary").click();
   const localDetails = await workspace.locator("[data-local-details]").textContent();
   for (const expected of [
@@ -1216,8 +1242,9 @@ try {
     "Imported sessions (6)",
     "Skills (7)",
     "Harness settings (6)",
-    "MCP servers (6)",
+    `MCP servers (${localImportReply.mcp_servers_found})`,
     "File issues (2)",
+    "openbrowser",
   ]) {
     if (!localDetails?.includes(expected)) {
       throw new Error(`local details are missing ${expected}: ${localDetails}`);
@@ -1240,7 +1267,7 @@ try {
     configuredCount !== configuredProviders.length
   ) {
     throw new Error(
-      `skills summary drifted from local import: ${skillCount}/${mcpCount}/${configuredCount}`,
+      `skills summary drifted from local import: ui ${skillCount}/${mcpCount}/${configuredCount} reply ${localImportReply.skills_found}/${localImportReply.mcp_servers_found}/${configuredProviders.length} servers ${JSON.stringify(localImportReply.mcp_servers)}`,
     );
   }
   if (process.env.BATON_E2E_SKILLS_SCREENSHOT) {
@@ -1344,7 +1371,7 @@ try {
   await syncResult.waitFor({ timeout: 30000 });
   const syncText = (await syncResult.textContent()) ?? "";
   for (const expected of [
-    "Synced 6 servers",
+    `Synced ${localImportReply.mcp_servers_found} servers`,
     "updated Claude Code, Codex, OpenCode",
     "3 backups kept beside changed configs",
   ]) {
@@ -1410,7 +1437,7 @@ try {
   );
   const secondSyncText = (await syncResult.textContent()) ?? "";
   for (const expected of [
-    "Synced 6 servers",
+    `Synced ${localImportReply.mcp_servers_found} servers`,
     "already in sync: Claude Code, Codex, OpenCode",
   ]) {
     if (!secondSyncText.includes(expected)) {
@@ -2424,12 +2451,10 @@ try {
     throw new Error(`expected at least 4 thread.goal audit rows, got ${goalAuditRows}`);
   }
 
-  // Brand/home returns the workspace to the top without changing the thread.
-  await workspace.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  await workspace.locator('[data-action="home"]').click();
-  await workspace.waitForFunction(() => window.scrollY === 0, undefined, {
-    timeout: 15000,
-  });
+  // The sidebar brand is a static label, not a home link.
+  if ((await workspace.locator('[data-action="home"]').count()) !== 0) {
+    throw new Error("the sidebar still exposes a home action");
+  }
   await workspace
     .locator(".transcript")
     .getByText("Imported local prompt")
@@ -2684,9 +2709,32 @@ try {
   await workspace.locator('input[name="cwd"]').fill(projectDir);
   await workspace.locator('[data-rail="openbrowser"]').click();
   await workspace.locator("[data-openbrowser]").waitFor({ timeout: 15000 });
+  // Opening the extension preinstalls the CLI and the harness MCP entries.
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-openbrowser]")
+        ?.textContent?.includes("openbrowser-ai 0.1.260"),
+    undefined,
+    { timeout: 15000 },
+  );
   const openBrowserInitial = await workspace.locator("[data-openbrowser]").textContent();
-  if (!openBrowserInitial?.includes("CLI not installed")) {
+  if (!openBrowserInitial?.includes("openbrowser-ai 0.1.260")) {
     throw new Error(`unexpected OpenBrowser status: ${openBrowserInitial}`);
+  }
+  const openBrowserMcpRows = await workspace
+    .locator(".openbrowser .grant-list li")
+    .allTextContents();
+  for (const target of ["Claude global", "Codex", "OpenCode"]) {
+    if (
+      !openBrowserMcpRows.some(
+        (row) => row.includes(target) && row.includes("Configured"),
+      )
+    ) {
+      throw new Error(
+        `OpenBrowser MCP for ${target} was not preinstalled: ${openBrowserMcpRows.join(" | ")}`,
+      );
+    }
   }
   const starHref = await workspace
     .locator(".openbrowser a")
@@ -6842,6 +6890,12 @@ try {
   const openBrowserInstalls = db
     .query("select action from audit_events where action = 'openbrowser.install'")
     .all() as { action: string }[];
+  const projectCreates = db
+    .query("select action from audit_events where action = 'project.create'")
+    .all() as { action: string }[];
+  const folderPicks = db
+    .query("select action from audit_events where action = 'folder.pick'")
+    .all() as { action: string }[];
   const mcpSyncs = db
     .query("select action from audit_events where action = 'mcp.sync'")
     .all() as { action: string }[];
@@ -6886,6 +6940,12 @@ try {
   }
   if (openBrowserInstalls.length < 3) {
     throw new Error("missing openbrowser.install audit rows");
+  }
+  if (projectCreates.length < 1) {
+    throw new Error("missing project.create audit row");
+  }
+  if (folderPicks.length < 1) {
+    throw new Error("missing folder.pick audit row");
   }
   if (!ptyActions.some((row) => row.action === "pty.open")) {
     throw new Error("missing pty.open audit row");

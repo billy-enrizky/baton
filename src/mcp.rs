@@ -5875,6 +5875,9 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
+            // Hold the queued turn briefly so the waiter cannot observe the
+            // settled state before it sees the message it is waiting on.
+            std::thread::sleep(Duration::from_millis(150));
             store.pop_queued_message(&thread_id).unwrap();
             store
                 .finish_turn_record(&thread_id, 1, crate::types::TurnPhase::Completed, None)

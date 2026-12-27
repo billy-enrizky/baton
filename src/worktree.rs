@@ -180,7 +180,10 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf> {
 /// the main checkout's root, so memories and other project state do not split
 /// between the main tree and its workers.
 pub fn project_identity_root(cwd: &Path) -> Option<PathBuf> {
-    match git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+    match git(
+        cwd,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) {
         Ok(common) => {
             let common = PathBuf::from(common.trim());
             if common.file_name().and_then(|name| name.to_str()) == Some(".git") {
@@ -267,7 +270,9 @@ fn is_submodule_common_dir(common: &Path) -> bool {
 }
 
 pub fn is_dirty(repo_root: &Path) -> Result<bool> {
-    Ok(!git(repo_root, &["status", "--porcelain"])?.trim().is_empty())
+    Ok(!git(repo_root, &["status", "--porcelain"])?
+        .trim()
+        .is_empty())
 }
 
 pub fn commit_changes(path: &Path, message: &str) -> Result<Option<String>> {
@@ -405,7 +410,15 @@ pub fn snapshot(repo_root: &Path) -> Result<Option<RepoSnapshot>> {
     let tree = tree?;
     let patch = git_raw(
         repo_root,
-        &["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", &base_ref, &tree],
+        &[
+            "diff",
+            "--binary",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base_ref,
+            &tree,
+        ],
         &[],
         None,
     )?;
@@ -663,7 +676,11 @@ pub struct WorktreeCleanup {
 }
 
 fn git_optional(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -877,9 +894,7 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
             });
         }
     }
-    entries.sort_by(|left, right| {
-        (&left.run, &left.task).cmp(&(&right.run, &right.task))
-    });
+    entries.sort_by(|left, right| (&left.run, &left.task).cmp(&(&right.run, &right.task)));
     Ok(entries)
 }
 
@@ -1650,7 +1665,10 @@ fn run_before_remove(
 /// explicit cleanup and test teardown.
 pub fn remove(worktree: &WorktreeInfo) -> Result<()> {
     let path = worktree.path.to_string_lossy().to_string();
-    git(&worktree.repo_root, &["worktree", "remove", "--force", &path])?;
+    git(
+        &worktree.repo_root,
+        &["worktree", "remove", "--force", &path],
+    )?;
     let _ = git(&worktree.repo_root, &["branch", "-D", &worktree.branch]);
     Ok(())
 }
@@ -1671,6 +1689,16 @@ pub struct TaskFolderRepository {
     pub base_ref: String,
 }
 
+/// A repository named for a task folder that Git could not read while
+/// planning. The plan and the durable marker keep it so the person sees what
+/// was left out and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFolderSkippedRepository {
+    pub source: String,
+    pub reason: String,
+}
+
 /// The durable marker inside a task folder. `state` is `creating` until every
 /// checkout exists, then `ready`. A creating marker is repaired by removal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1682,6 +1710,9 @@ pub struct TaskFolderRecord {
     pub path: String,
     pub branch: String,
     pub repositories: Vec<TaskFolderRepository>,
+    /// Repositories named for this folder that Git could not read at plan time.
+    #[serde(default)]
+    pub skipped: Vec<TaskFolderSkippedRepository>,
 }
 
 /// What a task folder will hold, decided before anything is created.
@@ -1691,6 +1722,29 @@ pub struct TaskFolderPlan {
     pub path: PathBuf,
     pub branch: String,
     pub repositories: Vec<TaskFolderRepository>,
+    /// Repositories left out because Git could not read them while planning.
+    pub skipped: Vec<TaskFolderSkippedRepository>,
+}
+
+/// Names every repository a task folder left out at plan time and why, or
+/// None when every repository named for it got a checkout.
+pub fn skipped_repositories_detail(skipped: &[TaskFolderSkippedRepository]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let counted = if skipped.len() == 1 {
+        "1 repository".to_string()
+    } else {
+        format!("{} repositories", skipped.len())
+    };
+    Some(format!(
+        "left out {counted}: {}",
+        skipped
+            .iter()
+            .map(|repository| format!("{} ({})", repository.source, repository.reason))
+            .collect::<Vec<_>>()
+            .join("; ")
+    ))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1759,8 +1813,10 @@ fn checkout_name(source: &Path, used: &mut BTreeSet<String>) -> String {
 }
 
 /// Validates every repository and the branch before a task folder is created.
-/// A missing repository, a duplicate root, a dirty checkout, or a branch that
-/// already exists refuses the whole plan, so a create never needs to guess.
+/// A repository Git cannot read is left out of the plan and named with its
+/// reason; the plan refuses when no repository is readable. A duplicate root,
+/// a dirty checkout, or a branch that already exists refuses the whole plan,
+/// so a create never needs to guess.
 pub fn plan_task_folder(
     home: &Path,
     run_id: &str,
@@ -1790,8 +1846,18 @@ pub fn plan_task_folder(
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut used = BTreeSet::new();
     let mut records = Vec::new();
+    let mut skipped: Vec<TaskFolderSkippedRepository> = Vec::new();
     for repo in repos {
-        let root = repo_root(repo).with_context(|| format!("--repo {}", repo.display()))?;
+        let root = match repo_root(repo) {
+            Ok(root) => root,
+            Err(error) => {
+                skipped.push(TaskFolderSkippedRepository {
+                    source: repo.display().to_string(),
+                    reason: format!("{error:#}"),
+                });
+                continue;
+            }
+        };
         if roots.contains(&root) {
             bail!("repository listed twice: {}", root.display());
         }
@@ -1821,11 +1887,22 @@ pub fn plan_task_folder(
         });
         roots.push(root);
     }
+    if records.is_empty() {
+        bail!(
+            "a task folder needs at least one readable repository: {}",
+            skipped
+                .iter()
+                .map(|repository| format!("{} ({})", repository.source, repository.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
     Ok(TaskFolderPlan {
         title: title.to_string(),
         path: folder,
         branch,
         repositories: records,
+        skipped,
     })
 }
 
@@ -1980,6 +2057,7 @@ pub fn create_task_folder_cancel(
         path: plan.path.display().to_string(),
         branch: plan.branch,
         repositories: plan.repositories,
+        skipped: plan.skipped,
     };
     if let Err(error) = write_task_folder_marker(&plan.path, &record) {
         let _ = std::fs::remove_dir_all(&plan.path);
@@ -3032,6 +3110,7 @@ mod tests {
                     base_ref: "def".into(),
                 },
             ],
+            skipped: Vec::new(),
         };
         let subset = record_with_restored(&record, &["/tmp/task/b".to_string()]);
         assert_eq!(subset.branch, record.branch);
@@ -3337,6 +3416,131 @@ mod tests {
     }
 
     #[test]
+    fn task_folder_skips_an_unreadable_repository_and_names_it() {
+        let home = tempfile::tempdir().unwrap();
+        let good = repo();
+        let missing = home.path().join("missing-repo");
+        let plain = tempfile::tempdir().unwrap();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-skip",
+            "Skip unreadable",
+            &[
+                good.path().to_path_buf(),
+                missing.clone(),
+                plain.path().to_path_buf(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.repositories.len(), 1, "{plan:?}");
+        assert_eq!(plan.skipped.len(), 2, "{plan:?}");
+        assert_eq!(plan.skipped[0].source, missing.display().to_string());
+        assert!(
+            plan.skipped[0].reason.contains("No such file or directory"),
+            "{}",
+            plan.skipped[0].reason
+        );
+        assert_eq!(plan.skipped[1].source, plain.path().display().to_string());
+        assert!(
+            plan.skipped[1].reason.contains("not a git repository"),
+            "{}",
+            plan.skipped[1].reason
+        );
+        let detail = skipped_repositories_detail(&plan.skipped).unwrap();
+        assert!(detail.contains("left out 2 repositories"), "{detail}");
+        assert!(detail.contains(&missing.display().to_string()), "{detail}");
+        assert!(skipped_repositories_detail(&[]).is_none());
+
+        let record = create_task_folder(plan).unwrap();
+        assert_eq!(record.state, TASK_FOLDER_READY);
+        assert_eq!(record.repositories.len(), 1);
+        assert_eq!(record.skipped.len(), 2);
+        let marker = read_task_folder(Path::new(&record.path))
+            .expect("marker")
+            .expect("valid marker");
+        assert_eq!(marker.skipped, record.skipped);
+        assert!(Path::new(&record.repositories[0].path).is_dir());
+        assert!(!Path::new(&record.path).join("missing-repo").exists());
+    }
+
+    #[test]
+    fn task_folder_skips_a_bare_repository_container() {
+        let home = tempfile::tempdir().unwrap();
+        let source = repo();
+        let shop = tempfile::tempdir().unwrap();
+        let container = shop.path().join("tools");
+        std::fs::create_dir_all(&container).unwrap();
+        git(
+            shop.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                source.path().to_str().unwrap(),
+                container.join(".bare").to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        std::fs::write(container.join(".git"), "gitdir: ./.bare\n").unwrap();
+        let branch = git(source.path(), &["branch", "--show-current"]).unwrap();
+        git(&container, &["worktree", "add", "-q", "main", &branch]).unwrap();
+
+        let good = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-bare",
+            "Bare container",
+            &[good.path().to_path_buf(), container.clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.repositories.len(), 1, "{plan:?}");
+        assert_eq!(plan.skipped.len(), 1, "{plan:?}");
+        assert_eq!(plan.skipped[0].source, container.display().to_string());
+        assert!(
+            plan.skipped[0]
+                .reason
+                .contains("must be run in a work tree"),
+            "{}",
+            plan.skipped[0].reason
+        );
+    }
+
+    #[test]
+    fn task_folder_refuses_a_plan_with_no_readable_repository() {
+        let home = tempfile::tempdir().unwrap();
+        let missing = home.path().join("missing-repo");
+        let error = plan_task_folder(
+            home.path(),
+            "run-task-none",
+            "None readable",
+            std::slice::from_ref(&missing),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("at least one readable repository"),
+            "{error}"
+        );
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+        assert!(!home.path().join("worktrees").exists());
+
+        let plain = tempfile::tempdir().unwrap();
+        let error = plan_task_folder(
+            home.path(),
+            "run-task-none",
+            "None readable",
+            &[plain.path().to_path_buf()],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("not a git repository"), "{error}");
+    }
+
+    #[test]
     fn task_folder_checkout_names_do_not_collide() {
         let home = tempfile::tempdir().unwrap();
         let left = tempfile::tempdir().unwrap();
@@ -3560,7 +3764,12 @@ mod tests {
         )
         .unwrap();
         store
-            .set_project_trust(&root_text, Some(&teardown.sha256), "2026-12-10T00:00:00Z", &event)
+            .set_project_trust(
+                &root_text,
+                Some(&teardown.sha256),
+                "2026-12-10T00:00:00Z",
+                &event,
+            )
             .unwrap();
         let created = create(home.path(), &repo_root, "run-tui-teardown", "TUI teardown").unwrap();
         let entry = list_managed(home.path())
@@ -3746,7 +3955,9 @@ mod tests {
             git(&wt.path, &["log", "-1", "--pretty=%s"]).unwrap(),
             "baton worker: commit check"
         );
-        assert!(git(&wt.path, &["status", "--porcelain"]).unwrap().is_empty());
+        assert!(git(&wt.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
         assert_eq!(git(root.path(), &["rev-parse", &wt.branch]).unwrap(), sha);
         remove(&wt).unwrap();
     }
@@ -3763,7 +3974,9 @@ mod tests {
         std::fs::write(root.path().join("bin.dat"), [0_u8, 1, 2, 255]).unwrap();
         std::fs::write(root.path().join("ignored.log"), "ignored\n").unwrap();
         let repo_root = repo_root(root.path()).unwrap();
-        let snapshot = snapshot(&repo_root).unwrap().expect("dirty source snapshots");
+        let snapshot = snapshot(&repo_root)
+            .unwrap()
+            .expect("dirty source snapshots");
         assert_eq!(snapshot.base_ref, head);
         assert_eq!(git(root.path(), &["rev-parse", "HEAD"]).unwrap(), head);
         assert!(!snapshot.patch.is_empty());
@@ -3778,7 +3991,10 @@ mod tests {
         )
         .unwrap();
         apply_snapshot(&wt.path, &snapshot).unwrap();
-        assert_eq!(std::fs::read_to_string(wt.path.join("a.txt")).unwrap(), "dirty\n");
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("a.txt")).unwrap(),
+            "dirty\n"
+        );
         assert_eq!(
             std::fs::read_to_string(wt.path.join("b.txt")).unwrap(),
             "untracked\n"
@@ -3788,8 +4004,13 @@ mod tests {
             vec![0_u8, 1, 2, 255]
         );
         assert!(!wt.path.join("ignored.log").exists());
-        assert!(git(&wt.path, &["status", "--porcelain"]).unwrap().contains("a.txt"));
-        assert_eq!(std::fs::read_to_string(root.path().join("a.txt")).unwrap(), "dirty\n");
+        assert!(git(&wt.path, &["status", "--porcelain"])
+            .unwrap()
+            .contains("a.txt"));
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "dirty\n"
+        );
         assert!(root.path().join("b.txt").exists());
         remove(&wt).unwrap();
     }
@@ -3815,43 +4036,48 @@ mod tests {
 
         std::fs::write(wt.path.join("a.txt"), "worker final\n").unwrap();
         std::fs::write(wt.path.join("worker-only.txt"), "worker\n").unwrap();
-        let commit = commit_changes_after_snapshot(
-            &wt.path,
-            &snapshot.tree,
-            "baton worker: snapshot check",
-        )
-        .unwrap()
-        .expect("worker changes commit");
+        let commit =
+            commit_changes_after_snapshot(&wt.path, &snapshot.tree, "baton worker: snapshot check")
+                .unwrap()
+                .expect("worker changes commit");
         assert_eq!(git(&wt.path, &["status", "--porcelain"]).unwrap(), "");
         assert_eq!(
             git(&wt.path, &["show", &format!("{}:a.txt", wt.branch)]).unwrap(),
             "worker final"
         );
         assert_eq!(
-            git(&wt.path, &["show", &format!("{}:worker-only.txt", wt.branch)]).unwrap(),
+            git(
+                &wt.path,
+                &["show", &format!("{}:worker-only.txt", wt.branch)]
+            )
+            .unwrap(),
             "worker"
         );
         assert!(
-            git(&wt.path, &["show", &format!("{}:source-only.txt", wt.branch)]).is_err(),
+            git(
+                &wt.path,
+                &["show", &format!("{}:source-only.txt", wt.branch)]
+            )
+            .is_err(),
             "an untouched source-only file must not enter the worker branch"
         );
         assert!(
             !wt.path.join("source-only.txt").exists(),
             "snapshot-only files are cleared from the worker checkout after commit"
         );
-        let result_tree = snapshot_result_tree(
-            &repo_root,
-            &snapshot.base_ref,
-            &snapshot.tree,
-            &wt.branch,
-        )
-        .unwrap();
+        let result_tree =
+            snapshot_result_tree(&repo_root, &snapshot.base_ref, &snapshot.tree, &wt.branch)
+                .unwrap();
         assert_eq!(
             git(root.path(), &["show", &format!("{result_tree}:a.txt")]).unwrap(),
             "worker final"
         );
         assert_eq!(
-            git(root.path(), &["show", &format!("{result_tree}:source-only.txt")]).unwrap(),
+            git(
+                root.path(),
+                &["show", &format!("{result_tree}:source-only.txt")]
+            )
+            .unwrap(),
             "source",
             "the merge result keeps untouched snapshot files"
         );
@@ -3861,30 +4087,40 @@ mod tests {
             head,
             "the initial worker commit stays directly on the source base"
         );
-        assert_eq!(commit, git(root.path(), &["rev-parse", &wt.branch]).unwrap());
+        assert_eq!(
+            commit,
+            git(root.path(), &["rev-parse", &wt.branch]).unwrap()
+        );
         std::fs::write(wt.path.join("follow-up.txt"), "later\n").unwrap();
         commit_changes(&wt.path, "baton worker: follow-up")
             .unwrap()
             .expect("follow-up commits");
-        let result_tree = snapshot_result_tree(
-            &repo_root,
-            &snapshot.base_ref,
-            &snapshot.tree,
-            &wt.branch,
-        )
-        .unwrap();
+        let result_tree =
+            snapshot_result_tree(&repo_root, &snapshot.base_ref, &snapshot.tree, &wt.branch)
+                .unwrap();
         assert_eq!(
-            git(root.path(), &["show", &format!("{result_tree}:follow-up.txt")]).unwrap(),
+            git(
+                root.path(),
+                &["show", &format!("{result_tree}:follow-up.txt")]
+            )
+            .unwrap(),
             "later",
             "the result tree follows the current branch tip after a follow-up commit"
         );
         assert_eq!(
-            git(root.path(), &["show", &format!("{result_tree}:source-only.txt")]).unwrap(),
+            git(
+                root.path(),
+                &["show", &format!("{result_tree}:source-only.txt")]
+            )
+            .unwrap(),
             "source",
             "follow-up commits do not drop untouched snapshot files"
         );
         assert!(root.path().join("source-only.txt").exists());
-        assert_eq!(std::fs::read_to_string(root.path().join("a.txt")).unwrap(), "dirty\n");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.txt")).unwrap(),
+            "dirty\n"
+        );
         remove(&wt).unwrap();
     }
 
@@ -3945,7 +4181,9 @@ mod tests {
             root.path().canonicalize().unwrap().join("node_modules")
         );
         assert!(!wt.path.join("notignored").exists());
-        assert!(git(&wt.path, &["status", "--porcelain"]).unwrap().is_empty());
+        assert!(git(&wt.path, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
         remove(&wt).unwrap();
         assert!(root.path().join("node_modules").is_dir());
     }
@@ -4431,10 +4669,19 @@ mod tests {
         let repo_root = repo_root(root.path()).unwrap();
         let merged_wt = create(home.path(), &repo_root, "run-merg", "merged task").unwrap();
         std::fs::write(merged_wt.path.join("merged.txt"), "x\n").unwrap();
-        commit_changes(&merged_wt.path, "worker commit").unwrap().unwrap();
+        commit_changes(&merged_wt.path, "worker commit")
+            .unwrap()
+            .unwrap();
         git(
             root.path(),
-            &["merge", "--no-ff", "-q", &merged_wt.branch, "-m", "merge worker"],
+            &[
+                "merge",
+                "--no-ff",
+                "-q",
+                &merged_wt.branch,
+                "-m",
+                "merge worker",
+            ],
         )
         .unwrap();
 
@@ -4832,10 +5079,14 @@ mod tests {
         let repo_root = repo_root(root.path()).unwrap();
         let shipped = create(home.path(), &repo_root, "run-ship", "shipped task").unwrap();
         std::fs::write(shipped.path.join("shipped.txt"), "x\n").unwrap();
-        commit_changes(&shipped.path, "worker commit").unwrap().unwrap();
+        commit_changes(&shipped.path, "worker commit")
+            .unwrap()
+            .unwrap();
         let unshipped = create(home.path(), &repo_root, "run-keep", "unshipped task").unwrap();
         std::fs::write(unshipped.path.join("unshipped.txt"), "x\n").unwrap();
-        commit_changes(&unshipped.path, "worker commit").unwrap().unwrap();
+        commit_changes(&unshipped.path, "worker commit")
+            .unwrap()
+            .unwrap();
 
         let cleanup = clean_managed(
             home.path(),
@@ -4845,7 +5096,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cleanup.removed.len(), 1);
-        assert_eq!(cleanup.removed[0].branch.as_deref(), Some(shipped.branch.as_str()));
+        assert_eq!(
+            cleanup.removed[0].branch.as_deref(),
+            Some(shipped.branch.as_str())
+        );
         assert!(!shipped.path.exists());
         assert!(unshipped.path.exists(), "a branch without a PR is kept");
         assert_eq!(cleanup.skipped.len(), 1);

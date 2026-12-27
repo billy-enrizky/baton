@@ -39,7 +39,7 @@ Some work spans several repositories. `/worktree <title> --repo <path> --repo <p
 $BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>
 ```
 
-Every source repository must be clean, and the branch must not already exist in any of them. The thread's working directory is the task folder, so an agent can edit every checkout together. A failure rolls back the checkouts and branches that call created. An interrupted folder keeps a `creating` marker, and `baton worktrees --clean --force` finishes the removal. The same capability is available from a shell with `baton worktrees create <title> --repo <path>...`.
+Every source repository must be clean, and the branch must not already exist in any of them. A repository path Git cannot read is left out of the plan and named in the folder's marker and notice, and a plan with no readable repository fails without creating a folder. The thread's working directory is the task folder, so an agent can edit every checkout together. A failure rolls back the checkouts and branches that call created. An interrupted folder keeps a `creating` marker, and `baton worktrees --clean --force` finishes the removal. The same capability is available from a shell with `baton worktrees create <title> --repo <path>...`.
 
 ## Share large directories
 

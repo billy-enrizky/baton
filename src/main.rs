@@ -2559,6 +2559,9 @@ fn main_result(started: Instant) -> Result<()> {
                     for repository in &record.repositories {
                         println!("  {} -> {}", repository.source, repository.path);
                     }
+                    for skipped in &record.skipped {
+                        println!("  left out {} ({})", skipped.source, skipped.reason);
+                    }
                 }
                 let (setup_rows, setup_failed) = run_task_folder_setups(&home, &record, json)?;
                 if json {

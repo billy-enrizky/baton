@@ -9585,6 +9585,10 @@ button:active:not(:disabled) {
   margin: 0 auto;
 }
 
+.rich-block--mermaid .mermaid-block__canvas[data-expandable="true"] {
+  cursor: zoom-in;
+}
+
 /* Pele reads its colours through these, so a theme change recolours the
    diagram without redrawing it. */
 .rich-block--mermaid .pele {
@@ -9626,6 +9630,103 @@ button:active:not(:disabled) {
 
 .mermaid-block__error .rich-block__code {
   border-top: 1px solid var(--border);
+}
+
+.diagram-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+  color: var(--canvas-text);
+}
+
+.diagram-viewer:focus {
+  outline: none;
+}
+
+.diagram-viewer__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  padding: 8px 12px 8px 16px;
+}
+
+.diagram-viewer__title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diagram-viewer__controls {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+}
+
+.diagram-viewer__zoom {
+  width: 44px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.diagram-viewer__separator {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--border);
+}
+
+.diagram-viewer .icon-button[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.diagram-viewer .icon-button[aria-disabled="true"]:hover {
+  background: transparent;
+  color: var(--muted);
+}
+
+.diagram-viewer__stage {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.diagram-viewer__stage[data-diagram-pannable="true"] {
+  cursor: grab;
+}
+
+.diagram-viewer__stage[data-diagram-dragging="true"] {
+  cursor: grabbing;
+}
+
+.diagram-viewer__frame {
+  flex: 0 0 auto;
+  margin: auto;
+  user-select: none;
+}
+
+.diagram-viewer__diagram {
+  width: 100%;
+  height: 100%;
+}
+
+.diagram-viewer__diagram .pele {
+  display: block;
 }
 
 .chart__legend {

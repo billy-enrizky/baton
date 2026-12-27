@@ -71,6 +71,8 @@ import {
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
 import { ReasoningRow } from "./ReasoningRow";
+import { ToolGroupRow } from "./ToolGroupRow";
+import { groupToolMessages } from "./toolGroupModel";
 import { ComposerPicker } from "./ComposerPicker";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
@@ -648,6 +650,8 @@ export function App() {
   const [pinnedThreads, setPinnedThreads] = useState<string[]>([]);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [toolGroupsExpanded, setToolGroupsExpanded] = useState(false);
+  const [toolGroupOverrides, setToolGroupOverrides] = useState<Record<string, boolean>>({});
   const [quickCommands, setQuickCommands] = useState<
     { id: string; label: string; command: string }[]
   >([]);
@@ -4435,6 +4439,18 @@ export function App() {
     };
   }, [paletteOpen, paletteQuery, thread?.id]);
 
+  const toggleToolGroups = () => {
+    setToolGroupsExpanded((current) => !current);
+    setToolGroupOverrides({});
+  };
+
+  const toggleToolGroup = (key: string) => {
+    setToolGroupOverrides((current) => ({
+      ...current,
+      [key]: !(current[key] ?? toolGroupsExpanded),
+    }));
+  };
+
   useEffect(() => {
     const onPopState = (event: PopStateEvent) => {
       const threadId =
@@ -4467,6 +4483,21 @@ export function App() {
         event.preventDefault();
         setPaletteOpen((current) => !current);
       }
+      // Ctrl+T expands tool calls like the TUI. Chrome keeps Ctrl+T and Cmd+T
+      // for a new tab, so the workspace also accepts Alt+Shift+T.
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "t"
+      ) {
+        event.preventDefault();
+        toggleToolGroups();
+      }
+      if (event.altKey && event.shiftKey && event.code === "KeyT") {
+        event.preventDefault();
+        toggleToolGroups();
+      }
       // Option changes event.key on macOS, so Alt shortcuts match the physical key code.
       if ((event.metaKey || event.ctrlKey) && event.altKey && event.code === "KeyB") {
         event.preventDefault();
@@ -4497,7 +4528,7 @@ export function App() {
         event.preventDefault();
         openThreadAt(Number(event.key) - 1);
       }
-      if (event.altKey && event.code === "KeyT") {
+      if (event.altKey && !event.shiftKey && event.code === "KeyT") {
         event.preventDefault();
         toggleTerminalPanel();
       }
@@ -6085,6 +6116,19 @@ export function App() {
         ? turnSubagentRuns(subagents, transcriptThreadId)
         : [],
     [subagents, transcriptThreadId],
+  );
+  const transcriptItems = useMemo(
+    () =>
+      groupToolMessages(
+        findQuery
+          ? messages
+              .filter((message) =>
+                message.text.toLowerCase().includes(findQuery.toLowerCase()),
+              )
+              .map((message) => ({ kind: "message" as const, message }))
+          : mergeTranscriptRuns(messages, inlineSubagentRuns),
+      ),
+    [findQuery, inlineSubagentRuns, messages],
   );
 
   return (
@@ -8556,6 +8600,7 @@ export function App() {
           <li><span>Open files</span><span className="tab-origin">Ctrl+Shift+E or Cmd+Shift+E</span></li>
           <li><span>Open changes</span><span className="tab-origin">Ctrl+Shift+G, Cmd+Shift+G, or Alt+C</span></li>
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
+          <li><span>Expand tool calls</span><span className="tab-origin">Alt+Shift+T, or Ctrl+T / Cmd+T when the browser passes it through</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
           <li><span>Toggle terminal</span><span className="tab-origin">Alt+T</span></li>
@@ -8912,21 +8957,30 @@ export function App() {
             </button>
           </div>
         ) : null}
-        {(findQuery
-          ? messages
-              .filter((message) =>
-                message.text.toLowerCase().includes(findQuery.toLowerCase()),
-              )
-              .map((message) => ({ kind: "message" as const, message }))
-          : mergeTranscriptRuns(messages, inlineSubagentRuns)
-        ).map((item) =>
-          item.kind === "message" ? (
-            <TranscriptMessage
-              key={`message:${item.message.id}`}
-              message={item.message}
-              workedFor={workedForTurn(messages, item.message)}
-            />
-          ) : (
+        {transcriptItems.map((item) => {
+          if (item.kind === "tool-group") {
+            const expanded =
+              findQuery !== "" ||
+              (toolGroupOverrides[item.group.key] ?? toolGroupsExpanded);
+            return (
+              <ToolGroupRow
+                key={`tool-group:${item.group.key}`}
+                group={item.group}
+                expanded={expanded}
+                onToggle={() => toggleToolGroup(item.group.key)}
+              />
+            );
+          }
+          if (item.kind === "message") {
+            return (
+              <TranscriptMessage
+                key={`message:${item.message.id}`}
+                message={item.message}
+                workedFor={workedForTurn(messages, item.message)}
+              />
+            );
+          }
+          return (
             <SubagentRun
               key={`run:${item.run.turn}`}
               run={item.run}
@@ -8936,8 +8990,8 @@ export function App() {
               }
               onOpen={(subagent) => setSelectedSubagent(subagent)}
             />
-          ),
-        )}
+          );
+        })}
         {liveReasoning ? (
           <ReasoningRow key="live-reasoning" text={liveReasoning} live />
         ) : null}

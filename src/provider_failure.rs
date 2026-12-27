@@ -123,32 +123,62 @@ fn is_billing_refusal(lower: &str) -> bool {
 }
 
 fn usage_limit_signal(lower: &str) -> bool {
-    [
-        "429",
-        "usage limit",
-        "usage_limit_reached",
-        "rate limit",
-        "rate_limit_exceeded",
-        "quota",
-        "too many requests",
-        "resource_exhausted",
-        "weekly limit",
-        "you have hit your",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    contains_status_code(lower, "429")
+        || [
+            "usage limit",
+            "usage_limit_reached",
+            "rate limit",
+            "rate_limit_exceeded",
+            "quota",
+            "too many requests",
+            "resource_exhausted",
+            "weekly limit",
+            "you have hit your",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
-fn parse_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
+fn contains_status_code(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(relative) = text[from..].find(code) {
+        let start = from + relative;
+        let end = start + code.len();
+        let before = start == 0 || !is_identifier_byte(bytes[start - 1]);
+        let after = end == bytes.len() || !is_identifier_byte(bytes[end]);
+        if before && after {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+fn is_identifier_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+#[derive(Clone, Copy)]
+enum ResetKind {
+    Absolute,
+    Relative,
+}
+
+fn parse_usage_limit_reset_ms(text: &str, now_ms: i64) -> Option<(i64, ResetKind)> {
     let lower = text.to_ascii_lowercase();
     if is_billing_refusal(&lower) || !usage_limit_signal(&lower) {
         return None;
     }
     if let Some(ms) = number_after(&lower, "retry-after-ms=") {
-        return positive_duration(now, (ms / 1000.0).ceil() as i64);
+        if !ms.is_finite() || ms <= 0.0 || ms > i64::MAX as f64 {
+            return None;
+        }
+        let deadline = now_ms.checked_add(ms.ceil() as i64)?;
+        return Some((deadline, ResetKind::Relative));
     }
-    if let Some(stamp) = embedded_reset_at(text) {
-        return Some(stamp);
+    if let Some(stamp_ms) = embedded_reset_at_ms(text) {
+        return Some((stamp_ms, ResetKind::Absolute));
     }
     for marker in ["resets at ", "reset at "] {
         if let Some(index) = lower.find(marker) {
@@ -160,13 +190,15 @@ fn parse_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
                 .collect();
             let token = token.trim_end_matches([',', '.', ')', ';']);
             if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(token) {
-                return Some(instant.timestamp());
+                return Some((instant.timestamp_millis(), ResetKind::Absolute));
             }
         }
     }
     for marker in ["retry after ", "retry-after: ", "retry after: "] {
-        if let Some(seconds) = duration_after(&lower, marker, true) {
-            return positive_duration(now, seconds);
+        if let Some(ms) = duration_after_ms(&lower, marker, true) {
+            return now_ms
+                .checked_add(ms)
+                .map(|deadline| (deadline, ResetKind::Relative));
         }
     }
     for marker in [
@@ -176,8 +208,10 @@ fn parse_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
         "retry in ",
         "try again in ",
     ] {
-        if let Some(seconds) = duration_after(&lower, marker, false) {
-            return positive_duration(now, seconds);
+        if let Some(ms) = duration_after_ms(&lower, marker, false) {
+            return now_ms
+                .checked_add(ms)
+                .map(|deadline| (deadline, ResetKind::Relative));
         }
     }
     None
@@ -185,22 +219,40 @@ fn parse_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
 
 /// The scheduling form used by limit-resume: a reachable deadline in the future.
 pub fn usage_limit_reset(text: &str, now: i64) -> Option<i64> {
-    let reset = parse_usage_limit_reset(text, now)?.max(now.saturating_add(1));
+    let now_ms = now.checked_mul(1000)?;
+    let (deadline_ms, kind) = parse_usage_limit_reset_ms(text, now_ms)?;
+    let reset = match kind {
+        ResetKind::Absolute => deadline_ms.div_euclid(1000),
+        ResetKind::Relative => deadline_ms.saturating_add(999).div_euclid(1000),
+    }
+    .max(now.saturating_add(1));
     (reset - now <= MAX_RESET_WAIT_SECS).then_some(reset)
 }
 
 /// The provider-reported deadline for status output, without the scheduling horizon or clamp.
-pub fn usage_limit_reset_at(text: &str, now: i64) -> Option<i64> {
-    parse_usage_limit_reset(text, now)
+pub fn usage_limit_reset_at(text: &str, now: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+    let now_ms = now.checked_mul(1000)?;
+    let (deadline_ms, _) = parse_usage_limit_reset_ms(text, now_ms)?;
+    chrono::DateTime::from_timestamp(
+        deadline_ms.div_euclid(1000),
+        (deadline_ms.rem_euclid(1000) as u32) * 1_000_000,
+    )
 }
 
-fn embedded_reset_at(text: &str) -> Option<i64> {
+fn embedded_reset_at_ms(text: &str) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut search_from = 0;
     while let Some(relative) = lower[search_from..].find("resets_at") {
         let index = search_from + relative;
-        search_from = index + "resets_at".len();
-        let after = text[search_from..].trim_start();
+        let end = index + "resets_at".len();
+        search_from = end;
+        let before = index == 0 || !is_identifier_byte(bytes[index - 1]);
+        let after_key = end == bytes.len() || !is_identifier_byte(bytes[end]);
+        if !before || !after_key {
+            continue;
+        }
+        let after = text[end..].trim_start();
         let after = after.strip_prefix('"').unwrap_or(after).trim_start();
         let Some(after) = after.strip_prefix(':').or_else(|| after.strip_prefix('=')) else {
             continue;
@@ -212,7 +264,7 @@ fn embedded_reset_at(text: &str) -> Option<i64> {
             };
             let token = &quoted[..end];
             if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(token) {
-                return Some(instant.timestamp());
+                return Some(instant.timestamp_millis());
             }
             continue;
         }
@@ -229,20 +281,20 @@ fn embedded_reset_at(text: &str) -> Option<i64> {
             continue;
         }
         // Some gateways report epoch milliseconds; values above this line are unambiguously ms.
-        let stamp = if number >= 10_000_000_000.0 {
-            (number / 1000.0).floor() as i64
+        let stamp_ms = if number >= 10_000_000_000.0 {
+            number.floor() as i64
         } else {
-            number as i64
+            let millis = number * 1000.0;
+            if millis > i64::MAX as f64 {
+                continue;
+            }
+            millis.round() as i64
         };
-        if stamp > 0 {
-            return Some(stamp);
+        if stamp_ms > 0 {
+            return Some(stamp_ms);
         }
     }
     None
-}
-
-fn positive_duration(now: i64, seconds: i64) -> Option<i64> {
-    (seconds > 0).then(|| now.checked_add(seconds)).flatten()
 }
 
 fn number_after(text: &str, marker: &str) -> Option<f64> {
@@ -254,10 +306,10 @@ fn number_after(text: &str, marker: &str) -> Option<f64> {
     digits.parse().ok()
 }
 
-fn duration_after(text: &str, marker: &str, default_seconds: bool) -> Option<i64> {
+fn duration_after_ms(text: &str, marker: &str, default_seconds: bool) -> Option<i64> {
     let mut rest = text[text.find(marker)? + marker.len()..].trim_start();
     rest = rest.trim_start_matches('~').trim_start();
-    let mut total = 0.0;
+    let mut total_ms = 0.0;
     let mut parts = 0;
     while parts < 6 {
         let digits: String = rest
@@ -273,7 +325,7 @@ fn duration_after(text: &str, marker: &str, default_seconds: bool) -> Option<i64
         let after = rest[digits.len()..].trim_start();
         match unit_seconds(after) {
             Some((seconds, used)) => {
-                total += value * seconds;
+                total_ms += value * seconds * 1000.0;
                 rest = after[used..]
                     .trim_start_matches([' ', ',', ';'])
                     .trim_start();
@@ -290,17 +342,17 @@ fn duration_after(text: &str, marker: &str, default_seconds: bool) -> Option<i64
                         .next()
                         .is_none_or(|character| !character.is_ascii_alphabetic())
                 {
-                    total += value;
+                    total_ms += value * 1000.0;
                     parts += 1;
                 }
                 break;
             }
         }
     }
-    if parts == 0 || !total.is_finite() || total <= 0.0 {
+    if parts == 0 || !total_ms.is_finite() || total_ms <= 0.0 || total_ms > i64::MAX as f64 {
         return None;
     }
-    Some(total.ceil() as i64)
+    Some(total_ms.ceil() as i64)
 }
 
 fn unit_seconds(text: &str) -> Option<(f64, usize)> {
@@ -484,7 +536,8 @@ mod tests {
             usage_limit_reset_at(
                 "429 rate limit exceeded; resets at 2020-01-01T00:00:00Z",
                 now
-            ),
+            )
+            .map(|instant| instant.timestamp()),
             Some(
                 chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
                     .unwrap()
@@ -493,9 +546,84 @@ mod tests {
         );
     }
 
+    fn reset_at_text(text: &str, now: i64) -> Option<String> {
+        usage_limit_reset_at(text, now)
+            .map(|instant| instant.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    }
+
+    #[test]
+    fn usage_limit_reset_at_keeps_millisecond_precision() {
+        let now = 1_800_000_000;
+        assert_eq!(
+            reset_at_text("quota exceeded; resets at 2030-01-02T03:04:05.123Z", now),
+            Some("2030-01-02T03:04:05.123Z".to_string())
+        );
+        assert_eq!(
+            reset_at_text(
+                r#"{"error":{"type":"usage_limit_reached","resets_at":1800000300123}}"#,
+                now
+            ),
+            Some("2027-01-15T08:05:00.123Z".to_string())
+        );
+        assert_eq!(
+            reset_at_text(
+                r#"{"error":{"type":"usage_limit_reached","resets_at":"2030-01-02T03:04:05.123Z"}}"#,
+                now
+            ),
+            Some("2030-01-02T03:04:05.123Z".to_string())
+        );
+    }
+
+    #[test]
+    fn a_standalone_429_is_the_only_status_code_signal() {
+        let now = 1_800_000_000;
+        for message in [
+            "request timed out (request_id=req_1429)",
+            "request id 4291 failed",
+        ] {
+            assert_ne!(classify(message), USAGE_LIMIT, "{message}");
+        }
+        assert_eq!(
+            classify("request timed out (request_id=req_1429)"),
+            TRANSPORT_ERROR
+        );
+        assert_eq!(
+            classify("request id 4291 failed; retry after 30"),
+            PROVIDER_ERROR
+        );
+        assert_eq!(
+            usage_limit_reset(
+                "request timed out (request_id=req_1429); retry after 30",
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            usage_limit_reset("request id 4291 failed; retry after 30", now),
+            None
+        );
+        assert_eq!(classify("429 too many requests"), USAGE_LIMIT);
+        assert_eq!(classify("upstream returned status 429"), USAGE_LIMIT);
+    }
+
     #[test]
     fn an_embedded_reset_stays_inside_its_field() {
         let now = 1_800_000_000;
+        assert_eq!(
+            usage_limit_reset(
+                r#"{"error":"rate_limit_exceeded","previous_resets_at":1700000000,"resets_at":1800000300}"#,
+                now
+            ),
+            Some(1800000300),
+            "a previous reset key must not shadow the current one"
+        );
+        assert_eq!(
+            usage_limit_reset(
+                r#"{"error":"rate_limit_exceeded","previous_resets_at":1700000000}"#,
+                now
+            ),
+            None
+        );
         assert_eq!(
             usage_limit_reset(
                 r#"{"error":"rate limit","resets_at": "not-a-time", "other": "1800000300"}"#,

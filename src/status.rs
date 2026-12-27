@@ -49,9 +49,7 @@ pub fn to_json(status: &ThreadStatus) -> serde_json::Value {
     let open_turn = status
         .latest_turn
         .as_ref()
-        .map(|turn| {
-            !turn.phase.is_terminal()
-        })
+        .map(|turn| !turn.phase.is_terminal())
         .unwrap_or(false);
     let stale_hint = if open_turn { Some(STALE_HINT) } else { None };
     let latest_turn = status.latest_turn.as_ref().map(|turn| {
@@ -144,7 +142,6 @@ pub fn failure_fields(
         .map(|instant| instant.timestamp())
         .unwrap_or_else(|| chrono::Utc::now().timestamp());
     let reset = crate::provider_failure::usage_limit_reset_at(error, reference)
-        .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
         .map(format_reset_at)
         .or_else(|| cooldown_reset_at.and_then(normalize_reset_at));
     (Some(class), reset)
@@ -170,7 +167,9 @@ pub fn next_action(status: &ThreadStatus) -> &'static str {
         Some(TurnPhase::Completed) => "ready for the next message",
         Some(TurnPhase::Failed) => "read the error, then send another message",
         Some(TurnPhase::Interrupted) => "send another message to continue",
-        Some(TurnPhase::Unverified) => "check the running baton process; this turn is reconciled on next open",
+        Some(TurnPhase::Unverified) => {
+            "check the running baton process; this turn is reconciled on next open"
+        }
     }
 }
 
@@ -326,7 +325,8 @@ mod tests {
         };
         assert!(render(&complete).contains("goal: ship the fix (complete)"));
         assert!(text.contains("turns: 3"));
-        assert!(text.contains("turn: 3 failed (started 2026-11-11T00:00:00Z, ended 2026-11-11T00:00:05Z)"));
+        assert!(text
+            .contains("turn: 3 failed (started 2026-11-11T00:00:00Z, ended 2026-11-11T00:00:05Z)"));
         assert!(text.contains("provider turn: provider-turn-3"));
         assert!(text.contains("error: provider died"));
         assert!(text.contains("error class: provider_error"));
@@ -352,7 +352,10 @@ mod tests {
         assert_eq!(value["turn_count"], 3);
         assert_eq!(value["queue_count"], 2);
         assert_eq!(value["queue"][0], "follow up");
-        assert_eq!(value["next_action"], "read the error, then send another message");
+        assert_eq!(
+            value["next_action"],
+            "read the error, then send another message"
+        );
         assert_eq!(value["last_error_class"], "provider_error");
         assert!(value["usage_limit_reset_at"].is_null());
         assert_eq!(value["open_turn"], false);
@@ -385,7 +388,10 @@ mod tests {
             (TurnPhase::Running, "working; wait or interrupt with Ctrl+C"),
             (TurnPhase::Settling, "finishing up"),
             (TurnPhase::Completed, "ready for the next message"),
-            (TurnPhase::Failed, "read the error, then send another message"),
+            (
+                TurnPhase::Failed,
+                "read the error, then send another message",
+            ),
             (TurnPhase::Interrupted, "send another message to continue"),
             (
                 TurnPhase::Unverified,
@@ -410,6 +416,12 @@ mod tests {
         assert_eq!(
             failure_fields(Some(&turn), None),
             (Some("usage_limit"), Some("2030-01-02T03:04:05.000Z".into()))
+        );
+        turn.error = Some("usage limit reached; resets at 2030-01-02T03:04:05.123Z".into());
+        assert_eq!(
+            failure_fields(Some(&turn), None),
+            (Some("usage_limit"), Some("2030-01-02T03:04:05.123Z".into())),
+            "status keeps the provider-reported millisecond precision"
         );
         turn.error = Some("usage limit reached".into());
         assert_eq!(

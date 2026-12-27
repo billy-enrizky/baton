@@ -131,7 +131,9 @@ pub fn thread_cooldown_until(
     home: &Path,
     thread: &ThreadRow,
 ) -> Result<Option<String>> {
-    let provider = thread.current_provider;
+    let Some(provider) = thread.provider_key.builtin() else {
+        return Ok(None);
+    };
     let pin = store.thread_effective_profile(&thread.id, provider)?;
     let config = config::resolve_provider_config_pinned(
         provider,
@@ -644,6 +646,31 @@ mod tests {
         assert_eq!(
             thread_cooldown_until(&store, home.path(), &thread).unwrap(),
             Some("2032-03-04T05:06:07Z".to_string())
+        );
+    }
+
+    #[test]
+    fn a_configured_agent_thread_has_no_builtin_provider_cooldown() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "configured agent".into(),
+                cwd: cwd.display().to_string(),
+                provider_key: Some(crate::types::ProviderKey::parse("my-agent").unwrap()),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_profile_cooldown(ProviderId::Claude, "", "2030-01-02T03:04:05Z")
+            .unwrap();
+        assert_eq!(
+            thread_cooldown_until(&store, home.path(), &thread).unwrap(),
+            None,
+            "a configured agent must not inherit a built-in provider cooldown"
         );
     }
 

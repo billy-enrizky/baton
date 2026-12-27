@@ -4,7 +4,7 @@ const PING_TIMEOUT_MS = 5000;
 const DEFAULT_TIMEOUT_MS = 15000;
 const LONG_TIMEOUT_MS = 120000;
 const TASKS_TIMEOUT_MS = 180000;
-const LONG_COMMANDS = new Set(["local-import", "openbrowser-install"]);
+const LONG_COMMANDS = new Set(["local-import", "openbrowser-install", "openbrowser-ensure"]);
 
 type Pending = {
   resolve: (value: unknown) => void;
@@ -99,7 +99,9 @@ function request(request: Record<string, unknown>) {
       const detail =
         command === "ping"
           ? "native host ping timed out"
-          : "native host timed out";
+          : command
+            ? `native host timed out (${command})`
+            : "native host timed out";
       if (!portWarmed || command === "ping" || command === "status") {
         // Tear down a wedged port so the next call respawns the native host.
         resetNativePort(detail);
@@ -122,7 +124,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type !== "baton-request") return false;
   request(message.request as Record<string, unknown>).then(
     (response) => sendResponse({ ok: true, response }),
-    (error) => sendResponse({ ok: false, error: String(error) }),
+    (error) =>
+      sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      }),
   );
   return true;
 });

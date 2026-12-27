@@ -2048,6 +2048,13 @@ fn pair_url(minted: &crate::grants::MintedGrant) -> String {
 }
 
 #[cfg(unix)]
+fn socket_line_command(line: &str) -> Option<String> {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|value| value["command"].as_str().map(str::to_string))
+}
+
+#[cfg(unix)]
 async fn serve_socket_client(
     store: Arc<Mutex<BatonStore>>,
     stream: UnixStream,
@@ -2070,17 +2077,58 @@ async fn serve_socket_client(
         return Ok(());
     }
     let (read, mut write) = stream.into_split();
+    let (responses, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = tokio::spawn(async move {
+        while let Some(mut text) = receiver.recv().await {
+            text.push(b'\n');
+            if write.write_all(&text).await.is_err() {
+                break;
+            }
+        }
+    });
     let mut lines = BufReader::new(read).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut read_error = None;
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        };
+        if socket_line_command(&line).as_deref() == Some("local-import") {
+            // The Chrome native host multiplexes every extension request onto
+            // one connection, and a home directory scan can take seconds, so
+            // local-import runs off the loop while the rest of the loop keeps
+            // answering the requests queued behind it.
+            let store = store.clone();
+            let engine = engine.clone();
+            let home = home.clone();
+            let responses = responses.clone();
+            tokio::task::spawn_blocking(move || {
+                let response = handle_local_import_shared(&store, &home, &line, engine.as_ref());
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    let _ = responses.send(text);
+                }
+            });
+            continue;
+        }
         let response = {
             let store = store.lock().unwrap();
             handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
         };
-        let mut text = serde_json::to_string(&response)?;
-        text.push('\n');
-        write.write_all(text.as_bytes()).await?;
+        let text = serde_json::to_vec(&response)?;
+        responses
+            .send(text)
+            .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
     }
-    Ok(())
+    drop(responses);
+    let _ = writer.await;
+    match read_error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
 }
 
 /// Socket requests carry a grant id and secret. `ping` is the only request
@@ -2195,6 +2243,185 @@ fn next_socket_schedule_run(expression: &str) -> Result<String, String> {
     Ok(next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
+/// The grant scope a socket command needs. Anything not named here needs `read`.
+fn socket_command_scope(command: &str) -> &'static str {
+    match command {
+        "submit"
+        | "retry"
+        | "queue-add"
+        | "queue-clear"
+        | "queue-delete"
+        | "queue-edit"
+        | "queue-drain"
+        | "git-commit"
+        | "git-push"
+        | "git-pr-create"
+        | "git-pr-review"
+        | "git-pr-merge"
+        | "steer"
+        | "interrupt"
+        | "session-import"
+        | "trust-request"
+        | "thread-create"
+        | "thread-config"
+        | "thread-permission"
+        | "thread-goal"
+        | "thread-archive"
+        | "thread-unarchive"
+        | "task-start"
+        | "worker-keep-open"
+        | "review-note-add"
+        | "review-note-delete"
+        | "review-notes-send"
+        | "pty-open"
+        | "pty-write"
+        | "pty-close"
+        | "pty-resize"
+        | "attach-stage"
+        | "local-import"
+        | "mcp-sync"
+        | "mcp-restore"
+        | "skill-publish"
+        | "openbrowser-install"
+        | "openbrowser-ensure"
+        | "project-create"
+        | "project-pick-folder"
+        | "schedule-add"
+        | "schedule-trigger"
+        | "schedule-pause"
+        | "schedule-resume"
+        | "schedule-remove" => "operate",
+        "respond" | "answer" => "approve",
+        "trust" => "trust",
+        "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set"
+        | "profile-use" => "settings",
+        "tab-action" | "tab-action-complete" | "tab-action-undo" | "tab-action-undo-complete" => {
+            "operate"
+        }
+        _ => "read",
+    }
+}
+
+/// Verifies the request's grant and required scope. Returns the verified
+/// grant, `None` for `ping`, or the error response to send back.
+fn verify_socket_grant(
+    store: &BatonStore,
+    value: &Value,
+    command: &str,
+    id: &Value,
+) -> Result<Option<crate::store::GrantSummary>, Value> {
+    if command == "ping" {
+        return Ok(None);
+    }
+    let (Some(grant_id), Some(secret)) = (value["grant_id"].as_str(), value["secret"].as_str())
+    else {
+        return Err(error_response(
+            id.clone(),
+            "unauthenticated",
+            "grant_id and secret are required",
+        ));
+    };
+    let required = socket_command_scope(command);
+    match crate::grants::verify(store, grant_id, secret) {
+        Ok(verified) => {
+            if !verified.scopes.iter().any(|scope| scope == required) {
+                return Err(error_response(
+                    id.clone(),
+                    "not_permitted",
+                    format!("the grant lacks the {required} scope"),
+                ));
+            }
+            Ok(Some(verified))
+        }
+        Err(error) => {
+            if let Some(refusal) = error.downcast_ref::<crate::grants::GrantRefusal>() {
+                Err(error_response(
+                    id.clone(),
+                    refusal.code(),
+                    refusal.to_string(),
+                ))
+            } else {
+                Err(error_response(id.clone(), "internal", error.to_string()))
+            }
+        }
+    }
+}
+
+fn local_import_payload(report: &crate::local_import::LocalImportReport) -> Value {
+    json!({
+        "sessions_imported": report.sessions_imported,
+        "sessions_failed": report.sessions_failed.len(),
+        "mcp_servers_found": report.mcp_servers_found,
+        "skills_found": report.skills_found,
+    })
+}
+
+fn finish_local_import(
+    id: Value,
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    engine: Option<&EnginePool>,
+    result: anyhow::Result<crate::local_import::LocalImportReport>,
+) -> Value {
+    match result {
+        Ok(report) => {
+            let environment = engine
+                .map(EnginePool::environment)
+                .unwrap_or_else(|| "unclaimed".into());
+            if let Ok(event) = crate::audit::grant_event(
+                &grant.grant_id,
+                &environment,
+                None,
+                None,
+                crate::audit::AuditAction::LocalImport,
+                &local_import_payload(&report),
+            ) {
+                let _ = store.append_audit_event(&event);
+            }
+            response(id, json!(report))
+        }
+        Err(error) => error_response(id, "internal", error.to_string()),
+    }
+}
+
+/// Runs one `local-import` line off the socket loop: verify the grant under
+/// the store lock, scan and import without holding it, then write the audit
+/// row under a short lock.
+fn handle_local_import_shared(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &std::path::Path,
+    line: &str,
+    engine: Option<&EnginePool>,
+) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return error_response(Value::Null, "malformed_line", "line is not JSON");
+    };
+    if value["v"].as_u64() != Some(PROTOCOL_VERSION) {
+        return error_response(Value::Null, "bad_version", "unsupported protocol version");
+    }
+    let id = value["id"].clone();
+    let command = value["command"].as_str().unwrap_or_default();
+    let grant = {
+        let store = store.lock().unwrap();
+        match verify_socket_grant(&store, &value, command, &id) {
+            Ok(Some(grant)) => grant,
+            Ok(None) => return error_response(id, "not_permitted", "local-import needs a grant"),
+            Err(response) => return response,
+        }
+    };
+    let args = value.get("args").and_then(Value::as_object);
+    let cwd = args
+        .and_then(|args| args.get("cwd"))
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf());
+    let limit = local_import_limit(args);
+    let sources = crate::local_import::LocalSources::from_environment();
+    let result = crate::local_import::import_local_shared(store, home, &cwd, &sources, limit);
+    let store = store.lock().unwrap();
+    finish_local_import(id, &store, &grant, engine, result)
+}
+
 fn handle_socket_line_with_pty(
     store: &BatonStore,
     home: &std::path::Path,
@@ -2210,7 +2437,6 @@ fn handle_socket_line_with_pty(
     }
     let id = value["id"].clone();
     let command = value["command"].as_str().unwrap_or_default();
-    let mut grant = None;
     // A same-uid native host can mint its own revocable grant. A same-uid
     // process can already read the grant files, so this adds no privilege.
     if command == "native-bootstrap" {
@@ -2234,86 +2460,10 @@ fn handle_socket_line_with_pty(
             Err(error) => error_response(id, "internal", error.to_string()),
         };
     }
-    if command != "ping" {
-        let (Some(grant_id), Some(secret)) = (value["grant_id"].as_str(), value["secret"].as_str())
-        else {
-            return error_response(id, "unauthenticated", "grant_id and secret are required");
-        };
-        let required = match command {
-            "submit"
-            | "retry"
-            | "queue-add"
-            | "queue-clear"
-            | "queue-delete"
-            | "queue-edit"
-            | "queue-drain"
-            | "git-commit"
-            | "git-push"
-            | "git-pr-create"
-            | "git-pr-review"
-            | "git-pr-merge"
-            | "steer"
-            | "interrupt"
-            | "session-import"
-            | "trust-request"
-            | "thread-create"
-            | "thread-config"
-            | "thread-permission"
-            | "thread-goal"
-            | "thread-archive"
-            | "thread-unarchive"
-            | "task-start"
-            | "worker-keep-open"
-            | "review-note-add"
-            | "review-note-delete"
-            | "review-notes-send"
-            | "pty-open"
-            | "pty-write"
-            | "pty-close"
-            | "pty-resize"
-            | "attach-stage"
-            | "local-import"
-            | "mcp-sync"
-            | "mcp-restore"
-            | "skill-publish"
-            | "openbrowser-install"
-            | "openbrowser-ensure"
-            | "project-create"
-            | "project-pick-folder"
-            | "schedule-add"
-            | "schedule-trigger"
-            | "schedule-pause"
-            | "schedule-resume"
-            | "schedule-remove" => "operate",
-            "respond" | "answer" => "approve",
-            "trust" => "trust",
-            "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set"
-            | "profile-use" => "settings",
-            "tab-action"
-            | "tab-action-complete"
-            | "tab-action-undo"
-            | "tab-action-undo-complete" => "operate",
-            _ => "read",
-        };
-        match crate::grants::verify(store, grant_id, secret) {
-            Ok(verified) => {
-                if !verified.scopes.iter().any(|scope| scope == required) {
-                    return error_response(
-                        id,
-                        "not_permitted",
-                        format!("the grant lacks the {required} scope"),
-                    );
-                }
-                grant = Some(verified);
-            }
-            Err(error) => {
-                if let Some(refusal) = error.downcast_ref::<crate::grants::GrantRefusal>() {
-                    return error_response(id, refusal.code(), refusal.to_string());
-                }
-                return error_response(id, "internal", error.to_string());
-            }
-        }
-    }
+    let grant = match verify_socket_grant(store, &value, command, &id) {
+        Ok(grant) => grant,
+        Err(response) => return response,
+    };
     if command == "harnesses" {
         let cwd = value
             .get("args")
@@ -2639,31 +2789,8 @@ fn handle_socket_line_with_pty(
             .unwrap_or_else(|| home.to_path_buf());
         let limit = local_import_limit(args);
         let sources = crate::local_import::LocalSources::from_environment();
-        return match crate::local_import::import_local(store, home, &cwd, &sources, limit) {
-            Ok(report) => {
-                let environment = engine
-                    .map(EnginePool::environment)
-                    .unwrap_or_else(|| "unclaimed".into());
-                let payload = json!({
-                    "sessions_imported": report.sessions_imported,
-                    "sessions_failed": report.sessions_failed.len(),
-                    "mcp_servers_found": report.mcp_servers_found,
-                    "skills_found": report.skills_found,
-                });
-                if let Ok(event) = crate::audit::grant_event(
-                    &grant.grant_id,
-                    &environment,
-                    None,
-                    None,
-                    crate::audit::AuditAction::LocalImport,
-                    &payload,
-                ) {
-                    let _ = store.append_audit_event(&event);
-                }
-                response(id, json!(report))
-            }
-            Err(error) => error_response(id, "internal", error.to_string()),
-        };
+        let result = crate::local_import::import_local(store, home, &cwd, &sources, limit);
+        return finish_local_import(id, store, &grant, engine, result);
     }
     if command == "skill-targets" {
         return response(id, json!({"targets": crate::local_import::skill_targets()}));
@@ -17826,5 +17953,175 @@ exit 1
         }));
         assert_eq!(rejected["ok"], false, "{rejected}");
         assert_eq!(rejected["error"]["code"], "malformed_line", "{rejected}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_import_on_the_socket_does_not_hold_back_the_requests_behind_it() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::os::unix::ffi::OsStrExt;
+
+        let _env = crate::test_support::ENV_LOCK.lock().unwrap();
+        let names = [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "CURSOR_HOME",
+            "GROK_HOME",
+            "GEMINI_HOME",
+            "XDG_CONFIG_HOME",
+            "BATON_OPENCODE_BIN",
+        ];
+        let previous: Vec<(&str, Option<std::ffi::OsString>)> = names
+            .iter()
+            .map(|name| (*name, std::env::var_os(name)))
+            .collect();
+        let root = tempfile::tempdir().unwrap();
+        let claude = root.path().join("claude");
+        let codex = root.path().join("codex");
+        let sessions = codex.join("sessions").join("2026").join("12").join("26");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &claude);
+        std::env::set_var("CODEX_HOME", &codex);
+        std::env::set_var("CURSOR_HOME", root.path().join("cursor"));
+        std::env::set_var("GROK_HOME", root.path().join("grok"));
+        std::env::set_var("GEMINI_HOME", root.path().join("gemini"));
+        std::env::set_var("XDG_CONFIG_HOME", root.path().join("xdg"));
+        std::env::set_var("BATON_OPENCODE_BIN", "/definitely/missing/opencode");
+
+        let fifo =
+            sessions.join("rollout-2026-12-26T00-00-00-00000000-0000-0000-0000-000000000001.jsonl");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0, "mkfifo");
+
+        let (_dir, store) = claimed_store();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            for (id, command) in [(1u64, "local-import"), (2, "ping"), (3, "status")] {
+                let line = json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": grant.summary.grant_id,
+                    "secret": grant.secret,
+                })
+                .to_string();
+                write.write_all(line.as_bytes()).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+            }
+            write.flush().await.unwrap();
+
+            let mut first = String::new();
+            let mut second = String::new();
+            let answered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                reader.read_line(&mut first).await.unwrap();
+                reader.read_line(&mut second).await.unwrap();
+            })
+            .await;
+            // Release the blocked scan before asserting so a failure cannot leave
+            // the blocking task parked on the fifo.
+            if let Ok(mut writer) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                use std::io::Write;
+                let _ = writer.write_all(b"{}\n");
+            }
+            assert!(
+                answered.is_ok(),
+                "requests behind local-import are answered while it scans: {first} {second}"
+            );
+            let mut ids: Vec<u64> = [&first, &second]
+                .iter()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["id"].as_u64().unwrap())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![2, 3], "{first} {second}");
+
+            let mut third = String::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                reader.read_line(&mut third),
+            )
+            .await
+            .expect("local-import answers after the fifo closes");
+            let report: Value = serde_json::from_str(&third).unwrap();
+            assert_eq!(report["id"], 1, "{report}");
+            assert_eq!(report["ok"], true, "{report}");
+
+            drop(write);
+            tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .expect("the socket client ends when the client closes")
+                .unwrap()
+                .unwrap();
+        });
+
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    #[test]
+    fn the_off_loop_local_import_verifies_the_operate_scope() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let read_only = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+        let denied = handle_local_import_shared(
+            &store,
+            home.path(),
+            &json!({
+                "v": 1,
+                "kind": "request",
+                "id": 7,
+                "command": "local-import",
+                "grant_id": read_only.summary.grant_id,
+                "secret": read_only.secret,
+            })
+            .to_string(),
+            None,
+        );
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        let unsigned = handle_local_import_shared(
+            &store,
+            home.path(),
+            &json!({"v": 1, "kind": "request", "id": 8, "command": "local-import"}).to_string(),
+            None,
+        );
+        assert_eq!(unsigned["error"]["code"], "unauthenticated", "{unsigned}");
     }
 }

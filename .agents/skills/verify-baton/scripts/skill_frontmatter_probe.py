@@ -133,7 +133,8 @@ def main() -> int:
     project = root / "project"
     claude_home = root / "claude"
     bin_dir = root / "bin"
-    for path in (home, project, claude_home, bin_dir):
+    empty_home = root / "empty"
+    for path in (home, project, claude_home, bin_dir, empty_home):
         path.mkdir(parents=True, exist_ok=True)
     skills = project / ".claude" / "skills"
     for name, frontmatter in [
@@ -155,6 +156,18 @@ def main() -> int:
         HOME=str(home),
         BATON_HOME=str(home),
         CLAUDE_CONFIG_DIR=str(claude_home),
+        CODEX_HOME=str(empty_home),
+        OPENCLAUDE_CONFIG_DIR=str(empty_home),
+        HERMES_HOME=str(empty_home),
+        QWEN_CONFIG_DIR=str(empty_home),
+        QWEN_CLI_HOME=str(empty_home),
+        QWEN_HOME=str(empty_home),
+        DSH_HOME=str(empty_home),
+        CURSOR_HOME=str(empty_home),
+        GROK_HOME=str(empty_home),
+        GEMINI_HOME=str(empty_home),
+        XDG_CONFIG_HOME=str(empty_home),
+        APPDATA=str(empty_home),
         BATON_PROBE_LOG=str(log),
         PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
         TERM="xterm-256color",

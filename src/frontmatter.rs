@@ -43,7 +43,14 @@ pub fn scalar_value(value: &str) -> Option<String> {
 /// the `1`/`0` numbers, and the explicit `!!bool` tag.
 pub fn boolean_value(value: &str) -> Option<bool> {
     let value = untag_boolean(value.trim());
-    match value.to_ascii_lowercase().as_str() {
+    let decoded = if let Some(rest) = value.strip_prefix('"') {
+        double_quoted(rest)
+    } else if let Some(rest) = value.strip_prefix('\'') {
+        single_quoted(rest)
+    } else {
+        Some(value.to_string())
+    };
+    match decoded?.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" | "y" | "1" => Some(true),
         "false" | "no" | "off" | "n" | "0" => Some(false),
         _ => None,
@@ -523,7 +530,11 @@ mod tests {
             ("0", Some(false)),
             ("!!bool false", Some(false)),
             ("!!bool true", Some(true)),
+            ("!!bool \"false\"", Some(false)),
+            ("!!bool 'true'", Some(true)),
             ("!<tag:yaml.org,2002:bool> false", Some(false)),
+            ("!<tag:yaml.org,2002:bool> \"no\"", Some(false)),
+            ("\"true\"", Some(true)),
             ("maybe", None),
             ("", None),
             ("!!boolean false", None),

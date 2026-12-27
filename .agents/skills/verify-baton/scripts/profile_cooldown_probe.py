@@ -158,7 +158,7 @@ def main() -> int:
             project,
             thread_id,
             "/profile codex",
-            ["enter"],
+            ["wait:1.2", "enter"],
             ["profile set to personal"],
             Path(args.evidence_dir),
         )

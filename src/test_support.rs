@@ -1,6 +1,8 @@
 //! Helpers shared by tests that spawn a generated executable.
 
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Serializes tests that mutate process-wide env vars other tests read, such
@@ -13,6 +15,7 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// removes that window. A loaded overlay filesystem can still refuse the first
 /// exec briefly after the rename, so probe the script once and wait out that
 /// error before returning it.
+#[cfg(unix)]
 pub(crate) fn write_executable(script: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
 

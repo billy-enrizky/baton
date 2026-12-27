@@ -48739,13 +48739,33 @@ fn composer_token_classes(input: &str) -> Vec<u8> {
         if class != 0 {
             let mut colored_end = end;
             if class == 3 {
-                while colored_end > start
-                    && matches!(
-                        chars[colored_end - 1],
-                        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
-                    )
-                {
-                    colored_end -= 1;
+                loop {
+                    if colored_end <= start {
+                        break;
+                    }
+                    let last = chars[colored_end - 1];
+                    if matches!(
+                        last,
+                        '.' | ',' | ';' | ':' | '!' | '?' | ']' | '}' | '"' | '\'' | '>'
+                    ) {
+                        colored_end -= 1;
+                        continue;
+                    }
+                    if last == ')' {
+                        let opens = chars[start..colored_end]
+                            .iter()
+                            .filter(|character| **character == '(')
+                            .count();
+                        let closes = chars[start..colored_end]
+                            .iter()
+                            .filter(|character| **character == ')')
+                            .count();
+                        if closes > opens {
+                            colored_end -= 1;
+                            continue;
+                        }
+                    }
+                    break;
                 }
             }
             for slot in &mut classes[start..colored_end] {
@@ -60728,7 +60748,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        let input = "see https://baton.openbrowser.me and `cargo test` now";
+        let input = "see https://baton.openbrowser.me. and `cargo test` now";
         state.input = input.to_string();
         state.input_cursor = input.chars().count();
 
@@ -60746,6 +60766,11 @@ mod tests {
                 "url is underlined"
             );
         }
+        let sentence = buffer
+            .cell((origin_x + (url_start + url.len()) as u16, origin_y))
+            .expect("sentence punctuation after the url");
+        assert_eq!(sentence.fg, COLORS.text);
+        assert!(!sentence.modifier.contains(Modifier::UNDERLINED));
         let open = input.find('`').expect("opening backtick");
         let close = input.rfind('`').expect("closing backtick");
         let delimiter = buffer
@@ -60753,6 +60778,11 @@ mod tests {
             .expect("opening backtick cell");
         assert_eq!(delimiter.fg, COLORS.muted);
         assert_eq!(delimiter.bg, COLORS.code_bg);
+        let closing = buffer
+            .cell((origin_x + close as u16, origin_y))
+            .expect("closing backtick cell");
+        assert_eq!(closing.fg, COLORS.muted);
+        assert_eq!(closing.bg, COLORS.code_bg);
         for offset in open + 1..close {
             let cell = buffer
                 .cell((origin_x + offset as u16, origin_y))
@@ -60765,6 +60795,41 @@ mod tests {
             .expect("plain text after the code span");
         assert_eq!(trailing.fg, COLORS.text);
         assert_eq!(trailing.bg, Color::Reset);
+    }
+
+    #[test]
+    fn composer_link_trims_balanced_parentheses_and_quotes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let input = "see https://example.com/Foo_(bar)). and https://baton.openbrowser.me\" now";
+        state.input = input.to_string();
+        state.input_cursor = input.chars().count();
+
+        let buffer = render_state(&state, 120, 30);
+        let (origin_x, origin_y) = state.input_origin.get();
+        let linked = "https://example.com/Foo_(bar)";
+        let linked_start = input.find(linked).expect("linked url");
+        for offset in linked_start..linked_start + linked.len() {
+            let cell = buffer
+                .cell((origin_x + offset as u16, origin_y))
+                .expect("url cell");
+            assert_eq!(cell.fg, COLORS.secondary);
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        for offset in linked_start + linked.len()..linked_start + linked.len() + 2 {
+            let cell = buffer
+                .cell((origin_x + offset as u16, origin_y))
+                .expect("punctuation cell");
+            assert_eq!(cell.fg, COLORS.text);
+            assert!(!cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        let quote = input.find('"').expect("closing quote");
+        let cell = buffer
+            .cell((origin_x + quote as u16, origin_y))
+            .expect("quote cell");
+        assert_eq!(cell.fg, COLORS.text);
+        assert!(!cell.modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]

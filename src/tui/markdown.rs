@@ -1809,6 +1809,16 @@ fn colored_paragraph_lines(
     }
 }
 
+/// Advances the carried SGR state across a line that a block branch
+/// formatted from its plain text, so a reset on that line still restores the
+/// default color for the lines after it.
+fn advance_sgr(source: &str, carried: SgrStyle) -> SgrStyle {
+    match sgr_segments(source, carried) {
+        Some((_, end)) => end,
+        None => carried,
+    }
+}
+
 fn starts_markdown_block(line: &str, next: Option<&str>) -> bool {
     let trimmed = line.trim_start();
     if fenced_code_language(line).is_some()
@@ -2448,6 +2458,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             };
             let spans = inline_spans(content, style);
             output.extend(wrap_prose(spans, width, 0, bidi));
+            carried = advance_sgr(source, carried);
             index += 1;
             continue;
         }
@@ -2455,6 +2466,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.secondary))];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.muted)));
             output.extend(wrap_prose(spans, width, 2, bidi));
+            carried = advance_sgr(source, carried);
             index += 1;
             continue;
         }
@@ -2483,6 +2495,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
             output.extend(wrap_prose(spans, width, prefix_width, bidi));
+            carried = advance_sgr(source, carried);
             index += 1;
             continue;
         }
@@ -2754,6 +2767,21 @@ mod tests {
             .find(|span| span.content.contains("quoted"))
             .expect("blockquote prose span");
         assert_eq!(prose.style.fg, Some(COLORS.muted));
+    }
+
+    #[test]
+    fn sgr_resets_survive_a_parenthesized_list() {
+        let lines = render("\x1b[31mred\n1) item\x1b[0m\nplain", 80);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(spans[0].style.fg, Some(Color::Red));
+        let plain = spans
+            .iter()
+            .find(|span| span.content.contains("plain"))
+            .expect("plain span after the reset");
+        assert_eq!(plain.style.fg, Some(COLORS.text));
     }
 
     #[test]

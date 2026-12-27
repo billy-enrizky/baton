@@ -1217,7 +1217,10 @@ impl CodexAdapter {
                             item.get("status").and_then(Value::as_str) == Some("declined");
                         if !declined {
                             if let Some(text) = codex_file_patch(&changes) {
-                                let _ = emit.send(TurnEvent::DiffPatch { text });
+                                let _ = emit.send(TurnEvent::DiffPatch {
+                                    text,
+                                    fallback: false,
+                                });
                             }
                         }
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);

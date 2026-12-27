@@ -1039,6 +1039,7 @@ fn serve_silent_opencode(
     listener: std::net::TcpListener,
     messages: &'static str,
     sync: Option<&'static str>,
+    events: Option<&'static str>,
     requests: Requests,
 ) {
     for stream in listener.incoming() {
@@ -1112,6 +1113,9 @@ fn serve_silent_opencode(
                     let frame = json!({"type": "server.connected", "data": {}});
                     let payload = format!("data: {}\n\n", serde_json::to_string(&frame).unwrap());
                     let _ = stream.write_all(payload.as_bytes());
+                    if let Some(events) = events {
+                        let _ = stream.write_all(events.as_bytes());
+                    }
                     let _ = stream.flush();
                     // Hold the stream open so the reader never reconnects.
                     std::thread::sleep(Duration::from_secs(20));
@@ -1126,12 +1130,20 @@ fn silent_opencode_adapter(
     messages: &'static str,
     sync: Option<&'static str>,
 ) -> (OpenCodeAdapter, Requests) {
+    silent_opencode_adapter_with_events(messages, sync, None)
+}
+
+fn silent_opencode_adapter_with_events(
+    messages: &'static str,
+    sync: Option<&'static str>,
+    events: Option<&'static str>,
+) -> (OpenCodeAdapter, Requests) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_for_server = requests.clone();
     std::thread::spawn(move || {
-        serve_silent_opencode(listener, messages, sync, requests_for_server)
+        serve_silent_opencode(listener, messages, sync, events, requests_for_server)
     });
     let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
         let child = tokio::process::Command::new("sleep")
@@ -1197,6 +1209,54 @@ async fn opencode_fails_fast_with_the_recorded_provider_error() {
         .try_iter()
         .any(|event| matches!(event, baton::adapters::TurnEvent::TurnFailed { error } if error.contains("invalid x-api-key")));
     assert!(failed, "a TurnFailed event carries the provider message");
+}
+
+#[tokio::test]
+async fn a_foreign_legacy_tool_call_does_not_suppress_the_start_rescue() {
+    let events = "data: {\"type\":\"session.tool.called\",\"data\":{\"sessionID\":\"ses_other\",\"callID\":\"call_1\",\"name\":\"edit\",\"input\":{\"filePath\":\"src/a.rs\",\"oldString\":\"old\"}}}\n\n";
+    let (mut adapter, requests) = silent_opencode_adapter_with_events(
+        r#"{"data":[]}"#,
+        Some(
+            r#"{"info":{"role":"assistant","finish":"stop","tokens":{"input":12,"output":1,"cache":{"read":0,"write":0}}},"parts":[{"type":"text","text":"OC_OK"}]}"#,
+        ),
+        Some(events),
+    );
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(silent_turn_input(), None, event_sender),
+    )
+    .await
+    .expect("a foreign legacy tool call must not start the idle wait");
+    result.expect("the synchronous route settles the turn");
+    let events: Vec<_> = event_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::TurnCompleted { final_text, .. } if final_text == "OC_OK"
+        )),
+        "the rescue completes the turn"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, baton::adapters::TurnEvent::ToolStarted { .. })),
+        "a foreign session tool call emits no row"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the rescue runs at the start grace: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/session/ses_test/message"),
+        "the rescue uses the synchronous message route"
+    );
 }
 
 #[tokio::test]

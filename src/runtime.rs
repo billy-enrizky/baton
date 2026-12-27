@@ -982,7 +982,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
             scrub_option(detail, secrets)
         }
         TurnEvent::ToolInput { input, .. } => scrub(input, secrets),
-        TurnEvent::DiffPatch { text } => scrub(text, secrets),
+        TurnEvent::DiffPatch { text, .. } => scrub(text, secrets),
         TurnEvent::ApprovalRequest {
             summary, choices, ..
         } => {
@@ -2833,6 +2833,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let tools_slot: Arc<Mutex<Vec<ToolRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let harness_diff_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let harness_fallback_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let profile_for_forwarder = turn_profile.clone();
     let codex_profile_for_forwarder = codex_profile.clone();
     let codex_profile_digest_for_forwarder = codex_profile_digest.clone();
@@ -2843,6 +2844,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let tools_for_thread = tools_slot.clone();
     let subagents_for_thread = subagents_slot.clone();
     let harness_diff_for_thread = harness_diff_slot.clone();
+    let harness_fallback_for_thread = harness_fallback_slot.clone();
     let store_for_forwarder = store.clone();
     let model_for_forwarder = model.clone();
     let secrets_for_forwarder = secrets.clone();
@@ -2968,17 +2970,13 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     pre_tool_text.push_str(text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
-                TurnEvent::DiffPatch { text } => {
-                    let mut slot = harness_diff_for_thread.lock().unwrap();
-                    match slot.as_mut() {
-                        Some(existing) => {
-                            existing.push_str(text);
-                            if !existing.ends_with('\n') {
-                                existing.push('\n');
-                            }
-                        }
-                        None => *slot = Some(text.clone()),
-                    }
+                TurnEvent::DiffPatch { text, fallback } => {
+                    let slot = if *fallback {
+                        &harness_fallback_for_thread
+                    } else {
+                        &harness_diff_for_thread
+                    };
+                    append_harness_diff(&mut slot.lock().unwrap(), text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::ToolStarted { .. } => {
@@ -3014,7 +3012,10 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         .start_turn(input, session_ref, event_sender)
         .await;
     let _ = forwarder.join();
-    let harness_diff = harness_diff_slot.lock().unwrap().clone();
+    let harness_diff = combine_harness_diffs(
+        harness_diff_slot.lock().unwrap().clone(),
+        harness_fallback_slot.lock().unwrap().clone(),
+    );
     let checkpoint = TurnCheckpoint {
         cwd: &cwd_for_checkpoint,
         start_clean,
@@ -3281,6 +3282,35 @@ fn skill_dispatch() -> SkillDispatch {
             .map(SkillDispatch::From)
             .unwrap_or(SkillDispatch::Disabled),
         Err(_) => SkillDispatch::CurrentMessage,
+    }
+}
+
+/// Appends one provider patch to a turn's accumulator, keeping a newline
+/// between patches so two headers never merge.
+fn append_harness_diff(slot: &mut Option<String>, text: &str) {
+    match slot {
+        Some(existing) => {
+            existing.push_str(text);
+            if !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+        }
+        None => *slot = Some(text.to_string()),
+    }
+}
+
+/// Native and `metadata.files` patches come first so a newly accepted provider
+/// patch format cannot push a previously reviewable change past the line cap.
+fn combine_harness_diffs(primary: Option<String>, fallback: Option<String>) -> Option<String> {
+    match (primary, fallback) {
+        (Some(mut primary), Some(fallback)) => {
+            if !primary.ends_with('\n') {
+                primary.push('\n');
+            }
+            primary.push_str(&fallback);
+            Some(primary)
+        }
+        (primary, fallback) => primary.or(fallback),
     }
 }
 
@@ -10039,6 +10069,27 @@ mod tests {
             messages[0].text.contains("@@ -1 +1 @@"),
             "{}",
             messages[0].text
+        );
+    }
+
+    #[test]
+    fn a_fallback_patch_cannot_evict_a_primary_patch_from_the_capped_diff() {
+        let primary: String = (0..400).map(|i| format!("+line {i}\n")).collect();
+        let mut primary_slot = None;
+        append_harness_diff(&mut primary_slot, &primary);
+        let mut fallback_slot = None;
+        append_harness_diff(&mut fallback_slot, "diff --git a/b.rs b/b.rs\n+y\n");
+        let combined = combine_harness_diffs(primary_slot, fallback_slot).unwrap();
+        let capped = cap_diff(&combined);
+        assert!(capped.contains("+line 0"), "{capped}");
+        assert!(capped.contains("[...diff truncated]"));
+        assert!(
+            !capped.contains("b.rs"),
+            "the fallback follows the 400-line budget: {capped}"
+        );
+        assert_eq!(
+            combine_harness_diffs(None, Some("only".into())).as_deref(),
+            Some("only")
         );
     }
 

@@ -3115,7 +3115,10 @@ fn handle_session_update(
                         if let Some(patch) =
                             acp_tool_call_diff(update.get("content").unwrap_or(&Value::Null))
                         {
-                            let _ = emit.send(TurnEvent::DiffPatch { text: patch });
+                            let _ = emit.send(TurnEvent::DiffPatch {
+                                text: patch,
+                                fallback: false,
+                            });
                         }
                     }
                     if let Some(output) = acp_tool_call_output(update) {

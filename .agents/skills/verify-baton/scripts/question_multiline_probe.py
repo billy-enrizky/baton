@@ -295,9 +295,17 @@ def main() -> int:
         pump(master, 0.5, transcript)
         typed_text = screen_text(transcript, args.width, args.height)
         (evidence / "screen-typed-multiline.txt").write_text(typed_text + "\n")
+        rows = typed_text.split("\n")
+        row_indexes = []
         for expected in ("answer: line one", "line two", "line three_"):
-            if expected not in typed_text:
+            index = next((i for i, row in enumerate(rows) if expected in row), None)
+            if index is None:
                 missing.append(f"the multiline answer screen is missing {expected!r}")
+            row_indexes.append(index)
+        if None not in row_indexes and row_indexes != sorted(set(row_indexes)):
+            missing.append(
+                f"the multiline answer lines do not render on separate rows: {row_indexes}"
+            )
         if "shift+enter newline" not in typed_text:
             missing.append("the custom answer footer does not name shift+enter")
 

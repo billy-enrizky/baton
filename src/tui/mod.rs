@@ -47659,6 +47659,10 @@ fn approval_summary_rows(approval: &ApprovalState, state: &TuiState, width: usiz
 /// and answer controls visible together in a short terminal.
 const QUESTION_PAGE_ROWS: usize = 5;
 
+/// The wrapped answer rows the pane shows while typing. The tail keeps the
+/// cursor and the footer inside a short terminal.
+const QUESTION_ANSWER_ROWS: usize = 5;
+
 /// The rows a typed answer occupies. A secret answer stays one masked line;
 /// an answer with hard line breaks wraps under its `answer:` prefix.
 fn custom_answer_rows(
@@ -47675,6 +47679,19 @@ fn custom_answer_rows(
         custom.clone()
     };
     wrap_question_rows(&format!("answer: {shown}_"), width.max(1))
+}
+
+/// The answer viewport: the last rows plus a marker naming how many rows
+/// scrolled off the top, so the cursor line and footer stay visible.
+fn custom_answer_view(
+    question: &QuestionState,
+    prompt: &QuestionPrompt,
+    width: usize,
+) -> (Option<String>, Vec<String>) {
+    let rows = custom_answer_rows(question, prompt, width);
+    let hidden = rows.len().saturating_sub(QUESTION_ANSWER_ROWS);
+    let marker = (hidden > 0).then(|| format!("… {hidden} earlier lines"));
+    (marker, rows.into_iter().skip(hidden).collect())
 }
 
 fn question_rows(question: &QuestionState, width: u16) -> usize {
@@ -47694,7 +47711,8 @@ fn question_rows(question: &QuestionState, width: u16) -> usize {
     };
     let custom_row = usize::from(prompt.allow_custom && !typing);
     let custom_input = if typing {
-        custom_answer_rows(question, prompt, width.saturating_sub(2) as usize).len()
+        let (marker, rows) = custom_answer_view(question, prompt, width.saturating_sub(2) as usize);
+        rows.len() + usize::from(marker.is_some())
     } else {
         0
     };
@@ -47847,7 +47865,11 @@ fn draw_question(
         ));
     }
     if question.custom.is_some() {
-        for row in custom_answer_rows(question, prompt, width) {
+        let (marker, rows) = custom_answer_view(question, prompt, width);
+        if let Some(marker) = marker {
+            lines.push(Line::styled(marker, Style::default().fg(COLORS.muted)));
+        }
+        for row in rows {
             lines.push(Line::styled(row, Style::default().fg(COLORS.accent)));
         }
     } else if let Some(option) = prompt.options.get(question.selected) {
@@ -57611,6 +57633,46 @@ mod tests {
         let screen = buffer_lines(&render_state(&state, 80, 24)).join("\n");
         assert!(screen.contains("answer: first line"), "{screen}");
         assert!(screen.contains("second line_"), "{screen}");
+    }
+
+    #[test]
+    fn a_long_multiline_custom_answer_keeps_the_cursor_and_footer_visible() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "long-multiline".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "note".into(),
+                header: "Note".into(),
+                question: "Add a note?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: Some(
+                (1..=25)
+                    .map(|line| format!("note {line:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        assert_eq!(question_rows(&state.questions[0], 80), 11);
+        let screen = buffer_lines(&render_state(&state, 80, 24)).join("\n");
+        assert!(screen.contains("… 20 earlier lines"), "{screen}");
+        assert!(screen.contains("note 21"), "{screen}");
+        assert!(screen.contains("note 25_"), "{screen}");
+        assert!(screen.contains("type an answer, enter submit"), "{screen}");
+        assert!(!screen.contains("note 20"), "{screen}");
     }
 
     #[test]

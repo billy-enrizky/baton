@@ -4864,6 +4864,15 @@ details[open] > summary > .disclosure-chevron {
   font-size: 11px;
 }
 
+.transcript__tab-mention[data-transcript-tab-unread="true"] {
+  border-style: dashed;
+}
+
+.transcript__tab-warning {
+  color: #e0a93c;
+  font-size: 10.5px;
+}
+
 .transcript article[data-role="assistant"] {
   padding: 6px 0 16px;
 }
@@ -8554,6 +8563,26 @@ button:active:not(:disabled) {
 .suggestions__mention[data-active="true"] {
   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
   background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.suggestions__group {
+  padding: 6px 10px 2px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.suggestions__mention-title {
+  flex: 0 1 auto;
+}
+
+.suggestions__mention-origin {
+  flex: 0 1 auto;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .suggestions__empty {

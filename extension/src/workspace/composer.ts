@@ -114,9 +114,9 @@ export type FileMentionToken = {
   query: string;
 };
 
-/// Finds an active `@file` mention at the cursor. Requires start-of-input or
-/// whitespace before `@` so email addresses never trigger the file picker, and
-/// stops on whitespace inside the token.
+/// Finds an active `@` mention at the cursor (a file path, or a `tab:<id>`
+/// tab mention). Requires start-of-input or whitespace before `@` so email
+/// addresses never trigger the picker, and stops on whitespace inside the token.
 export function activeFileMention(
   prompt: string,
   cursor: number,
@@ -135,20 +135,30 @@ export function activeFileMention(
   return { start, end: clamped, query };
 }
 
+/// Replaces the active `@query` token with `@<value> ` and returns the next
+/// cursor. `value` is the file path or the `tab:<id>` mention body.
+export function applyMention(
+  prompt: string,
+  mention: Pick<FileMentionToken, "start" | "end">,
+  value: string,
+): { prompt: string; cursor: number } {
+  const before = prompt.slice(0, mention.start);
+  const after = prompt.slice(mention.end);
+  const needsSpace = after.length === 0 || !/^\s/.test(after);
+  const inserted = `@${value}${needsSpace ? " " : ""}`;
+  return {
+    prompt: `${before}${inserted}${after}`,
+    cursor: before.length + inserted.length,
+  };
+}
+
 /// Replaces the active `@query` token with `@path ` and returns the next cursor.
 export function applyFileMention(
   prompt: string,
   mention: Pick<FileMentionToken, "start" | "end">,
   path: string,
 ): { prompt: string; cursor: number } {
-  const before = prompt.slice(0, mention.start);
-  const after = prompt.slice(mention.end);
-  const needsSpace = after.length === 0 || !/^\s/.test(after);
-  const inserted = `@${path}${needsSpace ? " " : ""}`;
-  return {
-    prompt: `${before}${inserted}${after}`,
-    cursor: before.length + inserted.length,
-  };
+  return applyMention(prompt, mention, path);
 }
 
 export type ComposerSendState = "ready" | "queue" | "running" | "handoff" | "sending";

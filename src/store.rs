@@ -5375,8 +5375,8 @@ impl BatonStore {
         Ok(rows)
     }
 
-    fn touch_thread(&self, id: &str) -> Result<()> {
-        self.write_execute(
+    fn touch_thread_with(db: &Connection, id: &str) -> Result<()> {
+        db.execute(
             "UPDATE threads SET updated_at = ? WHERE id = ?",
             params![now_iso(), id],
         )?;
@@ -7989,12 +7989,16 @@ impl BatonStore {
         model: Option<&str>,
         text: &str,
     ) -> Result<i64> {
-        self.write_execute(
+        // Insert and thread touch commit together: a retry after a failed
+        // touch must not find the row already inserted and duplicate it.
+        let write = self.write()?;
+        write.execute(
             "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![thread_id, turn, role, provider, model, text, now_iso()],
         )?;
-        let id = self.db.last_insert_rowid();
-        self.touch_thread(thread_id)?;
+        let id = write.last_insert_rowid();
+        Self::touch_thread_with(&write, thread_id)?;
+        write.commit()?;
         Ok(id)
     }
 
@@ -8058,16 +8062,17 @@ impl BatonStore {
     }
 
     /// Total messages after a covered turn and how many of them are real
-    /// conversation rows. A bare `/compact` is excluded from the second count
-    /// because the handoff never renders it.
+    /// conversation rows. A bare `/compact` and a `reasoning` row are excluded
+    /// because the handoff never renders either; the reasoning stays private
+    /// to the harness that produced it.
     pub fn handoff_message_counts(
         &self,
         thread_id: &str,
         covered_turn: i64,
     ) -> Result<(usize, usize)> {
         let (total, considered): (i64, i64) = self.db.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN role = 'user' AND TRIM(text, char(9) || char(10) || char(11) || char(12) || char(13) || ' ') = '/compact' THEN 0 ELSE 1 END), 0)
+            "SELECT COALESCE(SUM(CASE WHEN role = 'reasoning' THEN 0 ELSE 1 END), 0),
+                    COALESCE(SUM(CASE WHEN role = 'reasoning' THEN 0 WHEN role = 'user' AND TRIM(text, char(9) || char(10) || char(11) || char(12) || char(13) || ' ') = '/compact' THEN 0 ELSE 1 END), 0)
              FROM messages WHERE thread_id = ? AND turn > ?",
             params![thread_id, covered_turn],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -15485,6 +15490,42 @@ CREATE TABLE audit_events (
         assert!(store.list_messages(&thread.id).unwrap().is_empty());
         assert!(store.get_turn_record(&thread.id, 1).unwrap().is_none());
         assert_eq!(store.thread_open_work(&thread.id).unwrap(), None);
+    }
+
+    #[test]
+    fn add_message_rolls_back_when_touching_the_thread_fails() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "atomic".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER refuse_thread_touch BEFORE UPDATE ON threads BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+
+        let error = store
+            .add_message(
+                &thread.id,
+                1,
+                "reasoning",
+                Some("codex"),
+                Some("m"),
+                "thought",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error}");
+        assert!(
+            store.list_messages(&thread.id).unwrap().is_empty(),
+            "a failed thread touch must not leave the message behind"
+        );
     }
 
     #[test]

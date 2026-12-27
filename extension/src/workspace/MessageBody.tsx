@@ -7,7 +7,7 @@ const COLLAPSED_HEIGHT_PX = 480;
 const LONG_TEXT_CHARS = 2000;
 
 export function shouldStartCollapsed(text: string, role: string) {
-  if (role === "user") return false;
+  if (role === "user" || role === "reasoning") return false;
   if (text.length > LONG_TEXT_CHARS) return true;
   let rows = 0;
   for (const line of text.split("\n")) {
@@ -32,7 +32,9 @@ export function MessageBody({
 }: MessageBodyProps) {
   const id = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
-  const [overflowing, setOverflowing] = useState(() => shouldStartCollapsed(text, role));
+  const [overflowing, setOverflowing] = useState(
+    () => role !== "reasoning" && shouldStartCollapsed(text, role),
+  );
   const [expanded, setExpanded] = useState(live);
   const generatedControls = useRef<WeakSet<Element>>(new WeakSet());
   const generatedWrappers = useRef<WeakSet<Element>>(new WeakSet());
@@ -40,12 +42,13 @@ export function MessageBody({
   useEffect(() => {
     const element = bodyRef.current;
     if (!element) return;
-    const check = () => setOverflowing(element.scrollHeight > COLLAPSED_HEIGHT_PX + 1);
+    const check = () =>
+      setOverflowing(role !== "reasoning" && element.scrollHeight > COLLAPSED_HEIGHT_PX + 1);
     check();
     const observer = new ResizeObserver(check);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [text]);
+  }, [role, text]);
 
   const collapsed = overflowing && !expanded;
   const html = useMemo(

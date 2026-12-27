@@ -70,6 +70,7 @@ import {
 } from "@radix-ui/react-icons";
 import { Command } from "cmdk";
 import { MessageBody } from "./MessageBody";
+import { ReasoningRow } from "./ReasoningRow";
 import { ComposerPicker } from "./ComposerPicker";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
@@ -328,6 +329,7 @@ type RightTab = (typeof RIGHT_TABS)[number]["id"] | "side" | "worker";
 const roleLabels: Record<string, string> = {
   user: "You",
   assistant: "Assistant",
+  reasoning: "Thought",
   shell: "Terminal",
   "shell-output": "Output",
   diff: "Changes",
@@ -339,6 +341,19 @@ function roleLabel(role: string) {
 }
 
 function TranscriptMessage({
+  message,
+  workedFor,
+}: {
+  message: Message;
+  workedFor?: string | null;
+}) {
+  if (message.role === "reasoning") {
+    return <ReasoningRow messageId={message.id} text={message.text} />;
+  }
+  return <ConversationMessage message={message} workedFor={workedFor} />;
+}
+
+function ConversationMessage({
   message,
   workedFor,
 }: {
@@ -532,6 +547,7 @@ export function App() {
   const [thread, setThread] = useState<Thread | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [live, setLive] = useState("");
+  const [liveReasoning, setLiveReasoning] = useState("");
   const [polling, setPolling] = useState(false);
   const [transcriptGeneration, setTranscriptGeneration] = useState(0);
   const [turnRunning, setTurnRunning] = useState(false);
@@ -1434,6 +1450,7 @@ export function App() {
           setTurnStartedAt(null);
           setPolling(false);
           setLive("");
+          setLiveReasoning("");
           const restored = !promptLatest.current.trim() && pending.text !== "";
           if (restored) {
             promptLatest.current = pending.text;
@@ -1460,6 +1477,7 @@ export function App() {
           void refreshSubagents(pollThreadId);
         }
         setLive(page.live?.text ?? "");
+        setLiveReasoning(page.live?.reasoning ?? "");
         const inDrainGrace = Date.now() < drainGraceUntil.current;
         if (!running && (sawActivity || inDrainGrace)) {
           const queued = await request<QueuePage>("queue", { thread: pollThreadId });
@@ -1472,6 +1490,7 @@ export function App() {
               sawActivity = false;
               startedAt = Date.now();
               setLive("");
+              setLiveReasoning("");
             } else if (outcome === "busy" || outcome === null) {
               // A turn is still settling or another drain is in flight.
               // The next tick observes it and drains when it ends.
@@ -3071,6 +3090,7 @@ export function App() {
     setAttachments([]);
     setMessages([]);
     setLive("");
+    setLiveReasoning("");
     setPrompt(drafts.new ?? "");
     setQueue([]);
     setEditingQueueId(null);
@@ -3546,6 +3566,7 @@ export function App() {
     setTranscriptGeneration((generation) => generation + 1);
     setMessages([]);
     setLive("");
+    setLiveReasoning("");
     setQueue([]);
     setEditingQueueId(null);
     setEditingQueueText("");
@@ -4169,6 +4190,7 @@ export function App() {
       cursor.current = 0;
       setMessages([]);
       setLive("");
+      setLiveReasoning("");
       clearSubagentRoster();
       setThread(target);
       void chrome.storage.local.set({ thread: target });
@@ -8916,6 +8938,9 @@ export function App() {
             />
           ),
         )}
+        {liveReasoning ? (
+          <ReasoningRow key="live-reasoning" text={liveReasoning} live />
+        ) : null}
         {live ? (
           <article
             className="transcript__message transcript__message--assistant transcript__message--live"

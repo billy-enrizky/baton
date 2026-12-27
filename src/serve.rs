@@ -407,22 +407,50 @@ impl RemoteApprovals {
 const MAX_LIVE_TEXT_BYTES: usize = BatonStore::MAX_LIVE_TEXT_BYTES;
 
 #[derive(Default)]
+struct LiveReply {
+    text: String,
+    reasoning: String,
+    tool_started: bool,
+}
+
+#[derive(Default)]
 struct LiveReplies {
-    by_thread: std::collections::HashMap<String, String>,
+    by_thread: std::collections::HashMap<String, LiveReply>,
 }
 
 impl LiveReplies {
     fn append(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
-        entry.push_str(text);
-        crate::store::trim_live_text(entry);
+        if !entry.tool_started {
+            entry.reasoning.clear();
+        }
+        entry.text.push_str(text);
+        crate::store::trim_live_text(&mut entry.text);
+    }
+
+    fn append_reasoning(&mut self, thread_id: &str, text: &str) {
+        let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        entry.reasoning.push_str(text);
+        crate::store::trim_live_text(&mut entry.reasoning);
+    }
+
+    /// The runtime persists a pre-tool thought before the first answer delta
+    /// or tool start and sends that boundary event right after the write. Clear
+    /// the live copy there so polling does not show the stored row and the live
+    /// row twice; post-tool thoughts stay live until the turn-end write.
+    fn mark_tool_started(&mut self, thread_id: &str) {
+        let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        if !entry.tool_started {
+            entry.reasoning.clear();
+            entry.tool_started = true;
+        }
     }
 
     fn set(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
-        entry.clear();
-        entry.push_str(text);
-        crate::store::trim_live_text(entry);
+        entry.text.clear();
+        entry.text.push_str(text);
+        crate::store::trim_live_text(&mut entry.text);
     }
 
     fn clear(&mut self, thread_id: &str) {
@@ -432,8 +460,22 @@ impl LiveReplies {
     fn get(&self, thread_id: &str) -> Option<String> {
         self.by_thread
             .get(thread_id)
-            .filter(|text| !text.is_empty())
-            .cloned()
+            .filter(|reply| !reply.text.is_empty())
+            .map(|reply| reply.text.clone())
+    }
+
+    fn get_reasoning(&self, thread_id: &str) -> Option<String> {
+        self.by_thread
+            .get(thread_id)
+            .filter(|reply| !reply.reasoning.is_empty())
+            .map(|reply| reply.reasoning.clone())
+    }
+
+    /// Reads both live fields from one entry so a flush boundary cannot be
+    /// observed halfway, which would report neither the cleared reasoning nor
+    /// the answer that replaced it.
+    fn snapshot(&self, thread_id: &str) -> (Option<String>, Option<String>) {
+        (self.get(thread_id), self.get_reasoning(thread_id))
     }
 }
 
@@ -541,8 +583,8 @@ impl EngineLink {
         }
     }
 
-    pub fn live_text(&self, thread: &str) -> Option<String> {
-        self.live.lock().ok().and_then(|live| live.get(thread))
+    pub fn live_snapshot(&self, thread: &str) -> Option<(Option<String>, Option<String>)> {
+        self.live.lock().ok().map(|live| live.snapshot(thread))
     }
 
     fn clear_live(&self, thread: &str) {
@@ -843,11 +885,11 @@ impl EnginePool {
         crate::claim::installation_id(&home).unwrap_or_else(|| "unclaimed".into())
     }
 
-    fn live_text(
+    fn live_snapshot(
         &self,
         grant: Option<&crate::store::GrantSummary>,
         thread: &str,
-    ) -> Option<String> {
+    ) -> Option<(Option<String>, Option<String>)> {
         let state = self.inner.lock().ok()?;
         for (root, engine) in &state.engines {
             if grant
@@ -855,8 +897,10 @@ impl EnginePool {
             {
                 continue;
             }
-            if let Some(text) = engine.link.live_text(thread) {
-                return Some(text);
+            if let Some((text, reasoning)) = engine.link.live_snapshot(thread) {
+                if text.is_some() || reasoning.is_some() {
+                    return Some((text, reasoning));
+                }
             }
         }
         None
@@ -1098,6 +1142,16 @@ fn start_engine(
                                 ),
                             );
                         }
+                    }
+                }
+                crate::adapters::TurnEvent::ReasoningDelta { text } => {
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.append_reasoning(thread_id.as_str(), &text);
+                    }
+                }
+                crate::adapters::TurnEvent::ToolStarted { .. } => {
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.mark_tool_started(thread_id.as_str());
                     }
                 }
                 crate::adapters::TurnEvent::AssistantText { text } => {
@@ -8615,22 +8669,24 @@ fn messages(
                 "retry": rejection.retry,
             })
         });
-    let live = engine
-        .and_then(|pool| pool.live_text(grant, thread))
-        .map(|text| {
-            let model = rows
-                .last()
-                .and_then(|message| message.model.clone())
-                .or_else(|| row.current_model.clone());
-            json!({
-                "thread_id": thread,
-                "turn": rows.last().map(|message| message.turn).unwrap_or(0),
-                "provider": row.provider_key.as_str(),
-                "model": model,
-                "text": text,
-                "streaming": true,
-            })
-        });
+    let (live_text, live_reasoning) = engine
+        .and_then(|pool| pool.live_snapshot(grant, thread))
+        .unwrap_or((None, None));
+    let live = (live_text.is_some() || live_reasoning.is_some()).then(|| {
+        let model = rows
+            .last()
+            .and_then(|message| message.model.clone())
+            .or_else(|| row.current_model.clone());
+        json!({
+            "thread_id": thread,
+            "turn": rows.last().map(|message| message.turn).unwrap_or(0),
+            "provider": row.provider_key.as_str(),
+            "model": model,
+            "text": live_text.unwrap_or_default(),
+            "reasoning": live_reasoning,
+            "streaming": true,
+        })
+    });
     Ok(response(
         Value::Null,
         json!({
@@ -10596,8 +10652,19 @@ mod tests {
         assert!(text.bytes().all(|byte| byte == b'x'));
         live.set("thread", "final");
         assert_eq!(live.get("thread").as_deref(), Some("final"));
+        live.append_reasoning("thread", "weighing ");
+        live.append_reasoning("thread", "the parser");
+        assert_eq!(
+            live.get_reasoning("thread").as_deref(),
+            Some("weighing the parser")
+        );
+        live.append_reasoning("thread", &"y".repeat(MAX_LIVE_TEXT_BYTES + 32));
+        let reasoning = live.get_reasoning("thread").expect("live reasoning");
+        assert_eq!(reasoning.len(), MAX_LIVE_TEXT_BYTES);
+        assert_eq!(live.get("thread").as_deref(), Some("final"));
         live.clear("thread");
         assert!(live.get("thread").is_none());
+        assert!(live.get_reasoning("thread").is_none());
     }
 
     #[test]
@@ -10624,10 +10691,132 @@ mod tests {
         assert_eq!(page["result"]["live"]["streaming"], true);
         assert_eq!(page["result"]["live"]["provider"], "codex");
         assert_eq!(page["result"]["live"]["turn"], 1);
+        assert!(page["result"]["live"]["reasoning"].is_null());
         assert!(page["result"]["turn_started_at"].is_null());
         link.live.lock().unwrap().clear(&thread.id);
         let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert!(page["result"]["live"].is_null());
+    }
+
+    #[test]
+    fn live_replies_clear_pre_tool_reasoning_at_flush_boundaries() {
+        let mut live = LiveReplies::default();
+        live.append_reasoning("thread", "first thought");
+        live.append("thread", "answer");
+        assert_eq!(live.get("thread").as_deref(), Some("answer"));
+        assert!(
+            live.get_reasoning("thread").is_none(),
+            "the first answer delta persists the pre-tool thought and clears the live copy"
+        );
+
+        live.append_reasoning("thread", "second thought");
+        live.mark_tool_started("thread");
+        assert!(
+            live.get_reasoning("thread").is_none(),
+            "the first tool start persists the pre-tool thought and clears the live copy"
+        );
+
+        live.append_reasoning("thread", "post-tool thought");
+        live.append("thread", " more");
+        live.mark_tool_started("thread");
+        assert_eq!(
+            live.get_reasoning("thread").as_deref(),
+            Some("post-tool thought"),
+            "a post-tool thought stays live until the turn-end write"
+        );
+        assert_eq!(live.get("thread").as_deref(), Some("answer more"));
+
+        live.clear("thread");
+        live.append_reasoning("thread", "next turn thought");
+        live.append("thread", "next answer");
+        assert!(
+            live.get_reasoning("thread").is_none(),
+            "settlement resets the tool boundary for the next turn"
+        );
+    }
+
+    #[test]
+    fn live_replies_snapshot_reads_text_and_reasoning_together() {
+        let mut live = LiveReplies::default();
+        live.append_reasoning("thread", "first thought");
+        assert_eq!(
+            live.snapshot("thread"),
+            (None, Some("first thought".to_string()))
+        );
+        live.append("thread", "answer");
+        assert_eq!(live.snapshot("thread"), (Some("answer".to_string()), None));
+        live.mark_tool_started("thread");
+        live.append_reasoning("thread", "late thought");
+        live.append("thread", " more");
+        assert_eq!(
+            live.snapshot("thread"),
+            (
+                Some("answer more".to_string()),
+                Some("late thought".to_string())
+            )
+        );
+        assert_eq!(live.snapshot("other"), (None, None));
+    }
+
+    #[test]
+    fn messages_include_live_reasoning_before_the_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "question")
+            .unwrap();
+        let (pool, link, _receiver) = fake_pool_with_link(home.path(), work.path());
+        link.live
+            .lock()
+            .unwrap()
+            .append_reasoning(&thread.id, "weighing the parser");
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":21,"command":"messages","grant_id":"{}","secret":"{}","args":{{"thread":"{}"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "");
+        assert_eq!(page["result"]["live"]["reasoning"], "weighing the parser");
+        assert_eq!(page["result"]["live"]["streaming"], true);
+        link.live.lock().unwrap().append(&thread.id, "answer");
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "answer");
+        assert!(
+            page["result"]["live"]["reasoning"].is_null(),
+            "the persisted pre-tool thought is not repeated in the live row"
+        );
+        link.live.lock().unwrap().clear(&thread.id);
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert!(page["result"]["live"].is_null());
+    }
+
+    #[test]
+    fn messages_keep_post_tool_live_reasoning_beside_the_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "question")
+            .unwrap();
+        let (pool, link, _receiver) = fake_pool_with_link(home.path(), work.path());
+        {
+            let mut live = link.live.lock().unwrap();
+            live.mark_tool_started(&thread.id);
+            live.append_reasoning(&thread.id, "checking the loader");
+            live.append(&thread.id, "answer");
+        }
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":22,"command":"messages","grant_id":"{}","secret":"{}","args":{{"thread":"{}"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "answer");
+        assert_eq!(page["result"]["live"]["reasoning"], "checking the loader");
     }
 
     #[test]
@@ -10835,7 +11024,7 @@ mod tests {
         assert!(page["error"].is_null(), "{page}");
         assert!(receiver.try_recv().is_ok(), "the submit reaches the engine");
         assert_eq!(store.live_reply(&thread.id).unwrap(), None);
-        assert!(link.live_text(&thread.id).is_none());
+        assert_eq!(link.live_snapshot(&thread.id), Some((None, None)));
     }
 
     #[cfg(unix)]

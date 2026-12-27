@@ -40,6 +40,7 @@ const FOLLOW_UP_WAIT_MS = 15_000;
 const WORKER_ROLE_WORDS: Record<string, string> = {
   user: "Coordinator",
   assistant: "Worker",
+  reasoning: "Thought",
   shell: "Terminal",
   "shell-output": "Output",
   diff: "Changes",

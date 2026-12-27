@@ -22670,10 +22670,15 @@ fn compact_stored_messages(
     thread_id: &str,
     messages: &[(String, String)],
 ) -> Result<i64, String> {
-    if messages.len() < 4 {
+    let conversation: Vec<(String, String)> = messages
+        .iter()
+        .filter(|(role, _)| role != "reasoning")
+        .cloned()
+        .collect();
+    if conversation.len() < 4 {
         return Err("not enough conversation to compact".into());
     }
-    let summary = crate::memory::build_compact_summary(messages, 8000);
+    let summary = crate::memory::build_compact_summary(&conversation, 8000);
     store
         .lock()
         .unwrap()
@@ -31947,9 +31952,16 @@ fn latest_reasoning_heading(text: &str) -> Option<String> {
     heading
 }
 
+const REASONING_PREVIEW_CHARS: usize = 240;
+
+fn bound_reasoning_preview(text: &str) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&single_line, REASONING_PREVIEW_CHARS)
+}
+
 fn reasoning_preview(text: &str) -> String {
     if let Some(heading) = latest_reasoning_heading(text) {
-        return heading;
+        return bound_reasoning_preview(&heading);
     }
     let characters: Vec<(usize, char)> = text.char_indices().collect();
     let closes = ['"', '\'', '”', '’', ')', ']', '」', '』', '）'];
@@ -31971,10 +31983,10 @@ fn reasoning_preview(text: &str) -> String {
                 .get(next)
                 .map(|(index, _)| *index)
                 .unwrap_or(text.len());
-            return text[..end].trim_end().to_string();
+            return bound_reasoning_preview(text[..end].trim_end());
         }
     }
-    text.to_string()
+    bound_reasoning_preview(text)
 }
 
 fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review: &ReviewState) {
@@ -49341,6 +49353,21 @@ fn draw_secondary_body(
                 lines.extend(rendered.iter().cloned());
                 lines.push(Line::raw(" "));
             }
+            "reasoning" => {
+                lines.push(Line::styled(
+                    "thinking",
+                    Style::default()
+                        .fg(COLORS.muted)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for line in wrap_transcript_text(&reasoning_preview(&message.text), width) {
+                    lines.push(Line::styled(
+                        format!("  {line}"),
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
+                lines.push(Line::raw(" "));
+            }
             "user" => {
                 for line in wrap(&message.text) {
                     lines.push(Line::styled(
@@ -50210,6 +50237,23 @@ impl TuiState {
                             "… {} more lines. {expand_label} expands.",
                             rendered.len().saturating_sub(preview.len())
                         ),
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
+                all_lines.push(Line::from(vec![Span::raw(" ")]));
+                continue;
+            }
+            if message.role == "reasoning" {
+                last_assistant_label = None;
+                all_lines.push(Line::styled(
+                    "thinking",
+                    Style::default()
+                        .fg(COLORS.muted)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for line in wrap(&reasoning_preview(&message.text)) {
+                    all_lines.push(Line::styled(
+                        format!("  {line}"),
                         Style::default().fg(COLORS.muted),
                     ));
                 }
@@ -61157,6 +61201,38 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_preview_bounds_newline_heavy_and_multibyte_text() {
+        let steps = "step\n".repeat(200);
+        let preview = reasoning_preview(&steps);
+        assert_eq!(preview.chars().count(), REASONING_PREVIEW_CHARS);
+        assert!(preview.ends_with('…'), "{preview}");
+        assert!(!preview.contains('\n'), "{preview}");
+
+        let repeated = "思".repeat(500);
+        let preview = reasoning_preview(&repeated);
+        assert_eq!(preview.chars().count(), REASONING_PREVIEW_CHARS);
+        assert!(preview.ends_with('…'));
+
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let preview = reasoning_preview(&family.repeat(100));
+        assert!(preview.chars().count() <= REASONING_PREVIEW_CHARS);
+        assert!(preview.ends_with('…'));
+        let body = preview.trim_end_matches('…');
+        assert_eq!(body.chars().count() % family.chars().count(), 0);
+        assert!(!body.ends_with('\u{200D}'));
+
+        assert_eq!(reasoning_preview("no terminator yet"), "no terminator yet");
+    }
+
+    #[test]
+    fn reasoning_preview_bounds_a_long_heading() {
+        let heading = format!("**{}**\nBody", "h".repeat(300));
+        let preview = reasoning_preview(&heading);
+        assert_eq!(preview.chars().count(), REASONING_PREVIEW_CHARS);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
     fn reasoning_preview_shows_a_leading_heading() {
         assert_eq!(
             reasoning_preview("**Planning the change**\nRead the file"),
@@ -61247,6 +61323,34 @@ mod tests {
         assert!(state.reasoning_text.is_empty());
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(!text.contains("checking the parser"), "{text}");
+    }
+
+    #[test]
+    fn a_stored_reasoning_row_renders_its_preview_under_the_thinking_label() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "reasoning".to_string(),
+            provider: Some("codex".to_string()),
+            model: Some("default".to_string()),
+            text: "**Planning the change**\nRead the parser.".to_string(),
+            created_at: String::new(),
+        }];
+        let (lines, _, _) = state.transcript_static_lines(&[], 100);
+        let text = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("thinking"), "{text}");
+        assert!(text.contains("Planning the change"), "{text}");
+        assert!(!text.contains("Read the parser."), "{text}");
+        assert!(!text.contains("codex/default"), "{text}");
     }
 
     #[test]
@@ -90236,6 +90340,102 @@ exit 1
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].text, "compact");
         assert_eq!(state.history.len(), 2);
+    }
+
+    #[test]
+    fn stored_compaction_keeps_reasoning_out_of_the_summary_and_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        for turn in 1..=2 {
+            store
+                .lock()
+                .unwrap()
+                .add_message(&thread_id, turn, "user", Some("codex"), None, "hello")
+                .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .add_message(
+                    &thread_id,
+                    turn,
+                    "reasoning",
+                    Some("codex"),
+                    None,
+                    "PRIVATE_REASONING_TOKEN",
+                )
+                .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .add_message(
+                    &thread_id,
+                    turn,
+                    "assistant",
+                    Some("codex"),
+                    None,
+                    "hi there",
+                )
+                .unwrap();
+        }
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let messages: Vec<(String, String)> = state
+            .history
+            .iter()
+            .map(|message| (message.role.clone(), message.text.clone()))
+            .collect();
+        let turn =
+            compact_stored_messages(&store, &thread_id, &messages).expect("compaction succeeds");
+        assert_eq!(turn, 3);
+        let rows = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "compact");
+        assert!(rows[1].text.contains("hi there"));
+        assert!(!rows[1].text.contains("PRIVATE_REASONING_TOKEN"));
+
+        let (windowed, thread) = {
+            let store = store.lock().unwrap();
+            let windowed = crate::handoff::windowed_messages(&store, &thread_id, 0, &[], None)
+                .unwrap()
+                .expect("the summary is handoff context");
+            let thread = store.get_thread(&thread_id).unwrap().unwrap();
+            (windowed, thread)
+        };
+        assert!(windowed
+            .messages
+            .iter()
+            .all(|message| !message.text.contains("PRIVATE_REASONING_TOKEN")));
+        let preview = crate::handoff::preview_from_inputs(
+            &thread,
+            ProviderId::Codex,
+            "next",
+            crate::handoff::PreviewInputs {
+                messages: windowed.messages,
+                unseen: windowed.unseen,
+                omitted: windowed.omitted,
+                has_session: false,
+            },
+        );
+        assert!(!preview.payload.contains("PRIVATE_REASONING_TOKEN"));
+        assert!(preview.payload.contains("hi there"));
+
+        let too_short = vec![
+            ("user".to_string(), "hello".to_string()),
+            (
+                "reasoning".to_string(),
+                "PRIVATE_REASONING_TOKEN".to_string(),
+            ),
+            (
+                "reasoning".to_string(),
+                "another private thought".to_string(),
+            ),
+            ("assistant".to_string(), "hi there".to_string()),
+        ];
+        assert_eq!(
+            compact_stored_messages(&store, &thread_id, &too_short),
+            Err("not enough conversation to compact".into())
+        );
     }
 
     #[test]

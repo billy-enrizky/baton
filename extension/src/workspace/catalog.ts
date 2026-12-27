@@ -123,7 +123,7 @@ export type MessagesPage = {
   turn_started_at?: string | null;
   rejection?: TurnRejection | null;
   messages: Message[];
-  live: { text: string; streaming: boolean } | null;
+  live: { text: string; reasoning?: string | null; streaming: boolean } | null;
 };
 
 export type QueueEntry = {

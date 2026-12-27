@@ -211,6 +211,14 @@ for line in sys.stdin:
             subagent_activity("demo-worker-2", "Explore", "completed")
             subagent_activity("demo-worker-3", "Verify", "completed")
         edit()
+        if "reasoning sample" in prompt_text:
+            for piece in ("Weighing the parser first. ", "Checking the loader."):
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "item/reasoning/summaryTextDelta",
+                    "params": {"threadId": "demo-thread", "delta": piece},
+                })
+                time.sleep(float(os.environ.get("BATON_DEMO_REASONING_HOLD_SECONDS", "0.4")))
         if os.environ.get("BATON_DEMO_STREAM"):
             send({
                 "jsonrpc": "2.0",

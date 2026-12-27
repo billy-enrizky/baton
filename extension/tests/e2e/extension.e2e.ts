@@ -555,6 +555,7 @@ const forwardedEnv = {
   BATON_FOLDER_PICKER_COMMAND: `sh ${pickFolderScript}`,
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
+  BATON_DEMO_REASONING_HOLD_SECONDS: "1.2",
   BATON_DEMO_SLOW_SECONDS: "14",
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
   BATON_DEMO_WORKER_SECONDS: "10",
@@ -3287,6 +3288,76 @@ try {
     },
     undefined,
     { timeout: 5000 },
+  );
+
+  // Reasoning: a streamed thought shows a live Reasoning row, then a stored
+  // collapsible Thought row whose markdown body opens on click.
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Send prompt") === true,
+    undefined,
+    { timeout: 30000 },
+  );
+  await workspace.locator('textarea[name="prompt"]').fill("reasoning sample");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace
+    .locator('[data-reasoning-live="true"]')
+    .waitFor({ timeout: 15000 });
+  const liveReasoning = await workspace.evaluate(() => {
+    const row = document.querySelector<HTMLElement>('[data-reasoning-live="true"]');
+    return {
+      headline: row?.querySelector(".reasoning-row__headline")?.textContent ?? "",
+      body: row?.querySelector("[data-reasoning-body]")?.textContent ?? "",
+      expanded:
+        row
+          ?.querySelector('[data-action="toggle-reasoning"]')
+          ?.getAttribute("aria-expanded") ?? "",
+    };
+  });
+  if (liveReasoning.headline !== "Reasoning" || liveReasoning.expanded !== "true") {
+    throw new Error(`live reasoning row is not an open Reasoning row: ${JSON.stringify(liveReasoning)}`);
+  }
+  if (!liveReasoning.body.includes("Weighing the parser first.")) {
+    throw new Error(`live reasoning body did not stream: ${JSON.stringify(liveReasoning)}`);
+  }
+  await workspace
+    .locator('[data-reasoning-live="true"]')
+    .waitFor({ state: "detached", timeout: 30000 });
+  const reasoningRow = workspace.locator("[data-reasoning-row]").last();
+  await reasoningRow.waitFor({ timeout: 30000 });
+  const storedReasoning = await reasoningRow.evaluate((row) => ({
+    headline: row.querySelector(".reasoning-row__headline")?.textContent ?? "",
+    expanded:
+      row
+        .querySelector('[data-action="toggle-reasoning"]')
+        ?.getAttribute("aria-expanded") ?? "",
+    body: row.querySelector("[data-reasoning-body]")?.textContent ?? "",
+  }));
+  if (storedReasoning.headline !== "Thought" || storedReasoning.expanded !== "false") {
+    throw new Error(`stored reasoning row is not a closed Thought row: ${JSON.stringify(storedReasoning)}`);
+  }
+  if (storedReasoning.body !== "") {
+    throw new Error(`stored reasoning row started open: ${JSON.stringify(storedReasoning)}`);
+  }
+  await reasoningRow.locator('[data-action="toggle-reasoning"]').click();
+  const reasoningBody = reasoningRow.locator("[data-reasoning-body]");
+  await reasoningBody.waitFor({ timeout: 5000 });
+  const reasoningText = await reasoningBody.textContent();
+  if (
+    !reasoningText?.includes("Weighing the parser first.") ||
+    !reasoningText?.includes("Checking the loader.")
+  ) {
+    throw new Error(`stored reasoning body is incomplete: ${reasoningText}`);
+  }
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Send prompt") === true,
+    undefined,
+    { timeout: 30000 },
   );
 
   // Workspace rail, status bar, and thread switcher.
@@ -6505,10 +6576,29 @@ try {
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  // The sidebar list can render before the harness catalog does, and opening a
+  // thread before the catalog loads leaves the composer on the restored
+  // harness instead of the thread's provider.
+  await workspace.waitForFunction(
+    () =>
+      (document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-harness") ?? "") !== "",
+    undefined,
+    { timeout: 15000 },
+  );
   await workspace
     .locator('.sidebar .thread-row-wrap:has(.thread-row__provider:text-is("codex")) .thread-row')
     .first()
     .click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-harness") === "codex",
+    undefined,
+    { timeout: 15000 },
+  );
   const authBanner = workspace.locator("[data-auth-banner]");
   await authBanner.waitFor({ timeout: 15000 });
   if ((await authBanner.getAttribute("data-auth-banner")) !== "signed-out") {

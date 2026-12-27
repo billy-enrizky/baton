@@ -76,6 +76,10 @@
         <p>A returning harness receives only the turns it has not seen. Before a handoff leaves the thread, a preview shows the exact payload. Send it, skip it, or cancel.</p>
       </li>
       <li>
+        <h3>Switch profile, model, and effort in one flow.</h3>
+        <p>A harness can hold several named profiles, each with its own key, endpoint, and Codex profile. <code>/switch</code> walks harness, profile, model, and effort, and a cooling or signed-out profile moves new threads to the next usable one.</p>
+      </li>
+      <li>
         <h3>Run work in parallel, in git worktrees.</h3>
         <p>The planner splits a goal into independent tasks. Each worker gets its own branch under <code>baton/&lt;run&gt;/&lt;task&gt;</code>, so two workers can edit the same file without colliding.</p>
       </li>
@@ -89,7 +93,7 @@
       </li>
       <li>
         <h3>Fit the terminal you already use.</h3>
-        <p>Baton follows the terminal's light or dark background, parks the hidden cursor so IME input appears at the text, and paints a harness reply on screen in well under a second.</p>
+        <p>Baton follows the terminal's light or dark background, parks the hidden cursor so IME input appears at the text, paints headings, nested lists, tables, code, and diffs in distinct colors, and shows a harness reply on screen in well under a second.</p>
       </li>
     </ul>
   </section>

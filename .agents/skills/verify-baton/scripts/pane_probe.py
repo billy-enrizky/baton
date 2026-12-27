@@ -206,9 +206,17 @@ def main() -> int:
 
         os.write(master, b"/pane\r")
         if not wait_for_screen(
-            master, "pane | enter show", args.timeout, args.width, args.height, transcript
+            master,
+            "enter show  r rename  esc close",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
         ):
             raise RuntimeError("/pane did not open the picker")
+        # The picker opened on an Enter press, so the view-transition guard
+        # ignores a second Enter until the key is released or the window ends.
+        pump(master, 1.2, transcript)
         os.write(master, b"\r")
         if not wait_for_screen(
             master, "pane 1alpha prompt", args.timeout, args.width, args.height, transcript
@@ -312,9 +320,15 @@ def main() -> int:
             raise RuntimeError("/new did not add the third tab")
         os.write(master, b"/pane\r")
         if not wait_for_screen(
-            master, "pane | enter show", args.timeout, args.width, args.height, transcript
+            master,
+            "enter show  r rename  esc close",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
         ):
             raise RuntimeError("the third tab did not open the pane picker")
+        pump(master, 1.2, transcript)
         os.write(master, b"\r")
         if not wait_for_screen(
             master,

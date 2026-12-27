@@ -1781,6 +1781,31 @@ pub struct DiscoveredSkill {
     pub path: PathBuf,
     pub source: String,
     pub description: Option<String>,
+    /// Claude's `user-invocable: false`: the skill stays in the catalog but a
+    /// composer hides it and a `$name` mention stays literal.
+    pub user_invocable: bool,
+    /// Claude's `disable-model-invocation: true` or the `user-invocable-only`
+    /// override: Claude's Skill tool refuses it, so an earlier mention needs
+    /// the raw skill file path in the prompt.
+    pub user_invocation_only: bool,
+}
+
+/// The instructions file inside a skill directory, for the Claude dispatch
+/// fallback that names the file directly.
+pub fn skill_file_path(path: &Path) -> PathBuf {
+    let upper = path.join("SKILL.md");
+    if upper.is_file() {
+        upper
+    } else {
+        path.join("skill.md")
+    }
+}
+
+/// True when a Claude skill is agent-only (`user-invocable: false`). T3 hides
+/// such a skill from the composer and from dispatch while keeping it in the
+/// provider catalog.
+pub fn skill_hidden_from_user(skill: &DiscoveredSkill) -> bool {
+    skill.source == "claude" && !skill.user_invocable
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1794,19 +1819,34 @@ fn is_skill_dir(path: &Path) -> bool {
     path.join("SKILL.md").is_file() || path.join("skill.md").is_file()
 }
 
-/// Reads the frontmatter description from a skill file. Only the first few
-/// kilobytes are read, and only a single-line scalar is recognized.
-fn skill_description(path: &Path) -> Option<String> {
+/// The frontmatter fields Baton reads from one skill file. Only the first few
+/// kilobytes and the first 60 frontmatter lines are read.
+#[derive(Debug, PartialEq, Eq)]
+struct SkillMetadata {
+    description: Option<String>,
+    user_invocable: bool,
+    user_invocation_only: bool,
+}
+
+fn skill_metadata(path: &Path) -> SkillMetadata {
+    let mut metadata = SkillMetadata {
+        description: None,
+        user_invocable: true,
+        user_invocation_only: false,
+    };
     let file = if path.join("SKILL.md").is_file() {
         path.join("SKILL.md")
     } else {
         path.join("skill.md")
     };
-    let bytes = std::fs::read(&file).ok()?;
+    let Ok(bytes) = std::fs::read(&file) else {
+        return metadata;
+    };
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let mut lines = text.lines();
-    if lines.next()?.trim() != "---" {
-        return skill_body_description(text.lines());
+    if lines.next().map(str::trim) != Some("---") {
+        metadata.description = skill_body_description(text.lines());
+        return metadata;
     }
     let mut front = Vec::new();
     let mut closed = false;
@@ -1818,15 +1858,22 @@ fn skill_description(path: &Path) -> Option<String> {
         front.push(line);
     }
     if !closed {
-        return None;
+        return metadata;
     }
+    metadata.user_invocable =
+        crate::frontmatter::boolean_from_lines(&front, "user-invocable") != Some(false);
+    metadata.user_invocation_only =
+        crate::frontmatter::boolean_from_lines(&front, "disable-model-invocation") == Some(true);
     if let Some(value) = crate::frontmatter::value_from_lines(&front, "description") {
         let value = normalize_skill_description(&value);
         if !value.is_empty() {
-            return Some(value);
+            metadata.description = Some(value);
         }
     }
-    skill_body_description(lines)
+    if metadata.description.is_none() {
+        metadata.description = skill_body_description(lines);
+    }
+    metadata
 }
 
 fn normalize_skill_description(value: &str) -> String {
@@ -1891,11 +1938,15 @@ fn collect_skill_dirs(path: &Path, source: &str, depth: usize, skills: &mut Vec<
     }
     if is_skill_dir(path) {
         if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            let metadata = skill_metadata(path);
+            let claude = source == "claude";
             skills.push(DiscoveredSkill {
                 name: name.to_string(),
                 path: path.to_path_buf(),
                 source: source.to_string(),
-                description: skill_description(path),
+                description: metadata.description,
+                user_invocable: !claude || metadata.user_invocable,
+                user_invocation_only: claude && metadata.user_invocation_only,
             });
         }
         return;
@@ -2396,6 +2447,15 @@ fn scan_skill_roots_with_overrides(
     let mut skills = scan_skill_root(claude_root, "claude")
         .into_iter()
         .filter(|skill| !skill_turned_off(skill, overrides))
+        .map(|mut skill| {
+            if matches!(
+                overrides.get(&skill.name),
+                Some(SkillOverride::UserInvocableOnly)
+            ) {
+                skill.user_invocation_only = true;
+            }
+            skill
+        })
         .collect::<Vec<_>>();
     for skill in plugin_skills(settings_dir, cwd) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
@@ -2729,9 +2789,17 @@ fn scan_skills_with_extras_and_overrides(
 ) -> Vec<DiscoveredSkill> {
     let mut skills: Vec<DiscoveredSkill> = Vec::new();
     for (folder, source) in PROJECT_SKILL_FOLDERS {
-        for skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
+        for mut skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
             if skill_turned_off(&skill, overrides) {
                 continue;
+            }
+            if source == "claude"
+                && matches!(
+                    overrides.get(&skill.name),
+                    Some(SkillOverride::UserInvocableOnly)
+                )
+            {
+                skill.user_invocation_only = true;
             }
             if !skills.iter().any(|existing| existing.name == skill.name) {
                 skills.push(skill);
@@ -5179,6 +5247,95 @@ headers = { "X-Key" = "grok-header" }
             .map(|skill| skill.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["named", "user-only"]);
+    }
+
+    #[test]
+    fn frontmatter_invocation_keys_set_claude_flags_only() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            (
+                "agent-only",
+                "---\nname: agent-only\nuser-invocable: false # hide\n---\n",
+            ),
+            (
+                "manual",
+                "---\nname: manual\ndisable-model-invocation: yes\n---\n",
+            ),
+            ("plain", "---\nname: plain\n---\n"),
+        ] {
+            let path = claude.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), content).unwrap();
+        }
+        let codex_path = codex.path().join("codex-hidden");
+        std::fs::create_dir_all(&codex_path).unwrap();
+        std::fs::write(
+            codex_path.join("SKILL.md"),
+            "---\nname: codex-hidden\nuser-invocable: false\ndisable-model-invocation: true\n---\n",
+        )
+        .unwrap();
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let find = |name: &str| skills.iter().find(|skill| skill.name == name).unwrap();
+        assert!(!find("agent-only").user_invocable);
+        assert!(!find("agent-only").user_invocation_only);
+        assert!(skill_hidden_from_user(find("agent-only")));
+        assert_eq!(
+            skill_file_path(&find("agent-only").path),
+            claude.path().join("agent-only").join("SKILL.md")
+        );
+        assert!(find("manual").user_invocable);
+        assert!(find("manual").user_invocation_only);
+        assert!(!skill_hidden_from_user(find("manual")));
+        assert!(find("plain").user_invocable);
+        assert!(!find("plain").user_invocation_only);
+        assert!(find("codex-hidden").user_invocable);
+        assert!(!find("codex-hidden").user_invocation_only);
+        assert!(!skill_hidden_from_user(find("codex-hidden")));
+    }
+
+    #[test]
+    fn user_invocable_only_override_marks_the_scanned_skill_user_invocation_only() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "global-user-only", "SKILL.md");
+        skill(
+            &cwd.path().join(".claude").join("skills"),
+            "project-user-only",
+            "SKILL.md",
+        );
+        skill(codex.path(), "global-user-only", "SKILL.md");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"global-user-only": "user-invocable-only"}}),
+        );
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.json"),
+            serde_json::json!({
+                "skillOverrides": {"project-user-only": "user-invocable-only"}
+            }),
+        );
+
+        let skills =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        let find = |name: &str| skills.iter().find(|skill| skill.name == name).unwrap();
+        assert!(find("global-user-only").user_invocation_only);
+        assert!(find("project-user-only").user_invocation_only);
+        assert!(find("global-user-only").user_invocable);
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"global-user-only": "name-only"}}),
+        );
+        let skills =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        let find = |name: &str| skills.iter().find(|skill| skill.name == name).unwrap();
+        assert!(!find("global-user-only").user_invocation_only);
     }
 
     #[test]

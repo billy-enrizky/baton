@@ -38,6 +38,34 @@ pub fn scalar_value(value: &str) -> Option<String> {
     }
 }
 
+/// Reads a YAML 1.1 boolean scalar the way Claude Code reads skill
+/// frontmatter: quoted or plain true/false, the word forms YAML 1.1 accepts,
+/// the `1`/`0` numbers, and the explicit `!!bool` tag.
+pub fn boolean_value(value: &str) -> Option<bool> {
+    let value = untag_boolean(value.trim());
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "y" | "1" => Some(true),
+        "false" | "no" | "off" | "n" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn untag_boolean(value: &str) -> &str {
+    for tag in ["!!bool", "!<tag:yaml.org,2002:bool>"] {
+        if let Some(rest) = value.strip_prefix(tag) {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return rest.trim();
+            }
+        }
+    }
+    value
+}
+
+/// Reads a boolean key from the frontmatter block lines.
+pub fn boolean_from_lines(lines: &[&str], key: &str) -> Option<bool> {
+    boolean_value(&value_from_lines(lines, key)?)
+}
+
 /// Reads a key's scalar from a frontmatter block. The value may be inline,
 /// continue on indented lines, or use a folded (`>`) or literal (`|`) block.
 /// The key must start at column zero.
@@ -311,7 +339,7 @@ fn single_quoted(rest: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{scalar_value, value_from_lines};
+    use super::{boolean_from_lines, boolean_value, scalar_value, value_from_lines};
 
     #[test]
     fn an_unquoted_comment_needs_whitespace_before_the_hash() {
@@ -476,5 +504,53 @@ mod tests {
             assert_eq!(scalar_value(value), None, "{value:?}");
         }
         assert_eq!(scalar_value("\"\"").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn yaml_boolean_spellings_resolve() {
+        for (value, expected) in [
+            ("true", Some(true)),
+            ("TRUE", Some(true)),
+            ("yes", Some(true)),
+            ("on", Some(true)),
+            ("y", Some(true)),
+            ("1", Some(true)),
+            ("false", Some(false)),
+            ("False", Some(false)),
+            ("no", Some(false)),
+            ("off", Some(false)),
+            ("n", Some(false)),
+            ("0", Some(false)),
+            ("!!bool false", Some(false)),
+            ("!!bool true", Some(true)),
+            ("!<tag:yaml.org,2002:bool> false", Some(false)),
+            ("maybe", None),
+            ("", None),
+            ("!!boolean false", None),
+        ] {
+            assert_eq!(boolean_value(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn boolean_frontmatter_keys_strip_comments_and_quotes() {
+        let lines = [
+            "user-invocable: false # hide",
+            "disable-model-invocation: yes",
+            "quoted: \"off\"",
+            "tagged: !!bool false",
+            "missing:",
+            "plain: true",
+        ];
+        assert_eq!(boolean_from_lines(&lines, "user-invocable"), Some(false));
+        assert_eq!(
+            boolean_from_lines(&lines, "disable-model-invocation"),
+            Some(true)
+        );
+        assert_eq!(boolean_from_lines(&lines, "quoted"), Some(false));
+        assert_eq!(boolean_from_lines(&lines, "tagged"), Some(false));
+        assert_eq!(boolean_from_lines(&lines, "missing"), None);
+        assert_eq!(boolean_from_lines(&lines, "plain"), Some(true));
+        assert_eq!(boolean_from_lines(&lines, "absent"), None);
     }
 }

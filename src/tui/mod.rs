@@ -953,6 +953,7 @@ fn skills_picker_rows(
         .map_err(|error| format!("cannot read disabled skills: {error}"))?;
     let mut skills: Vec<SkillChoice> = sync::scan_skills_in_at(&cwd, &state.home)
         .into_iter()
+        .filter(|skill| !sync::skill_hidden_from_user(skill))
         .map(|skill| {
             let project = sync::is_project_skill(&cwd, &skill.path);
             let global_root = project
@@ -63852,6 +63853,54 @@ mod tests {
                 .iter()
                 .any(|skill| skill.name == "hidden-skill" && skill.project),
             "hidden project skill is still listed: {skills:?}"
+        );
+    }
+
+    #[test]
+    fn skills_command_hides_a_claude_skill_marked_user_invocable_false() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, frontmatter) in [
+            (
+                "agent-only",
+                "---\nname: agent-only\nuser-invocable: false\n---\n",
+            ),
+            ("kept-skill", "---\nname: kept-skill\n---\n"),
+        ] {
+            let path = home.path().join(".claude").join("skills").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), frontmatter).unwrap();
+        }
+        let codex = home.path().join(".codex").join("skills").join("codex-only");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(
+            codex.join("SKILL.md"),
+            "---\nname: codex-only\nuser-invocable: false\n---\n",
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/skills");
+        let Overlay::SkillsPicker { skills, .. } = &state.overlay else {
+            panic!("expected the skills picker");
+        };
+        assert!(
+            skills
+                .iter()
+                .any(|skill| skill.name == "kept-skill" && skill.project),
+            "kept project skill missing: {skills:?}"
+        );
+        assert!(
+            !skills
+                .iter()
+                .any(|skill| skill.name == "agent-only" && skill.source == "claude"),
+            "agent-only Claude skill is still listed: {skills:?}"
+        );
+        assert!(
+            skills
+                .iter()
+                .any(|skill| skill.name == "codex-only" && skill.source == "codex"),
+            "a Codex skill's user-invocable key must not hide it: {skills:?}"
         );
     }
 

@@ -1,5 +1,16 @@
 use crate::types::ProviderId;
 
+/// A Claude skill the composer knows about. `path` is the instructions file
+/// inside the skill directory: Claude's Skill tool refuses a
+/// `user_invocation_only` skill, so an earlier mention names that file
+/// directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchSkill {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub user_invocation_only: bool,
+}
+
 #[derive(Debug)]
 struct Mention {
     start: usize,
@@ -31,7 +42,7 @@ fn blockquote_line(line: &str) -> bool {
     spaces <= 3 && line.as_bytes().get(spaces) == Some(&b'>')
 }
 
-fn known_mentions(prompt: &str, known: &[String]) -> Vec<Mention> {
+fn known_mentions(prompt: &str, known: &[DispatchSkill]) -> Vec<Mention> {
     let characters = prompt.char_indices().collect::<Vec<_>>();
     let blockquoted = blockquote_line_ranges(prompt);
     let mut blockquote_index = 0usize;
@@ -83,7 +94,7 @@ fn known_mentions(prompt: &str, known: &[String]) -> Vec<Mention> {
         {
             continue;
         }
-        if known.iter().any(|known| known == name) {
+        if known.iter().any(|known| known.name == name) {
             mentions.push(Mention {
                 start: characters[index].0,
                 end: name_end_byte,
@@ -94,27 +105,56 @@ fn known_mentions(prompt: &str, known: &[String]) -> Vec<Mention> {
     mentions
 }
 
-pub fn rewrite_claude_prompt(prompt: &str, known: &[String]) -> String {
+pub fn rewrite_claude_prompt(prompt: &str, known: &[DispatchSkill]) -> String {
     rewrite_claude_prompt_from(prompt, known, 0)
 }
 
-pub fn rewrite_claude_prompt_from(prompt: &str, known: &[String], mentions_from: usize) -> String {
-    let Some(last) = known_mentions(prompt, known)
+pub fn rewrite_claude_prompt_from(
+    prompt: &str,
+    known: &[DispatchSkill],
+    mentions_from: usize,
+) -> String {
+    let mentions = known_mentions(prompt, known)
         .into_iter()
-        .rev()
-        .find(|mention| mention.start >= mentions_from)
-    else {
+        .filter(|mention| mention.start >= mentions_from)
+        .collect::<Vec<_>>();
+    let Some(last) = mentions.last() else {
         return prompt.to_string();
     };
-    let before = prompt[..last.start].trim_end();
+    // Claude expands only the trailing skill natively. An earlier mention of a
+    // `disable-model-invocation` skill or a `user-invocable-only` override is
+    // refused by Claude's Skill tool, so name the instructions file directly
+    // once, the way T3's `planClaudeSkillDispatch` does.
+    let mut before = String::with_capacity(last.start);
+    let mut cursor = 0usize;
+    let mut annotated = vec![last.name.as_str()];
+    for mention in &mentions[..mentions.len() - 1] {
+        let skill = known.iter().find(|skill| skill.name == mention.name);
+        before.push_str(&prompt[cursor..mention.start]);
+        match skill {
+            Some(skill)
+                if skill.user_invocation_only && !annotated.contains(&mention.name.as_str()) =>
+            {
+                annotated.push(mention.name.as_str());
+                before.push_str(&format!(
+                    "/{} [The user invoked this skill. Follow the instructions at: {}]",
+                    skill.name,
+                    skill.path.display()
+                ));
+            }
+            _ => before.push_str(&prompt[mention.start..mention.end]),
+        }
+        cursor = mention.end;
+    }
+    before.push_str(&prompt[cursor..last.start]);
+    let ends_with_newline = prompt[..last.start].ends_with('\n');
+    let before = before.trim_end();
     let after = prompt[last.end..].trim_start();
     let arguments = match (before.is_empty(), after.is_empty()) {
         (true, true) => String::new(),
         (true, false) => after.to_string(),
         (false, true) => before.to_string(),
-        (false, false) if prompt[..last.start].ends_with('\n') => {
-            format!("{before}\n{after}")
-        }
+        (false, false) if ends_with_newline => format!("{before}\n{after}"),
         (false, false) => format!("{before} {after}"),
     };
     if arguments.is_empty() {
@@ -158,8 +198,12 @@ pub fn prompt_for_provider_at(
     }
     let known = crate::sync::scan_skills_in(cwd)
         .into_iter()
-        .filter(|skill| skill.source == "claude")
-        .map(|skill| skill.name)
+        .filter(|skill| skill.source == "claude" && !crate::sync::skill_hidden_from_user(skill))
+        .map(|skill| DispatchSkill {
+            name: skill.name,
+            path: crate::sync::skill_file_path(&skill.path),
+            user_invocation_only: skill.user_invocation_only,
+        })
         .collect::<Vec<_>>();
     rewrite_claude_prompt_from(prompt, &known, mentions_from)
 }
@@ -195,6 +239,17 @@ pub fn current_message(prompt: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named(names: &[&str]) -> Vec<DispatchSkill> {
+        names
+            .iter()
+            .map(|name| DispatchSkill {
+                name: (*name).to_string(),
+                path: std::path::PathBuf::from(format!("/skills/{name}/SKILL.md")),
+                user_invocation_only: false,
+            })
+            .collect()
+    }
 
     fn project_skill(cwd: &std::path::Path, name: &str) {
         let path = cwd.join(".claude").join("skills").join(name);
@@ -233,7 +288,7 @@ mod tests {
 
     #[test]
     fn claude_rewrites_a_known_mention_to_a_leading_command() {
-        let known = vec!["review".to_string()];
+        let known = named(&["review"]);
         assert_eq!(
             rewrite_claude_prompt("please $review this change", &known),
             "/review please this change"
@@ -246,7 +301,7 @@ mod tests {
 
     #[test]
     fn unknown_mid_word_punctuation_and_digit_only_mentions_are_ignored() {
-        let known = vec!["review".to_string(), "123".to_string()];
+        let known = named(&["review", "123"]);
         assert_eq!(
             rewrite_claude_prompt("please $unknown this", &known),
             "please $unknown this"
@@ -267,7 +322,7 @@ mod tests {
 
     #[test]
     fn blockquoted_skill_mentions_are_not_dispatched() {
-        let known = vec!["review".to_string()];
+        let known = named(&["review"]);
         for quoted in [
             "> $review this reply",
             "   > $review this reply",
@@ -286,7 +341,7 @@ mod tests {
 
     #[test]
     fn a_real_mention_after_a_blockquote_still_dispatches() {
-        let known = vec!["review".to_string()];
+        let known = named(&["review"]);
         let prompt = "> please $review this reply\n\nnow $review the diff";
         assert_eq!(
             rewrite_claude_prompt(prompt, &known),
@@ -296,7 +351,7 @@ mod tests {
 
     #[test]
     fn a_blockquoted_mention_does_not_hide_an_earlier_real_mention() {
-        let known = vec!["review".to_string()];
+        let known = named(&["review"]);
         let prompt = "please $review this\n> quoted $review";
         assert_eq!(
             rewrite_claude_prompt(prompt, &known),
@@ -306,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_handoff_history_mention_does_not_dispatch_through_a_quoted_current_message() {
-        let known = vec!["review".to_string()];
+        let known = named(&["review"]);
         let prompt = "history $review\n> quoted $review";
         let current_start = prompt.find("> quoted").unwrap();
         assert_eq!(
@@ -333,7 +388,7 @@ mod tests {
 
     #[test]
     fn the_last_known_mention_wins_and_earlier_mentions_stay_in_arguments() {
-        let known = vec!["alpha".to_string(), "beta".to_string()];
+        let known = named(&["alpha", "beta"]);
         assert_eq!(
             rewrite_claude_prompt("first $alpha then $beta", &known),
             "/beta first $alpha then"
@@ -342,7 +397,7 @@ mod tests {
 
     #[test]
     fn handoff_history_mentions_before_the_current_message_are_ignored() {
-        let known = vec!["old".to_string(), "new".to_string()];
+        let known = named(&["old", "new"]);
         let prompt = "history $old\ncurrent $new";
         let current_start = prompt.find("current $new").unwrap();
         assert_eq!(
@@ -357,7 +412,7 @@ mod tests {
         assert_eq!(current_message(&prompt), "continue");
         let current_start = prompt.find(current_message(&prompt)).unwrap();
         assert_eq!(
-            rewrite_claude_prompt_from(&prompt, &["review".to_string()], current_start),
+            rewrite_claude_prompt_from(&prompt, &named(&["review"]), current_start),
             prompt
         );
     }
@@ -368,7 +423,7 @@ mod tests {
         assert_eq!(current_message(prompt), prompt);
         let current_start = prompt.find(current_message(prompt)).unwrap();
         assert!(
-            rewrite_claude_prompt_from(prompt, &["review".to_string()], current_start)
+            rewrite_claude_prompt_from(prompt, &named(&["review"]), current_start)
                 .starts_with("/review ")
         );
     }
@@ -379,7 +434,7 @@ mod tests {
         assert_eq!(current_message(&prompt), "continue");
         let current_start = prompt.find(current_message(&prompt)).unwrap();
         assert_eq!(
-            rewrite_claude_prompt_from(&prompt, &["review".to_string()], current_start),
+            rewrite_claude_prompt_from(&prompt, &named(&["review"]), current_start),
             prompt
         );
     }
@@ -437,6 +492,123 @@ mod tests {
                 cwd.path()
             ),
             "/overridden-demo please this"
+        );
+    }
+
+    #[test]
+    fn a_skill_marked_user_invocable_false_stays_literal() {
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = cwd.path().join(".claude/skills/agent-only");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: agent-only\nuser-invocable: false # hide\n---\n",
+        )
+        .unwrap();
+        project_skill(cwd.path(), "user-can-run");
+        assert_eq!(
+            prompt_for_provider_from_in(
+                ProviderId::Claude,
+                "please $agent-only this",
+                None,
+                cwd.path()
+            ),
+            "please $agent-only this"
+        );
+        let prompt = "please $agent-only then $user-can-run this";
+        assert_eq!(
+            prompt_for_provider_from_in(ProviderId::Claude, prompt, None, cwd.path()),
+            "/user-can-run please $agent-only then this"
+        );
+    }
+
+    #[test]
+    fn a_disable_model_invocation_mention_earlier_than_the_trailing_skill_names_its_file() {
+        let cwd = tempfile::tempdir().unwrap();
+        let alpha = cwd.path().join(".claude/skills/alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::write(
+            alpha.join("SKILL.md"),
+            "---\nname: alpha\ndisable-model-invocation: yes\n---\n",
+        )
+        .unwrap();
+        project_skill(cwd.path(), "beta");
+        let path = alpha.join("SKILL.md");
+        assert_eq!(
+            prompt_for_provider_from_in(
+                ProviderId::Claude,
+                "first $alpha then $beta",
+                None,
+                cwd.path()
+            ),
+            format!(
+                "/beta first /alpha [The user invoked this skill. Follow the instructions at: {}] then",
+                path.display()
+            )
+        );
+        assert_eq!(
+            prompt_for_provider_from_in(ProviderId::Claude, "please $alpha now", None, cwd.path()),
+            "/alpha please now"
+        );
+        assert_eq!(
+            prompt_for_provider_from_in(
+                ProviderId::Claude,
+                "first $alpha and $alpha then $beta",
+                None,
+                cwd.path()
+            ),
+            format!(
+                "/beta first /alpha [The user invoked this skill. Follow the instructions at: {}] and $alpha then",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_user_invocable_only_override_annotates_an_earlier_mention() {
+        let cwd = tempfile::tempdir().unwrap();
+        project_skill(cwd.path(), "alpha");
+        project_skill(cwd.path(), "beta");
+        let settings = cwd.path().join(".claude").join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"skillOverrides":{"alpha":"user-invocable-only"}}"#,
+        )
+        .unwrap();
+        let path = cwd.path().join(".claude/skills/alpha/SKILL.md");
+        assert_eq!(
+            prompt_for_provider_from_in(
+                ProviderId::Claude,
+                "first $alpha then $beta",
+                None,
+                cwd.path()
+            ),
+            format!(
+                "/beta first /alpha [The user invoked this skill. Follow the instructions at: {}] then",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn a_handoff_history_mention_is_not_annotated() {
+        let known = vec![
+            DispatchSkill {
+                name: "alpha".to_string(),
+                path: std::path::PathBuf::from("/skills/alpha/SKILL.md"),
+                user_invocation_only: true,
+            },
+            DispatchSkill {
+                name: "beta".to_string(),
+                path: std::path::PathBuf::from("/skills/beta/SKILL.md"),
+                user_invocation_only: false,
+            },
+        ];
+        let prompt = "history $alpha\ncurrent $beta";
+        let current_start = prompt.find("current $beta").unwrap();
+        assert_eq!(
+            rewrite_claude_prompt_from(prompt, &known, current_start),
+            "/beta history $alpha\ncurrent"
         );
     }
 }

@@ -470,6 +470,13 @@ impl LiveReplies {
             .filter(|reply| !reply.reasoning.is_empty())
             .map(|reply| reply.reasoning.clone())
     }
+
+    /// Reads both live fields from one entry so a flush boundary cannot be
+    /// observed halfway, which would report neither the cleared reasoning nor
+    /// the answer that replaced it.
+    fn snapshot(&self, thread_id: &str) -> (Option<String>, Option<String>) {
+        (self.get(thread_id), self.get_reasoning(thread_id))
+    }
 }
 
 /// The handle a socket client uses to submit work to the host engine.
@@ -576,15 +583,8 @@ impl EngineLink {
         }
     }
 
-    pub fn live_text(&self, thread: &str) -> Option<String> {
-        self.live.lock().ok().and_then(|live| live.get(thread))
-    }
-
-    pub fn live_reasoning(&self, thread: &str) -> Option<String> {
-        self.live
-            .lock()
-            .ok()
-            .and_then(|live| live.get_reasoning(thread))
+    pub fn live_snapshot(&self, thread: &str) -> Option<(Option<String>, Option<String>)> {
+        self.live.lock().ok().map(|live| live.snapshot(thread))
     }
 
     fn clear_live(&self, thread: &str) {
@@ -885,11 +885,11 @@ impl EnginePool {
         crate::claim::installation_id(&home).unwrap_or_else(|| "unclaimed".into())
     }
 
-    fn live_text(
+    fn live_snapshot(
         &self,
         grant: Option<&crate::store::GrantSummary>,
         thread: &str,
-    ) -> Option<String> {
+    ) -> Option<(Option<String>, Option<String>)> {
         let state = self.inner.lock().ok()?;
         for (root, engine) in &state.engines {
             if grant
@@ -897,27 +897,10 @@ impl EnginePool {
             {
                 continue;
             }
-            if let Some(text) = engine.link.live_text(thread) {
-                return Some(text);
-            }
-        }
-        None
-    }
-
-    fn live_reasoning(
-        &self,
-        grant: Option<&crate::store::GrantSummary>,
-        thread: &str,
-    ) -> Option<String> {
-        let state = self.inner.lock().ok()?;
-        for (root, engine) in &state.engines {
-            if grant
-                .is_some_and(|grant| !crate::grants::allows_project(&grant.project_allowlist, root))
-            {
-                continue;
-            }
-            if let Some(text) = engine.link.live_reasoning(thread) {
-                return Some(text);
+            if let Some((text, reasoning)) = engine.link.live_snapshot(thread) {
+                if text.is_some() || reasoning.is_some() {
+                    return Some((text, reasoning));
+                }
             }
         }
         None
@@ -8686,8 +8669,9 @@ fn messages(
                 "retry": rejection.retry,
             })
         });
-    let live_text = engine.and_then(|pool| pool.live_text(grant, thread));
-    let live_reasoning = engine.and_then(|pool| pool.live_reasoning(grant, thread));
+    let (live_text, live_reasoning) = engine
+        .and_then(|pool| pool.live_snapshot(grant, thread))
+        .unwrap_or((None, None));
     let live = (live_text.is_some() || live_reasoning.is_some()).then(|| {
         let model = rows
             .last()
@@ -10752,6 +10736,29 @@ mod tests {
     }
 
     #[test]
+    fn live_replies_snapshot_reads_text_and_reasoning_together() {
+        let mut live = LiveReplies::default();
+        live.append_reasoning("thread", "first thought");
+        assert_eq!(
+            live.snapshot("thread"),
+            (None, Some("first thought".to_string()))
+        );
+        live.append("thread", "answer");
+        assert_eq!(live.snapshot("thread"), (Some("answer".to_string()), None));
+        live.mark_tool_started("thread");
+        live.append_reasoning("thread", "late thought");
+        live.append("thread", " more");
+        assert_eq!(
+            live.snapshot("thread"),
+            (
+                Some("answer more".to_string()),
+                Some("late thought".to_string())
+            )
+        );
+        assert_eq!(live.snapshot("other"), (None, None));
+    }
+
+    #[test]
     fn messages_include_live_reasoning_before_the_answer() {
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -11017,7 +11024,7 @@ mod tests {
         assert!(page["error"].is_null(), "{page}");
         assert!(receiver.try_recv().is_ok(), "the submit reaches the engine");
         assert_eq!(store.live_reply(&thread.id).unwrap(), None);
-        assert!(link.live_text(&thread.id).is_none());
+        assert_eq!(link.live_snapshot(&thread.id), Some((None, None)));
     }
 
     #[cfg(unix)]

@@ -687,6 +687,7 @@ struct ReasoningSink<'a> {
     turn: i64,
     key: &'a str,
     model: &'a str,
+    secrets: &'a [String],
 }
 
 impl ReasoningSink<'_> {
@@ -696,11 +697,14 @@ impl ReasoningSink<'_> {
             text.clear();
             return Ok(());
         }
+        // Per-event redaction cannot see a secret split across two deltas, so
+        // the assembled buffer is scrubbed again before it is persisted.
+        let clean = crate::redact::redact(trimmed, self.secrets);
         if after_tool {
             self.late
                 .lock()
                 .map_err(|_| anyhow::anyhow!("reasoning queue lock poisoned"))?
-                .push(trimmed.to_string());
+                .push(clean.into_owned());
         } else {
             let store = self
                 .store
@@ -712,7 +716,7 @@ impl ReasoningSink<'_> {
                 "reasoning",
                 Some(self.key),
                 Some(self.model),
-                trimmed,
+                clean.as_ref(),
             )?;
         }
         text.clear();
@@ -2914,6 +2918,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             turn,
             key: key_for_forwarder.as_str(),
             model: &model_for_forwarder,
+            secrets: &secrets_for_forwarder,
         };
         for mut event in event_receiver {
             // Redaction can rewrite a secret inside a goal name, but the store
@@ -10194,6 +10199,7 @@ mod tests {
             turn: 1,
             key: "codex",
             model: "m",
+            secrets: &[],
         };
         let mut text = "kept thought".to_string();
         let error = sink
@@ -10207,6 +10213,47 @@ mod tests {
         assert_eq!(
             late.lock().unwrap().as_slice(),
             ["kept thought".to_string()]
+        );
+    }
+
+    #[test]
+    fn reasoning_sink_redacts_a_secret_split_across_deltas() {
+        use super::*;
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let secrets = crate::redact::collect(["sk-test-example1234"]);
+        let late = Arc::new(Mutex::new(Vec::new()));
+        let sink = ReasoningSink {
+            store: &store,
+            late: &late,
+            turn: 1,
+            key: "codex",
+            model: "m",
+            secrets: &secrets,
+        };
+        // Two deltas "sk-test-" and "example1234" both pass per-event
+        // redaction; the assembled buffer is what persistence must scrub.
+        let mut text = "using sk-test-example1234 now".to_string();
+        sink.flush(false, &thread.id, &mut text).unwrap();
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "reasoning");
+        assert_eq!(messages[0].text, "using [redacted] now");
+        let mut late_text = "late sk-test-example1234".to_string();
+        sink.flush(true, &thread.id, &mut late_text).unwrap();
+        assert_eq!(
+            late.lock().unwrap().as_slice(),
+            ["late [redacted]".to_string()]
         );
     }
 

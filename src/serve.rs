@@ -8144,13 +8144,66 @@ fn project_root(
     Ok((thread, cwd, args))
 }
 
+/// Resolves a read-only project root from an explicit thread or a bare cwd.
+fn project_root_or_cwd(
+    store: &BatonStore,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> std::result::Result<(std::path::PathBuf, Map<String, Value>), Value> {
+    let args = match value.get("args") {
+        Some(Value::Object(args)) => args.clone(),
+        _ => {
+            return Err(error_response(
+                id,
+                "malformed_line",
+                "queue args must be an object",
+            ))
+        }
+    };
+    if args.contains_key("thread") {
+        let (_thread, cwd, args) = project_root(store, grant, id, value)?;
+        return Ok((cwd, args));
+    }
+    let raw = args
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty());
+    let raw = match raw {
+        Some(cwd) => std::path::PathBuf::from(cwd),
+        None => match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(error) => return Err(error_response(id.clone(), "internal", error.to_string())),
+        },
+    };
+    let cwd = match std::fs::canonicalize(&raw) {
+        Ok(cwd) if cwd.is_dir() => cwd,
+        _ => {
+            return Err(error_response(
+                id,
+                "wrong_project",
+                format!("{} is not a directory", raw.display()),
+            ))
+        }
+    };
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return Err(error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        ));
+    }
+    Ok((cwd, args))
+}
+
 fn files_request(
     store: &BatonStore,
     grant: &crate::store::GrantSummary,
     id: Value,
     value: &Value,
 ) -> Value {
-    let (_thread, cwd, args) = match project_root(store, grant, id.clone(), value) {
+    let (cwd, args) = match project_root_or_cwd(store, grant, id.clone(), value) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -8159,7 +8212,7 @@ fn files_request(
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(100)
-        .clamp(1, 500) as usize;
+        .clamp(1, 5000) as usize;
     let include_ignored = args
         .get("include_ignored")
         .and_then(Value::as_bool)
@@ -8192,7 +8245,7 @@ fn grep_request(
     id: Value,
     value: &Value,
 ) -> Value {
-    let (_thread, cwd, args) = match project_root(store, grant, id.clone(), value) {
+    let (cwd, args) = match project_root_or_cwd(store, grant, id.clone(), value) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -8252,7 +8305,7 @@ fn file_read_request(
     id: Value,
     value: &Value,
 ) -> Value {
-    let (_thread, cwd, args) = match project_root(store, grant, id.clone(), value) {
+    let (cwd, args) = match project_root_or_cwd(store, grant, id.clone(), value) {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -16229,6 +16282,74 @@ exit 1
                 .iter()
                 .any(|found| found["path"] == "src/main.rs" && found["line"] == 1));
         }
+    }
+
+    #[test]
+    fn files_search_and_read_accept_a_cwd_without_a_thread() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        if crate::doctor::find_executable("rg").is_some() {
+            let files = files_request(
+                &store,
+                &read.summary,
+                json!(1),
+                &json!({"args": {"cwd": dir.path(), "query": ""}}),
+            );
+            assert_eq!(files["ok"], true, "{files}");
+            assert!(files["result"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == "src/main.rs"));
+            let grep = grep_request(
+                &store,
+                &read.summary,
+                json!(2),
+                &json!({"args": {"cwd": dir.path(), "query": "fn main"}}),
+            );
+            assert_eq!(grep["ok"], true, "{grep}");
+            assert!(grep["result"]["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|found| found["path"] == "src/main.rs" && found["line"] == 1));
+        }
+        let read_file = file_read_request(
+            &store,
+            &read.summary,
+            json!(3),
+            &json!({"args": {"cwd": dir.path(), "path": "src/main.rs"}}),
+        );
+        assert_eq!(read_file["ok"], true, "{read_file}");
+        assert!(read_file["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fn main"));
+
+        let mut request = GrantRequest::new(vec![Scope::Read]);
+        request.project_allowlist = vec![home.path().to_string_lossy().to_string()];
+        let scoped = mint(&store, home.path(), &request).unwrap();
+        let denied = files_request(
+            &store,
+            &scoped.summary,
+            json!(4),
+            &json!({"args": {"cwd": dir.path(), "query": ""}}),
+        );
+        assert_eq!(denied["ok"], false, "{denied}");
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        let missing = file_read_request(
+            &store,
+            &scoped.summary,
+            json!(5),
+            &json!({"args": {"cwd": dir.path().join("nope"), "path": "src/main.rs"}}),
+        );
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert_eq!(missing["error"]["code"], "wrong_project", "{missing}");
     }
 
     #[cfg(unix)]

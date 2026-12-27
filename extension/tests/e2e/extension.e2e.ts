@@ -3698,8 +3698,17 @@ try {
   // Mermaid math: $$...$$ labels typeset through the lazy KaTeX chunk into
   // MathML inside foreignObject; diagrams without math never load KaTeX.
   await waitForSendState(workspace, "ready");
+  const assistantCountBeforeMermaidMath = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
   await promptInput.fill("mermaid math");
   await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    (count) =>
+      document.querySelectorAll('.transcript article[data-role="assistant"]').length > count,
+    assistantCountBeforeMermaidMath,
+    { timeout: 30000 },
+  );
   const mathArticle = workspace
     .locator('.transcript article[data-role="assistant"]')
     .last();
@@ -3784,6 +3793,165 @@ try {
     await workspace.setViewportSize({ width: 1448, height: 1018 });
     await mathBlock.scrollIntoViewIfNeeded();
     await workspace.screenshot({ path: process.env.BATON_E2E_MERMAID_MATH_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  // Markdown prose math: $...$, \(...\), $$...$$, \[...\], and a math
+  // fence typeset through the lazy KaTeX chunk; prices, shell variables, code,
+  // and invalid TeX stay readable.
+  await waitForSendState(workspace, "ready");
+  const assistantCountBeforeProseMath = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await promptInput.fill("math sample");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    (count) =>
+      document.querySelectorAll('.transcript article[data-role="assistant"]').length > count,
+    assistantCountBeforeProseMath,
+    { timeout: 30000 },
+  );
+  const proseMathArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  await proseMathArticle.locator("[data-baton-math]").first().waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  const proseMathToggle = proseMathArticle.locator(".message-body__toggle");
+  if (
+    (await proseMathToggle.count()) > 0 &&
+    (await proseMathToggle.first().getAttribute("aria-expanded")) !== "true"
+  ) {
+    await proseMathToggle.first().click();
+    await workspace.waitForFunction(
+      () => {
+        const articles = document.querySelectorAll(
+          '.transcript article[data-role="assistant"]',
+        );
+        const last = articles[articles.length - 1];
+        return (
+          last?.querySelector(".message-body__content")?.getAttribute("data-collapsed") !==
+          "true"
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+  }
+  let proseMathReady = true;
+  try {
+    await workspace.waitForFunction(
+      () => {
+        const articles = document.querySelectorAll(
+          '.transcript article[data-role="assistant"]',
+        );
+        const last = articles[articles.length - 1];
+        const spans = last?.querySelectorAll("[data-baton-math]") ?? [];
+        const invalid = last?.querySelectorAll('[data-math-typeset="invalid"]') ?? [];
+        return (
+          spans.length === 6 &&
+          invalid.length === 1 &&
+          last?.querySelectorAll(".md-math--typeset .katex").length === 5
+        );
+      },
+      undefined,
+      { timeout: 30000 },
+    );
+  } catch (error) {
+    proseMathReady = false;
+    const diagnostic = await proseMathArticle.evaluate((article) => {
+      const spans = Array.from(article.querySelectorAll<HTMLElement>("[data-baton-math]"));
+      return {
+        spans: spans.length,
+        states: spans.map((span) => ({
+          state: span.dataset.mathTypeset ?? null,
+          display: span.dataset.mathDisplay ?? null,
+          className: span.className,
+          source: (span.dataset.mathSource ?? "").slice(0, 80),
+          text: (span.textContent ?? "").slice(0, 80),
+          html: span.innerHTML.slice(0, 160),
+        })),
+        katex: article.querySelectorAll(".katex").length,
+        articleText: (article.textContent ?? "").slice(0, 400),
+      };
+    });
+    throw new Error(
+      `prose math did not finish typesetting: ${JSON.stringify({ diagnostic, error: String(error) })}`,
+    );
+  }
+  if (!proseMathReady) throw new Error("prose math did not finish typesetting");
+  const proseMath = await proseMathArticle.evaluate((article) => {
+    const spans = Array.from(article.querySelectorAll<HTMLElement>("[data-baton-math]"));
+    const display = spans.filter((span) => span.classList.contains("md-math--display"));
+    const invalid = spans.filter((span) => span.dataset.mathTypeset === "invalid");
+    const katex = article.querySelector<HTMLElement>(".md-math--typeset .katex");
+    const mathml = article.querySelector<HTMLElement>(".md-math--typeset .katex-mathml");
+    return {
+      spans: spans.length,
+      typeset: spans.filter((span) => span.dataset.mathTypeset === "true").length,
+      display: display.length,
+      displayScroll: display.every((span) => getComputedStyle(span).overflowX === "auto"),
+      displayKeyboard: display.every(
+        (span) =>
+          span.getAttribute("aria-label") === "Scroll display equation" &&
+          span.getAttribute("tabindex") === "0",
+      ),
+      katex: article.querySelectorAll(".md-math--typeset .katex").length,
+      katexHtml: article.querySelectorAll(".md-math--typeset .katex-html").length,
+      mathml: article.querySelectorAll(".md-math--typeset .katex-mathml math").length,
+      msup: article.querySelectorAll(".md-math--typeset msup").length,
+      mfrac: article.querySelectorAll(".md-math--typeset mfrac").length,
+      munderover: article.querySelectorAll(".md-math--typeset munderover").length,
+      katexFont: katex ? getComputedStyle(katex).fontFamily : "",
+      mathmlHidden: mathml ? getComputedStyle(mathml).overflow === "hidden" : false,
+      invalidText: invalid.map((span) => span.textContent ?? "").join(""),
+      text: article.textContent ?? "",
+      codeText: Array.from(article.querySelectorAll("code"), (code) => code.textContent ?? "").join("\n"),
+      mathInCode: article.querySelectorAll("code [data-baton-math]").length,
+    };
+  });
+  if (
+    proseMath.spans !== 6 ||
+    proseMath.typeset !== 5 ||
+    proseMath.display !== 3 ||
+    !proseMath.displayScroll ||
+    !proseMath.displayKeyboard
+  ) {
+    throw new Error(`prose math did not keep its display wrappers: ${JSON.stringify(proseMath)}`);
+  }
+  if (
+    proseMath.katex !== 5 ||
+    proseMath.katexHtml !== 5 ||
+    proseMath.mathml !== 5 ||
+    proseMath.msup < 1 ||
+    proseMath.mfrac < 2 ||
+    proseMath.munderover < 1
+  ) {
+    throw new Error(`prose math did not typeset to KaTeX HTML and MathML: ${JSON.stringify(proseMath)}`);
+  }
+  if (!proseMath.katexFont.includes("KaTeX_Main") || !proseMath.mathmlHidden) {
+    throw new Error(`KaTeX stylesheet did not apply: ${JSON.stringify(proseMath)}`);
+  }
+  if (
+    !proseMath.invalidText.includes("\\notacommand{x}") ||
+    !proseMath.text.includes("$5 and $10") ||
+    !proseMath.text.includes("$HOME,$PATH") ||
+    proseMath.mathInCode !== 0 ||
+    !proseMath.codeText.includes("$x$")
+  ) {
+    throw new Error(`prose math altered prices, shell text, or code: ${JSON.stringify(proseMath)}`);
+  }
+  if (process.env.BATON_E2E_MARKDOWN_MATH_SCREENSHOT) {
+    const screenshotPath = process.env.BATON_E2E_MARKDOWN_MATH_SCREENSHOT;
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await proseMathArticle.scrollIntoViewIfNeeded();
+    await workspace.screenshot({ path: screenshotPath });
+    await proseMathArticle.evaluate((article) => {
+      article
+        .querySelector<HTMLElement>(".md-math--display")
+        ?.scrollIntoView({ block: "center" });
+    });
+    await workspace.screenshot({ path: screenshotPath.replace(/\.png$/i, "-display.png") });
     if (previous) await workspace.setViewportSize(previous);
   }
 

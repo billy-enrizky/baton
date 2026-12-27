@@ -413,6 +413,22 @@ for line in sys.stdin:
                 '  B --> C["$$\\sum_{i=1}^{n} i$$"]\n'
                 "```"
             )
+        if "math sample" in prompt_text:
+            final_text = (
+                "Here is prose math with prices and shell variables left alone.\n\n"
+                "Inline $E = mc^2$ and \\(y_1\\), then display:\n\n"
+                "$$\n"
+                "\\frac{a}{b}\n"
+                "$$\n\n"
+                "\\[\n"
+                "\\sum_{i=1}^{n} i\n"
+                "\\]\n\n"
+                "```math\n"
+                "\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n"
+                "```\n\n"
+                "It costs $5 and $10. Set $HOME,$PATH before running. Use `$x$` in code.\n\n"
+                "Invalid: $\\notacommand{x}$."
+            )
         if "code sample" in prompt_text:
             final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
             final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"

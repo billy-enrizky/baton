@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { renderMarkdown } from "./markdown";
+import { typesetMathInElement } from "./mathTypeset";
 import { RichBlock } from "./RichBlock";
 import { splitRichBlocks } from "./richBlocks";
 import { sanitizeHtml } from "./sanitize";
@@ -72,6 +73,11 @@ export function MessageBody({
           ),
     [live, sanitize, text],
   );
+
+  useEffect(() => {
+    if (live) return;
+    void typesetMathInElement(bodyRef.current);
+  }, [live, rendered]);
 
   useEffect(() => {
     const element = bodyRef.current;

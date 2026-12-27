@@ -15,6 +15,7 @@ import {
   languageForPath,
 } from "./fileView";
 import { renderMarkdown } from "./markdown";
+import { typesetMathInElement } from "./mathTypeset";
 import { sanitizeHtml } from "./sanitize";
 
 type FileViewerProps = {
@@ -29,6 +30,7 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
   const [rendered, setRendered] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
+  const markdownRef = useRef<HTMLDivElement>(null);
   const lineCount = fileLineCount(preview.text);
   const markdown = isMarkdownPath(preview.path);
   const html = useMemo(
@@ -39,6 +41,11 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
     () => (markdown && rendered ? renderMarkdown(preview.text, sanitizeHtml) : ""),
     [markdown, rendered, preview.text],
   );
+
+  useEffect(() => {
+    if (!markdown || !rendered) return;
+    void typesetMathInElement(markdownRef.current);
+  }, [markdown, markdownHtml, rendered]);
 
   useEffect(
     () => () => {
@@ -138,6 +145,7 @@ export function FileViewer({ preview, busy = false, onClose, onReload }: FileVie
       ) : null}
       {markdown && rendered ? (
         <div
+          ref={markdownRef}
           className="file-viewer__markdown message-body__markdown"
           data-file-markdown
           dangerouslySetInnerHTML={{ __html: markdownHtml }}

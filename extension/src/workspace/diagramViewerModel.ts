@@ -9,6 +9,7 @@ export const DIAGRAM_VIEWER_FIT_PADDING = 24;
 export const DIAGRAM_VIEWER_WHEEL_DELTA_CAP = 100;
 export const DIAGRAM_VIEWER_WHEEL_SENSITIVITY = 150;
 export const DIAGRAM_VIEWER_FALLBACK_SIZE = { width: 640, height: 360 } as const;
+export const DIAGRAM_VIEWER_DRAG_SLOP = 4;
 
 export type DiagramViewerSize = { width: number; height: number };
 
@@ -128,4 +129,41 @@ export function diagramKeyboardAction(event: {
   if (event.key === "-" || event.key === "_") return "zoom-out";
   if (event.key === "0") return "fit";
   return null;
+}
+
+/// The frame is centered with `margin: auto`, so its origin sits at half the
+/// leftover space on each axis and collapses to zero once it outgrows the stage.
+export function diagramFrameOrigin(
+  stage: DiagramViewerSize,
+  frame: DiagramViewerSize,
+): { x: number; y: number } {
+  return {
+    x: Math.max(0, (stage.width - frame.width) / 2),
+    y: Math.max(0, (stage.height - frame.height) / 2),
+  };
+}
+
+/// Scroll offsets that keep the diagram point under `point` fixed across a zoom
+/// change, accounting for the centered frame moving as its size changes.
+export function diagramZoomScroll(
+  stage: DiagramViewerSize,
+  scroll: { left: number; top: number },
+  point: { x: number; y: number },
+  previous: DiagramViewerSize,
+  next: DiagramViewerSize,
+): { left: number; top: number } {
+  const oldOrigin = diagramFrameOrigin(stage, previous);
+  const newOrigin = diagramFrameOrigin(stage, next);
+  const fractionX =
+    previous.width > 0 ? (scroll.left + point.x - oldOrigin.x) / previous.width : 0;
+  const fractionY =
+    previous.height > 0 ? (scroll.top + point.y - oldOrigin.y) / previous.height : 0;
+  return {
+    left: Math.max(0, fractionX * next.width + newOrigin.x - point.x),
+    top: Math.max(0, fractionY * next.height + newOrigin.y - point.y),
+  };
+}
+
+export function diagramPointerMoved(dx: number, dy: number): boolean {
+  return Math.hypot(dx, dy) > DIAGRAM_VIEWER_DRAG_SLOP;
 }

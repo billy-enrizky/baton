@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DIAGRAM_VIEWER_DRAG_SLOP,
   DIAGRAM_VIEWER_FALLBACK_SIZE,
   DIAGRAM_VIEWER_MAX_ZOOM,
   DIAGRAM_VIEWER_MIN_ZOOM,
@@ -7,10 +8,13 @@ import {
   clampDiagramZoom,
   diagramContentSize,
   diagramFitScale,
+  diagramFrameOrigin,
   diagramKeyboardAction,
+  diagramPointerMoved,
   diagramScaledSize,
   diagramZoomBounds,
   diagramZoomPercent,
+  diagramZoomScroll,
   parseDiagramViewBox,
   stepDiagramZoom,
   wheelDiagramZoom,
@@ -117,5 +121,53 @@ describe("diagram viewer model", () => {
     expect(diagramKeyboardAction(key("+", { ctrlKey: true }))).toBeNull();
     expect(diagramKeyboardAction(key("0", { altKey: true }))).toBeNull();
     expect(diagramKeyboardAction(key("a"))).toBeNull();
+  });
+
+  test("centers the frame and keeps the pointer's diagram point fixed across zoom", () => {
+    const stage = { width: 1000, height: 1000 };
+    expect(diagramFrameOrigin(stage, { width: 800, height: 400 })).toEqual({ x: 100, y: 300 });
+    expect(diagramFrameOrigin(stage, { width: 1200, height: 400 })).toEqual({ x: 0, y: 300 });
+
+    // A centered 800 px frame grows to 1558 px around the stage center.
+    expect(
+      diagramZoomScroll(
+        stage,
+        { left: 0, top: 0 },
+        { x: 500, y: 500 },
+        { width: 800, height: 800 },
+        { width: 1558, height: 1558 },
+      ),
+    ).toEqual({ left: 279, top: 279 });
+
+    // Zooming out of an overflowing frame keeps the point under the pointer.
+    expect(
+      diagramZoomScroll(
+        stage,
+        { left: 800, top: 0 },
+        { x: 500, y: 500 },
+        { width: 2000, height: 1000 },
+        { width: 1600, height: 800 },
+      ),
+    ).toEqual({ left: 540, top: 0 });
+
+    // A frame that still fits stays unscrolled and centered.
+    expect(
+      diagramZoomScroll(
+        stage,
+        { left: 0, top: 0 },
+        { x: 500, y: 500 },
+        { width: 400, height: 400 },
+        { width: 500, height: 500 },
+      ),
+    ).toEqual({ left: 0, top: 0 });
+  });
+
+  test("treats a press within the drag slop as a click, not a pan", () => {
+    expect(DIAGRAM_VIEWER_DRAG_SLOP).toBe(4);
+    expect(diagramPointerMoved(0, 0)).toBe(false);
+    expect(diagramPointerMoved(3, 0)).toBe(false);
+    expect(diagramPointerMoved(4, 0)).toBe(false);
+    expect(diagramPointerMoved(0, 5)).toBe(true);
+    expect(diagramPointerMoved(3, 3)).toBe(true);
   });
 });

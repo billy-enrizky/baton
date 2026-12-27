@@ -7,9 +7,11 @@ import {
   diagramContentSize,
   diagramFitScale,
   diagramKeyboardAction,
+  diagramPointerMoved,
   diagramScaledSize,
   diagramZoomBounds,
   diagramZoomPercent,
+  diagramZoomScroll,
   stepDiagramZoom,
   wheelDiagramZoom,
   type DiagramViewerSize,
@@ -58,6 +60,12 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
     top: number;
   } | null>(null);
   const pendingScrollRef = useRef<{ zoom: number; left: number; top: number } | null>(null);
+  const pressRef = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    onStage: boolean;
+  } | null>(null);
   const [viewport, setViewport] = useState<DiagramViewerSize>({ width: 0, height: 0 });
   const [zoom, setZoom] = useState(1);
   const [dragging, setDragging] = useState(false);
@@ -79,6 +87,27 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
       document.body.style.overflow = previousOverflow;
     };
   }, []);
+
+  useEffect(() => {
+    setZoom((current) => clampDiagramZoom(current, fitScale));
+  }, [fitScale]);
+
+  useEffect(() => {
+    const guard = (event: KeyboardEvent) => {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const target = event.target as Node | null;
+      if (target && typeof target.nodeType === "number" && dialog.contains(target)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+        return;
+      }
+      event.stopImmediatePropagation();
+    };
+    window.addEventListener("keydown", guard, true);
+    return () => window.removeEventListener("keydown", guard, true);
+  }, [onClose]);
 
   useLayoutEffect(() => {
     const stage = stageRef.current;
@@ -121,12 +150,15 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
     if (!stage || clamped === zoom) return;
     const x = point?.x ?? stage.clientWidth / 2;
     const y = point?.y ?? stage.clientHeight / 2;
-    const ratio = clamped / zoom;
-    pendingScrollRef.current = {
-      zoom: clamped,
-      left: Math.max(0, (stage.scrollLeft + x) * ratio - x),
-      top: Math.max(0, (stage.scrollTop + y) * ratio - y),
-    };
+    const nextScaled = diagramScaledSize(content, fitScale, clamped);
+    const offset = diagramZoomScroll(
+      { width: stage.clientWidth, height: stage.clientHeight },
+      { left: stage.scrollLeft, top: stage.scrollTop },
+      { x, y },
+      scaled,
+      nextScaled,
+    );
+    pendingScrollRef.current = { zoom: clamped, left: offset.left, top: offset.top };
     setZoom(clamped);
   }
 
@@ -157,8 +189,16 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
   });
 
   function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
     const stage = stageRef.current;
-    if (event.button !== 0 || !stage || !pannable) return;
+    if (!stage) return;
+    pressRef.current = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      onStage: event.target === event.currentTarget,
+    };
+    if (!pannable) return;
     dragRef.current = {
       pointerId: event.pointerId,
       x: event.clientX,
@@ -190,6 +230,20 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
     }
     dragRef.current = null;
     setDragging(false);
+  }
+
+  function onPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    const press = pressRef.current;
+    pressRef.current = null;
+    endDrag(event);
+    if (!press || press.pointerId !== event.pointerId) return;
+    const moved = diagramPointerMoved(event.clientX - press.x, event.clientY - press.y);
+    if (press.onStage && !moved) onClose();
+  }
+
+  function onPointerCancel(event: ReactPointerEvent<HTMLDivElement>) {
+    pressRef.current = null;
+    endDrag(event);
   }
 
   function onKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
@@ -259,7 +313,7 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
             data-action="diagram-zoom-out"
             aria-label="Zoom out"
             title="Zoom out"
-            disabled={zoom <= bounds.min}
+            aria-disabled={zoom <= bounds.min}
             onClick={() => applyZoom(stepDiagramZoom(zoom, -1, fitScale))}
           >
             <ZoomOutIcon aria-hidden width={14} height={14} />
@@ -273,7 +327,7 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
             data-action="diagram-zoom-in"
             aria-label="Zoom in"
             title="Zoom in"
-            disabled={zoom >= bounds.max}
+            aria-disabled={zoom >= bounds.max}
             onClick={() => applyZoom(stepDiagramZoom(zoom, 1, fitScale))}
           >
             <ZoomInIcon aria-hidden width={14} height={14} />
@@ -284,7 +338,7 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
             data-action="diagram-fit"
             aria-label="Fit to screen"
             title="Fit to screen"
-            disabled={zoom === 1}
+            aria-disabled={zoom === 1}
             onClick={() => applyZoom(1)}
           >
             <SizeIcon aria-hidden width={14} height={14} />
@@ -308,13 +362,10 @@ export function DiagramViewer({ svg, fallbackSize = null, type = null, onClose }
         data-diagram-stage
         data-diagram-pannable={pannable ? "true" : "false"}
         data-diagram-dragging={dragging ? "true" : "false"}
-        onMouseDown={(event) => {
-          if (event.target === event.currentTarget) onClose();
-        }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerCancel}
         onLostPointerCapture={endDrag}
       >
         <div

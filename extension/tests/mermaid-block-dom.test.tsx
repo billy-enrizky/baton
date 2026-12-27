@@ -195,6 +195,24 @@ function press(element: Element, key: string) {
   element.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true }));
 }
 
+function pointer(
+  element: Element,
+  type: "pointerdown" | "pointermove" | "pointerup",
+  x: number,
+  y: number,
+) {
+  element.dispatchEvent(
+    new dom.window.PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX: x,
+      clientY: y,
+      button: 0,
+      pointerId: 1,
+    }),
+  );
+}
+
 describe("diagram viewer DOM", () => {
   test("expands into a full-window viewer with zoom controls and closes on Escape", async () => {
     const root = createRoot(document.getElementById("root")!);
@@ -234,11 +252,15 @@ describe("diagram viewer DOM", () => {
     expect(document.querySelector("[data-diagram-zoom]")?.textContent).toBe("100%");
 
     const fit = document.querySelector<HTMLButtonElement>("[data-action='diagram-fit']")!;
-    expect(fit.disabled).toBe(true);
-    await act(async () => click(zoomIn));
+    expect(fit.getAttribute("aria-disabled")).toBe("true");
     expect(fit.disabled).toBe(false);
+    await act(async () => click(zoomIn));
+    expect(fit.getAttribute("aria-disabled")).toBe("false");
+    fit.focus();
     await act(async () => click(fit));
     expect(document.querySelector("[data-diagram-zoom]")?.textContent).toBe("100%");
+    expect(document.activeElement).toBe(fit);
+    expect(fit.getAttribute("aria-disabled")).toBe("true");
 
     await act(async () => press(dialog!, "+"));
     expect(document.querySelector("[data-diagram-zoom]")?.textContent).toBe("125%");
@@ -263,7 +285,23 @@ describe("diagram viewer DOM", () => {
 
     const stage = document.querySelector<HTMLElement>("[data-diagram-stage]")!;
     await act(async () => {
-      stage.dispatchEvent(new dom.window.MouseEvent("mousedown", { bubbles: true }));
+      pointer(stage, "pointerdown", 5, 5);
+      pointer(stage, "pointerup", 5, 5);
+    });
+    expect(document.querySelector("[data-diagram-viewer]")).toBeNull();
+
+    // A press that drags across the stage pans instead of closing.
+    await act(async () => click(canvas));
+    const draggedStage = document.querySelector<HTMLElement>("[data-diagram-stage]")!;
+    await act(async () => {
+      pointer(draggedStage, "pointerdown", 10, 10);
+      pointer(draggedStage, "pointermove", 40, 40);
+      pointer(draggedStage, "pointerup", 40, 40);
+    });
+    expect(document.querySelector("[data-diagram-viewer]")).not.toBeNull();
+    await act(async () => {
+      pointer(draggedStage, "pointerdown", 5, 5);
+      pointer(draggedStage, "pointerup", 5, 5);
     });
     expect(document.querySelector("[data-diagram-viewer]")).toBeNull();
 
@@ -308,6 +346,38 @@ describe("diagram viewer DOM", () => {
     expect(document.querySelector("[data-action='expand-mermaid']")).toBeNull();
     await act(async () => click(toggle));
     expect(document.querySelector("[data-action='expand-mermaid']")).not.toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  test("keeps window shortcuts out while the dialog is open and closes on Escape from body", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(<MermaidBlock source={"flowchart LR\n  A --> B"} engine={readyEngine()} />);
+    });
+    const expand = document.querySelector<HTMLButtonElement>("[data-action='expand-mermaid']")!;
+    await act(async () => click(expand));
+    expect(document.querySelector("[data-diagram-viewer]")).not.toBeNull();
+    const seen: string[] = [];
+    const listener = (event: Event) => seen.push((event as KeyboardEvent).key);
+    dom.window.addEventListener("keydown", listener);
+    await act(async () => {
+      document.body.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", {
+          key: "k",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(seen).toEqual([]);
+    await act(async () => {
+      document.body.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector("[data-diagram-viewer]")).toBeNull();
+    dom.window.removeEventListener("keydown", listener);
     await act(async () => root.unmount());
   });
 });

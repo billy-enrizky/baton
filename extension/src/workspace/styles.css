@@ -9688,12 +9688,12 @@ button:active:not(:disabled) {
   background: var(--border);
 }
 
-.diagram-viewer .icon-button:disabled {
+.diagram-viewer .icon-button[aria-disabled="true"] {
   opacity: 0.4;
   cursor: default;
 }
 
-.diagram-viewer .icon-button:disabled:hover {
+.diagram-viewer .icon-button[aria-disabled="true"]:hover {
   background: transparent;
   color: var(--muted);
 }

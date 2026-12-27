@@ -681,6 +681,36 @@ fn rank_candidates_with_recent(
         .collect()
 }
 
+fn path_ends_at_segment(path: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let Some(start) = path.len().checked_sub(query.len()) else {
+        return false;
+    };
+    (start == 0 || path.as_bytes()[start - 1] == b'/') && path.ends_with(query)
+}
+
+/// True when the loaded inventory already holds an exact filename or path-suffix match.
+pub fn has_exact_path_match(entries: &[String], query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    entries.iter().any(|path| {
+        let lower = path.to_lowercase();
+        lower.rsplit('/').next().is_some_and(|name| name == query)
+            || path_ends_at_segment(&lower, &query)
+    })
+}
+
+/// True when a path satisfies the same substring or subsequence terms as ranking.
+pub fn path_matches_query(path: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    let tokens = query.split_whitespace().collect::<Vec<_>>();
+    matches_any(path, &tokens)
+}
+
 fn rank_key(
     path: &str,
     query: &str,
@@ -693,21 +723,29 @@ fn rank_key(
         3
     } else if name == query {
         0
-    } else if name.starts_with(query) {
+    } else if path == query || path_ends_at_segment(&path, query) {
         1
-    } else if tokens.iter().all(|token| name.contains(token)) {
+    } else if name.starts_with(query) {
         2
-    } else if tokens.iter().all(|token| path.contains(token)) {
+    } else if tokens.iter().all(|token| name.contains(token)) {
         3
-    } else if tokens.iter().all(|token| is_subsequence(token, &name)) {
+    } else if tokens.iter().all(|token| path.contains(token))
+        && tokens
+            .iter()
+            .any(|token| path_ends_at_segment(&path, token))
+    {
         4
-    } else if tokens.iter().all(|token| is_subsequence(token, &path)) {
+    } else if tokens.iter().all(|token| path.contains(token)) {
         5
-    } else {
+    } else if tokens.iter().all(|token| is_subsequence(token, &name)) {
         6
+    } else if tokens.iter().all(|token| is_subsequence(token, &path)) {
+        7
+    } else {
+        8
     };
     let recency = recent.get(&path).copied().unwrap_or(usize::MAX);
-    let length = if score >= 4 { path.chars().count() } else { 0 };
+    let length = if score >= 6 { path.chars().count() } else { 0 };
     (score, recency, length, path)
 }
 
@@ -868,6 +906,35 @@ mod tests {
             Some("pmod"),
         );
         assert_eq!(ranked, vec!["pmod.rs", "pm_o_d.rs"]);
+    }
+
+    #[test]
+    fn exact_path_suffix_and_path_end_outrank_longer_names() {
+        let ranked = rank_candidates(
+            vec![
+                "aaa/default.ini.example".to_string(),
+                "zzz/default.ini".to_string(),
+            ],
+            Some("default.ini"),
+        );
+        assert_eq!(ranked, vec!["zzz/default.ini", "aaa/default.ini.example"]);
+
+        let entries = vec![
+            "aaa/config/default.ini.example".to_string(),
+            "zzz/config/default.ini".to_string(),
+        ];
+        assert_eq!(
+            rank_candidates(entries.clone(), Some("config/default.ini")),
+            vec!["zzz/config/default.ini", "aaa/config/default.ini.example"]
+        );
+        assert_eq!(
+            rank_candidates(entries.clone(), Some("config default.ini")),
+            vec!["zzz/config/default.ini", "aaa/config/default.ini.example"]
+        );
+        assert!(has_exact_path_match(&entries, "default.ini"));
+        assert!(has_exact_path_match(&entries, "config/default.ini"));
+        assert!(!has_exact_path_match(&entries, "missing.ini"));
+        assert!(has_exact_path_match(&entries, ""));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 use ratatui::Terminal;
 use std::collections::VecDeque;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -1082,6 +1083,12 @@ enum FilesPickerEvent {
     Loaded {
         request: u64,
         base_query: String,
+        result: Result<crate::files::FileListing, String>,
+    },
+    Searched {
+        request: u64,
+        search: u64,
+        query: String,
         result: Result<crate::files::FileListing, String>,
     },
 }
@@ -2649,6 +2656,7 @@ enum WorktreeCleanupEvent {
 }
 
 const FILES_PICKER_LIMIT: usize = crate::files::MAX_FILES;
+const FILES_PICKER_SEARCH_DEBOUNCE: Duration = Duration::from_millis(120);
 const FILE_REF_LIMIT: usize = crate::files::MAX_FILES;
 const FILE_REF_SUGGESTIONS: usize = 8;
 const FILE_REF_DIRECTORY_SUGGESTIONS: usize = 4;
@@ -3202,6 +3210,9 @@ pub struct TuiState {
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
+    files_picker_searching: bool,
+    files_picker_search_query: String,
+    files_picker_search_token: Arc<AtomicU64>,
     worktree_picker_sender: std::sync::mpsc::Sender<WorktreePickerEvent>,
     worktree_picker_receiver: std::sync::mpsc::Receiver<WorktreePickerEvent>,
     worktree_picker_request: u64,
@@ -3717,6 +3728,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         files_picker_sender,
         files_picker_receiver,
         files_picker_request: 0,
+        files_picker_searching: false,
+        files_picker_search_query: String::new(),
+        files_picker_search_token: Arc::new(AtomicU64::new(0)),
         worktree_picker_sender,
         worktree_picker_receiver,
         worktree_picker_request: 0,
@@ -9863,6 +9877,117 @@ fn files_filter_indices(entries: &[String], query: &str, recent: &[String]) -> V
     crate::files::ranked_indices_with_recent(entries, query, recent)
 }
 
+fn files_picker_needs_full_tree_search(
+    entries: &[String],
+    query: &str,
+    truncated: bool,
+    loading: bool,
+) -> bool {
+    !loading
+        && truncated
+        && !query.trim().is_empty()
+        && !crate::files::has_exact_path_match(entries, query)
+}
+
+fn cancel_files_picker_search(state: &mut TuiState) {
+    if state.files_picker_searching {
+        state
+            .files_picker_search_token
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    state.files_picker_searching = false;
+    state.files_picker_search_query.clear();
+}
+
+fn maybe_start_files_picker_search(state: &mut TuiState) {
+    let (request, query, truncated, loading) = match &state.overlay {
+        Overlay::FilesPicker {
+            request,
+            query,
+            truncated,
+            loading,
+            ..
+        } => (*request, query.clone(), *truncated, *loading),
+        _ => return,
+    };
+    let (filter, _) = split_line_target(&query);
+    let needs_search = match &state.overlay {
+        Overlay::FilesPicker { entries, .. } => {
+            files_picker_needs_full_tree_search(entries, &filter, truncated, loading)
+        }
+        _ => false,
+    };
+    if !needs_search {
+        cancel_files_picker_search(state);
+        return;
+    }
+    if state.files_picker_searching && state.files_picker_search_query == filter {
+        return;
+    }
+    let recent = match &state.overlay {
+        Overlay::FilesPicker { recent, .. } => recent.clone(),
+        _ => return,
+    };
+    let search = state
+        .files_picker_search_token
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    state.files_picker_searching = true;
+    state.files_picker_search_query = filter.clone();
+    let token = Arc::clone(&state.files_picker_search_token);
+    let cwd = state.thread.cwd.clone();
+    let include_ignored = state.files_picker_include_ignored;
+    let sender = state.files_picker_sender.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(FILES_PICKER_SEARCH_DEBOUNCE);
+        if token.load(Ordering::SeqCst) != search {
+            return;
+        }
+        let options = crate::files::FileOptions {
+            query: Some(filter.as_str()),
+            limit: FILES_PICKER_LIMIT,
+            include_ignored,
+            recent: &recent,
+        };
+        let result = crate::files::list_files(std::path::Path::new(&cwd), options)
+            .map_err(|error| error.to_string());
+        let _ = sender.send(FilesPickerEvent::Searched {
+            request,
+            search,
+            query: filter,
+            result,
+        });
+    });
+}
+
+fn merge_files_picker_matches(entries: &mut Vec<String>, mut matches: Vec<String>, query: &str) {
+    let mut seen = entries
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>();
+    matches.retain(|path| seen.insert(path.clone()));
+    if matches.is_empty() {
+        return;
+    }
+    entries.append(&mut matches);
+    if entries.len() > FILES_PICKER_LIMIT {
+        let overflow = entries.len() - FILES_PICKER_LIMIT;
+        let mut removed = 0;
+        entries.retain(|path| {
+            if removed < overflow && !crate::files::path_matches_query(path, query) {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        let excess = entries.len().saturating_sub(FILES_PICKER_LIMIT);
+        if excess > 0 {
+            entries.drain(..excess);
+        }
+    }
+}
+
 /// Opens a bounded, read-only snapshot of a project file. The preview owns the
 /// screen until Esc; opening the snapshot does not change the thread or store.
 fn open_file_preview(state: &mut TuiState, raw: &str) -> bool {
@@ -9920,6 +10045,7 @@ fn open_files_picker(
         }
     }
     let (base_query, line) = split_line_target(&terms.join(" "));
+    cancel_files_picker_search(state);
     let request = state.files_picker_request + 1;
     state.files_picker_request = request;
     state.files_picker_include_ignored = include_ignored;
@@ -21869,6 +21995,7 @@ fn handle_key(
             match key.code {
                 KeyCode::Esc => {
                     if loading || query.is_empty() {
+                        cancel_files_picker_search(state);
                         return;
                     }
                     query.clear();
@@ -22056,10 +22183,18 @@ fn handle_key(
                         .cloned()
                     {
                         if launch_picker_editor(state, store, "files", &path, line) {
+                            cancel_files_picker_search(state);
                             return;
                         }
                     } else {
-                        state.notice = Some("files: no matches".into());
+                        state.notice = Some(
+                            if state.files_picker_searching {
+                                "files: searching the full tree"
+                            } else {
+                                "files: no matches"
+                            }
+                            .into(),
+                        );
                     }
                 }
                 KeyCode::Char('p') | KeyCode::Char('P')
@@ -22080,10 +22215,18 @@ fn handle_key(
                         let project = crate::files::recent_project_key(&state.thread.cwd);
                         let _ = store.lock().unwrap().record_recent_file(&project, &path);
                         if open_file_preview(state, &raw) {
+                            cancel_files_picker_search(state);
                             return;
                         }
                     } else {
-                        state.notice = Some("files: no matches".into());
+                        state.notice = Some(
+                            if state.files_picker_searching {
+                                "files: searching the full tree"
+                            } else {
+                                "files: no matches"
+                            }
+                            .into(),
+                        );
                     }
                 }
                 _ if crate::keymap::line_edit_action(&key).is_some() => {
@@ -22145,6 +22288,7 @@ fn handle_key(
                                         ));
                                     }
                                 }
+                                cancel_files_picker_search(state);
                                 return;
                             }
                             let target = match line {
@@ -22155,10 +22299,18 @@ fn handle_key(
                                 crate::sanitize::sanitize_terminal_text(&target).into_owned();
                             state.insert_input_str(&format!("{target} "));
                             state.notice = Some(format!("inserted {target}"));
+                            cancel_files_picker_search(state);
                             return;
                         }
                     } else if !loading {
-                        state.notice = Some("files: no matches".into());
+                        state.notice = Some(
+                            if state.files_picker_searching {
+                                "files: searching the full tree"
+                            } else {
+                                "files: no matches"
+                            }
+                            .into(),
+                        );
                     }
                 }
                 _ => {}
@@ -22176,6 +22328,7 @@ fn handle_key(
                 loading,
                 request,
             };
+            maybe_start_files_picker_search(state);
         }
         Overlay::IssuePicker {
             mut selected,
@@ -23361,11 +23514,27 @@ fn apply_sessions_picker_event(state: &mut TuiState, event: SessionsPickerEvent)
 }
 
 fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
-    let FilesPickerEvent::Loaded {
-        request,
-        base_query,
-        result,
-    } = event;
+    match event {
+        FilesPickerEvent::Loaded {
+            request,
+            base_query,
+            result,
+        } => apply_files_picker_loaded(state, request, base_query, result),
+        FilesPickerEvent::Searched {
+            request,
+            search,
+            query,
+            result,
+        } => apply_files_picker_searched(state, request, search, &query, result),
+    }
+}
+
+fn apply_files_picker_loaded(
+    state: &mut TuiState,
+    request: u64,
+    base_query: String,
+    result: Result<crate::files::FileListing, String>,
+) {
     let (query, command_line, recent) = match &state.overlay {
         Overlay::FilesPicker {
             request: current,
@@ -23380,6 +23549,7 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
     let line = typed_line.or(command_line);
     match result {
         Ok(listing) if listing.files.is_empty() => {
+            cancel_files_picker_search(state);
             state.overlay = Overlay::None;
             let line_note = line
                 .map(|line| format!(" (line {line})"))
@@ -23415,13 +23585,66 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
                 loading: false,
                 request,
             };
+            maybe_start_files_picker_search(state);
         }
         Err(error) => {
+            cancel_files_picker_search(state);
             state.overlay = Overlay::None;
             state.notice = Some(
                 crate::sanitize::sanitize_terminal_text(&format!("files: {error}")).into_owned(),
             );
         }
+    }
+}
+
+fn apply_files_picker_searched(
+    state: &mut TuiState,
+    request: u64,
+    search: u64,
+    query: &str,
+    result: Result<crate::files::FileListing, String>,
+) {
+    let matches_request = matches!(
+        &state.overlay,
+        Overlay::FilesPicker {
+            request: current,
+            query: current_query,
+            ..
+        } if *current == request
+            && split_line_target(current_query).0.as_str() == query
+    );
+    if !matches_request {
+        return;
+    }
+    if !state.files_picker_searching
+        || state.files_picker_search_token.load(Ordering::SeqCst) != search
+    {
+        return;
+    }
+    state.files_picker_searching = false;
+    state.files_picker_search_query.clear();
+    let Ok(listing) = result else {
+        return;
+    };
+    if listing.files.is_empty() {
+        return;
+    }
+    let Overlay::FilesPicker {
+        selected,
+        query: current_query,
+        entries,
+        filtered,
+        recent,
+        ..
+    } = &mut state.overlay
+    else {
+        return;
+    };
+    let (filter, _) = split_line_target(current_query);
+    merge_files_picker_matches(entries, listing.files, &filter);
+    *filtered = files_filter_indices(entries, &filter, recent);
+    if *selected >= filtered.len() {
+        *selected = filtered.len().saturating_sub(1);
     }
 }
 
@@ -33700,6 +33923,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                         include_ignored: state.files_picker_include_ignored,
                         truncated: *truncated,
                         loading: *loading,
+                        searching: state.files_picker_searching,
                         spinner: spinner_frame,
                         preview: preview.as_deref(),
                     },
@@ -42786,6 +43010,7 @@ struct FilesPickerView<'a> {
     include_ignored: bool,
     truncated: bool,
     loading: bool,
+    searching: bool,
     spinner: usize,
     preview: Option<&'a FilesPickerPreview>,
 }
@@ -43762,6 +43987,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         include_ignored,
         truncated,
         loading,
+        searching,
         spinner,
         preview,
     } = view;
@@ -43814,7 +44040,11 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         format!("files{mode} matching \"{base_query}\"")
     };
     let count = if filtered.is_empty() && !filter.is_empty() {
-        "no matches".to_string()
+        if searching && truncated {
+            "searching".to_string()
+        } else {
+            "no matches".to_string()
+        }
     } else {
         filtered.len().to_string()
     };
@@ -43870,7 +44100,9 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     }
     let visible = 8;
     if filtered.is_empty() {
-        let empty = if truncated {
+        let empty = if searching && truncated {
+            "searching the full tree for exact matches"
+        } else if truncated {
             "no matches in the loaded inventory"
         } else {
             "no files match"
@@ -43898,13 +44130,14 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
             lines.push(file_row(cursor, &path, highlight, style));
         }
     }
-    let hint = if truncated {
-        let rerun = if include_ignored {
-            "/files --ignored <query>"
+    let hint = if searching && !filter.is_empty() {
+        "searching the full tree for exact matches".to_string()
+    } else if truncated {
+        if filter.is_empty() {
+            "inventory capped at 20,001 | type to search the full tree".to_string()
         } else {
-            "/files <query>"
-        };
-        format!("inventory capped at 20,001 | rerun {rerun} to search the full tree")
+            "inventory capped at 20,001 | full-tree matches searched automatically".to_string()
+        }
     } else if filter.is_empty() {
         "type to filter | esc close".to_string()
     } else if list_width as usize >= 52 {
@@ -51370,6 +51603,9 @@ mod tests {
             files_picker_sender,
             files_picker_receiver,
             files_picker_request: 0,
+            files_picker_searching: false,
+            files_picker_search_query: String::new(),
+            files_picker_search_token: Arc::new(AtomicU64::new(0)),
             worktree_picker_sender,
             worktree_picker_receiver,
             worktree_picker_request: 0,
@@ -79657,6 +79893,133 @@ exit 1
     }
 
     #[test]
+    fn files_picker_search_needs_a_capped_inventory_and_a_missing_exact_match() {
+        let entries = vec!["src/parser.rs".to_string()];
+        assert!(files_picker_needs_full_tree_search(
+            &entries,
+            "config/default.ini",
+            true,
+            false
+        ));
+        assert!(!files_picker_needs_full_tree_search(
+            &entries,
+            "config/default.ini",
+            false,
+            false
+        ));
+        assert!(!files_picker_needs_full_tree_search(
+            &entries,
+            "parser.rs",
+            true,
+            false
+        ));
+        assert!(!files_picker_needs_full_tree_search(
+            &entries,
+            "config/default.ini",
+            true,
+            true
+        ));
+        assert!(!files_picker_needs_full_tree_search(
+            &entries, "", true, false
+        ));
+    }
+
+    #[test]
+    fn files_picker_capped_search_merges_and_ignores_stale_results() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: "config/default.ini".into(),
+            entries: vec!["a/00000.txt".into()],
+            filtered: Vec::new(),
+            base_query: String::new(),
+            line: None,
+            command_line: None,
+            recent: Vec::new(),
+            truncated: true,
+            loading: false,
+            request: 7,
+        };
+        state.files_picker_searching = true;
+        state.files_picker_search_query = "config/default.ini".into();
+        state.files_picker_search_token.store(5, Ordering::SeqCst);
+        apply_files_picker_event(
+            &mut state,
+            FilesPickerEvent::Searched {
+                request: 7,
+                search: 4,
+                query: "config/default.ini".into(),
+                result: Ok(crate::files::FileListing {
+                    files: vec!["stale/config/default.ini".into()],
+                    truncated: false,
+                    capped: false,
+                }),
+            },
+        );
+        match &state.overlay {
+            Overlay::FilesPicker { entries, .. } => {
+                assert_eq!(entries, &vec!["a/00000.txt".to_string()]);
+            }
+            _ => panic!("expected files picker"),
+        }
+        assert!(state.files_picker_searching);
+
+        apply_files_picker_event(
+            &mut state,
+            FilesPickerEvent::Searched {
+                request: 7,
+                search: 5,
+                query: "config/default.ini".into(),
+                result: Ok(crate::files::FileListing {
+                    files: vec![
+                        "aaa/config/default.ini.example".into(),
+                        "zzzz/config/default.ini".into(),
+                    ],
+                    truncated: false,
+                    capped: false,
+                }),
+            },
+        );
+        match &state.overlay {
+            Overlay::FilesPicker {
+                entries,
+                filtered,
+                selected,
+                ..
+            } => {
+                assert_eq!(selected, &0);
+                assert_eq!(entries.len(), 3);
+                assert_eq!(
+                    filtered
+                        .first()
+                        .and_then(|index| entries.get(*index))
+                        .map(String::as_str),
+                    Some("zzzz/config/default.ini")
+                );
+            }
+            _ => panic!("expected files picker"),
+        }
+        assert!(!state.files_picker_searching);
+        assert!(state.files_picker_search_query.is_empty());
+    }
+
+    #[test]
+    fn files_picker_search_merge_keeps_the_inventory_cap() {
+        let mut entries = (0..FILES_PICKER_LIMIT)
+            .map(|index| format!("a/{index:05}.txt"))
+            .collect::<Vec<_>>();
+        merge_files_picker_matches(
+            &mut entries,
+            vec!["zzzz/config/default.ini".into(), "a/00000.txt".into()],
+            "config/default.ini",
+        );
+        assert_eq!(entries.len(), FILES_PICKER_LIMIT);
+        assert!(entries.iter().any(|path| path == "zzzz/config/default.ini"));
+    }
+
+    #[test]
     fn files_picker_keeps_the_cap_warning_while_filtering() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -79677,12 +80040,35 @@ exit 1
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("filter \"parse\""), "{text}");
         assert!(text.contains("inventory capped at 20,001"), "{text}");
-        assert!(text.contains("rerun /files <query>"), "{text}");
-        assert!(!text.contains("rerun /files --ignored <query>"), "{text}");
+        assert!(
+            text.contains("full-tree matches searched automatically"),
+            "{text}"
+        );
+        assert!(!text.contains("rerun /files"), "{text}");
 
         state.files_picker_include_ignored = true;
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("rerun /files --ignored <query>"), "{text}");
+        assert!(text.contains("ignored files included"), "{text}");
+
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: "parse".into(),
+            entries: vec!["src/other.rs".into()],
+            filtered: Vec::new(),
+            base_query: String::new(),
+            line: None,
+            command_line: None,
+            recent: Vec::new(),
+            truncated: true,
+            loading: false,
+            request: 0,
+        };
+        state.files_picker_searching = true;
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(
+            text.contains("searching the full tree for exact matches"),
+            "{text}"
+        );
     }
 
     #[test]

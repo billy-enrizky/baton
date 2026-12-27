@@ -63821,6 +63821,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn skills_command_hides_a_skill_turned_off_by_claude_settings() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["hidden-skill", "kept-skill"] {
+            let path = home.path().join(".claude").join("skills").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        }
+        std::fs::write(
+            home.path().join(".claude").join("settings.json"),
+            "{\"skillOverrides\":{\"hidden-skill\":\"off\"}}",
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/skills");
+        let Overlay::SkillsPicker { skills, .. } = &state.overlay else {
+            panic!("expected the skills picker");
+        };
+        assert!(
+            skills
+                .iter()
+                .any(|skill| skill.name == "kept-skill" && skill.project),
+            "kept project skill missing: {skills:?}"
+        );
+        assert!(
+            !skills
+                .iter()
+                .any(|skill| skill.name == "hidden-skill" && skill.project),
+            "hidden project skill is still listed: {skills:?}"
+        );
+    }
+
     fn filter_choice(name: &str, source: &str, description: Option<&str>) -> SkillChoice {
         SkillChoice {
             name: name.into(),

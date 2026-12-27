@@ -6048,6 +6048,48 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_tool_row_keeps_its_full_command_for_the_expanded_view() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity);
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "generic-1",
+                "title": "Run",
+                "rawInput": { "command": "cd /repo && FOO=1 cargo test --all" }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+            None,
+            "",
+        );
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolStarted {
+                    id: Some(id),
+                    tool,
+                    detail: Some(detail),
+                } if id == "generic-1" && tool == "Run" && detail == "cargo test --all"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::ToolInput { id: Some(id), input } if id == "generic-1"
+                    && input.contains("cd /repo && FOO=1 cargo test --all")
+            )),
+            "{events:?}"
+        );
+    }
+
+    #[test]
     fn a_multiline_command_detail_keeps_its_first_line() {
         let detail = acp_tool_command(&json!({
             "rawInput": { "command": "cargo test\nprintf done" }

@@ -1598,7 +1598,7 @@ impl McpServer {
                     .filter(|thread| thread.id.starts_with(thread_id))
                     .collect::<Vec<_>>();
                 match matches.len() {
-                    0 => anyhow::bail!("no thread matches {thread_id}"),
+                    0 => anyhow::bail!("Thread {thread_id} was not found."),
                     1 => Ok(matches.into_iter().next().unwrap()),
                     _ => anyhow::bail!(
                         "thread prefix {thread_id} is ambiguous; use a longer prefix or the full id"
@@ -1627,6 +1627,10 @@ impl McpServer {
             error: turn.error,
             provider_turn_id: turn.provider_turn_id,
         });
+        let cooldown_reset =
+            crate::profile_cooldown::thread_cooldown_until(&self.store, &self.home, thread)?;
+        let (last_error_class, usage_limit_reset_at) =
+            status::failure_fields(latest_turn.as_ref(), cooldown_reset.as_deref());
         let usage_rows = self.store.list_usage(Some(&thread.id))?;
         let usage = if usage_rows.is_empty() {
             None
@@ -1646,6 +1650,8 @@ impl McpServer {
             goal_checks: thread.goal_checks,
             goal_last_check: thread.goal_last_check.clone(),
             latest_turn,
+            last_error_class: last_error_class.map(str::to_string),
+            usage_limit_reset_at,
             turn_count,
             queued: self.store.list_queued_messages(&thread.id)?,
             usage,
@@ -1866,13 +1872,13 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "baton_status",
-            "description": "Read one thread's provider, model, permission mode, goal, latest turn phase, queue, usage, and stale-turn warning.",
+            "description": "Read one thread's provider, model, permission mode, goal, latest turn phase, error class, usage-limit reset, queue, usage, and stale-turn warning.",
             "inputSchema": thread_schema(),
             "annotations": { "readOnlyHint": true }
         }),
         json!({
             "name": "baton_wait",
-            "description": "Wait up to a bounded timeout until a thread's latest turn reaches a terminal phase, then return the status and whether it settled.",
+            "description": "Wait up to a bounded timeout until a thread's latest turn reaches a terminal phase, then return the status and whether it settled. It polls inside the call and never registers a background wake, so a timed-out wait must be retried after a restart.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -5674,6 +5680,10 @@ mod tests {
         assert_eq!(waited["timed_out"], true);
         assert!(waited["waited_ms"].as_u64().unwrap() >= 500, "{waited}");
         assert_eq!(waited["latest_turn"]["phase"], "running");
+        assert!(waited.get("next").is_none(), "{waited}");
+        assert!(waited.get("wake").is_none(), "{waited}");
+        assert!(waited["status"]["last_error_class"].is_null());
+        assert!(waited["status"]["usage_limit_reset_at"].is_null());
 
         let refused = tool_json(&server, "baton_wait", json!({ "timeout_seconds": 0 }));
         assert!(
@@ -5683,6 +5693,120 @@ mod tests {
                 .contains("positive number"),
             "{refused}"
         );
+    }
+
+    #[test]
+    fn status_reports_a_failure_class_and_usage_limit_reset() {
+        let server = server();
+        let thread = server.store.list_threads(None).unwrap().remove(0);
+        server
+            .store
+            .start_turn_record(&thread.id, 2, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(
+                &thread.id,
+                2,
+                crate::types::TurnPhase::Failed,
+                Some("usage limit reached; resets at 2030-01-02T03:04:05Z"),
+            )
+            .unwrap();
+        let status = tool_json(&server, "baton_status", json!({"thread": thread.id}));
+        assert_eq!(status["last_error_class"], "usage_limit", "{status}");
+        assert_eq!(
+            status["usage_limit_reset_at"], "2030-01-02T03:04:05.000Z",
+            "{status}"
+        );
+        let listed = tool_json(&server, "baton_threads", json!({"all": true}));
+        let row = listed["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["thread_id"] == thread.id)
+            .expect("the failed thread is listed");
+        assert_eq!(row["last_error_class"], "usage_limit", "{row}");
+        assert_eq!(
+            row["usage_limit_reset_at"], "2030-01-02T03:04:05.000Z",
+            "{row}"
+        );
+        let waited = tool_json(
+            &server,
+            "baton_wait",
+            json!({"thread": thread.id, "timeout_seconds": 0.1}),
+        );
+        assert_eq!(waited["settled"], true, "{waited}");
+        assert_eq!(
+            waited["status"]["last_error_class"], "usage_limit",
+            "{waited}"
+        );
+        assert_eq!(
+            waited["status"]["usage_limit_reset_at"], "2030-01-02T03:04:05.000Z",
+            "{waited}"
+        );
+        assert!(waited.get("next").is_none(), "{waited}");
+        assert!(waited.get("wake").is_none(), "{waited}");
+
+        server
+            .store
+            .start_turn_record(&thread.id, 3, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(
+                &thread.id,
+                3,
+                crate::types::TurnPhase::Failed,
+                Some("usage limit reached"),
+            )
+            .unwrap();
+        server
+            .store
+            .set_profile_cooldown(ProviderId::Codex, "", "2031-02-03T04:05:06Z")
+            .unwrap();
+        let cooldown = tool_json(&server, "baton_status", json!({"thread": thread.id}));
+        assert_eq!(cooldown["last_error_class"], "usage_limit", "{cooldown}");
+        assert_eq!(
+            cooldown["usage_limit_reset_at"], "2031-02-03T04:05:06.000Z",
+            "{cooldown}"
+        );
+
+        server
+            .store
+            .start_turn_record(&thread.id, 4, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(
+                &thread.id,
+                4,
+                crate::types::TurnPhase::Failed,
+                Some("request timed out"),
+            )
+            .unwrap();
+        let transport = tool_json(&server, "baton_status", json!({"thread": thread.id}));
+        assert_eq!(
+            transport["last_error_class"], "transport_error",
+            "{transport}"
+        );
+        assert!(transport["usage_limit_reset_at"].is_null(), "{transport}");
+
+        server
+            .store
+            .start_turn_record(&thread.id, 5, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+        server
+            .store
+            .finish_turn_record(&thread.id, 5, crate::types::TurnPhase::Completed, None)
+            .unwrap();
+        let completed = tool_json(&server, "baton_status", json!({"thread": thread.id}));
+        assert!(completed["last_error_class"].is_null(), "{completed}");
+        assert!(completed["usage_limit_reset_at"].is_null(), "{completed}");
+
+        let (is_error, payload) =
+            tool_result(&server, "baton_status", json!({"thread": "thread:missing"}));
+        assert!(is_error);
+        assert_eq!(payload["error"], "Thread thread:missing was not found.");
     }
 
     #[test]
@@ -5864,6 +5988,11 @@ mod tests {
         assert!(error.contains("ambiguous"), "{error}");
         let exact = server.resolve_thread(Some(&second.id)).unwrap();
         assert_eq!(exact.id, second.id);
+        let missing = server
+            .resolve_thread(Some("thread:missing"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(missing, "Thread thread:missing was not found.");
     }
 
     #[test]

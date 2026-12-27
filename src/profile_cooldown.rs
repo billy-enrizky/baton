@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::config::{self, BatonConfigFile};
-use crate::store::{BatonStore, ProfileCooldownRow};
+use crate::store::{BatonStore, ProfileCooldownRow, ThreadRow};
 use crate::types::ProviderId;
 
 /// What `advance` did with the global profile choice.
@@ -122,6 +122,30 @@ pub fn active_with_config(
     active_matching(rows, provider, now, |key| {
         config::scoped_codex_profile_digest(file, provider, profile_name(key), codex_home)
     })
+}
+
+/// The stored cooldown deadline for the profile binding a thread resolves to,
+/// or None when that binding has no cooldown row.
+pub fn thread_cooldown_until(
+    store: &BatonStore,
+    home: &Path,
+    thread: &ThreadRow,
+) -> Result<Option<String>> {
+    let provider = thread.current_provider;
+    let pin = store.thread_effective_profile(&thread.id, provider)?;
+    let config = config::resolve_provider_config_pinned(
+        provider,
+        home,
+        Path::new(&thread.cwd),
+        None,
+        None,
+        None,
+        pin.as_deref(),
+    );
+    let profile = config.profile.as_deref().unwrap_or("");
+    Ok(store
+        .get_profile_cooldown_row_for(provider, profile, config.codex_profile_digest.as_deref())?
+        .map(|row| row.until))
 }
 
 /// How far past a stored deadline a room window's new reset must fall before
@@ -570,6 +594,57 @@ mod tests {
         ] {
             assert!(!is_sign_out_error(error), "{error}");
         }
+    }
+
+    #[test]
+    fn thread_cooldown_follows_the_pinned_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"claude":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"claude":"personal"}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(crate::store::NewThread {
+                title: "cooldown status".into(),
+                cwd: cwd.display().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let personal = "2030-01-02T03:04:05Z";
+        let work = "2031-02-03T04:05:06Z";
+        store
+            .set_profile_cooldown(ProviderId::Claude, "personal", personal)
+            .unwrap();
+        store
+            .set_profile_cooldown(ProviderId::Claude, "work", work)
+            .unwrap();
+        assert_eq!(
+            thread_cooldown_until(&store, home.path(), &thread).unwrap(),
+            Some(personal.to_string())
+        );
+        store
+            .set_thread_profile(&thread.id, ProviderId::Claude, "work")
+            .unwrap();
+        assert_eq!(
+            thread_cooldown_until(&store, home.path(), &thread).unwrap(),
+            Some(work.to_string())
+        );
+        store
+            .set_thread_profile(&thread.id, ProviderId::Claude, "")
+            .unwrap();
+        store
+            .set_profile_cooldown(ProviderId::Claude, "", "2032-03-04T05:06:07Z")
+            .unwrap();
+        assert_eq!(
+            thread_cooldown_until(&store, home.path(), &thread).unwrap(),
+            Some("2032-03-04T05:06:07Z".to_string())
+        );
     }
 
     fn rate_limits(

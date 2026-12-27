@@ -60,6 +60,7 @@ pub mod profile_cooldown;
 pub mod project_config;
 pub mod project_setup;
 pub mod projects;
+pub mod provider_failure;
 pub mod provider_runtime;
 pub mod pty;
 pub mod pty_host;

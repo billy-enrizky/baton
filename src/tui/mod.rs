@@ -47189,9 +47189,26 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
             _ => {}
         }
     }
+    let enter_newline = key.code == KeyCode::Enter
+        && key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+    // A held Enter must not answer each following question in turn. A held
+    // Shift+Enter or Alt+Enter keeps typing newlines inside a custom answer.
+    if key.code == KeyCode::Enter
+        && key.kind == KeyEventKind::Repeat
+        && !(enter_newline && question.custom.is_some())
+    {
+        return QuestionKey::None;
+    }
     if let Some(mut custom) = question.custom.take() {
         match key.code {
             KeyCode::Esc => return QuestionKey::None,
+            KeyCode::Enter if enter_newline => {
+                custom.push('\n');
+                question.custom = Some(custom);
+                return QuestionKey::None;
+            }
             KeyCode::Enter => {
                 let answer = custom.trim().to_string();
                 if answer.is_empty() {
@@ -47642,6 +47659,41 @@ fn approval_summary_rows(approval: &ApprovalState, state: &TuiState, width: usiz
 /// and answer controls visible together in a short terminal.
 const QUESTION_PAGE_ROWS: usize = 5;
 
+/// The wrapped answer rows the pane shows while typing. The tail keeps the
+/// cursor and the footer inside a short terminal.
+const QUESTION_ANSWER_ROWS: usize = 5;
+
+/// The rows a typed answer occupies. A secret answer stays one masked line;
+/// an answer with hard line breaks wraps under its `answer:` prefix.
+fn custom_answer_rows(
+    question: &QuestionState,
+    prompt: &QuestionPrompt,
+    width: usize,
+) -> Vec<String> {
+    let Some(custom) = &question.custom else {
+        return Vec::new();
+    };
+    let shown = if prompt.secret {
+        "*".repeat(custom.chars().count())
+    } else {
+        custom.clone()
+    };
+    wrap_question_rows(&format!("answer: {shown}_"), width.max(1))
+}
+
+/// The answer viewport: the last rows plus a marker naming how many rows
+/// scrolled off the top, so the cursor line and footer stay visible.
+fn custom_answer_view(
+    question: &QuestionState,
+    prompt: &QuestionPrompt,
+    width: usize,
+) -> (Option<String>, Vec<String>) {
+    let rows = custom_answer_rows(question, prompt, width);
+    let hidden = rows.len().saturating_sub(QUESTION_ANSWER_ROWS);
+    let marker = (hidden > 0).then(|| format!("… {hidden} earlier lines"));
+    (marker, rows.into_iter().skip(hidden).collect())
+}
+
 fn question_rows(question: &QuestionState, width: u16) -> usize {
     let prompt = &question.questions[question.index];
     let text_rows = question_text_page(
@@ -47658,7 +47710,12 @@ fn question_rows(question: &QuestionState, width: u16) -> usize {
         prompt.options.len().min(6)
     };
     let custom_row = usize::from(prompt.allow_custom && !typing);
-    let custom_input = usize::from(typing);
+    let custom_input = if typing {
+        let (marker, rows) = custom_answer_view(question, prompt, width.saturating_sub(2) as usize);
+        rows.len() + usize::from(marker.is_some())
+    } else {
+        0
+    };
     let description_rows = usize::from(
         question.custom.is_none()
             && prompt
@@ -47807,16 +47864,14 @@ fn draw_question(
             style,
         ));
     }
-    if let Some(custom) = &question.custom {
-        let shown = if prompt.secret {
-            "*".repeat(custom.chars().count())
-        } else {
-            custom.clone()
-        };
-        lines.push(Line::styled(
-            truncate_chars(&format!("answer: {shown}_"), width),
-            Style::default().fg(COLORS.accent),
-        ));
+    if question.custom.is_some() {
+        let (marker, rows) = custom_answer_view(question, prompt, width);
+        if let Some(marker) = marker {
+            lines.push(Line::styled(marker, Style::default().fg(COLORS.muted)));
+        }
+        for row in rows {
+            lines.push(Line::styled(row, Style::default().fg(COLORS.accent)));
+        }
     } else if let Some(option) = prompt.options.get(question.selected) {
         if !option.description.is_empty() {
             lines.push(Line::styled(
@@ -47827,8 +47882,8 @@ fn draw_question(
     }
     let (footer, compact) = if question.custom.is_some() {
         (
-            "type an answer, enter submit, esc back",
-            "type an answer, enter, esc",
+            "type an answer, enter submit, shift+enter newline, esc",
+            "type an answer, enter, shift+enter, esc",
         )
     } else if prompt.multi_select && prompt.allow_custom {
         (
@@ -57396,6 +57451,228 @@ mod tests {
         let answers = receiver.try_recv().unwrap();
         assert_eq!(answers[0].answers, vec!["custom answer".to_string()]);
         assert!(state.questions.is_empty());
+    }
+
+    #[test]
+    fn question_picker_shift_and_alt_enter_add_newlines_to_a_custom_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::QuestionRequest {
+                id: "multiline-question".into(),
+                questions: vec![QuestionPrompt {
+                    id: "note".into(),
+                    header: "Note".into(),
+                    question: "Add a note?".into(),
+                    options: Vec::new(),
+                    allow_custom: true,
+                    multi_select: false,
+                    secret: false,
+                }],
+                source: None,
+                respond: sender,
+            },
+        );
+        let type_text = |state: &mut TuiState, text: &str| {
+            for character in text.chars() {
+                handle_key(
+                    state,
+                    &store,
+                    &engine_command_sender,
+                    key(KeyCode::Char(character)),
+                );
+            }
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        type_text(&mut state, "first");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::SHIFT),
+        );
+        type_text(&mut state, "second");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::ALT),
+        );
+        assert_eq!(
+            state.questions[0].custom.as_deref(),
+            Some("first\nsecond\n"),
+            "shift+enter and alt+enter add newlines without submitting"
+        );
+        assert!(receiver.try_recv().is_err());
+        type_text(&mut state, "third");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers[0].answers, vec!["first\nsecond\nthird".to_string()]);
+        assert!(state.questions.is_empty());
+    }
+
+    #[test]
+    fn question_picker_ignores_a_held_enter_on_the_next_question() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::QuestionRequest {
+                id: "held-enter".into(),
+                questions: vec![
+                    QuestionPrompt {
+                        id: "first".into(),
+                        header: "One".into(),
+                        question: "Pick one".into(),
+                        options: vec![QuestionOption {
+                            id: String::new(),
+                            label: "A".into(),
+                            description: String::new(),
+                        }],
+                        allow_custom: false,
+                        multi_select: false,
+                        secret: false,
+                    },
+                    QuestionPrompt {
+                        id: "second".into(),
+                        header: "Two".into(),
+                        question: "Pick two".into(),
+                        options: vec![QuestionOption {
+                            id: String::new(),
+                            label: "B".into(),
+                            description: String::new(),
+                        }],
+                        allow_custom: false,
+                        multi_select: false,
+                        secret: false,
+                    },
+                ],
+                source: None,
+                respond: sender,
+            },
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.questions[0].index, 1);
+        let repeat = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::empty(),
+            kind: KeyEventKind::Repeat,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(&mut state, &store, &engine_command_sender, repeat);
+        assert_eq!(
+            state.questions[0].index, 1,
+            "a held Enter does not answer the next question"
+        );
+        assert!(receiver.try_recv().is_err());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1].answers, vec!["B".to_string()]);
+        assert!(state.questions.is_empty());
+    }
+
+    #[test]
+    fn a_multiline_custom_answer_wraps_inside_the_question_pane() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "multiline".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "note".into(),
+                header: "Note".into(),
+                question: "Add a note?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: Some("first line\nsecond line".into()),
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        assert_eq!(question_rows(&state.questions[0], 80), 7);
+        let screen = buffer_lines(&render_state(&state, 80, 24)).join("\n");
+        assert!(screen.contains("answer: first line"), "{screen}");
+        assert!(screen.contains("second line_"), "{screen}");
+    }
+
+    #[test]
+    fn a_long_multiline_custom_answer_keeps_the_cursor_and_footer_visible() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "long-multiline".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "note".into(),
+                header: "Note".into(),
+                question: "Add a note?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: Some(
+                (1..=25)
+                    .map(|line| format!("note {line:02}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        assert_eq!(question_rows(&state.questions[0], 80), 11);
+        let screen = buffer_lines(&render_state(&state, 80, 24)).join("\n");
+        assert!(screen.contains("… 20 earlier lines"), "{screen}");
+        assert!(screen.contains("note 21"), "{screen}");
+        assert!(screen.contains("note 25_"), "{screen}");
+        assert!(screen.contains("type an answer, enter submit"), "{screen}");
+        assert!(!screen.contains("note 20"), "{screen}");
     }
 
     #[test]

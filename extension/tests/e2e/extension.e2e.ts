@@ -3695,6 +3695,98 @@ try {
     if (previous) await workspace.setViewportSize(previous);
   }
 
+  // Mermaid math: $$...$$ labels typeset through the lazy KaTeX chunk into
+  // MathML inside foreignObject; diagrams without math never load KaTeX.
+  await waitForSendState(workspace, "ready");
+  await promptInput.fill("mermaid math");
+  await workspace.locator('[data-action="send"]').click();
+  const mathArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  const mathBlocks = mathArticle.locator("[data-rich-block='mermaid']");
+  await mathBlocks.first().waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  const mathBodyToggle = mathArticle.locator(".message-body__toggle");
+  if (
+    (await mathBodyToggle.count()) > 0 &&
+    (await mathBodyToggle.first().getAttribute("aria-expanded")) !== "true"
+  ) {
+    await mathBodyToggle.first().click();
+    await workspace.waitForFunction(
+      () => {
+        const articles = document.querySelectorAll(
+          '.transcript article[data-role="assistant"]',
+        );
+        const last = articles[articles.length - 1];
+        return (
+          last?.querySelector(".message-body__content")?.getAttribute("data-collapsed") !==
+          "true"
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+  }
+  if ((await mathBlocks.count()) !== 1) {
+    throw new Error(`mermaid math should render one block: ${await mathBlocks.count()}`);
+  }
+  const mathBlock = mathBlocks.nth(0);
+  await mathBlock.locator("[data-mermaid-diagram] svg").waitFor({ timeout: 30000 });
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      const last = articles[articles.length - 1];
+      return (
+        last
+          ?.querySelector("[data-rich-block='mermaid']")
+          ?.getAttribute("data-mermaid-state") === "ready"
+      );
+    },
+    undefined,
+    { timeout: 30000 },
+  );
+  const mathDiagram = await mathBlock.locator("[data-mermaid-diagram] svg").evaluate((svg) => {
+    const foreign = Array.from(svg.querySelectorAll("foreignObject"));
+    return {
+      viewBox: svg.getAttribute("viewBox") ?? "",
+      nodes: svg.querySelectorAll(".pele-node").length,
+      foreignObjects: foreign.length,
+      mathElements: svg.querySelectorAll("foreignObject math").length,
+      msup: svg.querySelectorAll("foreignObject msup").length,
+      mfrac: svg.querySelectorAll("foreignObject mfrac").length,
+      munderover: svg.querySelectorAll("foreignObject munderover").length,
+      widths: foreign.map((element) => Number(element.getAttribute("width"))),
+      annotations: svg.querySelectorAll("annotation").length,
+    };
+  });
+  if (!mathDiagram.viewBox || mathDiagram.nodes < 3) {
+    throw new Error(`math flowchart did not draw its nodes: ${JSON.stringify(mathDiagram)}`);
+  }
+  if (
+    mathDiagram.foreignObjects < 3 ||
+    mathDiagram.mathElements < 3 ||
+    mathDiagram.msup < 1 ||
+    mathDiagram.mfrac < 1 ||
+    mathDiagram.munderover < 1
+  ) {
+    throw new Error(`math labels did not typeset to MathML: ${JSON.stringify(mathDiagram)}`);
+  }
+  if (mathDiagram.widths.some((width) => !(width > 0))) {
+    throw new Error(`math labels measured zero width: ${JSON.stringify(mathDiagram)}`);
+  }
+  if (mathDiagram.annotations !== 0) {
+    throw new Error(`math labels kept the TeX annotation: ${JSON.stringify(mathDiagram)}`);
+  }
+  if (process.env.BATON_E2E_MERMAID_MATH_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await mathBlock.scrollIntoViewIfNeeded();
+    await workspace.screenshot({ path: process.env.BATON_E2E_MERMAID_MATH_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
   // Reasoning: a streamed thought shows a live Reasoning row, then a stored
   // collapsible Thought row whose markdown body opens on click.
   await workspace.waitForFunction(

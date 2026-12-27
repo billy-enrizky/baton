@@ -404,6 +404,15 @@ for line in sys.stdin:
                 "not a diagram\n"
                 "```"
             )
+        if "mermaid math" in prompt_text:
+            final_text = (
+                "Here is a diagram with math labels.\n\n"
+                "```mermaid\n"
+                "flowchart LR\n"
+                '  A["$$x^2$$"] --> B["$$\\frac{a}{b}$$"]\n'
+                '  B --> C["$$\\sum_{i=1}^{n} i$$"]\n'
+                "```"
+            )
         if "code sample" in prompt_text:
             final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
             final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"

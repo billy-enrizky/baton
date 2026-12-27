@@ -1277,6 +1277,53 @@ mod tests {
     }
 
     #[test]
+    fn nextjs_intercepting_route_folders_keep_their_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, file) in [
+            ("app/@modal/(.)photo/[id]", "page.tsx"),
+            ("app/a/b/(..)(..)photo", "page.tsx"),
+            ("(.)[id]", "page.tsx"),
+            ("app/(...slug)/[id]", "page.tsx"),
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join(file), "x\n").unwrap();
+        }
+        let links = scan(
+            [
+                "app/@modal/(.)photo/[id]/page.tsx:3:5",
+                "app/a/b/(..)(..)photo/page.tsx:3:5",
+                "(.)[id]/page.tsx:3:5",
+                "app/(...slug)/[id]/page.tsx:3:5",
+            ],
+            root.path(),
+        );
+        assert_eq!(links.len(), 4, "{links:?}");
+        for (line, expected) in [
+            (
+                "app/@modal/(.)photo/[id]/page.tsx:3:5",
+                "app/@modal/(.)photo/[id]/page.tsx",
+            ),
+            (
+                "app/a/b/(..)(..)photo/page.tsx:3:5",
+                "app/a/b/(..)(..)photo/page.tsx",
+            ),
+            ("(.)[id]/page.tsx:3:5", "(.)[id]/page.tsx"),
+            (
+                "app/(...slug)/[id]/page.tsx:3:5",
+                "app/(...slug)/[id]/page.tsx",
+            ),
+        ] {
+            assert!(
+                links
+                    .iter()
+                    .any(|link| link.path == expected
+                        && (link.line, link.column) == (Some(3), Some(5))),
+                "{line}: {links:?}"
+            );
+        }
+    }
+
+    #[test]
     fn wrapper_punctuation_and_assignments_do_not_join_a_route_path() {
         let root = project();
         let links = scan(

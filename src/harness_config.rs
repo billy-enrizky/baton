@@ -36,33 +36,45 @@ fn settings_owner_allowed(uid: u32, effective_uid: u32, allow_root: bool) -> boo
     uid == effective_uid || (allow_root && uid == 0)
 }
 
-fn read_json_layer(path: &Path, allow_root: bool) -> JsonLayer {
+fn read_settings_file(path: &Path, allow_root: bool) -> Result<String, JsonLayer> {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return JsonLayer::Missing;
+        return Err(JsonLayer::Missing);
     };
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
         || metadata.len() > SETTINGS_MAX_BYTES
     {
-        return JsonLayer::Unsafe;
+        return Err(JsonLayer::Unsafe);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let effective_uid = unsafe { libc::geteuid() };
         if !settings_owner_allowed(metadata.uid(), effective_uid, allow_root) {
-            return JsonLayer::Unsafe;
+            return Err(JsonLayer::Unsafe);
         }
     }
     #[cfg(not(unix))]
     let _ = allow_root;
-    match crate::text_input::read(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-    {
-        Some(value) => JsonLayer::Value(value),
-        None => JsonLayer::Invalid,
+    crate::text_input::read(path).map_err(|_| JsonLayer::Invalid)
+}
+
+fn read_json_layer(path: &Path, allow_root: bool) -> JsonLayer {
+    let contents = match read_settings_file(path, allow_root) {
+        Ok(contents) => contents,
+        Err(layer) => return layer,
+    };
+    match serde_json::from_str(&contents) {
+        Ok(value) => JsonLayer::Value(value),
+        Err(_) => JsonLayer::Invalid,
     }
+}
+
+/// Reads a hand-edited settings file that tolerates comments and trailing
+/// commas, keeping the same file safety checks as the strict JSON reader.
+pub(crate) fn read_lenient_json(path: &Path, allow_root: bool) -> Option<Value> {
+    let contents = read_settings_file(path, allow_root).ok()?;
+    parse_jsonc(&contents)
 }
 
 fn read_json_if_exists(path: &Path) -> Option<Value> {
@@ -1365,5 +1377,23 @@ default = "grok-4.6"
         assert!(!errors.iter().any(|(source, _)| *source == "opencode"));
         assert!(!errors.iter().any(|(source, _)| *source == "cursor"));
         assert!(!errors.iter().any(|(source, _)| *source == "grok"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_lenient_settings_reader_refuses_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("real.json");
+        std::fs::write(&target, r#"{"skillOverrides":{"demo":"off"}}"#).unwrap();
+        let link = root.path().join("settings.json");
+        symlink(&target, &link).unwrap();
+
+        assert!(read_lenient_json(&link, false).is_none());
+        assert_eq!(
+            read_lenient_json(&target, false)
+                .and_then(|value| value.get("skillOverrides").cloned()),
+            Some(serde_json::json!({"demo": "off"}))
+        );
     }
 }

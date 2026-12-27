@@ -412,4 +412,31 @@ mod tests {
             "{rewritten}"
         );
     }
+
+    #[test]
+    fn a_skill_turned_off_in_project_settings_stays_literal() {
+        let cwd = tempfile::tempdir().unwrap();
+        project_skill(cwd.path(), "overridden-demo");
+        let settings = cwd.path().join(".claude").join("settings.json");
+        std::fs::write(&settings, r#"{"skillOverrides":{"overridden-demo":"off"}}"#).unwrap();
+        assert_eq!(
+            prompt_for_provider_from_in(
+                ProviderId::Claude,
+                "please $overridden-demo this",
+                None,
+                cwd.path()
+            ),
+            "please $overridden-demo this"
+        );
+        std::fs::write(&settings, r#"{"skillOverrides":{"overridden-demo":"on"}}"#).unwrap();
+        assert_eq!(
+            prompt_for_provider_from_in(
+                ProviderId::Claude,
+                "please $overridden-demo this",
+                None,
+                cwd.path()
+            ),
+            "/overridden-demo please this"
+        );
+    }
 }

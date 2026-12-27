@@ -30,6 +30,8 @@ A terminal user can see installed Claude Code and Codex skills, but Baton only l
 
 `src/skills.rs` owns the install, update, and removal boundary. It validates the skill directory and name, refuses a project source and symlinked destination roots, copies the tree into a hidden staging directory with a file and byte cap, then renames it into place. Update first renames the existing directory to a hidden backup, swaps in the staging directory, and restores the backup if the swap fails. Removal renames the project copy to a hidden trash name, deletes it, and restores it if deletion fails. Internal `.baton-staging-*`, `.baton-backup-*`, and `.baton-trash-*` directories are hidden from discovery. Each transient name also carries the skill name after a 32-character id, so `reconcile_project_skills` can tell which project skill an interrupted run belonged to and repair it.
 
+Claude's `skillOverrides` map is read by `claude_skill_overrides` from the same settings layers the CLI uses, lowest priority first: the config dir's `settings.json`, `<cwd>/.claude/settings.json`, `<cwd>/.claude/settings.local.json`, the repository root's `.claude/settings.local.json` when the working directory is below it, and the platform managed policy file. `read_skill_overrides` validates each file's whole map as one unit, so one unknown value or a boolean drops that file's map, and later layers replace earlier values for the same skill name. A skill whose name resolves to `off` is dropped from the scan, so `/skills` hides it and `skill_dispatch.rs` keeps its mention literal; `on`, `name-only`, and `user-invocable-only` keep it enabled. Claude plugin skills are scanned after the native root and ignore the map, and every other harness source is unaffected. Settings files are parsed leniently (comments and trailing commas allowed) through `harness_config::read_lenient_json`, which keeps the strict reader's symlink, owner, and size checks.
+
 `src/skill_dispatch.rs::prompt_for_provider_from_in` runs after the handoff or goal wrapper is built. For Claude, it finds the last known `$name` mention using the project and global scan for the turn's working directory, moves it to the start as `/name`, and keeps the rest of the payload as arguments. Other providers keep the prompt unchanged. The stored message remains the original `$name` text.
 
 ## Sub-features
@@ -52,6 +54,7 @@ A terminal user can see installed Claude Code and Codex skills, but Baton only l
 - Claude receives one native skill command per payload. The last known `$name` mention becomes `/name` at the start; all other text, including a goal prefix or handoff, remains as arguments. Earlier skill mentions stay literal in the arguments.
 - Claude dispatch ignores unknown names, mid-word mentions, punctuation immediately after the name, and names without an ASCII letter. That boundary prevents `$123` from becoming a command.
 - Claude dispatch skips a skill mention inside a Markdown blockquote line: up to three leading spaces then `>`, including nested `> >` and `>>` lines. A quoted reply that names a skill therefore stays literal in the provider payload on both submit and steer, and a real mention after the quote still becomes `/name` at the front with the quoted text kept in the arguments. Baton has no assistant-citation form for quoted replies yet.
+- A Claude skill whose `skillOverrides` value resolves to `off` is hidden from `/skills` and its `$name` mention stays literal in the provider payload; `on`, `name-only`, and `user-invocable-only` keep the skill listed and dispatchable. The map is read from the config dir, project settings and local settings, the repository-root local settings, and managed settings, with the CLI's whole-map validation and hand-edited comments and trailing commas. Claude plugin skills and other harnesses ignore the map.
 - The picker scrolls an eight-row window with Up and Down, wraps at both ends, and marks only the selected row with `❯`. Names are capped at 64 characters and sources at 16, with a trailing ellipsis when truncated.
 - Row labels replace newline, tab, and terminal control characters before rendering. Long labels cannot add visual rows or push the selected row outside the window.
 
@@ -79,12 +82,16 @@ To install a global skill into the project, open `/skills`, select the global ro
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence
 
+.agents/skills/verify-baton/scripts/skill_overrides_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence
+
 uv run --no-project python scripts/skills_probe.py \
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence
 ```
 
-The blockquote probe seeds `.claude/skills/demo`, drives a fake Claude stream-json process through the real TUI, and requires the exact provider prompt sequence: a blockquote-only message stays literal, a blockquote followed by a real `$demo` mention becomes `/demo` with the quote kept in the arguments, and a steered blockquote stays literal while the turn runs. The slash probe creates isolated `CLAUDE_CONFIG_DIR` and `CODEX_HOME` trees with one skill each and a real `SKILL.md`. It requires `Skills: 2`, `enter insert`, the install, update, and remove hints, both source rows with project/global labels, selects the Codex row with Down, presses Enter, requires the insertion notice plus the source and orchestrate warnings, and checks the composer line itself for `$codex-demo `. The skills probe starts from a global-only skill, installs it with `i`, changes the global source, reopens the picker on the project row, updates with `u`, verifies the project `SKILL.md` changed from version one to version two, then reopens the picker, removes the project copy with `d` and `y`, and verifies the global copy remains.
+The skill-overrides probe isolates `HOME`, `BATON_HOME`, and `CLAUDE_CONFIG_DIR`, seeds `.claude/skills/demo` and `.claude/skills/keeper`, and writes a commented, trailing-comma global `settings.json` with `{"skillOverrides":{"demo":"off"}}`. It requires `/skills` to show `keeper (claude, project)` and not `demo (claude, project)`, a submitted `$demo off case` to reach the harness literal, and after writing a project `.claude/settings.json` with `{"skillOverrides":{"demo":"on"}}`, a submitted `$demo on case` to become `/demo on case`. The blockquote probe seeds `.claude/skills/demo`, drives a fake Claude stream-json process through the real TUI, and requires the exact provider prompt sequence: a blockquote-only message stays literal, a blockquote followed by a real `$demo` mention becomes `/demo` with the quote kept in the arguments, and a steered blockquote stays literal while the turn runs. The slash probe creates isolated `CLAUDE_CONFIG_DIR` and `CODEX_HOME` trees with one skill each and a real `SKILL.md`. It requires `Skills: 2`, `enter insert`, the install, update, and remove hints, both source rows with project/global labels, selects the Codex row with Down, presses Enter, requires the insertion notice plus the source and orchestrate warnings, and checks the composer line itself for `$codex-demo `. The skills probe starts from a global-only skill, installs it with `i`, changes the global source, reopens the picker on the project row, updates with `u`, verifies the project `SKILL.md` changed from version one to version two, then reopens the picker, removes the project copy with `d` and `y`, and verifies the global copy remains.
 
 ### Unit proof
 
@@ -94,6 +101,10 @@ cargo test --locked --lib skill_dispatch::tests -- --nocapture
 cargo test --locked --lib sync::tests::skill_roots -- --nocapture
 cargo test --locked --lib sync::tests::project_skills -- --nocapture
 cargo test --locked --lib sync::tests::skill_description -- --nocapture
+cargo test --locked --lib sync::tests::skill_overrides -- --nocapture
+cargo test --locked --lib skill_dispatch::tests::a_skill_turned_off_in_project_settings_stays_literal -- --nocapture
+cargo test --locked --lib tui::tests::skills_command_hides_a_skill_turned_off_by_claude_settings -- --nocapture
+cargo test --locked --lib harness_config::tests::a_lenient_settings_reader_refuses_a_symlink -- --nocapture
 cargo test --locked --lib tui::tests::skills_command_lists_project_skills -- --nocapture
 cargo test --locked --lib tui::tests::skills_picker_shows_sanitized_descriptions -- --nocapture
 cargo test --locked --lib tui::tests::skills_picker_groups_sources_with_counts -- --nocapture

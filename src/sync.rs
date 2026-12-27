@@ -2126,6 +2126,122 @@ fn plugin_skills(settings_dir: &Path, cwd: Option<&Path>) -> Vec<DiscoveredSkill
     skills
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillOverride {
+    On,
+    NameOnly,
+    UserInvocableOnly,
+    Off,
+}
+
+fn skill_override_from_str(value: &str) -> Option<SkillOverride> {
+    match value {
+        "on" => Some(SkillOverride::On),
+        "name-only" => Some(SkillOverride::NameOnly),
+        "user-invocable-only" => Some(SkillOverride::UserInvocableOnly),
+        "off" => Some(SkillOverride::Off),
+        _ => None,
+    }
+}
+
+/// Claude Code validates the whole `skillOverrides` map as one unit: one
+/// unknown value makes it ignore every override in that file, so the valid
+/// siblings in the same map are dropped too. Later layers replace earlier
+/// values for the same skill name.
+fn read_skill_overrides(layers: &[Value]) -> BTreeMap<String, SkillOverride> {
+    let mut overrides = BTreeMap::new();
+    for layer in layers {
+        if layer
+            .get("enabledPlugins")
+            .is_some_and(|value| !value.is_object())
+        {
+            continue;
+        }
+        let Some(entries) = layer.get("skillOverrides").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(parsed) = entries
+            .iter()
+            .map(|(name, value)| {
+                value
+                    .as_str()
+                    .and_then(skill_override_from_str)
+                    .map(|value| (name.clone(), value))
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        overrides.extend(parsed);
+    }
+    overrides
+}
+
+/// The closest ancestor holding a `.git` marker, the walk Claude Code uses to
+/// find the repository root.
+fn enclosing_repository_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Claude Code settings files whose `skillOverrides` apply, lowest priority
+/// first: the config dir, the project's settings and local settings, the
+/// repository root's local settings when the working directory is below it,
+/// then the platform managed policy file.
+fn claude_skill_settings_paths(
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+    managed: Option<&Path>,
+) -> Vec<(PathBuf, bool)> {
+    let mut paths = vec![(settings_dir.join("settings.json"), false)];
+    if let Some(cwd) = cwd {
+        paths.push((cwd.join(".claude").join("settings.json"), false));
+        paths.push((cwd.join(".claude").join("settings.local.json"), false));
+        if let Some(root) = enclosing_repository_root(cwd) {
+            if root != cwd {
+                paths.push((root.join(".claude").join("settings.local.json"), false));
+            }
+        }
+    }
+    if let Some(managed) = managed {
+        paths.push((managed.to_path_buf(), true));
+    }
+    paths
+}
+
+fn claude_skill_overrides(
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+) -> BTreeMap<String, SkillOverride> {
+    claude_skill_overrides_with(
+        settings_dir,
+        cwd,
+        crate::harness_config::claude_managed_settings_path().as_deref(),
+    )
+}
+
+fn claude_skill_overrides_with(
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+    managed: Option<&Path>,
+) -> BTreeMap<String, SkillOverride> {
+    let layers = claude_skill_settings_paths(settings_dir, cwd, managed)
+        .into_iter()
+        .filter_map(|(path, allow_root)| {
+            crate::harness_config::read_lenient_json(&path, allow_root)
+        })
+        .collect::<Vec<_>>();
+    read_skill_overrides(&layers)
+}
+
+/// A skill is hidden and not dispatched when its settings map turns it off.
+/// Plugin skills are scanned separately because Claude plugin skills ignore
+/// `skillOverrides`.
+fn skill_turned_off(skill: &DiscoveredSkill, overrides: &BTreeMap<String, SkillOverride>) -> bool {
+    skill.source == "claude" && matches!(overrides.get(&skill.name), Some(SkillOverride::Off))
+}
+
 fn scan_skill_root(root: &Path, source: &str) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -2257,7 +2373,11 @@ fn scan_skill_roots_with_extras(
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
-    let mut skills = scan_skill_root(claude_root, "claude");
+    let overrides = claude_skill_overrides(settings_dir, cwd);
+    let mut skills = scan_skill_root(claude_root, "claude")
+        .into_iter()
+        .filter(|skill| !skill_turned_off(skill, &overrides))
+        .collect::<Vec<_>>();
     for skill in plugin_skills(settings_dir, cwd) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
@@ -2561,9 +2681,13 @@ fn scan_skills_with_extras(
     extras: &[(PathBuf, &str)],
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
+    let overrides = claude_skill_overrides(settings_dir, Some(cwd));
     let mut skills: Vec<DiscoveredSkill> = Vec::new();
     for (folder, source) in PROJECT_SKILL_FOLDERS {
         for skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
+            if skill_turned_off(&skill, &overrides) {
+                continue;
+            }
             if !skills.iter().any(|existing| existing.name == skill.name) {
                 skills.push(skill);
             }
@@ -4712,5 +4836,344 @@ headers = { "X-Key" = "grok-header" }
         );
         assert!(mixed.harnesses[0].error.is_some());
         assert_eq!(mixed.harnesses[1].error, None);
+    }
+
+    #[test]
+    fn settings_skill_overrides_hide_a_global_skill() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "off-by-user", "SKILL.md");
+        skill(claude.path(), "kept", "SKILL.md");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"off-by-user": "off", "kept": "on"}}),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["kept"]);
+    }
+
+    #[test]
+    fn skill_overrides_match_the_directory_name() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let path = claude.path().join("probe-alias");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            "---\nname: probe-alias-frontmatter\n---\n",
+        )
+        .unwrap();
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"probe-alias": "off"}}),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert!(skills.is_empty(), "{skills:?}");
+    }
+
+    #[test]
+    fn project_settings_overrides_hide_project_and_global_claude_skills() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "off-by-project", "SKILL.md");
+        skill(claude.path(), "kept-global", "SKILL.md");
+        skill(
+            &cwd.path().join(".claude").join("skills"),
+            "project-off",
+            "SKILL.md",
+        );
+        skill(
+            &cwd.path().join(".claude").join("skills"),
+            "project-kept",
+            "SKILL.md",
+        );
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.json"),
+            serde_json::json!({
+                "skillOverrides": {
+                    "off-by-project": "off",
+                    "project-off": "off",
+                    "project-kept": "user-invocable-only",
+                }
+            }),
+        );
+
+        let skills =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["kept-global", "project-kept"],
+            "the off override hides both Claude roots"
+        );
+    }
+
+    #[test]
+    fn project_settings_re_enable_a_global_off_skill() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "demo", "SKILL.md");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"demo": "off"}}),
+        );
+        assert!(scan_skills_with_settings(
+            cwd.path(),
+            claude.path(),
+            codex.path(),
+            settings.path()
+        )
+        .is_empty());
+        std::fs::create_dir_all(cwd.path().join(".claude")).unwrap();
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.json"),
+            serde_json::json!({"skillOverrides": {"demo": "on"}}),
+        );
+
+        let skills =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "demo");
+    }
+
+    #[test]
+    fn an_invalid_skill_override_drops_the_whole_file_map() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "kept-on", "SKILL.md");
+        skill(claude.path(), "off-by-user", "SKILL.md");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({
+                "skillOverrides": {
+                    "kept-on": "on",
+                    "off-by-user": "off",
+                    "invalid": "bogus",
+                }
+            }),
+        );
+        let invalid_string =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert_eq!(invalid_string.len(), 2, "{invalid_string:?}");
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"off-by-user": false}}),
+        );
+        let invalid_bool =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert_eq!(invalid_bool.len(), 2, "{invalid_bool:?}");
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({
+                "skillOverrides": {"off-by-user": "off"},
+                "enabledPlugins": false,
+            }),
+        );
+        let invalid_plugins =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert_eq!(invalid_plugins.len(), 2, "{invalid_plugins:?}");
+    }
+
+    #[test]
+    fn a_later_settings_layer_replaces_an_earlier_override() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let managed = cwd.path().join("managed-settings.json");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"skillOverrides": {"deploy": "off"}}),
+        );
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.local.json"),
+            serde_json::json!({"skillOverrides": {"deploy": "off"}}),
+        );
+        write_json_file(
+            &managed,
+            serde_json::json!({"skillOverrides": {"deploy": "on"}}),
+        );
+
+        let overrides =
+            claude_skill_overrides_with(settings.path(), Some(cwd.path()), Some(managed.as_path()));
+        assert_eq!(overrides.get("deploy"), Some(&SkillOverride::On));
+    }
+
+    #[test]
+    fn claude_skill_settings_paths_follow_claude_precedence() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let settings = root.path().join("claude");
+        let managed = root.path().join("managed-settings.json");
+
+        let paths = claude_skill_settings_paths(&settings, Some(&sub), Some(&managed));
+        assert_eq!(
+            paths,
+            vec![
+                (settings.join("settings.json"), false),
+                (sub.join(".claude").join("settings.json"), false),
+                (sub.join(".claude").join("settings.local.json"), false),
+                (repo.join(".claude").join("settings.local.json"), false),
+                (managed.clone(), true),
+            ]
+        );
+        let at_root = claude_skill_settings_paths(&settings, Some(&repo), Some(&managed));
+        assert_eq!(at_root.len(), 4, "the root local file is not added twice");
+    }
+
+    #[test]
+    fn repository_root_local_settings_apply_below_the_repository() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let sub = repo.path().join("sub");
+        skill(&sub.join(".claude").join("skills"), "repo-off", "SKILL.md");
+        write_json_file(
+            &repo.path().join(".claude").join("settings.local.json"),
+            serde_json::json!({"skillOverrides": {"repo-off": "off"}}),
+        );
+        assert!(
+            scan_skills_with_settings(&sub, claude.path(), codex.path(), settings.path())
+                .is_empty()
+        );
+
+        // The repository-root local layer comes after the working directory's
+        // local layer, so its off override still wins here.
+        write_json_file(
+            &sub.join(".claude").join("settings.local.json"),
+            serde_json::json!({"skillOverrides": {"repo-off": "on"}}),
+        );
+        assert!(
+            scan_skills_with_settings(&sub, claude.path(), codex.path(), settings.path())
+                .is_empty()
+        );
+
+        std::fs::remove_file(repo.path().join(".claude").join("settings.local.json")).unwrap();
+        let skills = scan_skills_with_settings(&sub, claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "repo-off");
+    }
+
+    #[test]
+    fn commented_claude_settings_are_read_for_skill_overrides() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "commented", "SKILL.md");
+        std::fs::write(
+            settings.path().join("settings.json"),
+            "{\n  // hand-edited Claude settings\n  \"skillOverrides\": {\n    \"commented\": \"off\",\n  },\n}\n",
+        )
+        .unwrap();
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert!(skills.is_empty(), "{skills:?}");
+    }
+
+    #[test]
+    fn skill_overrides_keep_user_invocable_only_and_name_only_skills() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(claude.path(), "user-only", "SKILL.md");
+        skill(claude.path(), "named", "SKILL.md");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({
+                "skillOverrides": {
+                    "user-only": "user-invocable-only",
+                    "named": "name-only",
+                }
+            }),
+        );
+
+        let overrides = read_skill_overrides(&[serde_json::json!({
+            "skillOverrides": {
+                "user-only": "user-invocable-only",
+                "named": "name-only",
+            }
+        })]);
+        assert_eq!(
+            overrides.get("user-only"),
+            Some(&SkillOverride::UserInvocableOnly)
+        );
+        assert_eq!(overrides.get("named"), Some(&SkillOverride::NameOnly));
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["named", "user-only"]);
+    }
+
+    #[test]
+    fn claude_skill_overrides_do_not_hide_codex_or_plugin_skills() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        skill(codex.path(), "shared", "SKILL.md");
+        skill(
+            &cwd.path().join(".codex").join("skills"),
+            "shared",
+            "SKILL.md",
+        );
+        skill_with_description(&plugin.path().join("skills"), "plugin-skill", "from plugin");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({
+                "enabledPlugins": {"demo@market": true},
+                "skillOverrides": {"shared": "off", "plugin-skill": "off"},
+            }),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+
+        let skills =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        let names = skills
+            .iter()
+            .map(|skill| (skill.name.as_str(), skill.source.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![("plugin-skill", "claude"), ("shared", "codex")]);
     }
 }

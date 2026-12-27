@@ -181,6 +181,11 @@ body {
   cursor: pointer;
 }
 
+.picker-row button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
 .picker-row button:disabled,
 .composer button:disabled {
   cursor: default;
@@ -196,6 +201,9 @@ body {
 }
 
 .suggestions button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
   text-align: left;
   border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
@@ -205,6 +213,28 @@ body {
   padding: 6px 10px;
   font: inherit;
   cursor: pointer;
+}
+
+.suggestions button:hover {
+  background: var(--surface-hover);
+}
+
+.suggestions button:focus-visible {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface));
+}
+
+.suggestions__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.suggestions__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer__turn-actions {
@@ -630,6 +660,11 @@ body {
   cursor: pointer;
 }
 
+.message-body__toggle:hover {
+  color: var(--canvas-text);
+  opacity: 1;
+}
+
 .message-body__toggle:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--canvas-text) 70%, transparent);
   outline-offset: 2px;
@@ -688,6 +723,11 @@ body {
   padding: 4px 9px;
   font-size: 11px;
   cursor: pointer;
+}
+
+.review-bar button:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--canvas-text) 30%, transparent);
+  background: var(--surface-hover);
 }
 
 .review-bar button:disabled {
@@ -829,6 +869,11 @@ body {
   padding: 2px 7px;
   font-size: 10px;
   cursor: pointer;
+}
+
+.diff-note button:hover:not(:disabled),
+.diff-note-composer button:hover:not(:disabled) {
+  background: var(--surface-hover);
 }
 
 .diff-note-composer {
@@ -991,6 +1036,15 @@ body {
   display: none;
 }
 
+.commit-box summary:hover,
+.local-import summary:hover,
+.quick-commands summary:hover,
+.skills-mcp__more summary:hover {
+  border-radius: 6px;
+  background: var(--surface-hover);
+  box-shadow: 0 0 0 4px var(--surface-hover);
+}
+
 .commit-box__body {
   display: grid;
   gap: 10px;
@@ -1029,6 +1083,11 @@ body {
   padding: 5px 10px;
   font-size: 12px;
   cursor: pointer;
+}
+
+.commit-box__actions button:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--canvas-text) 30%, transparent);
+  background: var(--surface-hover);
 }
 
 .commit-box__actions button:disabled {
@@ -1185,6 +1244,11 @@ body {
   cursor: pointer;
 }
 
+.terminal-header button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
 .terminal-pane {
   border: 1px solid color-mix(in srgb, var(--canvas-text) 20%, transparent);
   border-radius: 8px;
@@ -1231,6 +1295,11 @@ body {
   cursor: pointer;
 }
 
+.section-header button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
 .tab-list,
 .grant-list {
   display: grid;
@@ -1252,6 +1321,27 @@ body {
 .tab-row {
   flex-wrap: wrap;
   gap: 8px 12px;
+}
+
+.tab-row:hover {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--canvas-text) 4%, transparent);
+}
+
+.tab-row button:hover:not(:disabled),
+.grant-list button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.tab-row button.tab-title:hover {
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+}
+
+.tab-row select:hover {
+  border-color: var(--border-strong);
 }
 
 .grant-list li span {
@@ -1373,6 +1463,12 @@ body {
   cursor: pointer;
 }
 
+.open-row button:hover:not(:disabled),
+.undo-bar button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
 .undo-bar {
   display: flex;
   align-items: center;
@@ -1452,6 +1548,15 @@ body {
   cursor: pointer;
 }
 
+.tab-select-bar button:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.tab-select-bar__all:hover {
+  color: var(--canvas-text);
+}
+
 .tab-row__select {
   margin: 0;
   accent-color: var(--accent);
@@ -1525,6 +1630,9 @@ body {
 }
 
 .tab-row button.tab-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: 1 1 120px;
   min-width: 0;
   border: 0;
@@ -1532,6 +1640,17 @@ body {
   background: transparent;
   overflow: hidden;
   text-align: left;
+  white-space: nowrap;
+}
+
+.tab-row button.tab-title svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.tab-row button.tab-title span {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1556,6 +1675,9 @@ body {
 }
 
 .settings-nav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
   border-radius: 999px;
   background: var(--canvas);
@@ -1564,6 +1686,15 @@ body {
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+}
+
+.settings-nav button:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.settings-nav button svg {
+  color: var(--muted);
 }
 
 .settings h3 {
@@ -2334,6 +2465,7 @@ textarea:focus-visible {
 
 .command-palette [cmdk-item] {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
@@ -2364,15 +2496,74 @@ textarea:focus-visible {
   padding: 8px;
 }
 
+.command-palette [cmdk-group-heading] {
+  padding: 8px 8px 4px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
 .command-palette [cmdk-item] {
   border-radius: 6px;
-  padding: 8px;
+  padding: 7px 8px;
   font-size: 13px;
   cursor: pointer;
 }
 
+.command-palette [cmdk-item]:hover,
 .command-palette [cmdk-item][data-selected="true"] {
   background: color-mix(in srgb, var(--canvas-text) 10%, transparent);
+}
+
+.command-palette__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.command-palette__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.command-palette__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-palette__shortcut,
+.command-palette__legend kbd {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-raised);
+  color: var(--muted);
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 10px;
+}
+
+.command-palette__legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  border-top: 1px solid var(--border);
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.command-palette__legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .command-palette [cmdk-empty] {
@@ -2515,6 +2706,11 @@ textarea:focus-visible {
   border: 0;
   background: var(--accent);
   color: #0a0a0b;
+}
+
+.project-chooser__submit:hover:not(:disabled),
+.project-chooser__submit:focus-visible {
+  background: color-mix(in srgb, var(--accent) 88%, white);
 }
 
 .project-chooser__submit:disabled,
@@ -3894,7 +4090,9 @@ button:active:not(:disabled) {
 }
 
 .sidebar__history button:hover,
-.sidebar__history button:focus-visible {
+.sidebar__history button:focus-visible,
+.sidebar__collapse:hover,
+.sidebar__collapse:focus-visible {
   background: var(--surface-hover);
   color: var(--canvas-text);
 }
@@ -8230,6 +8428,10 @@ button:active:not(:disabled) {
   padding: 4px 8px;
   font-size: 11px;
   cursor: pointer;
+}
+
+.workers__chip:hover {
+  background: var(--surface-hover);
 }
 
 .workers__chip[data-worker-open="false"] {

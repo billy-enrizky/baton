@@ -4623,6 +4623,42 @@ try {
   if (resizedWidth <= 280) throw new Error(`sidebar did not resize: ${resizedWidth}`);
   await workspace.keyboard.press("Control+k");
   await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  const paletteHeadings = await workspace
+    .locator(".command-palette [cmdk-group-heading]")
+    .allTextContents();
+  for (const heading of [
+    "Thread actions",
+    "Turn",
+    "Panels",
+    "Browser",
+    "Workspace",
+    "Window",
+  ]) {
+    if (!paletteHeadings.includes(heading)) {
+      throw new Error(
+        `command palette is missing the ${heading} group: ${paletteHeadings.join(", ")}`,
+      );
+    }
+  }
+  const paletteIconCount = await workspace
+    .locator(".command-palette [cmdk-item] .command-palette__icon svg")
+    .count();
+  if (paletteIconCount < 25) {
+    throw new Error(
+      `command palette items are missing icons: ${paletteIconCount}`,
+    );
+  }
+  const sidebarShortcut = await workspace
+    .locator('[data-palette-command="toggle-sidebar"] .command-palette__shortcut')
+    .textContent();
+  if (!sidebarShortcut || !/(Ctrl|Cmd)\+B/.test(sidebarShortcut)) {
+    throw new Error(
+      `command palette is missing the sidebar shortcut hint: ${sidebarShortcut}`,
+    );
+  }
+  if (process.env.BATON_E2E_PALETTE_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_PALETTE_SCREENSHOT });
+  }
   await workspace.keyboard.type("toggle thread");
   await workspace.keyboard.press("Enter");
   await workspace.waitForFunction(
@@ -4645,6 +4681,24 @@ try {
   await workspace.locator("[cmdk-empty]").waitFor({ timeout: 15000 });
   await workspace.keyboard.press("Escape");
   await workspace.locator(".command-palette").waitFor({ state: "detached", timeout: 15000 });
+  // Palette destinations open right panel surfaces and leave the terminal tab in place.
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("open checks");
+  await workspace
+    .locator('[data-palette-command="open-checks"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Enter");
+  await workspace
+    .locator('[data-right-panel][data-active="checks"]')
+    .waitFor({ timeout: 15000 });
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 15000 });
+  await workspace.keyboard.type("open terminal");
+  await workspace.keyboard.press("Enter");
+  await workspace
+    .locator('[data-right-panel][data-active="terminal"]')
+    .waitFor({ timeout: 15000 });
   await assertComposerContained(workspace);
   await workspace.locator(".xterm").click();
   await workspace.keyboard.type("echo baton-pty-$((6*7))");

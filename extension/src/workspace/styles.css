@@ -4865,7 +4865,7 @@ details[open] > summary > .disclosure-chevron {
 }
 
 .reasoning-row__trigger:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline: 2px solid var(--canvas-text);
   outline-offset: 1px;
 }
 

@@ -2,11 +2,13 @@
 """Prove a harness thought is live during the turn and stored after it.
 
 A fake Codex app-server streams a thought, runs one command, streams a second
-thought, then answers. The probe drives a real `baton serve` host over its
-socket: while the fake holds on the first thought the `messages` page reports
-it under `live.reasoning` with an empty `live.text`; after the turn settles the
-stored transcript carries the reasoning rows around the tool row and before
-the answer, in the order the turn produced them.
+thought, then answers, holding at each stage. The probe drives a real
+`baton serve` host over its socket: while the first thought streams the
+`messages` page reports it under `live.reasoning` with an empty `live.text`;
+the first tool start persists it and clears the live copy so the pre-tool
+thought is not duplicated; the post-tool thought stays live beside the answer
+until the turn ends; after settlement the stored transcript carries the
+reasoning rows around the tool row and before the answer, in order.
 """
 
 from __future__ import annotations
@@ -83,16 +85,19 @@ for line in sys.stdin:
             "method": "item/completed",
             "params": {"threadId": native_id, "item": {"type": "commandExecution", "id": "call-1", "command": "echo hi", "cwd": ".", "status": "completed", "exitCode": 0, "aggregatedOutput": "hi"}},
         })
+        time.sleep(2.0)
         send({
             "jsonrpc": "2.0",
             "method": "item/reasoning/summaryTextDelta",
             "params": {"threadId": native_id, "delta": "Checking the loader."},
         })
+        time.sleep(2.0)
         send({
             "jsonrpc": "2.0",
             "method": "item/agentMessage/delta",
             "params": {"threadId": native_id, "turnId": turn_id, "itemId": "fake-answer", "delta": "answer"},
         })
+        time.sleep(2.0)
         send({
             "jsonrpc": "2.0",
             "method": "turn/completed",
@@ -316,6 +321,116 @@ def main() -> int:
         checks["live reasoning is streaming"] = live_reasoning.get("streaming") is True
         summary["live_reasoning"] = live_reasoning
         summary["live_seen_ms"] = live_seen_ms
+
+        def read_page() -> dict:
+            nonlocal request_id
+            request_id += 1
+            return socket_request(
+                home, grant_id, secret, request_id, "messages", {"thread": thread_id}
+            )
+
+        # The first tool start persists the pre-tool thought. Wait for the
+        # stored row and for the live copy to clear, so polling never shows
+        # the same text as both a stored Thought and a live Reasoning row.
+        cleared_live = None
+        pre_tool_rows = None
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            page = read_page()
+            result = page.get("result", {})
+            messages = result.get("messages", [])
+            if any(
+                message.get("role") == "reasoning"
+                and message.get("text") == FIRST_THOUGHT.strip()
+                for message in messages
+            ):
+                pre_tool_rows = messages
+                live = result.get("live")
+                if not live or (not live.get("reasoning") and not live.get("text")):
+                    cleared_live = result
+                    break
+            time.sleep(0.05)
+        checks["live reasoning clears at the pre-tool flush"] = cleared_live is not None
+        checks["live block disappears while the tool runs"] = (
+            cleared_live is not None
+            and cleared_live.get("live") is None
+            and cleared_live.get("running_turns") == 1
+        )
+        checks["pre-tool thought is stored once"] = (
+            pre_tool_rows is not None
+            and sum(1 for message in pre_tool_rows if message.get("role") == "reasoning")
+            == 1
+        )
+        if cleared_live is None:
+            raise RuntimeError(
+                "messages never reported the stored thought with live.reasoning cleared"
+            )
+
+        # After the tool, the second thought streams live and is not stored
+        # until the turn-end write.
+        post_tool_live = None
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            page = read_page()
+            result = page.get("result", {})
+            live = result.get("live")
+            if (
+                live
+                and live.get("reasoning") == SECOND_THOUGHT
+                and live.get("text") == ""
+            ):
+                post_tool_live = result
+                break
+            time.sleep(0.05)
+        checks["post-tool reasoning streams live after the tool"] = post_tool_live is not None
+        checks["post-tool thought waits for the turn-end write"] = (
+            post_tool_live is not None
+            and sum(
+                1
+                for message in post_tool_live.get("messages", [])
+                if message.get("role") == "reasoning"
+            )
+            == 1
+        )
+        if post_tool_live is None:
+            raise RuntimeError("messages never reported the post-tool thought live")
+
+        # The answer delta keeps the post-tool reasoning live beside live.text.
+        answer_live = None
+        deadline = time.time() + args.timeout
+        while time.time() < deadline:
+            page = read_page()
+            result = page.get("result", {})
+            live = result.get("live")
+            if (
+                live
+                and live.get("text") == ANSWER
+                and live.get("reasoning") == SECOND_THOUGHT
+            ):
+                answer_live = result
+                break
+            time.sleep(0.05)
+        checks["answer streams beside post-tool live reasoning"] = answer_live is not None
+        checks["late reasoning is not stored before the turn ends"] = (
+            answer_live is not None
+            and sum(
+                1
+                for message in answer_live.get("messages", [])
+                if message.get("role") == "reasoning"
+            )
+            == 1
+            and not any(
+                message.get("role") == "assistant"
+                for message in answer_live.get("messages", [])
+            )
+        )
+        if answer_live is None:
+            raise RuntimeError("messages never reported live.text beside live.reasoning")
+        summary["stages"] = {
+            "pre_tool_clear": cleared_live.get("live"),
+            "post_tool_live": post_tool_live.get("live"),
+            "answer_live": answer_live.get("live"),
+        }
 
         settled: list[dict] = []
         deadline = time.time() + args.timeout

@@ -410,6 +410,7 @@ const MAX_LIVE_TEXT_BYTES: usize = BatonStore::MAX_LIVE_TEXT_BYTES;
 struct LiveReply {
     text: String,
     reasoning: String,
+    tool_started: bool,
 }
 
 #[derive(Default)]
@@ -420,6 +421,9 @@ struct LiveReplies {
 impl LiveReplies {
     fn append(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        if !entry.tool_started {
+            entry.reasoning.clear();
+        }
         entry.text.push_str(text);
         crate::store::trim_live_text(&mut entry.text);
     }
@@ -428,6 +432,18 @@ impl LiveReplies {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
         entry.reasoning.push_str(text);
         crate::store::trim_live_text(&mut entry.reasoning);
+    }
+
+    /// The runtime persists a pre-tool thought before the first answer delta
+    /// or tool start and sends that boundary event right after the write. Clear
+    /// the live copy there so polling does not show the stored row and the live
+    /// row twice; post-tool thoughts stay live until the turn-end write.
+    fn mark_tool_started(&mut self, thread_id: &str) {
+        let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        if !entry.tool_started {
+            entry.reasoning.clear();
+            entry.tool_started = true;
+        }
     }
 
     fn set(&mut self, thread_id: &str, text: &str) {
@@ -1148,6 +1164,11 @@ fn start_engine(
                 crate::adapters::TurnEvent::ReasoningDelta { text } => {
                     if let Ok(mut live) = live_sink.lock() {
                         live.append_reasoning(thread_id.as_str(), &text);
+                    }
+                }
+                crate::adapters::TurnEvent::ToolStarted { .. } => {
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.mark_tool_started(thread_id.as_str());
                     }
                 }
                 crate::adapters::TurnEvent::AssistantText { text } => {
@@ -10694,6 +10715,43 @@ mod tests {
     }
 
     #[test]
+    fn live_replies_clear_pre_tool_reasoning_at_flush_boundaries() {
+        let mut live = LiveReplies::default();
+        live.append_reasoning("thread", "first thought");
+        live.append("thread", "answer");
+        assert_eq!(live.get("thread").as_deref(), Some("answer"));
+        assert!(
+            live.get_reasoning("thread").is_none(),
+            "the first answer delta persists the pre-tool thought and clears the live copy"
+        );
+
+        live.append_reasoning("thread", "second thought");
+        live.mark_tool_started("thread");
+        assert!(
+            live.get_reasoning("thread").is_none(),
+            "the first tool start persists the pre-tool thought and clears the live copy"
+        );
+
+        live.append_reasoning("thread", "post-tool thought");
+        live.append("thread", " more");
+        live.mark_tool_started("thread");
+        assert_eq!(
+            live.get_reasoning("thread").as_deref(),
+            Some("post-tool thought"),
+            "a post-tool thought stays live until the turn-end write"
+        );
+        assert_eq!(live.get("thread").as_deref(), Some("answer more"));
+
+        live.clear("thread");
+        live.append_reasoning("thread", "next turn thought");
+        live.append("thread", "next answer");
+        assert!(
+            live.get_reasoning("thread").is_none(),
+            "settlement resets the tool boundary for the next turn"
+        );
+    }
+
+    #[test]
     fn messages_include_live_reasoning_before_the_answer() {
         let home = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -10719,10 +10777,39 @@ mod tests {
         link.live.lock().unwrap().append(&thread.id, "answer");
         let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert_eq!(page["result"]["live"]["text"], "answer");
-        assert_eq!(page["result"]["live"]["reasoning"], "weighing the parser");
+        assert!(
+            page["result"]["live"]["reasoning"].is_null(),
+            "the persisted pre-tool thought is not repeated in the live row"
+        );
         link.live.lock().unwrap().clear(&thread.id);
         let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert!(page["result"]["live"].is_null());
+    }
+
+    #[test]
+    fn messages_keep_post_tool_live_reasoning_beside_the_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "question")
+            .unwrap();
+        let (pool, link, _receiver) = fake_pool_with_link(home.path(), work.path());
+        {
+            let mut live = link.live.lock().unwrap();
+            live.mark_tool_started(&thread.id);
+            live.append_reasoning(&thread.id, "checking the loader");
+            live.append(&thread.id, "answer");
+        }
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":22,"command":"messages","grant_id":"{}","secret":"{}","args":{{"thread":"{}"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "answer");
+        assert_eq!(page["result"]["live"]["reasoning"], "checking the loader");
     }
 
     #[test]

@@ -690,23 +690,40 @@ struct ReasoningSink<'a> {
 }
 
 impl ReasoningSink<'_> {
-    fn flush(&self, after_tool: bool, thread_id: &str, text: &mut String) {
+    fn flush(&self, after_tool: bool, thread_id: &str, text: &mut String) -> Result<()> {
         let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            if after_tool {
-                self.late.lock().unwrap().push(trimmed.to_string());
-            } else if let Ok(store) = self.store.lock() {
-                let _ = store.add_message(
-                    thread_id,
-                    self.turn,
-                    "reasoning",
-                    Some(self.key),
-                    Some(self.model),
-                    trimmed,
-                );
-            }
+        if trimmed.is_empty() {
+            text.clear();
+            return Ok(());
+        }
+        if after_tool {
+            self.late
+                .lock()
+                .map_err(|_| anyhow::anyhow!("reasoning queue lock poisoned"))?
+                .push(trimmed.to_string());
+        } else {
+            let store = self
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+            store.add_message(
+                thread_id,
+                self.turn,
+                "reasoning",
+                Some(self.key),
+                Some(self.model),
+                trimmed,
+            )?;
         }
         text.clear();
+        Ok(())
+    }
+}
+
+fn record_reasoning_error(slot: &Arc<Mutex<Option<String>>>, error: anyhow::Error) {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = Some(error.to_string());
     }
 }
 
@@ -2864,6 +2881,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let event_thread_id = thread_id.to_string();
     let outcome_slot: Arc<Mutex<Option<TurnOutcome>>> = Arc::new(Mutex::new(None));
     let failure_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let reasoning_error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let interrupted_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let tools_slot: Arc<Mutex<Vec<ToolRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2876,6 +2894,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let key_for_forwarder = key.clone();
     let outcome_for_thread = outcome_slot.clone();
     let failure_for_thread = failure_slot.clone();
+    let reasoning_error_for_thread = reasoning_error_slot.clone();
     let interrupted_for_thread = interrupted_slot.clone();
     let tools_for_thread = tools_slot.clone();
     let reasoning_late_for_thread = reasoning_late_slot.clone();
@@ -2971,7 +2990,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     native_session_id,
                     rollout_path,
                 } => {
-                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
                     pre_tool_text.clear();
                     *outcome_for_thread.lock().unwrap() = Some(TurnOutcome {
                         final_text: final_text.clone(),
@@ -2983,7 +3006,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     break;
                 }
                 TurnEvent::TurnInterrupted { reason } => {
-                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
                     pre_tool_text.clear();
                     *interrupted_for_thread.lock().unwrap() =
                         Some(reason.clone().unwrap_or_else(|| "turn interrupted".into()));
@@ -2991,7 +3018,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     break;
                 }
                 TurnEvent::TurnFailed { error } => {
-                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
                     pre_tool_text.clear();
                     *failure_for_thread.lock().unwrap() = Some(error.clone());
                     let _ = tui_sender.send((event_thread_id.clone(), event));
@@ -3020,7 +3051,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::TextDelta { text } => {
-                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
                     pre_tool_text.push_str(text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
@@ -3034,7 +3069,11 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::ToolStarted { .. } => {
-                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
+                    if let Err(error) =
+                        reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text)
+                    {
+                        record_reasoning_error(&reasoning_error_for_thread, error);
+                    }
                     saw_tool = true;
                     if !pre_tool_text.is_empty() {
                         if let Ok(store) = store_for_forwarder.lock() {
@@ -3057,6 +3096,9 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
             }
+        }
+        if let Err(error) = reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text) {
+            record_reasoning_error(&reasoning_error_for_thread, error);
         }
     });
 
@@ -3105,18 +3147,31 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
         }
     }
 
-    let late_reasoning: Vec<String> = reasoning_late_slot.lock().unwrap().drain(..).collect();
+    let late_reasoning: Vec<String> = reasoning_late_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain(..)
+        .collect();
     if !late_reasoning.is_empty() {
-        let store = store.lock().unwrap();
-        for text in &late_reasoning {
-            store.add_message(
-                thread_id,
-                turn,
-                "reasoning",
-                Some(key.as_str()),
-                Some(&model),
-                text,
-            )?;
+        let result: Result<()> = {
+            let store = store.lock().unwrap();
+            late_reasoning.iter().try_for_each(|text| {
+                store
+                    .add_message(
+                        thread_id,
+                        turn,
+                        "reasoning",
+                        Some(key.as_str()),
+                        Some(&model),
+                        text,
+                    )
+                    .map(|_| ())
+            })
+        };
+        if let Err(error) = result {
+            let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+            turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
+            return Err(error);
         }
     }
 
@@ -3131,6 +3186,16 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
             return Err(error);
         }
+    }
+
+    let reasoning_error = reasoning_error_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(error) = reasoning_error {
+        let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
+        turn_ledger.settle(TurnPhase::Failed, Some(&error));
+        return Err(anyhow::anyhow!(error));
     }
 
     if let Some(reason) = interrupted_slot.lock().unwrap().take() {
@@ -9961,6 +10026,358 @@ mod tests {
         assert_eq!(messages[1].provider.as_deref(), Some("codex"));
         assert_eq!(messages[3].text, "Then the tests.");
         assert_eq!(messages[4].text, "answer");
+    }
+
+    async fn execute_turn_with_adapter(
+        store: &SharedStore,
+        home: &std::path::Path,
+        thread_id: &str,
+        adapter: Box<dyn BatonAdapter>,
+        turn_sender: &ThreadTurnEventSender,
+    ) -> Result<()> {
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(adapter))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        execute_turn(ExecuteTurn {
+            store,
+            home,
+            adapters: &adapters,
+            adapter_indices: &adapter_indices,
+            provider_claims: &provider_claims,
+            cancel_receiver,
+            thread_id,
+            text: "hello",
+            display_text: None,
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            handoff_declined: false,
+            expected_provider: None,
+            drain_queued: false,
+            engine_event_sender: &engine_sender,
+            turn_event_sender: turn_sender,
+            drain_id: None,
+        })
+        .await
+    }
+
+    fn install_reasoning_write_trigger(path: &std::path::Path) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse_reasoning_insert BEFORE INSERT ON messages
+             WHEN NEW.role = 'reasoning'
+             BEGIN
+                 SELECT RAISE(ABORT, 'reasoning write refused');
+             END;",
+        )
+        .unwrap();
+    }
+
+    fn drop_reasoning_write_trigger(path: &std::path::Path) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("DROP TRIGGER refuse_reasoning_insert")
+            .unwrap();
+    }
+
+    struct WaitingReasoningAdapter {
+        release: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for WaitingReasoningAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            let _ = emit.send(TurnEvent::ReasoningDelta {
+                text: "kept thought".into(),
+            });
+            let _ = emit.send(TurnEvent::TextDelta {
+                text: "answer".into(),
+            });
+            let _ = (&mut self.release).await;
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "answer".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct LateReasoningEditAdapter;
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for LateReasoningEditAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn start_turn(
+            &mut self,
+            input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            std::fs::write(
+                std::path::Path::new(&input.cwd).join("partial.txt"),
+                "partial work\n",
+            )
+            .unwrap();
+            let _ = emit.send(TurnEvent::ToolStarted {
+                id: Some("t1".into()),
+                tool: "shell".into(),
+                detail: Some("echo hi".into()),
+            });
+            let _ = emit.send(TurnEvent::ToolCompleted {
+                id: Some("t1".into()),
+                tool: "shell".into(),
+                detail: Some("echo hi".into()),
+                exit_code: Some(0),
+                declined: false,
+            });
+            let _ = emit.send(TurnEvent::ReasoningDelta {
+                text: "late thought".into(),
+            });
+            let _ = emit.send(TurnEvent::TextDelta {
+                text: "answer".into(),
+            });
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "answer".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reasoning_sink_keeps_its_buffer_when_persistence_fails() {
+        use super::*;
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let poison = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison the store lock");
+        })
+        .join();
+        let late = Arc::new(Mutex::new(Vec::new()));
+        let sink = ReasoningSink {
+            store: &store,
+            late: &late,
+            turn: 1,
+            key: "codex",
+            model: "m",
+        };
+        let mut text = "kept thought".to_string();
+        let error = sink
+            .flush(false, "thread", &mut text)
+            .expect_err("the store lock is poisoned");
+        assert!(error.to_string().contains("store lock poisoned"), "{error}");
+        assert_eq!(text, "kept thought");
+        sink.flush(true, "thread", &mut text)
+            .expect("late transfer does not need the store");
+        assert!(text.is_empty());
+        assert_eq!(
+            late.lock().unwrap().as_slice(),
+            ["kept thought".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_flush_failure_reaches_the_turn_owner_and_keeps_the_buffer() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let db_path = home.path().join("store.sqlite");
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::open(&db_path).unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: repo.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        install_reasoning_write_trigger(&db_path);
+        let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
+        let (turn_sender, turn_receiver) = std::sync::mpsc::channel();
+        let thread_id_for_turn = thread.id.clone();
+        let store_for_turn = store.clone();
+        let home_path = home.path().to_path_buf();
+        let turn = tokio::spawn(async move {
+            execute_turn_with_adapter(
+                &store_for_turn,
+                &home_path,
+                &thread_id_for_turn,
+                Box::new(WaitingReasoningAdapter {
+                    release: release_receiver,
+                }),
+                &turn_sender,
+            )
+            .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_text_delta = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok((_, event)) = turn_receiver.try_recv() {
+                if matches!(event, TurnEvent::TextDelta { .. }) {
+                    saw_text_delta = true;
+                    break;
+                }
+            }
+            if saw_text_delta {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            saw_text_delta,
+            "the forwarder never reached the first flush boundary"
+        );
+        drop_reasoning_write_trigger(&db_path);
+        release_sender.send(()).unwrap();
+        let error = turn
+            .await
+            .expect("turn task joins")
+            .expect_err("a reasoning persistence error fails the turn");
+        assert!(
+            error.to_string().contains("reasoning write refused"),
+            "{error}"
+        );
+        let record = store
+            .lock()
+            .unwrap()
+            .get_turn_record(&thread.id, 1)
+            .unwrap()
+            .expect("turn record");
+        assert_eq!(record.phase, TurnPhase::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("reasoning write refused")),
+            "{:?}",
+            record.error
+        );
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.role == "reasoning" && message.text == "kept thought"),
+            "the failed flush preserved its buffer until the terminal retry: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| message.role == "assistant"),
+            "the failed turn stores no answer: {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_reasoning_write_failure_records_the_checkpoint_and_settles_failed() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "checkpoint@example.com"]);
+        git(&["config", "user.name", "checkpoint"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("README.md"), "# repo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        let db_path = home.path().join("store.sqlite");
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::open(&db_path).unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: repo.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        install_reasoning_write_trigger(&db_path);
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let error = execute_turn_with_adapter(
+            &store,
+            home.path(),
+            &thread.id,
+            Box::new(LateReasoningEditAdapter),
+            &turn_sender,
+        )
+        .await
+        .expect_err("the late reasoning row is refused");
+        assert!(
+            error.to_string().contains("reasoning write refused"),
+            "{error}"
+        );
+        let record = store
+            .lock()
+            .unwrap()
+            .get_turn_record(&thread.id, 1)
+            .unwrap()
+            .expect("turn record");
+        assert_eq!(record.phase, TurnPhase::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("reasoning write refused")),
+            "{:?}",
+            record.error
+        );
+        let checkpoint = store.lock().unwrap().get_checkpoint(&thread.id, 1).unwrap();
+        assert!(
+            checkpoint.is_some(),
+            "a late reasoning failure still records the turn's completed edits"
+        );
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        assert!(
+            messages.iter().any(|message| message.role == "tool"),
+            "the tool rows persisted before the reasoning failure: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| message.role == "reasoning"),
+            "{messages:?}"
+        );
     }
 
     #[tokio::test]

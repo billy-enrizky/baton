@@ -124,6 +124,60 @@ pub fn active_with_config(
     })
 }
 
+/// How far past a stored deadline a room window's new reset must fall before
+/// the snapshot proves the provider reset the window early. Matches Orca's
+/// ten-minute renewal margin, so a noisy reset estimate cannot free a profile
+/// that is still limited.
+pub const RENEWAL_MARGIN_SECS: i64 = 10 * 60;
+
+/// True when a snapshot with no reached window shows an early reset: some
+/// reported window has room and its new reset moved past `stored_until` plus
+/// [`RENEWAL_MARGIN_SECS`]. The caller rejects a snapshot that still reports a
+/// reached window, because that case extends the stored deadline instead.
+pub fn snapshot_renews_cooldown(
+    info: &crate::types::RateLimitInfo,
+    stored_until: i64,
+    now: i64,
+) -> bool {
+    let threshold = now.max(stored_until.saturating_add(RENEWAL_MARGIN_SECS));
+    let room = |used_percent: i64, resets_at: Option<i64>| {
+        used_percent < 100 && resets_at.is_some_and(|stamp| stamp > threshold)
+    };
+    if let Some(window) = info.primary.as_ref() {
+        if room(window.used_percent, window.resets_at) {
+            return true;
+        }
+    }
+    if let Some(window) = info.secondary.as_ref() {
+        if room(window.used_percent, window.resets_at) {
+            return true;
+        }
+    }
+    if info
+        .windows
+        .iter()
+        .any(|window| room(window.used_percent, window.resets_at))
+    {
+        return true;
+    }
+    info.spend.as_ref().is_some_and(|spend| {
+        spend.reached != Some(true) && spend.resets_at.is_some_and(|stamp| stamp > threshold)
+    })
+}
+
+/// True when the snapshot was received no earlier than the row that recorded
+/// the cooldown. Compared at second granularity because provider snapshots
+/// carry whole seconds while store rows carry milliseconds.
+pub fn snapshot_is_newer(reported_at: &str, stored_updated_at: &str) -> bool {
+    match (
+        crate::snooze::parse_timestamp(reported_at),
+        crate::snooze::parse_timestamp(stored_updated_at),
+    ) {
+        (Some(reported), Some(updated)) => reported.timestamp() >= updated.timestamp(),
+        _ => false,
+    }
+}
+
 /// Sign-out keys for one provider whose stored native Codex profile digest
 /// matches the current binding.
 pub fn sign_out_keys_with_config(
@@ -516,5 +570,94 @@ mod tests {
         ] {
             assert!(!is_sign_out_error(error), "{error}");
         }
+    }
+
+    fn rate_limits(
+        primary: Option<(i64, Option<i64>)>,
+        secondary: Option<(i64, Option<i64>)>,
+    ) -> crate::types::RateLimitInfo {
+        let window =
+            |(used_percent, resets_at): (i64, Option<i64>)| crate::types::RateLimitWindow {
+                used_percent,
+                window_duration_mins: Some(300),
+                resets_at,
+            };
+        crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: primary.map(window),
+            secondary: secondary.map(window),
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reported_at: stamp(0),
+        }
+    }
+
+    #[test]
+    fn a_room_window_whose_reset_moved_past_the_margin_renews_a_cooldown() {
+        let now = 1_800_000_000;
+        let stored = now + 7_200;
+        let info = rate_limits(Some((40, Some(stored + RENEWAL_MARGIN_SECS + 60))), None);
+        assert!(snapshot_renews_cooldown(&info, stored, now));
+    }
+
+    #[test]
+    fn a_room_window_inside_the_margin_does_not_renew_a_cooldown() {
+        let now = 1_800_000_000;
+        let stored = now + 7_200;
+        let within = rate_limits(Some((40, Some(stored + RENEWAL_MARGIN_SECS - 1))), None);
+        assert!(!snapshot_renews_cooldown(&within, stored, now));
+        let no_reset = rate_limits(Some((40, None)), None);
+        assert!(!snapshot_renews_cooldown(&no_reset, stored, now));
+        let exhausted = rate_limits(Some((100, Some(stored + RENEWAL_MARGIN_SECS + 60))), None);
+        assert!(!snapshot_renews_cooldown(&exhausted, stored, now));
+    }
+
+    #[test]
+    fn a_named_window_or_unreached_spend_can_renew_a_cooldown() {
+        let now = 1_800_000_000;
+        let stored = now + 7_200;
+        let mut info = rate_limits(None, None);
+        info.windows.push(crate::types::NamedRateLimitWindow {
+            id: "weekly".into(),
+            label: "Weekly".into(),
+            kind: "weekly".into(),
+            used_percent: 10,
+            window_duration_mins: Some(10_080),
+            resets_at: Some(stored + RENEWAL_MARGIN_SECS + 60),
+        });
+        assert!(snapshot_renews_cooldown(&info, stored, now));
+
+        let mut spend = rate_limits(None, None);
+        spend.spend = Some(crate::types::RateLimitSpend {
+            unit: "usd".into(),
+            limit: "100".into(),
+            used: "10".into(),
+            remaining_percent: 90,
+            resets_at: Some(stored + RENEWAL_MARGIN_SECS + 60),
+            reached: Some(false),
+        });
+        assert!(snapshot_renews_cooldown(&spend, stored, now));
+        spend.spend.as_mut().unwrap().reached = Some(true);
+        assert!(!snapshot_renews_cooldown(&spend, stored, now));
+    }
+
+    #[test]
+    fn only_a_snapshot_received_after_the_cooldown_row_renews_it() {
+        assert!(snapshot_is_newer(
+            "2026-12-27T10:00:00Z",
+            "2026-12-27T10:00:00.900Z"
+        ));
+        assert!(snapshot_is_newer(
+            "2026-12-27T10:00:01Z",
+            "2026-12-27T10:00:00.900Z"
+        ));
+        assert!(!snapshot_is_newer(
+            "2026-12-27T10:00:00Z",
+            "2026-12-27T10:00:01.000Z"
+        ));
+        assert!(!snapshot_is_newer("not a time", "2026-12-27T10:00:00Z"));
     }
 }

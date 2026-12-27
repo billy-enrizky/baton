@@ -7,11 +7,46 @@ struct Mention {
     name: String,
 }
 
+/// Byte ranges of the prompt lines that carry a Markdown blockquote marker:
+/// up to three leading spaces then `>`. A quoted reply pasted above a
+/// question keeps a skill name inside the quote from dispatching the skill.
+fn blockquote_line_ranges(prompt: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut line_start = 0usize;
+    for line in prompt.split_inclusive('\n') {
+        let body = line
+            .strip_suffix('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .unwrap_or(line);
+        if blockquote_line(body) {
+            ranges.push((line_start, line_start + line.len()));
+        }
+        line_start += line.len();
+    }
+    ranges
+}
+
+fn blockquote_line(line: &str) -> bool {
+    let spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    spaces <= 3 && line.as_bytes().get(spaces) == Some(&b'>')
+}
+
 fn known_mentions(prompt: &str, known: &[String]) -> Vec<Mention> {
     let characters = prompt.char_indices().collect::<Vec<_>>();
+    let blockquoted = blockquote_line_ranges(prompt);
+    let mut blockquote_index = 0usize;
     let mut mentions = Vec::new();
-    for (index, (_, character)) in characters.iter().enumerate() {
+    for (index, (byte, character)) in characters.iter().enumerate() {
         if *character != '$' {
+            continue;
+        }
+        while blockquote_index < blockquoted.len() && blockquoted[blockquote_index].1 <= *byte {
+            blockquote_index += 1;
+        }
+        if blockquoted
+            .get(blockquote_index)
+            .is_some_and(|&(start, end)| *byte >= start && *byte < end)
+        {
             continue;
         }
         if index > 0 && !characters[index - 1].1.is_whitespace() {
@@ -227,6 +262,72 @@ mod tests {
         assert_eq!(
             rewrite_claude_prompt("please $123 this", &known),
             "please $123 this"
+        );
+    }
+
+    #[test]
+    fn blockquoted_skill_mentions_are_not_dispatched() {
+        let known = vec!["review".to_string()];
+        for quoted in [
+            "> $review this reply",
+            "   > $review this reply",
+            "> > $review this reply",
+            ">> $review this reply",
+            "> first line\n> please $review this",
+            "> $review this reply\r\nplain tail",
+        ] {
+            assert_eq!(
+                rewrite_claude_prompt(quoted, &known),
+                quoted,
+                "a quoted mention stays literal in {quoted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_mention_after_a_blockquote_still_dispatches() {
+        let known = vec!["review".to_string()];
+        let prompt = "> please $review this reply\n\nnow $review the diff";
+        assert_eq!(
+            rewrite_claude_prompt(prompt, &known),
+            "/review > please $review this reply\n\nnow the diff"
+        );
+    }
+
+    #[test]
+    fn a_blockquoted_mention_does_not_hide_an_earlier_real_mention() {
+        let known = vec!["review".to_string()];
+        let prompt = "please $review this\n> quoted $review";
+        assert_eq!(
+            rewrite_claude_prompt(prompt, &known),
+            "/review please this\n> quoted $review"
+        );
+    }
+
+    #[test]
+    fn a_handoff_history_mention_does_not_dispatch_through_a_quoted_current_message() {
+        let known = vec!["review".to_string()];
+        let prompt = "history $review\n> quoted $review";
+        let current_start = prompt.find("> quoted").unwrap();
+        assert_eq!(
+            rewrite_claude_prompt_from(prompt, &known, current_start),
+            prompt
+        );
+    }
+
+    #[test]
+    fn a_project_skill_inside_a_blockquote_stays_literal() {
+        let cwd = tempfile::tempdir().unwrap();
+        project_skill(cwd.path(), "demo");
+        let prompt = "> use $demo here\n\nplease fix the build";
+        assert_eq!(
+            prompt_for_provider_from_in(ProviderId::Claude, prompt, None, cwd.path()),
+            prompt
+        );
+        let with_real = "> use $demo here\n\nplease $demo fix the build";
+        assert_eq!(
+            prompt_for_provider_from_in(ProviderId::Claude, with_real, None, cwd.path()),
+            "/demo > use $demo here\n\nplease fix the build"
         );
     }
 

@@ -231,6 +231,35 @@ describe("rich transcript controls", () => {
     await act(async () => root.unmount());
   });
 
+
+  test("prose math typesets after mount and keeps invalid TeX readable", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody
+          text={"Energy $E=mc^2$ and bad $\\notacommand{x}$."}
+          role="assistant"
+          sanitize={sanitize}
+        />,
+      );
+    });
+    let ready = false;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (document.querySelector(".md-math--typeset .katex")) {
+        ready = true;
+        break;
+      }
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+    expect(ready).toBe(true);
+    expect(document.querySelector(".md-math--typeset .katex-html")).not.toBeNull();
+    expect(document.querySelector(".md-math--typeset .katex-mathml math")).not.toBeNull();
+    expect(document.querySelector(".md-math--invalid")?.textContent).toBe("\\notacommand{x}");
+    await act(async () => root.unmount());
+  });
+
   test("an invalid rich fence falls back to a plain code block", async () => {
     const root = createRoot(document.getElementById("root")!);
     await act(async () => {

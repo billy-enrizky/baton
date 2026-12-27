@@ -26,6 +26,7 @@ import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import hljs from "highlight.js/lib/core";
 import { Lexer, Marked, type RendererObject, type Tokens } from "marked";
+import { prepareMarkdownMath, restoreMarkdownMath } from "./markdownMath";
 
 const languages = {
   bash,
@@ -174,7 +175,9 @@ const renderer: RendererObject = {
 const markdown = new Marked({ gfm: true, breaks: true, renderer });
 
 export function renderMarkdown(text: string, sanitize: (html: string) => string): string {
-  return sanitize(markdown.parse(text, { async: false }));
+  const prepared = prepareMarkdownMath(text);
+  const html = sanitize(markdown.parse(prepared.text, { async: false }));
+  return restoreMarkdownMath(html, prepared.tokens, prepared.expressions);
 }
 
 export function highlightCode(text: string, language: string | null): string | null {

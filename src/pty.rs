@@ -117,17 +117,10 @@ impl PtySession {
             }
         }
         let pair = opened.expect("openpty loop returns a pair or an error");
-        let mut command = CommandBuilder::new(program);
-        command.args(args);
-        command.cwd(cwd);
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        let child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|error| anyhow::anyhow!("cannot start {program} on a pty: {error}"))?;
-        drop(pair.slave);
+        // Drain the master before the child starts: macOS discards unread pty
+        // output when the last slave closes, so a fast exit such as `echo`
+        // loses its output when no reader is waiting yet. A failed spawn drops
+        // the slave, which ends this reader with EIO.
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -163,6 +156,17 @@ impl PtySession {
             sink.lock().unwrap().finished = true;
             signal.notify_one();
         });
+        let mut command = CommandBuilder::new(program);
+        command.args(args);
+        command.cwd(cwd);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| anyhow::anyhow!("cannot start {program} on a pty: {error}"))?;
+        drop(pair.slave);
         Ok(Self {
             master: pair.master,
             writer,
@@ -459,5 +463,75 @@ mod tests {
         assert!(empty.is_err());
         let zero = PtySession::open("/bin/cat", &[], Path::new("/tmp"), &[], 0, 24, (0, 0));
         assert!(zero.is_err());
+    }
+
+    // macOS discards unread pty output when the last slave closes, so the
+    // old reader-after-spawn ordering loses fast exits there. Re-run this
+    // stress test on macOS; Linux keeps the output buffered until read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fast_exiting_child_keeps_its_output_under_load() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let spinners: Vec<_> = (0..24)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut scratch = 0u64;
+                    while Instant::now() < deadline {
+                        scratch = scratch.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    }
+                    scratch
+                })
+            })
+            .collect();
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let args = vec!["copy-me".to_string()];
+                    let mut attempts = 0usize;
+                    let mut missed = 0usize;
+                    while Instant::now() < deadline {
+                        let session = PtySession::open(
+                            "/bin/echo",
+                            &args,
+                            Path::new("/tmp"),
+                            &[],
+                            80,
+                            24,
+                            (0, 0),
+                        )
+                        .unwrap();
+                        attempts += 1;
+                        let wait = Instant::now() + Duration::from_millis(800);
+                        let mut saw = false;
+                        while Instant::now() < wait {
+                            if session.snapshot().text().contains("copy-me") {
+                                saw = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if !saw {
+                            missed += 1;
+                        }
+                    }
+                    (attempts, missed)
+                })
+            })
+            .collect();
+        let mut attempts = 0usize;
+        let mut missed = 0usize;
+        for handle in workers {
+            let (worker_attempts, worker_missed) = handle.join().unwrap();
+            attempts += worker_attempts;
+            missed += worker_missed;
+        }
+        for handle in spinners {
+            let _ = handle.join();
+        }
+        assert!(attempts >= 40, "only {attempts} fast exits ran");
+        assert_eq!(
+            missed, 0,
+            "{missed} of {attempts} fast exits lost their output"
+        );
     }
 }

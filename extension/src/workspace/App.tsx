@@ -33,6 +33,8 @@ const TerminalPane = lazy(() =>
 import {
   ActivityLogIcon,
   ArchiveIcon,
+  ArrowLeftIcon,
+  ArrowRightIcon,
   ArrowUpIcon,
   BarChartIcon,
   ChatBubbleIcon,
@@ -52,23 +54,38 @@ import {
   ExternalLinkIcon,
   FileIcon,
   FileTextIcon,
+  FrameIcon,
   GearIcon,
   GlobeIcon,
   HamburgerMenuIcon,
+  IdCardIcon,
   ImageIcon,
   InputIcon,
+  KeyboardIcon,
   LayersIcon,
+  LightningBoltIcon,
   MagnifyingGlassIcon,
   PauseIcon,
+  PersonIcon,
   PlayIcon,
   PlusIcon,
   ReaderIcon,
   ReloadIcon,
+  ResetIcon,
   RocketIcon,
   SewingPinIcon,
+  StopIcon,
+  TargetIcon,
   TrashIcon,
 } from "@radix-ui/react-icons";
 import { Command } from "cmdk";
+import {
+  PALETTE_COMMANDS,
+  paletteGroups,
+  shortcutLabel,
+  type PaletteCommandId,
+  type PaletteCommandSpec,
+} from "./paletteModel";
 import { MessageBody } from "./MessageBody";
 import { ReasoningRow } from "./ReasoningRow";
 import { ToolGroupRow } from "./ToolGroupRow";
@@ -4868,51 +4885,73 @@ export function App() {
     {
       id: "terminal",
       label: "/terminal",
+      icon: <InputIcon aria-hidden width={12} height={12} />,
       action: openTerminalPanel,
     },
     {
       id: "files",
       label: "/files",
+      icon: <FileIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("files", "files-heading"),
     },
     {
       id: "activity",
       label: "/activity",
+      icon: <ActivityLogIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("activity", "activity-heading"),
     },
     {
       id: "changes",
       label: "/changes",
+      icon: <CodeIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("changes", "changes-heading"),
     },
     {
       id: "usage",
       label: "/usage",
+      icon: <BarChartIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("usage", "usage-heading"),
     },
     {
       id: "skills",
       label: "/skills",
+      icon: <CubeIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("skills", "skills-mcp-heading"),
     },
     {
       id: "automations",
       label: "/automations",
+      icon: <ClockIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("automations", "automations-heading"),
     },
     {
       id: "tasks",
       label: "/tasks",
+      icon: <CheckboxIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("tasks", "tasks-heading"),
+    },
+    {
+      id: "browser",
+      label: "/browser",
+      icon: <GlobeIcon aria-hidden width={12} height={12} />,
+      action: () => revealWorkspace("browser", "tabs-heading"),
+    },
+    {
+      id: "openbrowser",
+      label: "/openbrowser",
+      icon: <RocketIcon aria-hidden width={12} height={12} />,
+      action: () => revealWorkspace("openbrowser", "openbrowser-heading"),
     },
     {
       id: "settings",
       label: "/settings",
+      icon: <GearIcon aria-hidden width={12} height={12} />,
       action: () => revealWorkspace("settings", "settings-heading"),
     },
     {
       id: "goal",
       label: "/goal",
+      icon: <TargetIcon aria-hidden width={12} height={12} />,
       action: () => {
         if (!thread) {
           setError("Choose or start a thread before setting a goal");
@@ -4924,12 +4963,18 @@ export function App() {
     {
       id: "find",
       label: "/find",
+      icon: <MagnifyingGlassIcon aria-hidden width={12} height={12} />,
       action: () => {
         revealWorkspace("threads");
         setFindOpen(true);
       },
     },
-    { id: "new", label: "/new", action: startNewThread },
+    {
+      id: "new",
+      label: "/new",
+      icon: <PlusIcon aria-hidden width={12} height={12} />,
+      action: startNewThread,
+    },
   ];
   const slashQuery = prompt.startsWith("/") && !prompt.includes(" ") ? prompt : "";
   const slashMatches = slashQuery
@@ -5128,124 +5173,122 @@ export function App() {
     }
   }
 
-  const commands = [
-    { id: "new-thread", label: "New thread", action: startNewThread },
-    { id: "toggle-sidebar", label: "Toggle thread sidebar", action: toggleSidebar },
-    {
-      id: "toggle-right-panel",
-      label: "Toggle right panel",
-      action: toggleRightPanel,
+  const paletteIcons: Record<PaletteCommandId, ReactNode> = {
+    "new-thread": <PlusIcon aria-hidden width={14} height={14} />,
+    find: <MagnifyingGlassIcon aria-hidden width={14} height={14} />,
+    resume: <ClockIcon aria-hidden width={14} height={14} />,
+    "next-thread": <ArrowRightIcon aria-hidden width={14} height={14} />,
+    "previous-thread": <ArrowLeftIcon aria-hidden width={14} height={14} />,
+    steer: <ArrowUpIcon aria-hidden width={14} height={14} />,
+    interrupt: <StopIcon aria-hidden width={14} height={14} />,
+    retry: <ResetIcon aria-hidden width={14} height={14} />,
+    "toggle-sidebar": <HamburgerMenuIcon aria-hidden width={14} height={14} />,
+    "toggle-right-panel": <ColumnsIcon aria-hidden width={14} height={14} />,
+    "open-terminal": <InputIcon aria-hidden width={14} height={14} />,
+    "open-checks": <CheckboxIcon aria-hidden width={14} height={14} />,
+    "open-worktrees": <LayersIcon aria-hidden width={14} height={14} />,
+    "open-agents": <PersonIcon aria-hidden width={14} height={14} />,
+    "new-tab": <PlusIcon aria-hidden width={14} height={14} />,
+    "read-active": <GlobeIcon aria-hidden width={14} height={14} />,
+    "read-tabs": <LayersIcon aria-hidden width={14} height={14} />,
+    "focus-open-url": <ExternalLinkIcon aria-hidden width={14} height={14} />,
+    "focus-search": <MagnifyingGlassIcon aria-hidden width={14} height={14} />,
+    "open-workspace": <FrameIcon aria-hidden width={14} height={14} />,
+    "open-files": <FileIcon aria-hidden width={14} height={14} />,
+    "open-changes": <CodeIcon aria-hidden width={14} height={14} />,
+    "open-usage": <BarChartIcon aria-hidden width={14} height={14} />,
+    "open-activity": <ActivityLogIcon aria-hidden width={14} height={14} />,
+    "open-browser": <GlobeIcon aria-hidden width={14} height={14} />,
+    "open-skills": <CubeIcon aria-hidden width={14} height={14} />,
+    "open-automations": <ClockIcon aria-hidden width={14} height={14} />,
+    "open-tasks": <CheckboxIcon aria-hidden width={14} height={14} />,
+    openbrowser: <RocketIcon aria-hidden width={14} height={14} />,
+    "open-settings": <GearIcon aria-hidden width={14} height={14} />,
+    "switch-account": <IdCardIcon aria-hidden width={14} height={14} />,
+    "add-quick-command": <LightningBoltIcon aria-hidden width={14} height={14} />,
+    "pop-out": <ExternalLinkIcon aria-hidden width={14} height={14} />,
+  };
+
+  const paletteActions: Record<PaletteCommandId, () => void> = {
+    "new-thread": startNewThread,
+    find: () => {
+      revealWorkspace("threads");
+      setFindOpen(true);
     },
-    {
-      id: "open-terminal",
-      label: "Open terminal",
-      action: openTerminalPanel,
+    resume: () => void loadSessions(),
+    "next-thread": () => cycleThread(1),
+    "previous-thread": () => cycleThread(-1),
+    steer: () => void steerRunning(),
+    interrupt: () => void interruptRunning(),
+    retry: () => {
+      const turn = retryable[0]?.turn;
+      if (turn) void retryTurn(turn);
     },
-    { id: "read-active", label: "Read active page", action: () => void readActivePage() },
-    { id: "read-tabs", label: "Read tabs", action: () => void readTabsNow() },
-    { id: "steer", label: "Steer running turn", action: () => void steerRunning() },
-    {
-      id: "interrupt",
-      label: "Interrupt running turn",
-      action: () => void interruptRunning(),
+    "toggle-sidebar": toggleSidebar,
+    "toggle-right-panel": toggleRightPanel,
+    "open-terminal": openTerminalPanel,
+    "open-checks": () => openRightPanel("checks"),
+    "open-worktrees": () => openRightPanel("worktrees"),
+    "open-agents": () => openRightPanel("agents"),
+    "new-tab": () => void newTabNow(),
+    "read-active": () => void readActivePage(),
+    "read-tabs": () => void readTabsNow(),
+    "focus-open-url": () => {
+      openWorkspace();
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+      );
     },
-    {
-      id: "retry",
-      label: "Retry last failed turn",
-      action: () => {
-        const turn = retryable[0]?.turn;
-        if (turn) void retryTurn(turn);
-      },
+    "focus-search": () => {
+      openWorkspace();
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
+      );
     },
-    {
-      id: "resume",
-      label: "Resume local session",
-      action: () => void loadSessions(),
+    "open-workspace": () => openWorkspace(),
+    "open-files": () => revealWorkspace("files", "files-heading"),
+    "open-changes": () => revealWorkspace("changes", "changes-heading"),
+    "open-usage": () => revealWorkspace("usage", "usage-heading"),
+    "open-activity": () => revealWorkspace("activity", "activity-heading"),
+    "open-browser": () => revealWorkspace("browser", "tabs-heading"),
+    "open-skills": () => revealWorkspace("skills", "skills-mcp-heading"),
+    "open-automations": () => revealWorkspace("automations", "automations-heading"),
+    "open-tasks": () => revealWorkspace("tasks", "tasks-heading"),
+    openbrowser: () => revealWorkspace("openbrowser", "openbrowser-heading"),
+    "open-settings": () => revealWorkspace("settings", "settings-heading"),
+    "switch-account": () => {
+      revealWorkspace("settings", "settings-accounts");
+      requestAnimationFrame(() =>
+        document
+          .querySelector<HTMLSelectElement>('select[name^="profile-"]')
+          ?.focus(),
+      );
     },
-    {
-      id: "find",
-      label: "Find in transcript",
-      action: () => {
-        revealWorkspace("threads");
-        setFindOpen(true);
-      },
+    "add-quick-command": () => {
+      openWorkspace();
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLInputElement>('input[name="quickLabel"]')?.focus(),
+      );
     },
-    { id: "next-thread", label: "Next thread", action: () => cycleThread(1) },
-    { id: "previous-thread", label: "Previous thread", action: () => cycleThread(-1) },
-    { id: "pop-out", label: "Open workspace in a new window", action: popOut },
-    {
-      id: "focus-open-url",
-      label: "Open URL",
-      action: () => {
-        openWorkspace();
-        requestAnimationFrame(() =>
-          document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
-        );
-      },
-    },
-    {
-      id: "add-quick-command",
-      label: "Add quick command",
-      action: () => {
-        openWorkspace();
-        requestAnimationFrame(() =>
-          document.querySelector<HTMLInputElement>('input[name="quickLabel"]')?.focus(),
-        );
-      },
-    },
-    {
-      id: "open-workspace",
-      label: "Open workspace",
-      action: () => openWorkspace(),
-    },
-    {
-      id: "open-settings",
-      label: "Open settings",
-      action: () => revealWorkspace("settings", "settings-heading"),
-    },
-    {
-      id: "open-skills",
-      label: "Open Skills and MCP",
-      action: () => revealWorkspace("skills", "skills-mcp-heading"),
-    },
-    {
-      id: "open-automations",
-      label: "Open automations",
-      action: () => revealWorkspace("automations", "automations-heading"),
-    },
-    {
-      id: "open-tasks",
-      label: "Open tasks",
-      action: () => revealWorkspace("tasks", "tasks-heading"),
-    },
-    {
-      id: "switch-account",
-      label: "Switch harness account",
-      action: () => {
-        revealWorkspace("settings", "settings-accounts");
-        requestAnimationFrame(() =>
-          document
-            .querySelector<HTMLSelectElement>('select[name^="profile-"]')
-            ?.focus(),
-        );
-      },
-    },
-    {
-      id: "focus-search",
-      label: "Search the web",
-      action: () => {
-        openWorkspace();
-        requestAnimationFrame(() =>
-          document.querySelector<HTMLInputElement>('input[name="openUrl"]')?.focus(),
-        );
-      },
-    },
-    {
-      id: "openbrowser",
-      label: "Open OpenBrowser settings",
-      action: () => revealWorkspace("openbrowser", "openbrowser-heading"),
-    },
-  ];
+    "pop-out": popOut,
+  };
+
+  const palettePlatform =
+    typeof navigator !== "undefined" ? navigator.platform : "";
+  const commands = PALETTE_COMMANDS.map((command) => {
+    const spec: PaletteCommandSpec = command;
+    return {
+      id: command.id,
+      label: command.label,
+      group: command.group,
+      icon: paletteIcons[command.id],
+      hint: spec.shortcut
+        ? shortcutLabel(spec.shortcut, palettePlatform)
+        : undefined,
+      action: paletteActions[command.id],
+    };
+  });
+  const commandGroups = paletteGroups(commands);
 
   const usageChip = usageStatusChip(hostUsage);
   const status =
@@ -8475,7 +8518,8 @@ export function App() {
                 ?.scrollIntoView({ block: "start" })
             }
           >
-            General
+            <GearIcon aria-hidden width={13} height={13} />
+            <span>General</span>
           </button>
           <button
             type="button"
@@ -8486,7 +8530,8 @@ export function App() {
                 ?.scrollIntoView({ block: "start" })
             }
           >
-            Project
+            <CubeIcon aria-hidden width={13} height={13} />
+            <span>Project</span>
           </button>
           <button
             type="button"
@@ -8497,7 +8542,8 @@ export function App() {
                 ?.scrollIntoView({ block: "start" })
             }
           >
-            Accounts
+            <PersonIcon aria-hidden width={13} height={13} />
+            <span>Accounts</span>
           </button>
           <button
             type="button"
@@ -8508,7 +8554,8 @@ export function App() {
                 ?.scrollIntoView({ block: "start" })
             }
           >
-            OpenBrowser
+            <RocketIcon aria-hidden width={13} height={13} />
+            <span>OpenBrowser</span>
           </button>
           <button
             type="button"
@@ -8519,7 +8566,8 @@ export function App() {
                 ?.scrollIntoView({ block: "start" })
             }
           >
-            Shortcuts
+            <KeyboardIcon aria-hidden width={13} height={13} />
+            <span>Shortcuts</span>
           </button>
         </nav>
         <h3 id="settings-general">General</h3>
@@ -8921,6 +8969,7 @@ export function App() {
           <li><span>Open files</span><span className="tab-origin">Ctrl+Shift+E or Cmd+Shift+E</span></li>
           <li><span>Open changes</span><span className="tab-origin">Ctrl+Shift+G, Cmd+Shift+G, or Alt+C</span></li>
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
+          <li><span>New thread</span><span className="tab-origin">Alt+N</span></li>
           <li><span>Expand tool calls</span><span className="tab-origin">Alt+Shift+T, or Ctrl+T / Cmd+T when the browser passes it through</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
@@ -8928,6 +8977,9 @@ export function App() {
           <li><span>Open Skills and MCP</span><span className="tab-origin">Alt+I</span></li>
           <li><span>Open automations</span><span className="tab-origin">Alt+O</span></li>
           <li><span>Open tasks</span><span className="tab-origin">Alt+K</span></li>
+          <li><span>Open usage</span><span className="tab-origin">Alt+U</span></li>
+          <li><span>Open activity</span><span className="tab-origin">Alt+A</span></li>
+          <li><span>Open settings</span><span className="tab-origin">Alt+S</span></li>
           <li><span>Terminal search</span><span className="tab-origin">Ctrl+F or Cmd+F in terminal</span></li>
         </ul>
       </section>
@@ -9299,7 +9351,8 @@ export function App() {
                         title="Switch to this tab"
                         onClick={() => void runRowAction(tab, "focus")}
                       >
-                        {tab.title || "Untitled"}
+                        <GlobeIcon aria-hidden width={13} height={13} />
+                        <span>{tab.title || "Untitled"}</span>
                       </button>
                       <span className="tab-origin">{origin ?? "Unsupported page"}</span>
                       {origin ? (
@@ -10043,7 +10096,10 @@ export function App() {
                         clearDraft(thread?.id ?? "new");
                       }}
                     >
-                      {command.label}
+                      <span className="suggestions__icon" aria-hidden="true">
+                        {command.icon}
+                      </span>
+                      <span className="suggestions__label">{command.label}</span>
                     </button>
                   </li>
                 ))}
@@ -10403,14 +10459,38 @@ export function App() {
               <Command.Empty>
                 {paletteSearching ? "Searching..." : "No commands found."}
               </Command.Empty>
-              {commands.map((command) => (
-                <Command.Item
-                  key={command.id}
-                  value={command.label}
-                  onSelect={() => runCommand(command.action)}
+              {commandGroups.map((entry) => (
+                <Command.Group
+                  key={entry.group}
+                  heading={entry.group}
+                  data-palette-group={entry.group}
                 >
-                  {command.label}
-                </Command.Item>
+                  {entry.commands.map((command) => (
+                    <Command.Item
+                      key={command.id}
+                      value={command.label}
+                      data-palette-command={command.id}
+                      onSelect={() => runCommand(command.action)}
+                    >
+                      <span className="command-palette__item">
+                        <span
+                          className="command-palette__icon"
+                          aria-hidden="true"
+                        >
+                          {command.icon}
+                        </span>
+                        <span className="command-palette__label">
+                          {command.label}
+                        </span>
+                      </span>
+                      {command.hint ? (
+                        <kbd className="command-palette__shortcut">
+                          {command.hint}
+                        </kbd>
+                      ) : null}
+                    </Command.Item>
+                  ))}
+                </Command.Group>
               ))}
               {visibleThreads.length > 0 ? (
                 <Command.Group heading="Threads">
@@ -10466,6 +10546,18 @@ export function App() {
                 </Command.Group>
               ) : null}
             </Command.List>
+            <div className="command-palette__legend" aria-hidden="true">
+              <span>
+                <kbd>↑</kbd>
+                <kbd>↓</kbd> Navigate
+              </span>
+              <span>
+                <kbd>Enter</kbd> Run
+              </span>
+              <span>
+                <kbd>Esc</kbd> Close
+              </span>
+            </div>
           </Command>
         </div>
       ) : null}

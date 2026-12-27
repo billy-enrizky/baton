@@ -4,12 +4,13 @@ import { parseUiSpec, type UiSpec } from "./uiModel";
 /// Fenced blocks whose body is a declarative spec the extension renders with
 /// native React components. Any other fence, or a spec that fails validation,
 /// stays ordinary Markdown so the code block is never lost.
-export type RichBlockKind = "chart" | "ui";
+export type RichBlockKind = "chart" | "ui" | "mermaid";
 
 export type MarkdownSegment = { kind: "markdown"; text: string };
 export type ChartSegment = { kind: "chart"; source: string; spec: ChartSpec };
 export type UiSegment = { kind: "ui"; source: string; spec: UiSpec };
-export type RichSegment = MarkdownSegment | ChartSegment | UiSegment;
+export type MermaidSegment = { kind: "mermaid"; source: string };
+export type RichSegment = MarkdownSegment | ChartSegment | UiSegment | MermaidSegment;
 
 const RICH_LANGUAGES: Record<string, RichBlockKind> = {
   chart: "chart",
@@ -17,6 +18,7 @@ const RICH_LANGUAGES: Record<string, RichBlockKind> = {
   ui: "ui",
   "baton-ui": "ui",
   interactive: "ui",
+  mermaid: "mermaid",
 };
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*(.*)$/;
@@ -65,12 +67,13 @@ export function splitRichBlocks(text: string): RichSegment[] {
     const kind = richBlockKind(language);
     if (kind) {
       const source = lines.slice(index + 1, contentEnd).join("\n").trim();
-      const spec = source
-        ? kind === "chart"
-          ? parseChartSpec(source)
-          : parseUiSpec(source)
-        : null;
-      if (spec) {
+      const spec =
+        !source || kind === "mermaid"
+          ? null
+          : kind === "chart"
+            ? parseChartSpec(source)
+            : parseUiSpec(source);
+      if (kind === "mermaid" ? source : spec) {
         if (index > markdownStart) {
           segments.push({
             kind: "markdown",
@@ -78,9 +81,11 @@ export function splitRichBlocks(text: string): RichSegment[] {
           });
         }
         segments.push(
-          kind === "chart"
-            ? { kind: "chart", source, spec: spec as ChartSpec }
-            : { kind: "ui", source, spec: spec as UiSpec },
+          kind === "mermaid"
+            ? { kind: "mermaid", source }
+            : kind === "chart"
+              ? { kind: "chart", source, spec: spec as ChartSpec }
+              : { kind: "ui", source, spec: spec as UiSpec },
         );
         index = closed ? closing + 1 : lines.length;
         markdownStart = index;
@@ -99,5 +104,5 @@ export function splitRichBlocks(text: string): RichSegment[] {
 /// The copy shown on the "Show code" view for a rich block. Keeping the exact
 /// source means a model or user can copy a valid spec straight back out.
 export function richBlockCodeLabel(kind: RichBlockKind): string {
-  return kind === "chart" ? "chart" : "ui";
+  return kind;
 }

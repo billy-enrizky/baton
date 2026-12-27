@@ -1,4 +1,5 @@
 import { ChartBlock } from "./ChartBlock";
+import { MermaidBlock } from "./MermaidBlock";
 import { RichUiBlock, type RichUiHandlers } from "./RichUiBlock";
 import type { RichSegment } from "./richBlocks";
 
@@ -13,6 +14,9 @@ export function RichBlock({
   }
   if (segment.kind === "ui") {
     return <RichUiBlock spec={segment.spec} source={segment.source} {...handlers} />;
+  }
+  if (segment.kind === "mermaid") {
+    return <MermaidBlock source={segment.source} />;
   }
   return null;
 }

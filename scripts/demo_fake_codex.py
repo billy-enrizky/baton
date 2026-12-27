@@ -385,6 +385,25 @@ for line in sys.stdin:
                 "```ui\n" + json.dumps(ui) + "\n```\n\n"
                 "Everything else stays the same."
             )
+        if "mermaid sample" in prompt_text:
+            final_text = (
+                "Here is the request flow, a sequence, and a broken diagram.\n\n"
+                "```mermaid\n"
+                "flowchart LR\n"
+                "  A[Prompt] --> B{Harness}\n"
+                "  B -->|codex| C[Thread]\n"
+                "  B -->|claude| C\n"
+                "```\n\n"
+                "```mermaid\n"
+                "sequenceDiagram\n"
+                "  User->>Baton: Send prompt\n"
+                "  Baton->>Codex: Start turn\n"
+                "  Codex-->>Baton: Stream reply\n"
+                "```\n\n"
+                "```mermaid\n"
+                "not a diagram\n"
+                "```"
+            )
         if "code sample" in prompt_text:
             final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
             final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"

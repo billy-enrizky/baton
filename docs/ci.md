@@ -145,9 +145,11 @@ Every check below is a real command in `ci/`. `ci/selftest.sh` proves the workfl
 The format and Clippy gates may run beside each other or one after the other inside the same step. The checker normalizes either layout because both commands and both budgets stay the same; a third budgeted command, a dropped baseline, or a changed budget still fails. `rustfmt` on the largest source file measured a 9.5 GB peak RSS, so a cold Clippy compile beside it can push a four-vCPU runner into a memory-pressure kill. The serial layout keeps the same two gates with a lower peak.
 | Self-test | `ci/selftest.sh` | Runs every workflow fixture, stale-base and Git typechange fixtures, the budget negative test, and the inventory floor, short-execution, and missing-total cases |
 | Debt self-test | `ci/debt-selftest.sh` | Runs in the check job and proves a format diff and a Clippy lint over a zero baseline both fail |
-| Windows compile check | `.github/workflows/ci.yml` (windows job) | Selects the changed Rust diff and installs the Windows cross compiler, then runs `cargo check --locked --target x86_64-pc-windows-gnu` under a 300-second budget. The job runs in parallel with Check, so it adds no pull-request wall-clock time; a docs-only pull request skips it. |
+| Windows compile check | `.github/workflows/ci.yml` (windows job) | Selects the changed Rust diff and installs the Windows cross compiler, then runs `cargo check --locked --target x86_64-pc-windows-gnu` and `cargo check --locked --tests --lib --target x86_64-pc-windows-gnu`, each under a 300-second budget. The test-target command compiles `cfg(test)` code, which the release job also compiles. The job runs in parallel with Check, so it adds no pull-request wall-clock time; a docs-only pull request skips it. |
 
 The Windows compile check was added after release run 46239255673 failed the Windows archive on an unconditional tokio Unix import. A local run in `rust:1.100.0-bookworm` with `gcc-mingw-w64-x86-64` passed on the fixed tree in 19.97 seconds and failed with E0432 on the pre-fix commit `606a445`. It ran only on non-PR events until release run 50661594129 failed the Windows archive on an `attach::trust` function gated `unix` while `main.rs` called it on every target. PR 1997 skipped the job, so nothing compiled the target before the tag. It now runs on a pull request whose diff reaches Rust code, in parallel with Check, and the aggregate Verify job requires its result whenever build was selected. A docs-only pull request still skips it, so the one-minute feedback target is untouched.
+
+The test-target command was added after release run 52114945699 failed the Windows lib test compile on `src/tui/mod.rs` importing a `#[cfg(all(test, unix))]` module and on a `std::os::unix::fs::symlink` test. PR 2375 gated the module `#[cfg(test)]` and the Unix-only test items `#[cfg(unix)]`. `ci/check-ci.sh` now refuses a changed windows job that drops or unbudgets either Windows command, and `ci/fixtures/check-ci/windows-test-weakened.yml` and `windows-test-unbudgeted.yml` prove the refusal. On pull request 2376 the new step took 34 seconds against 17 seconds for the binary cross-check, for a 79-second `windows` job against 39 seconds before; the job still finished before the slowest test shard (91 seconds on that run).
 
 Workflow invariants:
 
@@ -291,11 +293,9 @@ Precedence is first-match over the classes in the order `unknown`, `code`, `meta
 
 A missing base commit, a failed `git diff`, or an unknown event selects every gate and reports reason `unknown`. Selection fails closed.
 
-## Windows cross-check degradation
+## Windows cross-check setup and failure mode
 
-`Windows cross-check setup` installs `gcc-mingw-w64-x86-64` with apt and adds the Windows target. On 2026-12-01 the mirror stalled twice with no error output, consuming the whole ten-minute `Check` budget and leaving `main` red for a runner problem.
-
-Each apt attempt now runs under a 150-second budget with one retry. When both attempts miss, the step emits a `Windows cross-check skipped` warning annotation, writes the same line to the job summary, and the cross-check step does not run. The skip is visible in the run, and it is the only case where the Windows target goes unchecked on a main push. When apt works, the cross-check runs exactly as before.
+The `Windows cross-compiler` step downloads Zig 0.13.0 from `ziglang.org`, verifies the pinned SHA-256, and caches the verified archive at `$RUNNER_TEMP/zig-0.13.0.tar.xz` for later runs. It wraps `zig cc -target x86_64-windows-gnu` as `x86_64-w64-mingw32-gcc`, sets the target-specific `CC`, `AR`, `RANLIB`, and linker variables, and adds the Rust target under a 120-second budget. The download runs under a 240-second budget with three retries, and the step fails closed: an unreachable mirror fails the job instead of skipping the cross-check.
 
 ## Performance budgets
 
@@ -388,7 +388,7 @@ What it does not prove: test inventory completeness, shard union coverage, or th
 | Format ratchet | 60 seconds | 30 seconds |
 | Clippy ratchet | 300 seconds | 300 seconds |
 | Debt self-test | 60 seconds | 60 seconds |
-| Windows cross-check | 300 seconds | 300 seconds |
+| Windows cross-checks (binary and test target) | 300 seconds | 300 seconds |
 
 Phase 1 values are three times a conservative local cold estimate. They are caps, not targets: a command that exceeds one fails the job. Phase 2 replaces each value with the measured Linux p95 plus 20 percent. That replacement is the only allowed increase; after it, no value may increase. Clippy is a separate debt ratchet, not a build or test command; its 300-second ceiling is recorded here so the 90-second warm build/test goal is not misread as a Clippy ceiling.
 

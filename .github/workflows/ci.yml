@@ -478,6 +478,10 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --target x86_64-pc-windows-gnu
+      - name: Windows cross-check test target
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --tests --lib --target x86_64-pc-windows-gnu
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail

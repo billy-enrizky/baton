@@ -255,6 +255,26 @@ if [[ $code -eq 0 ]] || ! grep -q 'CI013' <<< "$output"; then
   exit 1
 fi
 
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-test-weakened.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 windows job lost the test-target cross-check' <<< "$output"; then
+  echo "the weakened windows test-target cross-check was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-test-unbudgeted.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013 windows job runs cargo check --locked --tests --lib --target x86_64-pc-windows-gnu outside ci/budget.sh' <<< "$output"; then
+  echo "the unbudgeted windows test-target cross-check was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/trusted-fetch-base.yml" "$root/fixtures/check-ci/trusted-fetch-head.yml" 2>&1); then
   echo "a fetch of the trusted base commit was refused" >&2
   printf '%s\n' "$output" >&2

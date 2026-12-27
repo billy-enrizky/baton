@@ -4,7 +4,17 @@ const PING_TIMEOUT_MS = 5000;
 const DEFAULT_TIMEOUT_MS = 15000;
 const LONG_TIMEOUT_MS = 120000;
 const TASKS_TIMEOUT_MS = 180000;
+const GIT_TIMEOUT_MS = 180000;
 const LONG_COMMANDS = new Set(["local-import", "openbrowser-install", "openbrowser-ensure"]);
+// Repository hooks (lint-staged, secret scanners) can hold a commit or push
+// well past the ordinary request budget.
+const GIT_MUTATION_COMMANDS = new Set([
+  "git-commit",
+  "git-push",
+  "git-pr-create",
+  "git-pr-review",
+  "git-pr-merge",
+]);
 
 type Pending = {
   resolve: (value: unknown) => void;
@@ -69,6 +79,9 @@ function timeoutForCommand(command: string): number {
   }
   if (LONG_COMMANDS.has(command)) {
     return LONG_TIMEOUT_MS;
+  }
+  if (GIT_MUTATION_COMMANDS.has(command)) {
+    return GIT_TIMEOUT_MS;
   }
   // Cold-starting baton serve and bootstrapping credentials can take up to
   // 15s + 10s in native_host.rs; give an unwarmed port headroom above that,

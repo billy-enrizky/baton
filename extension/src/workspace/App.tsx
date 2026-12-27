@@ -49,6 +49,8 @@ import {
   Cross2Icon,
   CubeIcon,
   DotsHorizontalIcon,
+  DoubleArrowDownIcon,
+  DoubleArrowUpIcon,
   DownloadIcon,
   ExclamationTriangleIcon,
   ExternalLinkIcon,
@@ -64,6 +66,7 @@ import {
   KeyboardIcon,
   LayersIcon,
   LightningBoltIcon,
+  LockClosedIcon,
   MagnifyingGlassIcon,
   PauseIcon,
   PersonIcon,
@@ -75,6 +78,7 @@ import {
   RocketIcon,
   SewingPinIcon,
   StopIcon,
+  TableIcon,
   TargetIcon,
   TrashIcon,
 } from "@radix-ui/react-icons";
@@ -87,6 +91,9 @@ import {
   type PaletteCommandSpec,
 } from "./paletteModel";
 import { MessageBody } from "./MessageBody";
+import { FileViewer } from "./FileViewer";
+import { buildFileTree, directoryPaths, filterFilePaths } from "./fileTree";
+import { fileIconKind } from "./fileView";
 import { ReasoningRow } from "./ReasoningRow";
 import { ToolGroupRow } from "./ToolGroupRow";
 import { groupToolMessages } from "./toolGroupModel";
@@ -349,6 +356,29 @@ function parseProjectSettings(value: unknown): Record<string, ProjectSettings> {
     };
   }
   return parsed;
+}
+
+const FILE_LIST_LIMIT = 2000;
+
+function FileKindIcon({ path }: { path: string }) {
+  switch (fileIconKind(path)) {
+    case "lock":
+      return <LockClosedIcon aria-hidden width={13} height={13} />;
+    case "config":
+      return <GearIcon aria-hidden width={13} height={13} />;
+    case "image":
+      return <ImageIcon aria-hidden width={13} height={13} />;
+    case "table":
+      return <TableIcon aria-hidden width={13} height={13} />;
+    case "docs":
+      return <ReaderIcon aria-hidden width={13} height={13} />;
+    case "code":
+      return <CodeIcon aria-hidden width={13} height={13} />;
+    case "text":
+      return <FileTextIcon aria-hidden width={13} height={13} />;
+    default:
+      return <FileIcon aria-hidden width={13} height={13} />;
+  }
 }
 
 const RIGHT_TABS = [
@@ -700,11 +730,20 @@ export function App() {
   const [editingQueueText, setEditingQueueText] = useState("");
   const [queueEditBusy, setQueueEditBusy] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
-  const [fileResults, setFileResults] = useState<string[]>([]);
+  const [fileListing, setFileListing] = useState<FileListing | null>(null);
+  const [fileSearch, setFileSearch] = useState<{
+    query: string;
+    files: string[];
+    truncated: boolean;
+  } | null>(null);
+  const [filesLoadedKey, setFilesLoadedKey] = useState("");
+  const [collapsedFolders, setCollapsedFolders] = useState<string[]>([]);
+  const [filesError, setFilesError] = useState<string | null>(null);
   const [grepQuery, setGrepQuery] = useState("");
   const [grepResults, setGrepResults] = useState<GrepListing["matches"]>([]);
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null);
   const [filesBusy, setFilesBusy] = useState(false);
+  const filesLoadSeq = useRef(0);
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
   const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
@@ -2467,50 +2506,89 @@ export function App() {
     }
   }
 
-  async function searchFiles() {
-    if (!thread) return;
+  function fileScopeArgs(): Record<string, unknown> | null {
+    const threadId = thread?.id;
+    const cleanCwd = (thread?.cwd ?? cwd).trim();
+    if (threadId) return { thread: threadId };
+    if (cleanCwd) return { cwd: cleanCwd };
+    return null;
+  }
+
+  async function loadFiles(force = false) {
+    const threadId = thread?.id;
+    const cleanCwd = (thread?.cwd ?? cwd).trim();
+    const targetKey = threadId ? `thread:${threadId}` : cleanCwd ? `cwd:${cleanCwd}` : "";
+    if (!targetKey) return;
+    if (!force && filesLoadedKey === targetKey) return;
+    const seq = ++filesLoadSeq.current;
     setFilesBusy(true);
-    setError(null);
+    setFilesError(null);
+    try {
+      const args: Record<string, unknown> = { query: "", limit: FILE_LIST_LIMIT };
+      if (threadId) args.thread = threadId;
+      else args.cwd = cleanCwd;
+      const result = await request<FileListing>("files", args);
+      if (filesLoadSeq.current !== seq) return;
+      setFileListing(result);
+      setFilesLoadedKey(targetKey);
+    } catch (caught) {
+      if (filesLoadSeq.current !== seq) return;
+      setFileListing({ files: [], truncated: false, capped: false });
+      setFilesLoadedKey(targetKey);
+      setFilesError(String(caught));
+    } finally {
+      if (filesLoadSeq.current === seq) setFilesBusy(false);
+    }
+  }
+
+  async function searchFiles() {
+    const query = fileQuery.trim();
+    const scope = fileScopeArgs();
+    if (!query || !scope) return;
+    setFilesBusy(true);
+    setFilesError(null);
     try {
       const result = await request<FileListing>("files", {
-        thread: thread.id,
-        query: fileQuery,
-        limit: 100,
+        ...scope,
+        query,
+        limit: FILE_LIST_LIMIT,
       });
-      setFileResults(result.files);
+      setFileSearch({ query, files: result.files, truncated: result.truncated });
     } catch (caught) {
-      setError(String(caught));
+      setFilesError(String(caught));
     } finally {
       setFilesBusy(false);
     }
   }
 
   async function openFile(path: string) {
-    if (!thread) return;
+    const scope = fileScopeArgs();
+    if (!scope) return;
     setFilesBusy(true);
-    setError(null);
+    setFilesError(null);
     try {
-      setFilePreview(await request<FilePreview>("file-read", { thread: thread.id, path }));
+      setFilePreview(await request<FilePreview>("file-read", { ...scope, path }));
     } catch (caught) {
-      setError(String(caught));
+      setFilesError(String(caught));
     } finally {
       setFilesBusy(false);
     }
   }
 
   async function searchGrep() {
-    if (!thread || !grepQuery.trim()) return;
+    const scope = fileScopeArgs();
+    if (!scope || !grepQuery.trim()) return;
     setFilesBusy(true);
-    setError(null);
+    setFilesError(null);
     try {
       const result = await request<GrepListing>("grep", {
-        thread: thread.id,
+        ...scope,
         query: grepQuery,
         limit: 100,
       });
       setGrepResults(result.matches);
     } catch (caught) {
-      setError(String(caught));
+      setFilesError(String(caught));
     } finally {
       setFilesBusy(false);
     }
@@ -4577,6 +4655,44 @@ export function App() {
   const gitCwd = cwd.trim() || thread?.cwd || "";
 
   useEffect(() => {
+    filesLoadSeq.current += 1;
+    setFileListing(null);
+    setFilesLoadedKey("");
+    setFileSearch(null);
+    setFileQuery("");
+    setCollapsedFolders([]);
+    setFilesError(null);
+    setFilePreview(null);
+    setGrepQuery("");
+    setGrepResults([]);
+  }, [projectKey]);
+
+  const fileFilterActive = fileQuery.trim().length > 0;
+  const fileTree = useMemo(() => {
+    const filterText = fileQuery.trim();
+    const base = fileListing?.files ?? [];
+    const paths =
+      filterText === ""
+        ? base
+        : fileSearch && fileSearch.query === filterText
+          ? fileSearch.files
+          : filterFilePaths(base, filterText);
+    return {
+      ...buildFileTree(paths, new Set(collapsedFolders), filterText !== ""),
+      allDirectories: directoryPaths(paths),
+    };
+  }, [collapsedFolders, fileListing, fileQuery, fileSearch]);
+  const allFoldersCollapsed =
+    fileTree.allDirectories.length > 0 &&
+    fileTree.allDirectories.every((dir) => collapsedFolders.includes(dir));
+
+  function toggleFolder(path: string) {
+    setCollapsedFolders((current) =>
+      current.includes(path) ? current.filter((entry) => entry !== path) : [...current, path],
+    );
+  }
+
+  useEffect(() => {
     if (!gitCwd) {
       setGitState("idle");
       return;
@@ -4654,6 +4770,27 @@ export function App() {
     if (checksLoadedKey === targetKey || checksBusy) return;
     void refreshChecks(cleanCwd);
   }, [rightPanelOpen, rightPanelTab, thread?.id, thread?.cwd, cwd, checksLoadedKey, checksBusy]);
+
+  useEffect(() => {
+    const viewingFiles =
+      (!chooseProjectView && workspaceSection === "files") ||
+      (rightPanelOpen && rightPanelTab === "files");
+    if (!viewingFiles) return;
+    const cleanCwd = (thread?.cwd ?? cwd).trim();
+    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "";
+    if (!targetKey || filesLoadedKey === targetKey || filesBusy) return;
+    void loadFiles();
+  }, [
+    chooseProjectView,
+    workspaceSection,
+    rightPanelOpen,
+    rightPanelTab,
+    thread?.id,
+    thread?.cwd,
+    cwd,
+    filesLoadedKey,
+    filesBusy,
+  ]);
 
   useEffect(() => {
     const viewingChanges =
@@ -5551,81 +5688,218 @@ export function App() {
         )}
       </section>
       ) : null}
-      <section className="files" aria-labelledby="files-heading" data-files data-surface="files">
+      <section
+        className={`files${filePreview ? " files--preview" : ""}`}
+        aria-labelledby="files-heading"
+        data-files
+        data-surface="files"
+      >
         <div className="section-header">
           <h2 id="files-heading">Files</h2>
+          <div className="files__actions">
+            <button
+              type="button"
+              className="icon-button"
+              data-action="toggle-folders"
+              aria-label={allFoldersCollapsed ? "Expand all folders" : "Collapse all folders"}
+              title={
+                fileFilterActive
+                  ? "Clear the filter to collapse folders"
+                  : allFoldersCollapsed
+                    ? "Expand all folders"
+                    : "Collapse all folders"
+              }
+              onClick={() =>
+                setCollapsedFolders(allFoldersCollapsed ? [] : fileTree.allDirectories)
+              }
+              disabled={fileFilterActive || fileTree.allDirectories.length === 0}
+            >
+              {allFoldersCollapsed ? (
+                <DoubleArrowDownIcon aria-hidden width={14} height={14} />
+              ) : (
+                <DoubleArrowUpIcon aria-hidden width={14} height={14} />
+              )}
+            </button>
+            <button
+              type="button"
+              className="icon-button"
+              data-action="refresh-files"
+              aria-label="Refresh files"
+              title="Refresh files"
+              onClick={() => void loadFiles(true)}
+              disabled={filesBusy}
+            >
+              <ReloadIcon aria-hidden width={14} height={14} />
+            </button>
+          </div>
         </div>
-        <div className="open-row">
-          <label>
-            File name
+        <div className="files__bar">
+          <label className="files__filter">
+            <MagnifyingGlassIcon aria-hidden width={13} height={13} />
+            <span className="sr-only">Filter files</span>
             <input
               name="fileQuery"
               type="text"
               value={fileQuery}
-              onChange={(event) => setFileQuery(event.target.value)}
+              placeholder="Filter files"
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => {
+                setFileQuery(event.target.value);
+                setFileSearch(null);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  void searchFiles();
+                }
+              }}
             />
           </label>
           <button
             type="button"
+            className="files__search"
             data-action="file-search"
             onClick={() => void searchFiles()}
-            disabled={filesBusy}
+            disabled={filesBusy || !fileQuery.trim()}
+            title="Search every project file"
           >
-            Find files
+            Search
           </button>
         </div>
-        {fileResults.length === 0 ? (
-          <p className="workspace__detail">No files loaded.</p>
+        {fileListing || fileTree.rows.length > 0 ? (
+          <p className="files__summary" data-files-summary>
+            {fileFilterActive
+              ? `${fileTree.files.length} of ${fileListing?.files.length ?? 0} files`
+              : `${fileListing?.files.length ?? 0} files`}
+            {fileListing?.truncated && !fileSearch
+              ? `. Showing the first ${fileListing.files.length}. Search to find more.`
+              : ""}
+          </p>
+        ) : null}
+        {filesError ? (
+          <div className="files__state" role="alert">
+            <span>{filesError}</span>
+            <button type="button" onClick={() => void loadFiles(true)}>
+              Retry
+            </button>
+          </div>
+        ) : filesBusy && !fileListing ? (
+          <p className="files__state" role="status">
+            Loading files...
+          </p>
+        ) : fileTree.rows.length === 0 ? (
+          <p className="files__state" role="status">
+            {fileFilterActive ? "No matching files." : "No files in this project."}
+          </p>
         ) : (
-          <ul className="grant-list" data-file-results>
-            {fileResults.map((path) => (
-              <li key={path}>
-                <button
-                  type="button"
-                  data-action="file-open"
-                  data-path={path}
-                  onClick={() => void openFile(path)}
+          <ul className="file-tree" role="tree" aria-label="Project files" data-file-results>
+            {fileTree.rows.map((row) =>
+              row.kind === "dir" ? (
+                <li key={`dir:${row.path}`} role="treeitem" aria-expanded={!row.collapsed}>
+                  <button
+                    type="button"
+                    className="file-tree__row file-tree__row--dir"
+                    data-action="file-toggle"
+                    data-path={row.path}
+                    style={{ paddingLeft: `${6 + row.depth * 12}px` }}
+                    onClick={() => toggleFolder(row.path)}
+                  >
+                    <span className="file-tree__chevron" aria-hidden="true">
+                      {row.collapsed ? (
+                        <ChevronRightIcon width={12} height={12} />
+                      ) : (
+                        <ChevronDownIcon width={12} height={12} />
+                      )}
+                    </span>
+                    <span className="file-tree__name">{row.name}</span>
+                  </button>
+                </li>
+              ) : (
+                <li
+                  key={`file:${row.path}`}
+                  role="treeitem"
+                  aria-selected={filePreview?.path === row.path}
                 >
-                  {path}
-                </button>
-              </li>
-            ))}
+                  <button
+                    type="button"
+                    className="file-tree__row"
+                    data-action="file-open"
+                    data-path={row.path}
+                    aria-current={filePreview?.path === row.path ? "true" : undefined}
+                    style={{ paddingLeft: `${6 + row.depth * 12}px` }}
+                    onClick={() => void openFile(row.path)}
+                  >
+                    <span className="file-tree__icon" aria-hidden="true">
+                      <FileKindIcon path={row.path} />
+                    </span>
+                    <span className="file-tree__name">{row.name}</span>
+                  </button>
+                </li>
+              ),
+            )}
           </ul>
         )}
-        <div className="open-row">
-          <label>
-            Content search
-            <input
-              name="grepQuery"
-              type="text"
-              value={grepQuery}
-              onChange={(event) => setGrepQuery(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            data-action="grep-search"
-            onClick={() => void searchGrep()}
-            disabled={filesBusy || !grepQuery.trim()}
-          >
-            Search contents
-          </button>
-        </div>
-        {grepResults.length > 0 ? (
-          <ul className="grant-list" data-grep-results>
-            {grepResults.map((match) => (
-              <li key={`${match.path}:${match.line}`}>
-                <span>
-                  {match.path}:{match.line}
-                </span>
-                <span className="tab-origin">{match.text}</span>
-              </li>
-            ))}
-          </ul>
-        ) : null}
         {filePreview ? (
-          <pre data-file-preview>{filePreview.text || "Empty file."}</pre>
+          <FileViewer
+            key={filePreview.path}
+            preview={filePreview}
+            busy={filesBusy}
+            onClose={() => setFilePreview(null)}
+            onReload={() => void openFile(filePreview.path)}
+          />
         ) : null}
+        <details className="files__content-search">
+          <summary>Search contents</summary>
+          <div className="files__content-row">
+            <label className="files__filter">
+              <span className="sr-only">Content search</span>
+              <input
+                name="grepQuery"
+                type="text"
+                value={grepQuery}
+                placeholder="Search file contents"
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => setGrepQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    void searchGrep();
+                  }
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="files__search"
+              data-action="grep-search"
+              onClick={() => void searchGrep()}
+              disabled={filesBusy || !grepQuery.trim()}
+            >
+              Search
+            </button>
+          </div>
+          {grepResults.length > 0 ? (
+            <ul className="grant-list" data-grep-results>
+              {grepResults.map((match) => (
+                <li key={`${match.path}:${match.line}`}>
+                  <button
+                    type="button"
+                    data-action="file-open"
+                    data-path={match.path}
+                    onClick={() => void openFile(match.path)}
+                  >
+                    <span>
+                      {match.path}:{match.line}
+                    </span>
+                    <span className="tab-origin">{match.text}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </details>
       </section>
       <section className="changes" aria-labelledby="changes-heading" data-changes data-surface="changes">
         <div className="section-header">

@@ -36,6 +36,8 @@ const budgetLimits = {
   jsHeapBytes: 48 * 1024 * 1024,
 };
 const budgets: Record<string, number> = {};
+// Repository hooks can hold a commit or push past the ordinary 15s wait.
+const GIT_RESULT_TIMEOUT_MS = 180000;
 const tabServer = Bun.serve({
   port: 0,
   fetch(request) {
@@ -4245,6 +4247,18 @@ try {
   });
   await workspace.locator('[data-rail="files"]').click();
   await workspace.locator("[data-files]").scrollIntoViewIfNeeded();
+  // Files auto-lists the project without a query, so the tree names demo.txt at once.
+  const autoFileRow = workspace
+    .locator("[data-file-results]")
+    .getByRole("button", { name: "demo.txt" });
+  await autoFileRow.waitFor({ timeout: 15000 });
+  const fileSummary = await workspace
+    .locator("[data-files-summary]")
+    .textContent();
+  if (!fileSummary?.includes("files")) {
+    throw new Error(`files summary is missing a count: ${fileSummary}`);
+  }
+  // The filter narrows the loaded tree and Search asks the host for the whole project.
   await workspace.locator('input[name="fileQuery"]').fill("demo");
   await workspace.locator('[data-action="file-search"]').click();
   const fileRow = workspace
@@ -4252,10 +4266,31 @@ try {
     .getByRole("button", { name: "demo.txt" });
   await fileRow.waitFor({ timeout: 15000 });
   await fileRow.click();
+  const fileViewer = workspace.locator("[data-file-preview]");
+  await fileViewer.getByText("probe line 001").waitFor({ timeout: 15000 });
+  const lineNumbers = await fileViewer
+    .locator(".file-viewer__num")
+    .allTextContents();
+  if (lineNumbers.length < 2 || lineNumbers[0] !== "1" || lineNumbers[1] !== "2") {
+    throw new Error(`file viewer line numbers are wrong: ${lineNumbers.join(",")}`);
+  }
+  await fileViewer.locator('[data-action="file-wrap-toggle"]').click();
+  if (
+    (await fileViewer.locator(".file-viewer__lines--wrap").count()) !== 1
+  ) {
+    throw new Error("file viewer wrap toggle did not wrap the source");
+  }
+  if (process.env.BATON_E2E_FILES_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_FILES_SCREENSHOT });
+  }
+  await fileViewer.locator('[data-action="file-preview-close"]').click();
   await workspace
     .locator("[data-file-preview]")
-    .getByText("probe line 001")
-    .waitFor({ timeout: 15000 });
+    .waitFor({ state: "detached", timeout: 5000 });
+  // Content search stays optional behind its disclosure.
+  await workspace
+    .locator("[data-files] details.files__content-search summary")
+    .click();
   await workspace.locator('input[name="grepQuery"]').fill("probe line 002");
   await workspace.locator('[data-action="grep-search"]').click();
   await workspace
@@ -6979,7 +7014,18 @@ try {
   await commitSection.locator('input[name="commitMessage"]').fill("e2e local commit");
   await commitSection.locator('[data-action="review-git-commit"]').click();
   await commitSection.locator('[data-action="confirm-git-commit"]').click();
-  await commitSection.locator("[data-commit-result]").waitFor({ timeout: 15000 });
+  try {
+    await commitSection.locator("[data-commit-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
+  } catch {
+    const commitError = await commitSection
+      .locator("[data-commit-error]")
+      .textContent()
+      .catch(() => null);
+    const sectionText = (await commitSection.textContent())?.replace(/\s+/g, " ").trim();
+    throw new Error(
+      `git commit result did not appear: error=${commitError ?? "none"} section=${sectionText}`,
+    );
+  }
   const commitResultText = (
     await commitSection.locator("[data-commit-result]").textContent()
   )?.trim();
@@ -7018,7 +7064,7 @@ try {
   await pushPrSection.locator('select[name="pushRemote"]').selectOption("localpush");
   await pushPrSection.locator('[data-action="review-git-push"]').click();
   await pushPrSection.locator('[data-action="confirm-git-push"]').click();
-  await pushPrSection.locator("[data-push-result]").waitFor({ timeout: 15000 });
+  await pushPrSection.locator("[data-push-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
   const pushResultText = (
     await pushPrSection.locator("[data-push-result]").textContent()
   )?.trim();
@@ -7090,7 +7136,7 @@ try {
   await prReviewSection.locator("summary").click();
   await prReviewSection.locator('[data-action="review-git-pr-review"]').click();
   await prReviewSection.locator('[data-action="confirm-git-pr-review"]').click();
-  await prReviewSection.locator("[data-pr-review-result]").waitFor({ timeout: 15000 });
+  await prReviewSection.locator("[data-pr-review-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
   const prReviewResultText = (
     await prReviewSection.locator("[data-pr-review-result]").textContent()
   )?.trim();
@@ -7101,7 +7147,7 @@ try {
   await prMergeSection.locator("summary").click();
   await prMergeSection.locator('[data-action="review-git-pr-merge"]').click();
   await prMergeSection.locator('[data-action="confirm-git-pr-merge"]').click();
-  await prMergeSection.locator("[data-pr-merge-result]").waitFor({ timeout: 15000 });
+  await prMergeSection.locator("[data-pr-merge-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
   const prMergeResultText = (
     await prMergeSection.locator("[data-pr-merge-result]").textContent()
   )?.trim();

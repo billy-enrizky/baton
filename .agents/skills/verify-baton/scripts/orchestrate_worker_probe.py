@@ -653,6 +653,20 @@ def main() -> int:
         opened = wait_for(
             "You are a worker in an isolated", args.max_deep_dive_ms / 1000, "opened"
         )
+        # The worker prompt head is only on screen while the thread is short.
+        # Once the reply and the completed run card render, the transcript
+        # bottom-anchors and scrolls the preamble off the top, so read the
+        # shared-stash guidance right after opening the thread.
+        opened_screen = read_screen()
+        if opened and "git stash apply" not in opened_screen:
+            wait_for("git stash apply", args.max_deep_dive_ms / 1000, "stash_guidance")
+            opened_screen = read_screen()
+        (evidence / "screen-worker-opened.txt").write_text(opened_screen)
+        opened_text = " ".join(opened_screen.split())
+        shared_stash_guidance_seen = (
+            "set work aside with a WIP commit instead" in opened_text
+            and "git stash apply" in opened_text
+        )
         live_seen = True
         live_before_final = True
         if args.fake_codex:
@@ -681,15 +695,10 @@ def main() -> int:
         final_visible = final_seen and final_marker in read_screen()
         worker_screen = read_screen()
         (evidence / "screen-worker-thread.txt").write_text(worker_screen)
-        worker_text = " ".join(worker_screen.split())
         # The worker tab pins the compact header above the transcript, so the
         # brand, harness, folder, and permissions survive scrolling.
         pinned_header_seen = ">_ baton v" in worker_screen and (
             "permissions:" in worker_screen
-        )
-        shared_stash_guidance_seen = (
-            "set work aside with a WIP commit instead" in worker_text
-            and "git stash apply" in worker_text
         )
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         switch_groups = {

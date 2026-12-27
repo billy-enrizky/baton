@@ -1964,13 +1964,6 @@ fn collect_skill_dirs(path: &Path, source: &str, depth: usize, skills: &mut Vec<
 const MAX_PLUGIN_JSON_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudePluginSettings {
-    #[serde(default)]
-    enabled_plugins: BTreeMap<String, bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
 struct InstalledPlugins {
     #[serde(default)]
     plugins: BTreeMap<String, Vec<InstalledPlugin>>,
@@ -2132,13 +2125,15 @@ fn collect_plugin_skills(plugin_root: &Path, skills: &mut Vec<DiscoveredSkill>) 
     }
 }
 
-fn plugin_skills(settings_dir: &Path, cwd: Option<&Path>) -> Vec<DiscoveredSkill> {
+fn plugin_skills(
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+    enabled_plugins: &BTreeMap<String, bool>,
+) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
-    let Some(settings) =
-        read_plugin_json::<ClaudePluginSettings>(&settings_dir.join("settings.json"))
-    else {
+    if !enabled_plugins.values().any(|enabled| *enabled) {
         return skills;
-    };
+    }
     let installed = read_plugin_json::<InstalledPlugins>(
         &settings_dir.join("plugins").join("installed_plugins.json"),
     )
@@ -2148,20 +2143,14 @@ fn plugin_skills(settings_dir: &Path, cwd: Option<&Path>) -> Vec<DiscoveredSkill
     )
     .unwrap_or_default();
 
-    let mut enabled = settings
-        .enabled_plugins
-        .into_iter()
-        .filter(|(_, enabled)| *enabled)
-        .collect::<Vec<_>>();
-    enabled.sort_by(|left, right| left.0.cmp(&right.0));
-    for (key, _) in enabled {
-        let Some(records) = installed.plugins.get(&key) else {
+    for (key, _) in enabled_plugins.iter().filter(|(_, enabled)| **enabled) {
+        let Some(records) = installed.plugins.get(key) else {
             continue;
         };
         let Some(install_path) = choose_plugin_record(records, cwd) else {
             continue;
         };
-        let (plugin_name, marketplace_name) = plugin_key_parts(&key);
+        let (plugin_name, marketplace_name) = plugin_key_parts(key);
         let plugin_root = marketplace_name
             .and_then(|marketplace| live_plugin_path(&marketplaces, marketplace, plugin_name))
             .filter(|path| path.is_dir())
@@ -2195,12 +2184,18 @@ fn skill_override_from_str(value: &str) -> Option<SkillOverride> {
     }
 }
 
-/// Claude Code validates the whole `skillOverrides` map as one unit: one
-/// unknown value makes it ignore every override in that file, so the valid
-/// siblings in the same map are dropped too. Later layers replace earlier
-/// values for the same skill name.
-fn read_skill_overrides(layers: &[Value]) -> BTreeMap<String, SkillOverride> {
-    let mut overrides = BTreeMap::new();
+#[derive(Debug, Default)]
+struct ClaudeSkillSettings {
+    overrides: BTreeMap<String, SkillOverride>,
+    enabled_plugins: BTreeMap<String, bool>,
+}
+
+/// Claude Code validates one settings file as a unit: a malformed
+/// `skillOverrides` or `enabledPlugins` map drops every skill setting in that
+/// file, while a non-boolean `enabledPlugins` entry deletes the lower-layer
+/// value for that plugin key. Later layers win.
+fn read_claude_skill_settings(layers: &[Value]) -> ClaudeSkillSettings {
+    let mut resolved = ClaudeSkillSettings::default();
     for layer in layers {
         if layer
             .get("enabledPlugins")
@@ -2208,24 +2203,37 @@ fn read_skill_overrides(layers: &[Value]) -> BTreeMap<String, SkillOverride> {
         {
             continue;
         }
-        let Some(entries) = layer.get("skillOverrides").and_then(Value::as_object) else {
+        let overrides = match layer.get("skillOverrides") {
+            None => Some(Vec::new()),
+            Some(Value::Object(entries)) => entries
+                .iter()
+                .map(|(name, value)| {
+                    value
+                        .as_str()
+                        .and_then(skill_override_from_str)
+                        .map(|value| (name.clone(), value))
+                })
+                .collect::<Option<Vec<_>>>(),
+            Some(_) => None,
+        };
+        let Some(overrides) = overrides else {
             continue;
         };
-        let Some(parsed) = entries
-            .iter()
-            .map(|(name, value)| {
-                value
-                    .as_str()
-                    .and_then(skill_override_from_str)
-                    .map(|value| (name.clone(), value))
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
-        overrides.extend(parsed);
+        resolved.overrides.extend(overrides);
+        if let Some(plugins) = layer.get("enabledPlugins").and_then(Value::as_object) {
+            for (key, value) in plugins {
+                match value.as_bool() {
+                    Some(enabled) => {
+                        resolved.enabled_plugins.insert(key.clone(), enabled);
+                    }
+                    None => {
+                        resolved.enabled_plugins.remove(key);
+                    }
+                }
+            }
+        }
     }
-    overrides
+    resolved
 }
 
 /// The closest ancestor holding a `.git` marker, the walk Claude Code uses to
@@ -2261,29 +2269,26 @@ fn claude_skill_settings_paths(
     paths
 }
 
-fn claude_skill_overrides(
-    settings_dir: &Path,
-    cwd: Option<&Path>,
-) -> BTreeMap<String, SkillOverride> {
-    claude_skill_overrides_with(
+fn claude_skill_settings(settings_dir: &Path, cwd: Option<&Path>) -> ClaudeSkillSettings {
+    claude_skill_settings_with(
         settings_dir,
         cwd,
         crate::harness_config::claude_managed_settings_path().as_deref(),
     )
 }
 
-fn claude_skill_overrides_with(
+fn claude_skill_settings_with(
     settings_dir: &Path,
     cwd: Option<&Path>,
     managed: Option<&Path>,
-) -> BTreeMap<String, SkillOverride> {
+) -> ClaudeSkillSettings {
     let layers = claude_skill_settings_paths(settings_dir, cwd, managed)
         .into_iter()
         .filter_map(|(path, allow_root)| {
             crate::harness_config::read_lenient_json(&path, allow_root)
         })
         .collect::<Vec<_>>();
-    read_skill_overrides(&layers)
+    read_claude_skill_settings(&layers)
 }
 
 /// A skill is hidden and not dispatched when its settings map turns it off.
@@ -2414,8 +2419,15 @@ fn scan_skill_roots_with_settings(
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
-    let overrides = claude_skill_overrides_with(settings_dir, cwd, None);
-    scan_skill_roots_with_overrides(claude_root, codex_root, &[], settings_dir, cwd, &overrides)
+    let settings = claude_skill_settings_with(settings_dir, cwd, None);
+    scan_skill_roots_with_resolved_settings(
+        claude_root,
+        codex_root,
+        &[],
+        settings_dir,
+        cwd,
+        &settings,
+    )
 }
 
 fn scan_skill_roots_with_extras(
@@ -2425,25 +2437,26 @@ fn scan_skill_roots_with_extras(
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
-    let overrides = claude_skill_overrides(settings_dir, cwd);
-    scan_skill_roots_with_overrides(
+    let settings = claude_skill_settings(settings_dir, cwd);
+    scan_skill_roots_with_resolved_settings(
         claude_root,
         codex_root,
         extras,
         settings_dir,
         cwd,
-        &overrides,
+        &settings,
     )
 }
 
-fn scan_skill_roots_with_overrides(
+fn scan_skill_roots_with_resolved_settings(
     claude_root: &Path,
     codex_root: &Path,
     extras: &[(PathBuf, &str)],
     settings_dir: &Path,
     cwd: Option<&Path>,
-    overrides: &BTreeMap<String, SkillOverride>,
+    settings: &ClaudeSkillSettings,
 ) -> Vec<DiscoveredSkill> {
+    let overrides = &settings.overrides;
     let mut skills = scan_skill_root(claude_root, "claude")
         .into_iter()
         .filter(|skill| !skill_turned_off(skill, overrides))
@@ -2457,7 +2470,7 @@ fn scan_skill_roots_with_overrides(
             skill
         })
         .collect::<Vec<_>>();
-    for skill in plugin_skills(settings_dir, cwd) {
+    for skill in plugin_skills(settings_dir, cwd, &settings.enabled_plugins) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }
@@ -2750,15 +2763,8 @@ fn scan_skills_with_settings(
     codex_root: &Path,
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
-    let overrides = claude_skill_overrides_with(settings_dir, Some(cwd), None);
-    scan_skills_with_extras_and_overrides(
-        cwd,
-        claude_root,
-        codex_root,
-        &[],
-        settings_dir,
-        &overrides,
-    )
+    let settings = claude_skill_settings_with(settings_dir, Some(cwd), None);
+    scan_skills_with_extras_and_settings(cwd, claude_root, codex_root, &[], settings_dir, &settings)
 }
 
 fn scan_skills_with_extras(
@@ -2768,25 +2774,26 @@ fn scan_skills_with_extras(
     extras: &[(PathBuf, &str)],
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
-    let overrides = claude_skill_overrides(settings_dir, Some(cwd));
-    scan_skills_with_extras_and_overrides(
+    let settings = claude_skill_settings(settings_dir, Some(cwd));
+    scan_skills_with_extras_and_settings(
         cwd,
         claude_root,
         codex_root,
         extras,
         settings_dir,
-        &overrides,
+        &settings,
     )
 }
 
-fn scan_skills_with_extras_and_overrides(
+fn scan_skills_with_extras_and_settings(
     cwd: &Path,
     claude_root: &Path,
     codex_root: &Path,
     extras: &[(PathBuf, &str)],
     settings_dir: &Path,
-    overrides: &BTreeMap<String, SkillOverride>,
+    settings: &ClaudeSkillSettings,
 ) -> Vec<DiscoveredSkill> {
+    let overrides = &settings.overrides;
     let mut skills: Vec<DiscoveredSkill> = Vec::new();
     for (folder, source) in PROJECT_SKILL_FOLDERS {
         for mut skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
@@ -2806,13 +2813,13 @@ fn scan_skills_with_extras_and_overrides(
             }
         }
     }
-    for skill in scan_skill_roots_with_overrides(
+    for skill in scan_skill_roots_with_resolved_settings(
         claude_root,
         codex_root,
         extras,
         settings_dir,
         Some(cwd),
-        overrides,
+        settings,
     ) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
@@ -5119,20 +5126,82 @@ headers = { "X-Key" = "grok-header" }
         let managed = cwd.path().join("managed-settings.json");
         write_json_file(
             &settings.path().join("settings.json"),
-            serde_json::json!({"skillOverrides": {"deploy": "off"}}),
+            serde_json::json!({
+                "enabledPlugins": {"demo@market": true},
+                "skillOverrides": {"deploy": "off"},
+            }),
         );
         write_json_file(
             &cwd.path().join(".claude").join("settings.local.json"),
-            serde_json::json!({"skillOverrides": {"deploy": "off"}}),
-        );
-        write_json_file(
-            &managed,
-            serde_json::json!({"skillOverrides": {"deploy": "on"}}),
+            serde_json::json!({
+                "enabledPlugins": {"demo@market": "extended"},
+                "skillOverrides": {"deploy": "off"},
+            }),
         );
 
-        let overrides =
-            claude_skill_overrides_with(settings.path(), Some(cwd.path()), Some(managed.as_path()));
-        assert_eq!(overrides.get("deploy"), Some(&SkillOverride::On));
+        let local = claude_skill_settings_with(settings.path(), Some(cwd.path()), None);
+        assert_eq!(local.enabled_plugins.get("demo@market"), None);
+
+        write_json_file(
+            &managed,
+            serde_json::json!({
+                "enabledPlugins": {"demo@market": true},
+                "skillOverrides": {"deploy": "on"},
+            }),
+        );
+
+        let resolved =
+            claude_skill_settings_with(settings.path(), Some(cwd.path()), Some(managed.as_path()));
+        assert_eq!(resolved.overrides.get("deploy"), Some(&SkillOverride::On));
+        assert_eq!(resolved.enabled_plugins.get("demo@market"), Some(&true));
+    }
+
+    #[test]
+    fn enabled_plugin_entries_are_boolean_or_delete_lower_layers() {
+        let resolved = read_claude_skill_settings(&[
+            serde_json::json!({
+                "enabledPlugins": {"a@m": true, "b@m": true, "c@m": true}
+            }),
+            serde_json::json!({
+                "enabledPlugins": {"a@m": "extended", "b@m": false}
+            }),
+            serde_json::json!({
+                "enabledPlugins": {"a@m": true, "b@m": {"format": "v2"}, "c@m": "yes"}
+            }),
+        ]);
+        assert_eq!(
+            resolved.enabled_plugins,
+            BTreeMap::from([("a@m".to_string(), true)])
+        );
+    }
+
+    #[test]
+    fn a_malformed_claude_skill_settings_file_is_ignored_as_a_whole() {
+        let resolved = read_claude_skill_settings(&[
+            serde_json::json!({
+                "enabledPlugins": {"a@m": true, "b@m": true},
+                "skillOverrides": {"demo": "off", "keep": "on"},
+            }),
+            serde_json::json!({
+                "enabledPlugins": false,
+                "skillOverrides": {"demo": "on", "keep": "off"},
+            }),
+            serde_json::json!({
+                "enabledPlugins": {"a@m": false},
+                "skillOverrides": "not-a-map",
+            }),
+            serde_json::json!({
+                "enabledPlugins": {"b@m": "extended"},
+                "skillOverrides": {"invalid": "bogus"},
+            }),
+        ]);
+        assert_eq!(
+            resolved.enabled_plugins,
+            BTreeMap::from([("a@m".to_string(), true), ("b@m".to_string(), true)])
+        );
+        assert_eq!(resolved.overrides.get("demo"), Some(&SkillOverride::Off));
+        assert_eq!(resolved.overrides.get("keep"), Some(&SkillOverride::On));
+        assert_eq!(resolved.overrides.get("invalid"), None);
     }
 
     #[test]
@@ -5229,17 +5298,20 @@ headers = { "X-Key" = "grok-header" }
             }),
         );
 
-        let overrides = read_skill_overrides(&[serde_json::json!({
+        let resolved = read_claude_skill_settings(&[serde_json::json!({
             "skillOverrides": {
                 "user-only": "user-invocable-only",
                 "named": "name-only",
             }
         })]);
         assert_eq!(
-            overrides.get("user-only"),
+            resolved.overrides.get("user-only"),
             Some(&SkillOverride::UserInvocableOnly)
         );
-        assert_eq!(overrides.get("named"), Some(&SkillOverride::NameOnly));
+        assert_eq!(
+            resolved.overrides.get("named"),
+            Some(&SkillOverride::NameOnly)
+        );
         let skills =
             scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
         let names = skills
@@ -5382,5 +5454,153 @@ headers = { "X-Key" = "grok-header" }
             .map(|skill| (skill.name.as_str(), skill.source.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(names, vec![("plugin-skill", "claude"), ("shared", "codex")]);
+    }
+
+    #[test]
+    fn enabled_plugins_are_read_from_project_and_local_settings_layers() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        let installed_skill = skill_with_description(
+            &plugin.path().join("skills"),
+            "plugin-skill",
+            "from project settings",
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+
+        let skills =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "plugin-skill");
+        assert_eq!(skills[0].path, installed_skill);
+
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.local.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": false}}),
+        );
+        assert!(scan_skills_with_settings(
+            cwd.path(),
+            claude.path(),
+            codex.path(),
+            settings.path()
+        )
+        .is_empty());
+
+        write_json_file(
+            &cwd.path().join(".claude").join("settings.local.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        assert_eq!(
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path())
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn repository_root_local_settings_apply_to_enabled_plugins_below_the_repository() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let sub = repo.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        skill_with_description(&plugin.path().join("skills"), "plugin-skill", "repo layer");
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+        write_json_file(
+            &repo.path().join(".claude").join("settings.local.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        assert_eq!(
+            scan_skills_with_settings(&sub, claude.path(), codex.path(), settings.path()).len(),
+            1
+        );
+
+        // The repository-root local layer comes after the working directory's
+        // local layer, so it keeps the plugin enabled here.
+        write_json_file(
+            &sub.join(".claude").join("settings.local.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": false}}),
+        );
+        assert_eq!(
+            scan_skills_with_settings(&sub, claude.path(), codex.path(), settings.path()).len(),
+            1
+        );
+
+        std::fs::remove_file(repo.path().join(".claude").join("settings.local.json")).unwrap();
+        assert!(
+            scan_skills_with_settings(&sub, claude.path(), codex.path(), settings.path())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn commented_claude_settings_are_read_for_enabled_plugins() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        skill_with_description(&plugin.path().join("skills"), "plugin-skill", "commented");
+        std::fs::write(
+            settings.path().join("settings.json"),
+            "{\n  // hand-edited Claude settings\n  \"enabledPlugins\": {\n    \"demo@market\": true,\n  },\n}\n",
+        )
+        .unwrap();
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "plugin-skill");
     }
 }

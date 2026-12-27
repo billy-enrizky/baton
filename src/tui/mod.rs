@@ -63842,12 +63842,16 @@ mod tests {
             panic!("expected the skills picker");
         };
         assert!(
-            skills.iter().any(|skill| skill.name == "kept-skill"),
-            "kept skill missing: {skills:?}"
+            skills
+                .iter()
+                .any(|skill| skill.name == "kept-skill" && skill.project),
+            "kept project skill missing: {skills:?}"
         );
         assert!(
-            !skills.iter().any(|skill| skill.name == "hidden-skill"),
-            "hidden skill is still listed: {skills:?}"
+            !skills
+                .iter()
+                .any(|skill| skill.name == "hidden-skill" && skill.project),
+            "hidden project skill is still listed: {skills:?}"
         );
     }
 

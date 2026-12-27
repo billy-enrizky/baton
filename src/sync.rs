@@ -2363,7 +2363,8 @@ fn scan_skill_roots_with_settings(
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
-    scan_skill_roots_with_extras(claude_root, codex_root, &[], settings_dir, cwd)
+    let overrides = claude_skill_overrides_with(settings_dir, cwd, None);
+    scan_skill_roots_with_overrides(claude_root, codex_root, &[], settings_dir, cwd, &overrides)
 }
 
 fn scan_skill_roots_with_extras(
@@ -2374,9 +2375,27 @@ fn scan_skill_roots_with_extras(
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
     let overrides = claude_skill_overrides(settings_dir, cwd);
+    scan_skill_roots_with_overrides(
+        claude_root,
+        codex_root,
+        extras,
+        settings_dir,
+        cwd,
+        &overrides,
+    )
+}
+
+fn scan_skill_roots_with_overrides(
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &str)],
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+    overrides: &BTreeMap<String, SkillOverride>,
+) -> Vec<DiscoveredSkill> {
     let mut skills = scan_skill_root(claude_root, "claude")
         .into_iter()
-        .filter(|skill| !skill_turned_off(skill, &overrides))
+        .filter(|skill| !skill_turned_off(skill, overrides))
         .collect::<Vec<_>>();
     for skill in plugin_skills(settings_dir, cwd) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
@@ -2671,7 +2690,15 @@ fn scan_skills_with_settings(
     codex_root: &Path,
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
-    scan_skills_with_extras(cwd, claude_root, codex_root, &[], settings_dir)
+    let overrides = claude_skill_overrides_with(settings_dir, Some(cwd), None);
+    scan_skills_with_extras_and_overrides(
+        cwd,
+        claude_root,
+        codex_root,
+        &[],
+        settings_dir,
+        &overrides,
+    )
 }
 
 fn scan_skills_with_extras(
@@ -2682,10 +2709,28 @@ fn scan_skills_with_extras(
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
     let overrides = claude_skill_overrides(settings_dir, Some(cwd));
+    scan_skills_with_extras_and_overrides(
+        cwd,
+        claude_root,
+        codex_root,
+        extras,
+        settings_dir,
+        &overrides,
+    )
+}
+
+fn scan_skills_with_extras_and_overrides(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &str)],
+    settings_dir: &Path,
+    overrides: &BTreeMap<String, SkillOverride>,
+) -> Vec<DiscoveredSkill> {
     let mut skills: Vec<DiscoveredSkill> = Vec::new();
     for (folder, source) in PROJECT_SKILL_FOLDERS {
         for skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
-            if skill_turned_off(&skill, &overrides) {
+            if skill_turned_off(&skill, overrides) {
                 continue;
             }
             if !skills.iter().any(|existing| existing.name == skill.name) {
@@ -2693,9 +2738,14 @@ fn scan_skills_with_extras(
             }
         }
     }
-    for skill in
-        scan_skill_roots_with_extras(claude_root, codex_root, extras, settings_dir, Some(cwd))
-    {
+    for skill in scan_skill_roots_with_overrides(
+        claude_root,
+        codex_root,
+        extras,
+        settings_dir,
+        Some(cwd),
+        overrides,
+    ) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }

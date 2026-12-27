@@ -68,6 +68,31 @@ def subagent_activity(agent_id, name, kind):
     })
 
 
+def command_activity(call_id, command, status="completed", exit_code=0, output=""):
+    item = {
+        "type": "commandExecution",
+        "id": call_id,
+        "command": command,
+        "cwd": os.getcwd(),
+    }
+    send({
+        "jsonrpc": "2.0",
+        "method": "item/started",
+        "params": {
+            "threadId": "demo-thread",
+            "item": dict(item, status="inProgress"),
+        },
+    })
+    send({
+        "jsonrpc": "2.0",
+        "method": "item/completed",
+        "params": {
+            "threadId": "demo-thread",
+            "item": dict(item, status=status, exitCode=exit_code, aggregatedOutput=output),
+        },
+    })
+
+
 def steer_window(seconds):
     """Answers steer and interrupt requests while the turn stays open."""
     deadline = time.time() + seconds
@@ -210,6 +235,22 @@ for line in sys.stdin:
             time.sleep(half)
             subagent_activity("demo-worker-2", "Explore", "completed")
             subagent_activity("demo-worker-3", "Verify", "completed")
+        if "tool sample" in prompt_text:
+            command_activity(
+                "tool-1",
+                "/bin/zsh -c \"pwd && printf 'checking the workspace layout and the tool row rendering path in one long command line'\"",
+            )
+            command_activity(
+                "tool-2",
+                "/bin/zsh -c \"echo second && echo third\"",
+            )
+            command_activity(
+                "tool-3",
+                "/bin/zsh -c \"cargo test --locked\"",
+                status="failed",
+                exit_code=101,
+                output="error: the demo command failed with exit 101",
+            )
         edit()
         if "reasoning sample" in prompt_text:
             for piece in ("Weighing the parser first. ", "Checking the loader."):

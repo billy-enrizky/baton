@@ -3360,6 +3360,162 @@ try {
     { timeout: 30000 },
   );
 
+  // Codex-style tool calls: one turn's tool rows read as one collapsed group
+  // row with a Ctrl+T hint. Opening the group lists each call collapsed, and
+  // opening a call shows its wrapped detail box with the status word.
+  await workspace.locator('textarea[name="prompt"]').fill("tool sample");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Send prompt") === true,
+    undefined,
+    { timeout: 30000 },
+  );
+  const toolGroup = workspace.locator("[data-tool-group]").last();
+  await toolGroup.waitFor({ timeout: 30000 });
+  const collapsedGroup = await toolGroup.evaluate((row) => ({
+    expanded: row
+      .querySelector('[data-action="toggle-tool-group"]')
+      ?.getAttribute("aria-expanded"),
+    text: row.textContent ?? "",
+    hint: row.querySelector(".tool-group__hint")?.textContent ?? "",
+    body: row.querySelector("[data-tool-group-body]") !== null,
+    calls: row.querySelectorAll("[data-tool-call]").length,
+  }));
+  if (
+    collapsedGroup.expanded !== "false" ||
+    collapsedGroup.body ||
+    collapsedGroup.calls !== 0
+  ) {
+    throw new Error(
+      `tool group did not start collapsed: ${JSON.stringify(collapsedGroup)}`,
+    );
+  }
+  for (const piece of ["3 tool calls", "Terminal", "pwd && printf", "1 failed"]) {
+    if (!collapsedGroup.text.includes(piece)) {
+      throw new Error(
+        `collapsed tool group is missing ${piece}: ${collapsedGroup.text}`,
+      );
+    }
+  }
+  if (collapsedGroup.hint.trim() !== "Ctrl+T") {
+    throw new Error(`tool group hint is wrong: ${collapsedGroup.hint}`);
+  }
+  if (process.env.BATON_E2E_TOOL_GROUP_COLLAPSED_SCREENSHOT) {
+    await toolGroup.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await workspace.waitForTimeout(150);
+    await toolGroup.screenshot({
+      path: process.env.BATON_E2E_TOOL_GROUP_COLLAPSED_SCREENSHOT,
+    });
+  }
+  await toolGroup.locator('[data-action="toggle-tool-group"]').click();
+  await toolGroup.locator("[data-tool-group-body]").waitFor({ timeout: 5000 });
+  const openGroup = await toolGroup.evaluate((row) => ({
+    expanded: row
+      .querySelector('[data-action="toggle-tool-group"]')
+      ?.getAttribute("aria-expanded"),
+    calls: Array.from(row.querySelectorAll<HTMLElement>("[data-tool-call]")).map(
+      (call) => ({
+        expanded: call
+          .querySelector('[data-action="toggle-tool-call"]')
+          ?.getAttribute("aria-expanded"),
+        status: call.dataset.toolStatus ?? "",
+        text: call.textContent ?? "",
+        body: call.querySelector("[data-tool-call-body]") !== null,
+      }),
+    ),
+  }));
+  if (openGroup.expanded !== "true" || openGroup.calls.length !== 3) {
+    throw new Error(
+      `tool group did not open its three calls: ${JSON.stringify(openGroup)}`,
+    );
+  }
+  for (const call of openGroup.calls) {
+    if (call.expanded !== "false" || call.body) {
+      throw new Error(`tool call did not start collapsed: ${JSON.stringify(call)}`);
+    }
+  }
+  if (
+    !openGroup.calls[0]?.text.includes("Terminal") ||
+    openGroup.calls[0]?.status !== "done"
+  ) {
+    throw new Error(`first tool call is wrong: ${JSON.stringify(openGroup.calls[0])}`);
+  }
+  if (openGroup.calls[2]?.status !== "failed") {
+    throw new Error(
+      `failed tool call is not marked failed: ${JSON.stringify(openGroup.calls[2])}`,
+    );
+  }
+  if (process.env.BATON_E2E_TOOL_GROUP_OPEN_SCREENSHOT) {
+    await toolGroup.screenshot({
+      path: process.env.BATON_E2E_TOOL_GROUP_OPEN_SCREENSHOT,
+    });
+  }
+  const firstCall = toolGroup.locator("[data-tool-call]").first();
+  await firstCall.locator('[data-action="toggle-tool-call"]').click();
+  await firstCall.locator("[data-tool-call-body]").waitFor({ timeout: 5000 });
+  const expandedCall = await firstCall.evaluate((call) => {
+    const body = call.querySelector<HTMLElement>("[data-tool-call-body]");
+    return {
+      status: call.querySelector(".tool-call__status")?.textContent ?? "",
+      detail: body?.textContent ?? "",
+      whiteSpace: body ? getComputedStyle(body).whiteSpace : "",
+      expanded: call
+        .querySelector('[data-action="toggle-tool-call"]')
+        ?.getAttribute("aria-expanded"),
+    };
+  });
+  if (
+    expandedCall.status !== "Completed" ||
+    expandedCall.expanded !== "true" ||
+    expandedCall.whiteSpace !== "pre-wrap" ||
+    !expandedCall.detail.includes("pwd && printf") ||
+    !expandedCall.detail.includes("one long command line")
+  ) {
+    throw new Error(`expanded tool call is wrong: ${JSON.stringify(expandedCall)}`);
+  }
+  if (process.env.BATON_E2E_TOOL_GROUP_CALL_SCREENSHOT) {
+    await firstCall.screenshot({
+      path: process.env.BATON_E2E_TOOL_GROUP_CALL_SCREENSHOT,
+    });
+  }
+  const failedCall = toolGroup.locator('[data-tool-call][data-tool-status="failed"]');
+  await failedCall.locator('[data-action="toggle-tool-call"]').click();
+  await failedCall.locator("[data-tool-call-body]").waitFor({ timeout: 5000 });
+  const failedCallBody = await failedCall.locator("[data-tool-call-body]").textContent();
+  const failedStatus = await failedCall.locator(".tool-call__status").textContent();
+  if (
+    failedStatus !== "Failed" ||
+    !failedCallBody?.includes("error: the demo command failed")
+  ) {
+    throw new Error(`failed tool call box is wrong: ${failedStatus} ${failedCallBody}`);
+  }
+  // Ctrl+T expands every tool group like the TUI and collapses them again;
+  // Alt+Shift+T is the chord Chrome passes through to the page.
+  await workspace.locator("h1").click();
+  for (const chord of ["Control+t", "Alt+Shift+T"]) {
+    await workspace.keyboard.press(chord);
+    await workspace.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll("[data-tool-group]")).every(
+          (row) => row.getAttribute("data-tool-group-expanded") === "true",
+        ),
+      undefined,
+      { timeout: 5000 },
+    );
+    await workspace.keyboard.press(chord);
+    await workspace.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll("[data-tool-group]")).every(
+          (row) => row.getAttribute("data-tool-group-expanded") === "false",
+        ),
+      undefined,
+      { timeout: 5000 },
+    );
+  }
+
   // Workspace rail, status bar, and thread switcher.
   await workspace.locator('[data-rail="activity"]').click();
   await workspace.waitForFunction(

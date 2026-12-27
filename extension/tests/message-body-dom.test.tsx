@@ -90,3 +90,156 @@ describe("message body DOM controls", () => {
     await act(async () => root.unmount());
   });
 });
+
+describe("rich transcript controls", () => {
+  test("markdown task boxes toggle with a click and the keyboard", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody text={"- [ ] alpha\n- [x] beta"} role="assistant" sanitize={sanitize} />,
+      );
+    });
+    const boxes = Array.from(document.querySelectorAll<HTMLElement>(".md-task"));
+    expect(boxes.length).toBe(2);
+    const first = boxes[0]!;
+    expect(first.getAttribute("aria-checked")).toBe("false");
+    await act(async () => {
+      first.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(first.getAttribute("aria-checked")).toBe("true");
+    expect(first.closest("li")?.classList.contains("md-task--done")).toBe(true);
+    await act(async () => {
+      first.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(first.getAttribute("aria-checked")).toBe("false");
+    expect(first.closest("li")?.classList.contains("md-task--done")).toBe(false);
+    await act(async () => root.unmount());
+  });
+
+  test("a chart fence renders inline SVG and toggles its series and source", async () => {
+    const chart = JSON.stringify({
+      type: "bar",
+      title: "5K",
+      categories: ["A", "B"],
+      series: [
+        { name: "S1", values: [1, 2] },
+        { name: "S2", values: [3, 4] },
+      ],
+    });
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody text={"```chart\n" + chart + "\n```"} role="assistant" sanitize={sanitize} />,
+      );
+    });
+    const block = document.querySelector("[data-rich-block='chart']");
+    expect(block).not.toBeNull();
+    expect(block?.querySelector("svg.chart__svg")).not.toBeNull();
+    expect(block?.querySelectorAll("[data-chart-mark]").length).toBe(4);
+    const legend = Array.from(block?.querySelectorAll<HTMLButtonElement>("[data-chart-legend]") ?? []);
+    expect(legend.length).toBe(2);
+    expect(legend[0]?.getAttribute("aria-pressed")).toBe("true");
+    await act(async () => {
+      legend[0]?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(legend[0]?.getAttribute("aria-pressed")).toBe("false");
+    expect(block?.querySelectorAll("[data-chart-mark]").length).toBe(2);
+    const toggle = block?.querySelector<HTMLButtonElement>("[data-action='toggle-rich-code']");
+    await act(async () => {
+      toggle?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(block?.querySelector(".rich-block__code")?.textContent).toContain('"type":"bar"');
+    expect(block?.querySelector("svg.chart__svg")).toBeNull();
+    await act(async () => {
+      toggle?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(block?.querySelector("svg.chart__svg")).not.toBeNull();
+    expect(block?.querySelector("details.chart__data table")).not.toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  test("a ui fence renders checklist, slider, and buttons that call handlers", async () => {
+    const prompts: string[] = [];
+    const urls: string[] = [];
+    const ui = JSON.stringify({
+      title: "Sunset",
+      blocks: [
+        { type: "checklist", items: ["QA pass", "Draft notes"] },
+        {
+          type: "slider",
+          title: "Simulated date",
+          min: 0,
+          max: 364,
+          value: 0,
+          labels: [
+            { at: 0, text: "January 1" },
+            { at: 171, text: "June 21" },
+          ],
+        },
+        {
+          type: "buttons",
+          items: [
+            { label: "Explain more", prompt: "Explain the sunset shift" },
+            { label: "Open results", url: "https://example.com/results" },
+          ],
+        },
+      ],
+    });
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody
+          text={"```ui\n" + ui + "\n```"}
+          role="assistant"
+          sanitize={sanitize}
+          onUsePrompt={(prompt) => prompts.push(prompt)}
+          onOpenUrl={(url) => urls.push(url)}
+        />,
+      );
+    });
+    expect(document.querySelector("[data-rich-block='ui']")).not.toBeNull();
+    expect(document.querySelector("[data-rich-checklist-count]")?.textContent).toBe("0 of 2 done");
+    const checkbox = document.querySelector<HTMLInputElement>("[data-rich-check]");
+    await act(async () => {
+      checkbox?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(document.querySelector("[data-rich-checklist-count]")?.textContent).toBe("1 of 2 done");
+
+    const slider = document.querySelector<HTMLInputElement>("[data-rich-slider]");
+    expect(document.querySelector("[data-rich-slider-value]")?.textContent).toBe("January 1");
+    const setValue = Object.getOwnPropertyDescriptor(
+      dom.window.HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      setValue?.call(slider, "171");
+      slider?.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    expect(document.querySelector("[data-rich-slider-value]")?.textContent).toBe("June 21");
+
+    const promptButton = document.querySelector<HTMLButtonElement>("[data-rich-action='prompt']");
+    const urlButton = document.querySelector<HTMLButtonElement>("[data-rich-action='url']");
+    await act(async () => {
+      promptButton?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    await act(async () => {
+      urlButton?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(prompts).toEqual(["Explain the sunset shift"]);
+    expect(urls).toEqual(["https://example.com/results"]);
+    expect(document.querySelector("[data-rich-notice]")?.textContent).toBe("Opened in a new tab");
+    await act(async () => root.unmount());
+  });
+
+  test("an invalid rich fence falls back to a plain code block", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody text={"```chart\nnot json\n```"} role="assistant" sanitize={sanitize} />,
+      );
+    });
+    expect(document.querySelector("[data-rich-block]")).toBeNull();
+    expect(document.querySelector(".message-body__prose pre > code")?.textContent).toContain("not json");
+    await act(async () => root.unmount());
+  });
+});

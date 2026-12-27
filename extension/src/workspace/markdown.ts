@@ -25,7 +25,7 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import hljs from "highlight.js/lib/core";
-import { Marked, type RendererObject } from "marked";
+import { Lexer, Marked, type RendererObject, type Tokens } from "marked";
 
 const languages = {
   bash,
@@ -97,6 +97,16 @@ function stripTags(html: string) {
   return html.replace(/<[^>]*>/g, "");
 }
 
+const CALLOUT_TITLES: Record<string, string> = {
+  note: "Note",
+  tip: "Tip",
+  important: "Important",
+  warning: "Warning",
+  caution: "Caution",
+};
+
+const CALLOUT_MARKER = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\n|$)?/i;
+
 const renderer: RendererObject = {
   link({ href, title, tokens }) {
     const text = this.parser.parseInline(tokens);
@@ -111,6 +121,33 @@ const renderer: RendererObject = {
       return `<pre><code class="hljs language-${escapeHtml(language)}">${highlighted}</code></pre>\n`;
     }
     return `<pre><code>${escapeHtml(source)}</code></pre>\n`;
+  },
+  listitem(token: Tokens.ListItem) {
+    const body = this.parser.parse(token.tokens);
+    return `<li${token.task ? ' class="md-task-item"' : ""}>${body}</li>\n`;
+  },
+  checkbox(token: Tokens.Checkbox) {
+    const checked = token.checked === true;
+    return `<span class="md-task" role="checkbox" tabindex="0" aria-checked="${checked}" data-md-task></span> `;
+  },
+  blockquote(token: Tokens.Blockquote) {
+    const first = token.tokens[0];
+    if (first?.type === "paragraph") {
+      const match = CALLOUT_MARKER.exec(first.text);
+      if (match) {
+        const kind = (match[1] ?? "note").toLowerCase();
+        const remainder = first.text.slice(match[0].length);
+        const inline = remainder
+          ? this.parser.parseInline(Lexer.lexInline(remainder, { gfm: true, breaks: true }))
+          : "";
+        const rest = token.tokens.length > 1 ? this.parser.parse(token.tokens.slice(1)) : "";
+        const title = CALLOUT_TITLES[kind] ?? "Note";
+        return `<blockquote class="md-callout md-callout--${kind}" data-callout="${kind}"><p class="md-callout__title">${title}</p>${
+          inline ? `<p class="md-callout__body">${inline}</p>` : ""
+        }${rest}</blockquote>\n`;
+      }
+    }
+    return `<blockquote>\n${this.parser.parse(token.tokens)}\n</blockquote>\n`;
   },
   table(token) {
     const header = token.header

@@ -428,16 +428,16 @@ pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> 
     detail_with_output(detail, output)
 }
 
-/// A shell command as a one-row label: its first non-blank line, without a
-/// leading `cd <dir> &&` or `NAME=value` setup chain. Text that is only setup
-/// keeps its original first line, because those bytes are still what runs.
+/// A shell command as a one-row label: skip leading setup lines, join line
+/// continuations, and show the first line without a leading `cd` or
+/// `NAME=value` setup chain. Text that is only setup keeps its original first
+/// line, because those bytes are still what runs.
 pub fn tidy_command(command: &str) -> String {
-    let first_line = command
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(command)
-        .trim();
-    let mut text = first_line.trim_start();
+    let script = command.trim();
+    let setup = without_leading_setup(script);
+    let joined = join_line_continuations(if setup.is_empty() { script } else { setup });
+    let first_line = joined.lines().next().unwrap_or_default().trim();
+    let mut text = first_line;
     loop {
         let next = strip_leading_assignment(strip_leading_cd(text)).trim_start();
         if next == text {
@@ -453,55 +453,419 @@ pub fn tidy_command(command: &str) -> String {
     }
 }
 
-/// The byte length of one shell word: quotes keep whitespace and operators
-/// inside it, and a backslash escapes the next character outside single quotes.
-fn command_word_len(text: &str) -> Option<usize> {
+fn is_horizontal_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t')
+}
+
+fn skip_whitespace(text: &str, start: usize) -> usize {
+    start + (text.len() - start) - text[start..].trim_start().len()
+}
+
+fn skip_char_whitespace(text: &str, start: usize) -> usize {
+    match text[start..]
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+    {
+        Some((index, _)) => start + index,
+        None => text.len(),
+    }
+}
+
+fn join_line_continuations(script: &str) -> String {
+    let bytes = script.as_bytes();
+    let mut joined = String::with_capacity(script.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if is_horizontal_space(bytes[index]) && bytes[index + 1] == b'\\' {
+            let mut cursor = index + 2;
+            if bytes.get(cursor) == Some(&b'\r') {
+                cursor += 1;
+            }
+            if bytes.get(cursor) == Some(&b'\n') {
+                cursor += 1;
+                while bytes
+                    .get(cursor)
+                    .is_some_and(|byte| is_horizontal_space(*byte))
+                {
+                    cursor += 1;
+                }
+                joined.push_str(&script[copied..index]);
+                joined.push(' ');
+                copied = cursor;
+                index = cursor;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    joined.push_str(&script[copied..]);
+    joined
+}
+
+/// Drops leading comments, plain `set` lines, continuation-only lines, whole
+/// plain assignment lines, and plain `cd` chains before the first command.
+fn without_leading_setup(script: &str) -> &str {
+    let mut text = script.trim_start();
+    loop {
+        let skipped = leading_cd_len(text)
+            .filter(|length| !runs_code(&text[..*length]))
+            .or_else(|| setup_line_len(text));
+        match skipped {
+            Some(length) if length > 0 => text = text[length..].trim_start(),
+            _ => return text,
+        }
+    }
+}
+
+fn setup_line_len(text: &str) -> Option<usize> {
+    setup_prefix_len(text).or_else(|| plain_assignment_line_len(text))
+}
+
+fn setup_prefix_len(text: &str) -> Option<usize> {
+    if text.starts_with('#') {
+        let line_end = text.find('\n').map_or(text.len(), |index| index + 1);
+        return Some(skip_whitespace(text, line_end));
+    }
+    if text.starts_with("\\\r\n") {
+        return Some(skip_whitespace(text, 3));
+    }
+    if text.starts_with("\\\n") {
+        return Some(skip_whitespace(text, 2));
+    }
+    if !text.starts_with("set") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut cursor = 3;
+    let mut options = 0;
+    loop {
+        let before = cursor;
+        while cursor < bytes.len() && is_horizontal_space(bytes[cursor]) {
+            cursor += 1;
+        }
+        if cursor == before {
+            break;
+        }
+        if !matches!(bytes.get(cursor), Some(b'+' | b'-')) {
+            cursor = before;
+            break;
+        }
+        cursor += 1;
+        let word_start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            cursor += 1;
+        }
+        if cursor == word_start {
+            cursor = before;
+            break;
+        }
+        let mut probe = cursor;
+        while probe < bytes.len() && is_horizontal_space(bytes[probe]) {
+            probe += 1;
+        }
+        if probe > cursor
+            && bytes
+                .get(probe)
+                .is_some_and(|byte| byte.is_ascii_lowercase())
+        {
+            let mut lower_end = probe;
+            while lower_end < bytes.len() && bytes[lower_end].is_ascii_lowercase() {
+                lower_end += 1;
+            }
+            cursor = lower_end;
+        }
+        options += 1;
+    }
+    if options == 0 {
+        return None;
+    }
+    while cursor < bytes.len() && (is_horizontal_space(bytes[cursor]) || bytes[cursor] == b'\r') {
+        cursor += 1;
+    }
+    let after_separator = if text[cursor..].starts_with("&&") {
+        cursor + 2
+    } else if matches!(bytes.get(cursor), Some(b';' | b'\n')) {
+        cursor + 1
+    } else {
+        return None;
+    };
+    Some(skip_whitespace(text, after_separator))
+}
+
+fn plain_assignment_line_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    if text.starts_with("export") {
+        let mut after = 6;
+        while after < bytes.len() && is_horizontal_space(bytes[after]) {
+            after += 1;
+        }
+        if after > 6 {
+            cursor = after;
+        }
+    }
+    let first = *bytes.get(cursor)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    cursor += 1;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        cursor += 1;
+    }
+    if bytes.get(cursor) != Some(&b'=') {
+        return None;
+    }
+    cursor += 1;
+    if bytes.get(cursor) == Some(&b'"') {
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor] != b'"' {
+            let byte = bytes[cursor];
+            if !(byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'.' | b'/' | b':' | b'$' | b'@' | b'%' | b'+' | b'~' | b'-' | b' '
+                ))
+            {
+                return None;
+            }
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'"') {
+            return None;
+        }
+        cursor += 1;
+    } else if bytes.get(cursor) == Some(&b'\'') {
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor] != b'\'' {
+            if matches!(bytes[cursor], b'\r' | b'\n') {
+                return None;
+            }
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'\'') {
+            return None;
+        }
+        cursor += 1;
+    } else {
+        while bytes.get(cursor).is_some_and(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    *byte,
+                    b'_' | b'.' | b'/' | b':' | b'$' | b'@' | b'%' | b'+' | b'~' | b'-'
+                )
+        }) {
+            cursor += 1;
+        }
+    }
+    while cursor < bytes.len() && is_horizontal_space(bytes[cursor]) {
+        cursor += 1;
+    }
+    if cursor == bytes.len() {
+        return Some(cursor);
+    }
+    if bytes[cursor] == b'\r' {
+        if bytes.get(cursor + 1) != Some(&b'\n') {
+            return None;
+        }
+        cursor += 2;
+    } else if bytes[cursor] == b'\n' {
+        cursor += 1;
+    } else {
+        return None;
+    }
+    Some(skip_whitespace(text, cursor))
+}
+
+fn runs_code(text: &str) -> bool {
+    if text.contains('`') || text.contains('<') || text.contains('>') || text.contains("$(") {
+        return true;
+    }
     let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut length = 0;
-    for (index, ch) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            length = index + ch.len_utf8();
-        } else if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-            length = index + 1;
-        } else if let Some(open) = quote {
-            length = index + ch.len_utf8();
+    for ch in text.chars() {
+        if let Some(open) = quote {
             if ch == open {
                 quote = None;
             }
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
-            length = index + 1;
-        } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '<' | '>') {
-            break;
-        } else {
-            length = index + ch.len_utf8();
+        } else if ch == '(' {
+            return true;
         }
     }
-    (length > 0).then_some(length)
+    false
+}
+
+fn leading_cd_len(text: &str) -> Option<usize> {
+    if !text.starts_with("cd") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if !bytes.get(2).is_some_and(|byte| is_horizontal_space(*byte)) {
+        return None;
+    }
+    let mut path_start = 2;
+    while path_start < bytes.len() && is_horizontal_space(bytes[path_start]) {
+        path_start += 1;
+    }
+    let path_end = cd_path_end(text, path_start)?;
+    cd_separator_end(text, path_end)
+}
+
+fn cd_path_end(text: &str, start: usize) -> Option<usize> {
+    if text.as_bytes().get(start) == Some(&b'"') {
+        if let Some(end) = quoted_cd_path_end(text, start) {
+            if cd_separator_end(text, end).is_some() {
+                return Some(end);
+            }
+        }
+    }
+    unquoted_cd_path_end(text, start)
+}
+
+fn quoted_cd_path_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while cursor < bytes.len() {
+        match bytes[cursor] {
+            b'\\' => {
+                let mut end = cursor;
+                while end < bytes.len() && bytes[end] == b'\\' {
+                    end += 1;
+                }
+                let backslashes = end - cursor;
+                if bytes.get(end) == Some(&b'"') {
+                    if backslashes.is_multiple_of(2) {
+                        return Some(end + 1);
+                    }
+                    if quote_closes_before_separator(text, end + 1) {
+                        return Some(end + 1);
+                    }
+                    cursor = end + 1;
+                } else {
+                    cursor = end;
+                }
+            }
+            b'"' => return Some(cursor + 1),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn quote_closes_before_separator(text: &str, after_quote: usize) -> bool {
+    let cursor = skip_whitespace(text, after_quote);
+    let rest = &text[cursor..];
+    rest.starts_with("&&") || rest.starts_with(';')
+}
+
+fn unquoted_cd_path_end(text: &str, start: usize) -> Option<usize> {
+    let mut ends = Vec::new();
+    let mut cursor = start;
+    while let Some(end) = cd_path_token_end(text, cursor) {
+        cursor = end;
+        ends.push(end);
+    }
+    for &end in ends.iter().rev() {
+        if trailing_windows_backslash(text, end) && cd_separator_end(text, end + 1).is_some() {
+            return Some(end + 1);
+        }
+        if cd_separator_end(text, end).is_some() {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn cd_path_token_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let byte = *bytes.get(start)?;
+    if byte == b'\\' {
+        let next = text[start + 1..].chars().next()?;
+        if next.is_whitespace() {
+            if next != ' ' {
+                return None;
+            }
+            let after_space = text[start + 2..].chars().next()?;
+            if after_space.is_whitespace() || matches!(after_space, ';' | '&' | '|') {
+                return None;
+            }
+            return Some(start + 2);
+        }
+        return Some(start + 1 + next.len_utf8());
+    }
+    if byte == b'"' || byte == b'\'' {
+        let mut cursor = start + 1;
+        while cursor < bytes.len() {
+            if bytes[cursor] == byte {
+                return Some(cursor + 1);
+            }
+            cursor += 1;
+        }
+        return None;
+    }
+    if byte.is_ascii_whitespace() || matches!(byte, b';' | b'&' | b'|' | b'"' | b'\'') {
+        return None;
+    }
+    let length = text[start..].chars().next()?.len_utf8();
+    Some(start + length)
+}
+
+fn trailing_windows_backslash(text: &str, end: usize) -> bool {
+    if text.as_bytes().get(end) != Some(&b'\\') {
+        return false;
+    }
+    let rest = &text[end + 1..];
+    if rest.chars().next().is_some_and(char::is_whitespace) {
+        return true;
+    }
+    if let Some(tail) = rest.strip_prefix(';') {
+        return tail.chars().next().is_some_and(char::is_whitespace);
+    }
+    if let Some(tail) = rest.strip_prefix("&&") {
+        return tail.chars().next().is_some_and(char::is_whitespace);
+    }
+    false
+}
+
+fn cd_separator_end(text: &str, path_end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let cursor = skip_char_whitespace(text, path_end);
+    let after_operator = if text[cursor..].starts_with("&&") {
+        Some(cursor + 2)
+    } else if bytes.get(cursor) == Some(&b';') {
+        Some(cursor + 1)
+    } else {
+        None
+    };
+    if let Some(end) = after_operator {
+        return Some(skip_char_whitespace(text, end));
+    }
+    let mut cursor = path_end;
+    while cursor < bytes.len() && is_horizontal_space(bytes[cursor]) {
+        cursor += 1;
+    }
+    if text[cursor..].starts_with("\r\n") {
+        cursor += 2;
+    } else if bytes.get(cursor) == Some(&b'\n') {
+        cursor += 1;
+    } else {
+        return None;
+    }
+    Some(skip_char_whitespace(text, cursor))
 }
 
 fn strip_leading_cd(text: &str) -> &str {
-    let Some(after) = text.strip_prefix("cd") else {
-        return text;
-    };
-    if !after.starts_with(char::is_whitespace) {
-        return text;
-    }
-    let path = after.trim_start();
-    let Some(length) = command_word_len(path) else {
-        return text;
-    };
-    let after_path = path[length..].trim_start();
-    let Some(rest) = after_path
-        .strip_prefix("&&")
-        .or_else(|| after_path.strip_prefix(';'))
-    else {
-        return text;
-    };
-    rest.trim_start()
+    leading_cd_len(text).map_or(text, |length| &text[length..])
 }
 
 /// Drops one leading `NAME=value` (with an optional `export`), reading the
@@ -544,7 +908,7 @@ fn strip_leading_assignment(text: &str) -> &str {
             if ch == open {
                 quote = None;
             }
-        } else if ch == '"' || ch == '\'' {
+        } else if ch == '"' || ch == '\'' || ch == '`' {
             quote = Some(ch);
         } else if ch == '(' {
             depth += 1;
@@ -565,11 +929,12 @@ fn strip_leading_assignment(text: &str) -> &str {
 
 fn tidy_no_command_word(text: &str) -> bool {
     let text = text.trim();
-    text.is_empty()
-        || text.starts_with('#')
-        || text
-            .chars()
-            .all(|ch| ch.is_whitespace() || matches!(ch, '&' | ';' | '|' | '…'))
+    let prefix_len = text
+        .char_indices()
+        .find(|(_, ch)| !(ch.is_whitespace() || matches!(ch, '…' | '&' | ';' | '|')))
+        .map_or(text.len(), |(index, _)| index);
+    let rest = &text[prefix_len..];
+    rest.is_empty() || rest.starts_with('#')
 }
 
 /// Why a harness is retrying a transient provider error. The TUI names the
@@ -1300,12 +1665,111 @@ mod tests {
     }
 
     #[test]
-    fn a_tidy_command_keeps_only_the_first_non_blank_line() {
+    fn a_tidy_command_keeps_only_the_first_non_blank_line_after_setup() {
         assert_eq!(tidy_command("\n\n  cargo test  \nnext"), "cargo test");
         assert_eq!(
             tidy_command("cd /repo &&\nFALSE=1 cargo test"),
-            "cd /repo &&"
+            "cargo test"
         );
+    }
+
+    #[test]
+    fn a_tidy_command_skips_comments_and_set_lines() {
+        assert_eq!(tidy_command("# setup\ncargo test"), "cargo test");
+        assert_eq!(
+            tidy_command("# setup\nset -euo pipefail\ncargo test"),
+            "cargo test"
+        );
+        assert_eq!(tidy_command("set -e && cargo test"), "cargo test");
+        assert_eq!(tidy_command("set +e; cargo test"), "cargo test");
+        assert_eq!(tidy_command("\\\ncargo test"), "cargo test");
+        assert_eq!(tidy_command("# only setup"), "# only setup");
+        assert_eq!(tidy_command("set -e"), "set -e");
+    }
+
+    #[test]
+    fn a_tidy_command_reads_backtick_values_whole() {
+        assert_eq!(
+            tidy_command("SHA=`git rev-parse --short HEAD` pnpm build"),
+            "pnpm build"
+        );
+        assert_eq!(
+            tidy_command("export SHA=`git rev-parse HEAD` && pnpm build"),
+            "pnpm build"
+        );
+        assert_eq!(
+            tidy_command("SHA=`git rev-parse HEAD`"),
+            "SHA=`git rev-parse HEAD`"
+        );
+    }
+
+    #[test]
+    fn a_tidy_command_joins_continued_setup_lines() {
+        assert_eq!(
+            tidy_command("NODE_ENV=production \\\n  pnpm build"),
+            "pnpm build"
+        );
+        assert_eq!(
+            tidy_command("export NODE_ENV=production \\\r\n  pnpm build"),
+            "pnpm build"
+        );
+        assert_eq!(tidy_command("cd /repo \\\n  && cargo test"), "cargo test");
+        assert_eq!(tidy_command("cargo \\\n  test"), "cargo test");
+        assert_eq!(tidy_command("echo a\\\nb"), "echo a\\");
+    }
+
+    #[test]
+    fn a_tidy_command_reads_backslash_paths_and_windows_cd() {
+        assert_eq!(
+            tidy_command(r"cd /Users/a/Library/Application\ Support/app && pnpm test"),
+            "pnpm test"
+        );
+        assert_eq!(tidy_command(r#"cd "a \"b\" c"; pnpm test"#), "pnpm test");
+        assert_eq!(
+            tidy_command(r#"cd "C:\Program Files\" && pnpm test"#),
+            "pnpm test"
+        );
+        assert_eq!(tidy_command(r"cd C:\foo\ && pnpm test"), "pnpm test");
+        assert_eq!(tidy_command(r"cd C:\proj\; npm test"), "npm test");
+        assert_eq!(tidy_command(r"cd C:\foo\&& x"), "x");
+        assert_eq!(tidy_command(r"cd /tmp/a\ b\;c && pnpm test"), "pnpm test");
+        assert_eq!(
+            tidy_command(r"cd /tmp/a\ b && cd repo;make; pwd"),
+            "make; pwd"
+        );
+        assert_eq!(tidy_command(r#"cd ~/"a&&b" && make"#), "make");
+        assert_eq!(tidy_command(r#"cd a"x;y"b && ls"#), "ls");
+        assert_eq!(tidy_command(r"cd /a\;b; ls"), "ls");
+        assert_eq!(tidy_command(r"cd /a\&\&b && ls"), "ls");
+        assert_eq!(
+            tidy_command(r"cd C:\foo\ &&pnpm test;echo"),
+            "pnpm test;echo"
+        );
+        assert_eq!(
+            tidy_command(r"cd repo;cat My\ File; echo done"),
+            r"cat My\ File; echo done"
+        );
+        assert_eq!(
+            tidy_command(r"cd repo\\;./My\ Script; pwd"),
+            r"./My\ Script; pwd"
+        );
+        assert_eq!(
+            tidy_command(r#"cd "a\\" || echo "; rm""#),
+            r#"cd "a\\" || echo "; rm""#
+        );
+        assert_eq!(tidy_command(r#"cd "C:\foo\bar" && pnpm test"#), "pnpm test");
+        assert_eq!(tidy_command(r"FOO=C:\bar\baz node x.js"), "node x.js");
+        assert_eq!(tidy_command(r"FOO='C:\bar\' node x.js"), "node x.js");
+        assert_eq!(tidy_command(r#"MSG="fix \"bug" git status"#), "git status");
+        assert_eq!(tidy_command(r"DIR=my\ dir node x.js"), "node x.js");
+    }
+
+    #[test]
+    fn a_tidy_command_keeps_the_first_assignment_of_an_assignment_only_script() {
+        assert_eq!(tidy_command("FOO=1\nBAR=2"), "FOO=1");
+        assert_eq!(tidy_command("FOO=1\nBAR=2\ncargo test"), "cargo test");
+        assert_eq!(tidy_command("FOO=1\n# comment"), "FOO=1");
+        assert_eq!(tidy_command("FOO=1\n"), "FOO=1");
     }
 
     #[test]

@@ -24689,16 +24689,15 @@ fn tool_row_lines(
         ));
         return markdown::wrap_spans_with_indent(spans, width.max(1), 2);
     }
-    let detail = if tool == "shell" {
-        shell_detail_text(detail)
-    } else {
-        detail
-    };
+    let shell_command = (tool == "shell").then(|| shell_command_text(detail));
+    let expanded_detail = shell_command.unwrap_or(detail);
+    let tidied_shell = shell_command.map(crate::adapters::tidy_command);
+    let row_detail = tidied_shell.as_deref().unwrap_or(detail);
     spans.push(Span::styled(
         tool.to_string(),
         Style::default().fg(name_color).add_modifier(Modifier::BOLD),
     ));
-    let stopped = status == ToolStatus::Stopped && !detail.ends_with("(stopped)");
+    let stopped = status == ToolStatus::Stopped && !expanded_detail.ends_with("(stopped)");
     let mut tail = Vec::new();
     if let Some(meta) = meta.filter(|meta| !meta.is_empty()) {
         tail.push(Span::raw("  "));
@@ -24716,12 +24715,12 @@ fn tool_row_lines(
     if !expanded {
         let head_width = spans.iter().map(|span| span.content.width()).sum::<usize>();
         let tail_width = tail.iter().map(|span| span.content.width()).sum::<usize>();
-        let gap = if detail.trim().is_empty() { 0 } else { 2 };
+        let gap = if row_detail.trim().is_empty() { 0 } else { 2 };
         let available = width.saturating_sub(head_width + tail_width + gap);
-        if !detail.trim().is_empty() && available >= 4 {
+        if !row_detail.trim().is_empty() && available >= 4 {
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                truncate_display(detail, available),
+                truncate_display(row_detail, available),
                 Style::default().fg(COLORS.muted),
             ));
         }
@@ -24732,23 +24731,23 @@ fn tool_row_lines(
         return vec![Line::from(spans)];
     }
     let input = body.input.filter(|input| !input.trim().is_empty());
-    if detail.contains('\n') || detail.contains('\u{1b}') {
+    if expanded_detail.contains('\n') || expanded_detail.contains('\u{1b}') {
         spans.extend(tail);
         let mut lines = markdown::wrap_spans_with_indent(spans, width.max(1), 2);
         if let Some(input) = input {
             lines.extend(tool_input_lines(input, width));
         }
-        let detail = crate::sanitize::sanitize_for_markdown(detail.trim());
+        let detail = crate::sanitize::sanitize_for_markdown(expanded_detail.trim());
         lines.extend(indented_markdown(&detail, width, 4).into_iter().take(80));
         if let Some(output) = body.output.filter(|output| !output.trim().is_empty()) {
             lines.extend(tool_output_lines(output, width));
         }
         return lines;
     }
-    if !detail.trim().is_empty() {
+    if !expanded_detail.trim().is_empty() {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
-            detail.to_string(),
+            expanded_detail.to_string(),
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -24995,7 +24994,7 @@ fn retry_activity_lines(retry: &RetryActivity, width: usize) -> Vec<Line<'static
 
 /// Harness shell tools wrap the real command in a shell launcher. Show the
 /// command the model asked for, not the launcher that carries it.
-fn shell_detail_text(detail: &str) -> &str {
+fn shell_command_text(detail: &str) -> &str {
     const PREFIXES: [&str; 7] = [
         "/bin/zsh -lc ",
         "/bin/bash -lc ",
@@ -61405,6 +61404,81 @@ mod tests {
             .unwrap_or_else(|| panic!("missing detail: {spans:?}"));
         assert_eq!(detail.style.fg, Some(COLORS.muted));
         assert!(!rendered.contains("/bin/zsh"), "{rendered}");
+    }
+
+    #[test]
+    fn a_collapsed_shell_row_tidies_setup_lines_like_orca() {
+        let collapsed = |label: &str| {
+            tool_row_lines(
+                "✓",
+                label,
+                ToolStatus::Done,
+                None,
+                120,
+                false,
+                ToolBody::default(),
+            )
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        for (label, expected) in [
+            ("shell # setup\ncargo test", "✓ shell  cargo test"),
+            ("shell set -euo pipefail\ncargo test", "✓ shell  cargo test"),
+            (
+                "shell set -e && FOO=\"x y\" cargo test",
+                "✓ shell  cargo test",
+            ),
+            (
+                "shell SHA=`git rev-parse --short HEAD` pnpm build",
+                "✓ shell  pnpm build",
+            ),
+            (
+                "shell NODE_ENV=production \\\n  pnpm build",
+                "✓ shell  pnpm build",
+            ),
+            (
+                "shell cd /repo &&\nFALSE=1 cargo test",
+                "✓ shell  cargo test",
+            ),
+            ("shell FOO=1\nBAR=2", "✓ shell  FOO=1"),
+            ("shell cd /repo &&", "✓ shell  cd /repo &&"),
+            (
+                "shell cd \"C:\\Program Files\\\" && cargo test",
+                "✓ shell  cargo test",
+            ),
+            (
+                "shell /bin/zsh -lc 'cd /repo &&\nset -e\ncargo test'",
+                "✓ shell  cargo test",
+            ),
+        ] {
+            assert_eq!(collapsed(label), expected, "{label:?}");
+        }
+    }
+
+    #[test]
+    fn an_expanded_shell_row_keeps_the_full_command() {
+        let label = "shell export FOO=1\ncargo test --all";
+        let rendered = |expanded| {
+            tool_row_lines(
+                "✓",
+                label,
+                ToolStatus::Done,
+                None,
+                120,
+                expanded,
+                ToolBody::default(),
+            )
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        assert_eq!(rendered(false), "✓ shell  cargo test --all");
+        let expanded = rendered(true);
+        assert!(expanded.contains("export FOO=1"), "{expanded}");
+        assert!(expanded.contains("cargo test --all"), "{expanded}");
     }
 
     #[test]

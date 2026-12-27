@@ -114,16 +114,12 @@ pub const DEFAULT_IMPORT_LIMIT: usize = 50;
 const MAX_REPORT_ROWS: usize = 200;
 const MAX_FAILURES: usize = 50;
 
-fn import_sessions(
-    store: &BatonStore,
-    home: &Path,
-    cwd: &Path,
+fn unimported_sessions(
+    imported: &std::collections::HashSet<(ProviderId, String)>,
     sources: &LocalSources,
     limit: usize,
     report: &mut LocalImportReport,
-) -> anyhow::Result<()> {
-    let imported = store.native_session_keys()?;
-    report.sessions_already_present = imported.len();
+) -> anyhow::Result<Vec<scanner::DiscoveredSession>> {
     let claude_projects = sources.claude_config_dir.join("projects");
     let codex_sessions = sources.codex_home.join("sessions");
     let session_sources = scanner::SessionSources {
@@ -135,27 +131,47 @@ fn import_sessions(
         opencode_bin: sources.opencode_bin.as_deref(),
     };
     let sessions = scanner::recent_sessions_with_imported(
-        &imported,
+        imported,
         session_sources,
         None,
         limit.min(scanner::SESSION_SCAN_LIMIT),
     )?;
     report.sessions_found = sessions.len();
+    Ok(sessions)
+}
+
+fn record_import_failure(
+    report: &mut LocalImportReport,
+    session: &scanner::DiscoveredSession,
+    error: impl std::fmt::Display,
+) {
+    if report.sessions_failed.len() < MAX_FAILURES {
+        report.sessions_failed.push(ImportFailure {
+            provider: session.provider.to_string(),
+            session: session.native_session_id.clone(),
+            error: error.to_string(),
+        });
+    }
+}
+
+fn import_scan_results<F>(
+    sessions: Vec<scanner::DiscoveredSession>,
+    home: &Path,
+    cwd: &Path,
+    report: &mut LocalImportReport,
+    mut import: F,
+) where
+    F: FnMut(&scanner::DiscoveredSession, &str, &str) -> Result<crate::store::ThreadRow, String>,
+{
     let resolved = config::resolve_config(home, cwd);
     let fallback_cwd = cwd.to_string_lossy().to_string();
     for mut session in sessions {
         if let Err(error) = scanner::hydrate_session(&mut session) {
-            if report.sessions_failed.len() < MAX_FAILURES {
-                report.sessions_failed.push(ImportFailure {
-                    provider: session.provider.to_string(),
-                    session: session.native_session_id.clone(),
-                    error: error.to_string(),
-                });
-            }
+            record_import_failure(report, &session, error);
             continue;
         }
         let fallback_model = resolved.for_provider(session.provider).model.clone();
-        match store.import_discovered_session(&session, &fallback_cwd, &fallback_model) {
+        match import(&session, &fallback_cwd, &fallback_model) {
             Ok(thread) => {
                 report.sessions_imported += 1;
                 if report.threads.len() < MAX_REPORT_ROWS {
@@ -166,18 +182,72 @@ fn import_sessions(
                     });
                 }
             }
-            Err(error) => {
-                if report.sessions_failed.len() < MAX_FAILURES {
-                    report.sessions_failed.push(ImportFailure {
-                        provider: session.provider.to_string(),
-                        session: session.native_session_id.clone(),
-                        error: error.to_string(),
-                    });
-                }
-            }
+            Err(error) => record_import_failure(report, &session, error),
         }
     }
+}
+
+fn import_sessions(
+    store: &BatonStore,
+    home: &Path,
+    cwd: &Path,
+    sources: &LocalSources,
+    limit: usize,
+    report: &mut LocalImportReport,
+) -> anyhow::Result<()> {
+    let imported = store.native_session_keys()?;
+    report.sessions_already_present = imported.len();
+    let sessions = unimported_sessions(&imported, sources, limit, report)?;
+    import_scan_results(
+        sessions,
+        home,
+        cwd,
+        report,
+        |session, fallback_cwd, fallback_model| {
+            store
+                .import_discovered_session(session, fallback_cwd, fallback_model)
+                .map_err(|error| error.to_string())
+        },
+    );
     Ok(())
+}
+
+/// One local import at a time: two scans that both snapshot the same native
+/// keys would import the same session twice, and serializing them keeps the
+/// second report at zero new sessions after the first one lands.
+static SHARED_IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The socket host's form of `import_local`: the store lock is held only to
+/// snapshot imported keys and to write one imported session, so scanning a
+/// large home directory does not block other socket requests.
+pub fn import_local_shared(
+    store: &std::sync::Arc<std::sync::Mutex<BatonStore>>,
+    home: &Path,
+    cwd: &Path,
+    sources: &LocalSources,
+    limit: usize,
+) -> anyhow::Result<LocalImportReport> {
+    let _import = SHARED_IMPORT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut report = discover_local_state(home, cwd, sources);
+    let imported = store.lock().unwrap().native_session_keys()?;
+    report.sessions_already_present = imported.len();
+    let sessions = unimported_sessions(&imported, sources, limit, &mut report)?;
+    import_scan_results(
+        sessions,
+        home,
+        cwd,
+        &mut report,
+        |session, fallback_cwd, fallback_model| {
+            store
+                .lock()
+                .unwrap()
+                .import_discovered_session(session, fallback_cwd, fallback_model)
+                .map_err(|error| error.to_string())
+        },
+    );
+    Ok(report)
 }
 
 fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
@@ -693,6 +763,81 @@ mod tests {
 
         let second = import_local(&store, &home, &cwd, &sources, 50).unwrap();
         assert_eq!(second.sessions_imported, 0);
+    }
+
+    #[test]
+    fn concurrent_shared_imports_leave_one_thread_per_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources
+                .claude_config_dir
+                .join("projects/fixture/session.jsonl"),
+            &[
+                json!({"type":"user","sessionId":"race-session","cwd":"/work","message":{"content":"Race prompt"}}).to_string(),
+                json!({"type":"assistant","message":{"content":"Race reply"}}).to_string(),
+            ]
+            .join("\n"),
+        );
+        let store = std::sync::Arc::new(std::sync::Mutex::new(BatonStore::memory().unwrap()));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let imported: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let store = store.clone();
+                    let barrier = barrier.clone();
+                    let home = home.clone();
+                    let cwd = cwd.clone();
+                    let sources = sources.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        import_local_shared(&store, &home, &cwd, &sources, 50)
+                            .unwrap()
+                            .sessions_imported
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .sum()
+        });
+        assert_eq!(imported, 1, "one session is imported exactly once");
+        assert_eq!(store.lock().unwrap().list_threads(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_local_shared_imports_once_under_a_short_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("baton");
+        let cwd = temp.path().join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let sources = sources(temp.path());
+        write(
+            &sources
+                .claude_config_dir
+                .join("projects/fixture/session.jsonl"),
+            &[
+                json!({"type":"user","sessionId":"shared-session","cwd":"/work","message":{"content":"Shared prompt"}}).to_string(),
+                json!({"type":"assistant","message":{"content":"Shared reply"}}).to_string(),
+            ]
+            .join("\n"),
+        );
+        let store = std::sync::Arc::new(std::sync::Mutex::new(BatonStore::memory().unwrap()));
+        let first = import_local_shared(&store, &home, &cwd, &sources, 50).unwrap();
+        assert_eq!(first.sessions_found, 1);
+        assert_eq!(first.sessions_imported, 1);
+        let again = import_local_shared(&store, &home, &cwd, &sources, 50).unwrap();
+        assert_eq!(again.sessions_imported, 0);
+        assert_eq!(again.sessions_already_present, 1);
+        let threads = store.lock().unwrap().list_threads(None).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title, "Shared prompt");
     }
 
     #[test]

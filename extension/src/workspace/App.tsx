@@ -107,7 +107,7 @@ import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
   activeFileMention,
-  applyFileMention,
+  applyMention,
   composerFieldRows,
   composerSelectionKey,
   composerSendState,
@@ -265,6 +265,19 @@ import {
   type TabActionKind,
   type TabInfo,
 } from "./browser";
+import {
+  TAB_MENTION_BLOCK_BYTES,
+  TAB_MENTION_TOTAL_BYTES,
+  findTabMentions,
+  mentionableTabs,
+  parseMentionQuery,
+  splitTabContexts,
+  tabContextBlock,
+  tabContextRef,
+  tabMentionValue,
+  withTabContexts,
+  type TabContextChip,
+} from "./tabMentions";
 
 type ProjectSettings = {
   name: string;
@@ -408,9 +421,13 @@ function ConversationMessage({
           : "Copy";
   const copyAccessibleLabel = copyState === "idle" ? "Copy assistant message" : copyLabel;
   const isConversational = message.role === "user" || message.role === "assistant";
+  const tabBody =
+    message.role === "user"
+      ? splitTabContexts(message.text)
+      : { text: message.text, tabs: [] as TabContextChip[], blocks: [] as string[] };
   const body =
     message.role === "user"
-      ? splitAttachmentMarkers(message.text)
+      ? splitAttachmentMarkers(tabBody.text)
       : { text: message.text, attachments: [] as PendingAttachment[] };
   return (
     <article
@@ -463,6 +480,27 @@ function ConversationMessage({
                 <FileTextIcon aria-hidden width={12} height={12} />
               )}
               <span>{attachment.name}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {tabBody.tabs.length > 0 ? (
+        <ul className="transcript__attachments" data-transcript-tabs>
+          {tabBody.tabs.map((tab, index) => (
+            <li
+              key={`${tab.url}-${index}`}
+              className="transcript__attachment transcript__tab-mention"
+              data-transcript-tab
+              data-transcript-tab-unread={tab.hasText ? undefined : "true"}
+              title={tab.url}
+            >
+              <GlobeIcon aria-hidden width={12} height={12} />
+              <span>{tab.title || tab.origin || tab.url}</span>
+              {tab.injectionSignals.length > 0 ? (
+                <span className="transcript__tab-warning" data-transcript-tab-warning>
+                  possible injection
+                </span>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -652,6 +690,7 @@ export function App() {
   const [filesBusy, setFilesBusy] = useState(false);
   const [promptCursor, setPromptCursor] = useState(0);
   const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionTabs, setMentionTabs] = useState<TabInfo[]>([]);
   const [mentionBusy, setMentionBusy] = useState(false);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
@@ -2831,7 +2870,7 @@ export function App() {
     }
   }
 
-  async function saveQueuedEdit(queueId: number) {
+  async function saveQueuedEdit(entry: { id: number; text: string }) {
     if (!thread || queueEditBusy) return;
     const trimmed = editingQueueText.trim();
     if (!trimmed) return;
@@ -2840,8 +2879,8 @@ export function App() {
     try {
       await request<QueueEditResult>("queue-edit", {
         thread: thread.id,
-        id: queueId,
-        text: trimmed,
+        id: entry.id,
+        text: withTabContexts(trimmed, splitTabContexts(entry.text).blocks),
         idempotency_key: crypto.randomUUID(),
       });
       setEditingQueueId(null);
@@ -4406,12 +4445,83 @@ export function App() {
     }
   }
 
+  async function expandTabMentions(
+    text: string,
+  ): Promise<{ text: string; omitted: number }> {
+    const ids = [...new Set(findTabMentions(text).map((mention) => mention.id))];
+    if (ids.length === 0) return { text, omitted: 0 };
+    const tabs = await readTabs();
+    const byId = new Map(tabs.map((tab) => [tab.id, tab]));
+    const mentioned: TabInfo[] = [];
+    const blocks: string[] = [];
+    let omitted = 0;
+    const perBlock = Math.min(
+      TAB_MENTION_BLOCK_BYTES,
+      Math.floor(TAB_MENTION_TOTAL_BYTES / ids.length),
+    );
+    const omitBlock = (tab: TabInfo, reason: string) => {
+      omitted += 1;
+      blocks.push(
+        tabContextBlock({
+          ref: tabContextRef(),
+          title: tab.title,
+          url: tab.url,
+          text: "",
+          truncated: false,
+          injectionSignals: [],
+          omitted: reason,
+        }),
+      );
+    };
+    for (const id of ids) {
+      const tab = byId.get(id);
+      if (!tab) {
+        throw new Error(`Tab ${id} is no longer open; remove @tab:${id} and try again`);
+      }
+      mentioned.push(tab);
+      const origin = originOf(tab.url);
+      if (!origin) {
+        omitBlock(tab, "this page cannot be read");
+        continue;
+      }
+      if (!grants.includes(origin)) {
+        omitBlock(tab, `page access is not granted for ${origin}`);
+        continue;
+      }
+      try {
+        const snapshot = await readTab(tab);
+        blocks.push(
+          tabContextBlock({
+            ref: tabContextRef(),
+            title: snapshot.title || tab.title,
+            url: snapshot.url,
+            text: snapshot.text,
+            truncated: snapshot.truncated,
+            injectionSignals: snapshot.injection_signals,
+            maxBytes: perBlock,
+          }),
+        );
+      } catch (caught) {
+        omitBlock(tab, String(caught));
+      }
+    }
+    await auditTabs(mentioned).catch(() => undefined);
+    return { text: withTabContexts(text, blocks), omitted };
+  }
+
+  function tabMentionNotice(omitted: number): string {
+    return omitted === 1
+      ? "One mentioned tab was sent without its page content; grant the origin in Browser to include it."
+      : `${omitted} mentioned tabs were sent without page content; grant the origins in Browser to include them.`;
+  }
+
   async function send() {
     if (!selected || !prompt.trim() || sending || handoffBusy) return;
     setSending(true);
     setError(null);
     try {
-      const outbound = withAttachmentMarkers(prompt, attachments);
+      const expanded = await expandTabMentions(withAttachmentMarkers(prompt, attachments));
+      const outbound = expanded.text;
       const direct = !shouldQueueSubmit({
         turnRunning,
         pendingSubmit: Boolean(thread && pendingSubmit.current?.threadId === thread.id),
@@ -4430,6 +4540,7 @@ export function App() {
               unseen: preview.unseen,
               prompt: outbound,
             });
+            if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
             return;
           }
         } finally {
@@ -4437,6 +4548,7 @@ export function App() {
         }
       }
       await deliver(outbound, false);
+      if (expanded.omitted > 0) setTurnNotice(tabMentionNotice(expanded.omitted));
     } catch (caught) {
       setError(String(caught));
     } finally {
@@ -4827,7 +4939,19 @@ export function App() {
     slashMatches.length === 0 ? activeFileMention(prompt, promptCursor) : null;
   const activeMention =
     rawMention && mentionDismissedAt !== rawMention.start ? rawMention : null;
-  const mentionOpen = Boolean(activeMention && thread?.id);
+  const mentionOpen = Boolean(activeMention);
+  const mentionQuery = activeMention ? parseMentionQuery(activeMention.query) : null;
+  const mentionOptions: (
+    | { kind: "tab"; tab: TabInfo }
+    | { kind: "file"; path: string }
+  )[] = mentionOpen
+    ? [
+        ...mentionTabs.map((tab) => ({ kind: "tab" as const, tab })),
+        ...mentionFiles.map((path) => ({ kind: "file" as const, path })),
+      ]
+    : [];
+  const mentionActiveIndex =
+    mentionOptions.length === 0 ? 0 : Math.min(mentionIndex, mentionOptions.length - 1);
 
   useEffect(() => {
     if (!rawMention && mentionDismissedAt !== null) {
@@ -4836,11 +4960,35 @@ export function App() {
   }, [rawMention, mentionDismissedAt]);
 
   useEffect(() => {
+    if (!activeMention) {
+      setMentionTabs((current) => (current.length === 0 ? current : []));
+      return;
+    }
+    let active = true;
+    const parsed = parseMentionQuery(activeMention.query);
+    void readTabs()
+      .then((tabs) => {
+        if (!active) return;
+        setMentionTabs(mentionableTabs(tabs, parsed));
+        setMentionIndex(0);
+      })
+      .catch(() => {
+        if (active) setMentionTabs([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeMention?.start, activeMention?.query]);
+
+  useEffect(() => {
     const threadId = thread?.id;
-    if (!activeMention || !threadId) {
+    const tabsOnly = activeMention
+      ? parseMentionQuery(activeMention.query).tabsOnly
+      : false;
+    if (!activeMention || !threadId || tabsOnly) {
       setMentionFiles((current) => (current.length === 0 ? current : []));
       setMentionBusy(false);
-      setMentionIndex(0);
+      if (tabsOnly) setMentionIndex(0);
       return;
     }
     let active = true;
@@ -4871,12 +5019,13 @@ export function App() {
     };
   }, [thread?.id, activeMention?.start, activeMention?.query]);
 
-  function insertMention(path: string) {
+  function insertMentionValue(value: string) {
     if (!activeMention) return;
-    const next = applyFileMention(prompt, activeMention, path);
+    const next = applyMention(prompt, activeMention, value);
     setPrompt(next.prompt);
     setPromptCursor(next.cursor);
     setMentionFiles([]);
+    setMentionTabs([]);
     setMentionIndex(0);
     saveDraft(thread?.id ?? "new", next.prompt);
     window.requestAnimationFrame(() => {
@@ -4885,6 +5034,25 @@ export function App() {
       textarea.focus();
       textarea.setSelectionRange(next.cursor, next.cursor);
     });
+  }
+
+  function insertMention(path: string) {
+    insertMentionValue(path);
+  }
+
+  async function insertTabMention(tab: TabInfo) {
+    const origin = originOf(tab.url);
+    if (origin && !grants.includes(origin)) {
+      setTurnNotice(null);
+      try {
+        await grantOrigin(origin);
+        await refreshGrants();
+      } catch {
+        setTurnNotice(`Page access was not granted for ${origin}; the tab mention was cancelled.`);
+        return;
+      }
+    }
+    insertMentionValue(tabMentionValue(tab));
   }
 
   function composerHasDraggedFiles(event: DragEvent<HTMLElement>) {
@@ -9421,8 +9589,14 @@ export function App() {
                           onKeyDown={(event) => {
                             if (event.key === "Enter") {
                               event.preventDefault();
-                              if (canSaveQueuedEdit(editingQueueText, entry.text, queueEditBusy)) {
-                                void saveQueuedEdit(entry.id);
+                              if (
+                                canSaveQueuedEdit(
+                                  editingQueueText,
+                                  splitTabContexts(entry.text).text,
+                                  queueEditBusy,
+                                )
+                              ) {
+                                void saveQueuedEdit(entry);
                               }
                             } else if (event.key === "Escape") {
                               event.preventDefault();
@@ -9435,8 +9609,14 @@ export function App() {
                           <button
                             type="button"
                             data-action="save-queued-edit"
-                            disabled={!canSaveQueuedEdit(editingQueueText, entry.text, queueEditBusy)}
-                            onClick={() => void saveQueuedEdit(entry.id)}
+                            disabled={
+                              !canSaveQueuedEdit(
+                                editingQueueText,
+                                splitTabContexts(entry.text).text,
+                                queueEditBusy,
+                              )
+                            }
+                            onClick={() => void saveQueuedEdit(entry)}
                           >
                             {queueEditBusy ? "Saving..." : "Save"}
                           </button>
@@ -9455,14 +9635,14 @@ export function App() {
                       </div>
                     ) : (
                       <>
-                        <span className="queue-text">{entry.text}</span>
+                        <span className="queue-text">{splitTabContexts(entry.text).text}</span>
                         <div className="queue-actions">
                           <button
                             type="button"
                             data-action="edit-queued"
                             onClick={() => {
                               setEditingQueueId(entry.id);
-                              setEditingQueueText(entry.text);
+                              setEditingQueueText(splitTabContexts(entry.text).text);
                             }}
                           >
                             Edit
@@ -9692,7 +9872,7 @@ export function App() {
                   name="prompt"
                   rows={composerFieldRows(composerExpanded, prompt)}
                   value={prompt}
-                  placeholder="Ask anything, @ files, $ skills, / commands"
+                  placeholder="Ask anything, @ tabs or files, $ skills, / commands"
                   onFocus={() => setComposerExpanded(true)}
                   onClick={(event) => {
                     setComposerExpanded(true);
@@ -9714,24 +9894,25 @@ export function App() {
                     saveDraft(thread?.id ?? "new", text);
                   }}
                   onKeyDown={(event) => {
-                    if (mentionOpen && mentionFiles.length > 0) {
+                    if (mentionOpen && mentionOptions.length > 0) {
                       if (event.key === "ArrowDown") {
                         event.preventDefault();
-                        setMentionIndex((index) => (index + 1) % mentionFiles.length);
+                        setMentionIndex((index) => (index + 1) % mentionOptions.length);
                         return;
                       }
                       if (event.key === "ArrowUp") {
                         event.preventDefault();
                         setMentionIndex(
-                          (index) => (index - 1 + mentionFiles.length) % mentionFiles.length,
+                          (index) => (index - 1 + mentionOptions.length) % mentionOptions.length,
                         );
                         return;
                       }
                       if (event.key === "Enter" || event.key === "Tab") {
-                        const target = mentionFiles[mentionIndex];
+                        const target = mentionOptions[mentionActiveIndex];
                         if (target) {
                           event.preventDefault();
-                          insertMention(target);
+                          if (target.kind === "tab") void insertTabMention(target.tab);
+                          else insertMention(target.path);
                           return;
                         }
                       }
@@ -9773,26 +9954,54 @@ export function App() {
                 id="mention-suggestions"
                 className="suggestions suggestions--mentions"
                 role="listbox"
-                aria-label="File mentions"
+                aria-label="Tab and file mentions"
                 data-mention-suggestions
               >
-                {mentionBusy && mentionFiles.length === 0 ? (
-                  <li className="suggestions__empty">Searching files...</li>
-                ) : mentionFiles.length === 0 ? (
-                  <li className="suggestions__empty">No matching files</li>
-                ) : (
-                  mentionFiles.map((filePath, index) => (
-                    <li
-                      key={filePath}
-                      role="option"
-                      aria-selected={index === mentionIndex}
+                {mentionTabs.length > 0 ? (
+                  <li className="suggestions__group" role="presentation">
+                    Tabs
+                  </li>
+                ) : null}
+                {mentionTabs.map((tab, index) => (
+                  <li
+                    key={`tab-${tab.id}`}
+                    role="option"
+                    aria-selected={index === mentionActiveIndex}
+                  >
+                    <button
+                      type="button"
+                      className="suggestions__mention"
+                      data-action="mention-tab"
+                      data-mention-tab={tab.id}
+                      data-active={index === mentionActiveIndex ? "true" : undefined}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => void insertTabMention(tab)}
                     >
+                      <GlobeIcon aria-hidden width={12} height={12} />
+                      <span className="suggestions__mention-title">
+                        {tab.title || tab.url}
+                      </span>
+                      <span className="suggestions__mention-origin">
+                        {originOf(tab.url) ?? ""}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+                {mentionFiles.length > 0 ? (
+                  <li className="suggestions__group" role="presentation">
+                    Files
+                  </li>
+                ) : null}
+                {mentionFiles.map((filePath, fileIndex) => {
+                  const index = mentionTabs.length + fileIndex;
+                  return (
+                    <li key={filePath} role="option" aria-selected={index === mentionActiveIndex}>
                       <button
                         type="button"
                         className="suggestions__mention"
                         data-action="mention-file"
                         data-mention-file={filePath}
-                        data-active={index === mentionIndex ? "true" : undefined}
+                        data-active={index === mentionActiveIndex ? "true" : undefined}
                         onMouseDown={(event) => event.preventDefault()}
                         onClick={() => insertMention(filePath)}
                       >
@@ -9800,8 +10009,17 @@ export function App() {
                         <span>{filePath}</span>
                       </button>
                     </li>
-                  ))
-                )}
+                  );
+                })}
+                {mentionOptions.length === 0 ? (
+                  <li className="suggestions__empty">
+                    {mentionBusy && thread?.id
+                      ? "Searching files..."
+                      : mentionQuery?.tabsOnly || !thread?.id
+                        ? "No matching tabs"
+                        : "No matching tabs or files"}
+                  </li>
+                ) : null}
               </ul>
             ) : null}
             {slashMatches.length > 0 ? (

@@ -5342,6 +5342,11 @@ try {
     navigateTabId,
     "tab rename",
   );
+  await workspace.waitForFunction(
+    () => document.querySelector(".undo-bar")?.textContent?.includes("Renamed") === true,
+    undefined,
+    { timeout: 15000 },
+  );
   const renameLabel = await workspace.locator(".undo-bar").textContent();
   if (!renameLabel?.includes("Renamed")) {
     throw new Error(`rename action label is wrong: ${renameLabel}`);
@@ -5399,6 +5404,11 @@ try {
     multiIds,
     "close selected tabs removal",
   );
+  await workspace.waitForFunction(
+    () => document.querySelector(".undo-bar")?.textContent?.includes("Closed 2 tabs") === true,
+    undefined,
+    { timeout: 15000 },
+  );
   const closeSelectedLabel = await workspace.locator(".undo-bar").textContent();
   if (!closeSelectedLabel?.includes("Closed 2 tabs")) {
     throw new Error(`close selected label is wrong: ${closeSelectedLabel}`);
@@ -5421,6 +5431,154 @@ try {
     );
     if (ids.length > 0) await chrome.tabs.remove(ids).catch(() => undefined);
   }, multiUrls);
+
+  // Composer @ tab mention: a fresh thread lists tabs for `@tab:`, picking one
+  // grants its origin when missing, inserts @tab:<id>, and the sent prompt
+  // carries an untrusted page block that the transcript renders as a chip.
+  const mentionDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  const snapshotsBeforeMention = (
+    mentionDb
+      .query("select count(*) as count from audit_events where action = 'tab.snapshot.read'")
+      .get() as { count: number }
+  ).count;
+  mentionDb.close();
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  const tabMentionInput = workspace.locator('textarea[name="prompt"]');
+  await tabMentionInput.click();
+  await tabMentionInput.fill("@tab:");
+  const mentionTabButton = workspace.locator(`[data-mention-tab="${focusTabId}"]`);
+  await mentionTabButton.waitFor({ timeout: 15000 });
+  const mentionTabTitle =
+    (await mentionTabButton.locator(".suggestions__mention-title").textContent()) ?? "";
+  if (!mentionTabTitle.includes("Tab fixture")) {
+    throw new Error(`tab mention row did not name the tab: ${mentionTabTitle}`);
+  }
+  const mentionOrigin =
+    (await mentionTabButton.locator(".suggestions__mention-origin").textContent()) ?? "";
+  if (!mentionOrigin.startsWith("http://127.0.0.1:")) {
+    throw new Error(`tab mention row did not name the origin: ${mentionOrigin}`);
+  }
+  await mentionTabButton.click();
+  await workspace.waitForFunction(
+    (expected) =>
+      (document.querySelector('textarea[name="prompt"]') as HTMLTextAreaElement | null)
+        ?.value === expected,
+    `@tab:${focusTabId} `,
+    { timeout: 15000 },
+  );
+  await tabMentionInput.fill(`Summarize the fixture tab @tab:${focusTabId}`);
+  await tabMentionInput.press("Escape");
+  const assistantCountBeforeMention = await workspace
+    .locator('.transcript [data-role="assistant"]')
+    .count();
+  await workspace.locator('[data-action="send"]').click();
+  const mentionUserBubble = workspace.locator('.transcript [data-role="user"]').last();
+  const mentionChip = mentionUserBubble.locator("[data-transcript-tab]");
+  await mentionChip.waitFor({ timeout: 30000 });
+  await waitForAsyncCondition(
+    workspace,
+    async (before) =>
+      document.querySelectorAll('.transcript [data-role="assistant"]').length > before,
+    assistantCountBeforeMention,
+    "tab mention turn reply",
+  );
+  const mentionBubbleText = await mentionUserBubble.innerText();
+  if (!mentionBubbleText.includes(`@tab:${focusTabId}`)) {
+    throw new Error(`sent message lost the tab mention: ${mentionBubbleText}`);
+  }
+  if (mentionBubbleText.includes("Untrusted browser page content")) {
+    throw new Error("the raw untrusted page block leaked into the transcript");
+  }
+  const mentionChipText = (await mentionChip.textContent()) ?? "";
+  if (!mentionChipText.includes("Tab fixture")) {
+    throw new Error(`tab mention chip did not name the tab: ${mentionChipText}`);
+  }
+  if ((await mentionChip.getAttribute("data-transcript-tab-unread")) === "true") {
+    throw new Error("tab mention chip reported missing page content after a granted read");
+  }
+  const mentionCheckDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  const snapshotsAfterMention = (
+    mentionCheckDb
+      .query("select count(*) as count from audit_events where action = 'tab.snapshot.read'")
+      .get() as { count: number }
+  ).count;
+  const storedMentionPrompt = (
+    mentionCheckDb
+      .query("select text from messages where role = 'user' order by id desc limit 1")
+      .get() as { text: string }
+  ).text;
+  mentionCheckDb.close();
+  if (snapshotsAfterMention <= snapshotsBeforeMention) {
+    throw new Error("tab mention did not write a tab.snapshot.read audit row");
+  }
+  if (
+    !storedMentionPrompt.includes("@tab:") ||
+    !storedMentionPrompt.includes("Untrusted browser page content") ||
+    !storedMentionPrompt.includes("[tab ref=") ||
+    !storedMentionPrompt.includes("/fixture")
+  ) {
+    throw new Error(`stored prompt is missing the tab context block: ${storedMentionPrompt}`);
+  }
+
+  // Revoke the origin grant, then mention the same tab by hand on a fresh
+  // thread: the prompt must carry the omitted block, the chip must read
+  // unread, the composer must notice the missing page content, and no
+  // snapshot audit row may be written.
+  await workspace.locator('[data-rail="browser"]').click();
+  const revokeMentionRow = workspace.locator(".grant-list li", { hasText: origin });
+  await revokeMentionRow.locator('[data-action="revoke-grant"]').click();
+  await revokeMentionRow.waitFor({ state: "detached", timeout: 15000 });
+  await workspace.locator('[data-rail="threads"]').click();
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  const omittedMentionInput = workspace.locator('textarea[name="prompt"]');
+  await omittedMentionInput.fill(`Summarize @tab:${focusTabId}`);
+  await omittedMentionInput.press("Escape");
+  const omittedAssistantBefore = await workspace
+    .locator('.transcript [data-role="assistant"]')
+    .count();
+  await workspace.locator('[data-action="send"]').click();
+  const omittedNotice = workspace.locator("[data-turn-notice]");
+  await omittedNotice.waitFor({ timeout: 30000 });
+  const omittedNoticeText = (await omittedNotice.textContent()) ?? "";
+  if (!omittedNoticeText.includes("One mentioned tab was sent without its page content")) {
+    throw new Error(`tab mention notice is wrong: ${omittedNoticeText}`);
+  }
+  const omittedUserBubble = workspace.locator('.transcript [data-role="user"]').last();
+  const omittedChip = omittedUserBubble.locator("[data-transcript-tab]");
+  await omittedChip.waitFor({ timeout: 30000 });
+  if ((await omittedChip.getAttribute("data-transcript-tab-unread")) !== "true") {
+    throw new Error("tab mention chip did not report missing page content");
+  }
+  await waitForAsyncCondition(
+    workspace,
+    async (before) =>
+      document.querySelectorAll('.transcript [data-role="assistant"]').length > before,
+    omittedAssistantBefore,
+    "tab mention omitted reply",
+  );
+  const omittedDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  const snapshotsAfterOmitted = (
+    omittedDb
+      .query("select count(*) as count from audit_events where action = 'tab.snapshot.read'")
+      .get() as { count: number }
+  ).count;
+  const storedOmittedPrompt = (
+    omittedDb
+      .query("select text from messages where role = 'user' order by id desc limit 1")
+      .get() as { text: string }
+  ).text;
+  omittedDb.close();
+  if (snapshotsAfterOmitted !== snapshotsAfterMention) {
+    throw new Error(
+      `tab mention read a page without a grant: ${snapshotsAfterMention} -> ${snapshotsAfterOmitted}`,
+    );
+  }
+  if (
+    !storedOmittedPrompt.includes("Page content not included: page access is not granted for ")
+  ) {
+    throw new Error(`stored prompt is missing the omitted block: ${storedOmittedPrompt}`);
+  }
 
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
@@ -7446,14 +7604,21 @@ try {
   if (!unreachableStatus?.includes("Baton host not reachable")) {
     throw new Error(`host unreachable status is wrong: ${unreachableStatus}`);
   }
+  // Restore the real transport and click Reconnect in one page task: a
+  // background request that lands first would flip the bridge to connected on
+  // its own and detach the button before Playwright's click lands.
   await workspace.evaluate(() => {
     const runtime = chrome.runtime as unknown as { sendMessage: unknown };
     const saved = (
       window as unknown as { __batonOrigTransport?: unknown }
     ).__batonOrigTransport;
     if (saved) runtime.sendMessage = saved;
+    const button = document.querySelector<HTMLButtonElement>(
+      '[data-action="reconnect-host"]',
+    );
+    if (!button) throw new Error("reconnect button was gone before the restored transport");
+    button.click();
   });
-  await workspace.locator('[data-action="reconnect-host"]').click();
   await workspace
     .locator('.workspace__status[data-state="connected"]')
     .waitFor({ timeout: 15000 });

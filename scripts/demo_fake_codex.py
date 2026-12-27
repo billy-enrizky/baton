@@ -307,6 +307,84 @@ for line in sys.stdin:
                 "| Bundle size | +1.2 kB |\n\n"
                 "I tested it by hand: typed with the network off, reloaded, went back online, and the note saved. Want me to open a pull request?"
             )
+        if "chart sample" in prompt_text:
+            chart = {
+                "type": "bar",
+                "title": "Daylight by month",
+                "unit": "h",
+                "categories": ["Jan", "Mar", "Jun", "Sep"],
+                "series": [
+                    {"name": "Sunrise", "values": [7.6, 6.9, 5.4, 6.5]},
+                    {"name": "Sunset", "values": [16.9, 18.7, 20.4, 19.0]},
+                ],
+            }
+            ui = {
+                "title": "Sunset planner",
+                "blocks": [
+                    {
+                        "type": "stats",
+                        "items": [
+                            {"label": "Earliest sunset", "value": "16:53", "hint": "December"},
+                            {"label": "Latest sunset", "value": "20:55", "hint": "June"},
+                        ],
+                    },
+                    {
+                        "type": "checklist",
+                        "title": "Prep",
+                        "items": ["Charge battery", "Pick a spot"],
+                    },
+                    {
+                        "type": "progress",
+                        "title": "Day split",
+                        "segments": [
+                            {"label": "Daylight", "value": 15.1},
+                            {"label": "Twilight", "value": 1.4},
+                            {"label": "Night", "value": 7.5},
+                        ],
+                    },
+                    {
+                        "type": "slider",
+                        "title": "Simulated date",
+                        "min": 0,
+                        "max": 364,
+                        "value": 0,
+                        "labels": [
+                            {"at": 0, "text": "January 1"},
+                            {"at": 171, "text": "June 21"},
+                        ],
+                    },
+                    {
+                        "type": "callout",
+                        "tone": "tip",
+                        "title": "Golden hour",
+                        "text": "Arrive 40 minutes before sunset.",
+                    },
+                    {
+                        "type": "buttons",
+                        "title": "Next",
+                        "items": [
+                            {"label": "Explain the shift", "prompt": "Explain the sunset shift"},
+                            {"label": "Open sun times", "url": os.environ.get("BATON_DEMO_TAB_URL", "https://www.timeanddate.com/sun/")},
+                        ],
+                    },
+                ],
+            }
+            final_text = (
+                "Here is a quick read on the sunset shift.\n\n"
+                "> [!NOTE]\n"
+                "> Sunset moves later each day until June 21.\n\n"
+                "- **Earliest sunset.** Mid December.\n"
+                "  - Shortest daylight in the Northern Hemisphere.\n"
+                "  - The clock change moves the wall time earlier.\n"
+                "- **Latest sunset.** Late June.\n"
+                "  1. Measure the daylight span.\n"
+                "  2. Compare against last month.\n"
+                "     1. Note the trend.\n"
+                "     2. Share the chart.\n\n"
+                "```chart\n" + json.dumps(chart) + "\n```\n\n"
+                "```ui\n" + json.dumps(ui) + "\n```\n\n"
+                "Everything else stays the same."
+            )
         if "code sample" in prompt_text:
             final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
             final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"

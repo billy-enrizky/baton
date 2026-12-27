@@ -290,6 +290,18 @@ import {
   type TabInfo,
 } from "./browser";
 import {
+  TAB_ACTIVITY_STORAGE_KEY,
+  applyTabUpdate,
+  createTabActivity,
+  markTabClosed,
+  parseStoredTabActivity,
+  rememberTabActivity,
+  tabActivityLabel,
+  tabActivityStatusLabel,
+  type TabActivityEntry,
+  type TabActivityKind,
+} from "./tabActivity";
+import {
   TAB_MENTION_BLOCK_BYTES,
   TAB_MENTION_TOTAL_BYTES,
   findTabMentions,
@@ -411,22 +423,37 @@ function roleLabel(role: string) {
 function TranscriptMessage({
   message,
   workedFor,
+  onUsePrompt,
+  onOpenUrl,
 }: {
   message: Message;
   workedFor?: string | null;
+  onUsePrompt?: (prompt: string) => void;
+  onOpenUrl?: (url: string) => void;
 }) {
   if (message.role === "reasoning") {
     return <ReasoningRow messageId={message.id} text={message.text} />;
   }
-  return <ConversationMessage message={message} workedFor={workedFor} />;
+  return (
+    <ConversationMessage
+      message={message}
+      workedFor={workedFor}
+      onUsePrompt={onUsePrompt}
+      onOpenUrl={onOpenUrl}
+    />
+  );
 }
 
 function ConversationMessage({
   message,
   workedFor,
+  onUsePrompt,
+  onOpenUrl,
 }: {
   message: Message;
   workedFor?: string | null;
+  onUsePrompt?: (prompt: string) => void;
+  onOpenUrl?: (url: string) => void;
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed" | "unavailable">(
     "idle",
@@ -511,7 +538,12 @@ function ConversationMessage({
           <h3>{roleLabel(message.role)}</h3>
         </div>
       )}
-      <MessageBody text={body.text} role={message.role} />
+      <MessageBody
+        text={body.text}
+        role={message.role}
+        onUsePrompt={onUsePrompt}
+        onOpenUrl={onOpenUrl}
+      />
       {body.attachments.length > 0 ? (
         <ul className="transcript__attachments" data-transcript-attachments>
           {body.attachments.map((attachment) => (
@@ -824,6 +856,7 @@ export function App() {
   const [quickCommand, setQuickCommand] = useState("");
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [tabs, setTabs] = useState<TabInfo[]>([]);
+  const [tabActivity, setTabActivity] = useState<TabActivityEntry[]>([]);
   const [tabsLoaded, setTabsLoaded] = useState(false);
   const [tabsBusy, setTabsBusy] = useState(false);
   const [grants, setGrants] = useState<string[]>([]);
@@ -1213,6 +1246,60 @@ export function App() {
   useEffect(() => {
     document.documentElement.style.setProperty("--accent", accent);
   }, [accent]);
+
+  useEffect(() => {
+    let active = true;
+    try {
+      void chrome.storage.session
+        .get(TAB_ACTIVITY_STORAGE_KEY)
+        .then((stored) => {
+          if (!active) return;
+          const parsed = parseStoredTabActivity(stored?.[TAB_ACTIVITY_STORAGE_KEY]);
+          if (parsed.length > 0) {
+            setTabActivity((current) => (current.length > 0 ? current : parsed));
+          }
+        })
+        .catch(() => undefined);
+    } catch {
+      // Session storage is unavailable outside the extension runtime.
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let tabsApi: typeof chrome.tabs | undefined;
+    try {
+      tabsApi = chrome.tabs;
+    } catch {
+      tabsApi = undefined;
+    }
+    if (!tabsApi?.onUpdated || !tabsApi?.onRemoved) return;
+    const onUpdated = (
+      tabId: number,
+      change: chrome.tabs.OnUpdatedInfo,
+      tab: chrome.tabs.Tab,
+    ) => {
+      updateTabActivity((entries) =>
+        applyTabUpdate(entries, tabId, {
+          title: change.title ?? tab.title,
+          url: change.url ?? tab.url ?? tab.pendingUrl,
+          windowId: tab.windowId,
+          status: change.status,
+        }),
+      );
+    };
+    const onRemoved = (tabId: number) => {
+      updateTabActivity((entries) => markTabClosed(entries, tabId));
+    };
+    tabsApi.onUpdated.addListener(onUpdated);
+    tabsApi.onRemoved.addListener(onRemoved);
+    return () => {
+      tabsApi.onUpdated.removeListener(onUpdated);
+      tabsApi.onRemoved.removeListener(onRemoved);
+    };
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -4116,6 +4203,119 @@ export function App() {
     }
   }
 
+  function persistTabActivity(entries: TabActivityEntry[]) {
+    try {
+      void chrome.storage.session
+        .set({ [TAB_ACTIVITY_STORAGE_KEY]: entries })
+        .catch(() => undefined);
+    } catch {
+      // Session storage is unavailable outside the extension runtime.
+    }
+  }
+
+  function updateTabActivity(updater: (entries: TabActivityEntry[]) => TabActivityEntry[]) {
+    setTabActivity((current) => {
+      const next = updater(current);
+      if (next !== current) persistTabActivity(next);
+      return next;
+    });
+  }
+
+  function rememberOpenedTab(
+    actionId: string,
+    kind: TabActivityKind,
+    tabId: number,
+    knownUrl: string,
+  ) {
+    void (async () => {
+      let info: chrome.tabs.Tab | null = null;
+      try {
+        info = await chrome.tabs.get(tabId);
+      } catch {
+        info = null;
+      }
+      const entry = createTabActivity({
+        actionId,
+        kind,
+        tabId,
+        windowId: info?.windowId,
+        url: info?.pendingUrl || info?.url || knownUrl,
+        title: info?.title ?? "",
+        loading: info?.status === "loading" || info?.status === undefined,
+      });
+      updateTabActivity((entries) => rememberTabActivity(entries, entry));
+    })();
+  }
+
+  function clearTabActivity() {
+    updateTabActivity(() => []);
+  }
+
+  function usePromptFromMessage(text: string) {
+    const next = text.trim();
+    if (!next) return;
+    setPrompt(next);
+    setPromptCursor(next.length);
+    saveDraft(thread?.id ?? "new", next);
+    setComposerExpanded(true);
+    setTurnNotice(null);
+    window.requestAnimationFrame(() => {
+      const textarea = promptRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      textarea.setSelectionRange(next.length, next.length);
+    });
+  }
+
+  async function openUrlFromMessage(url: string) {
+    setBrowserError(null);
+    setTurnNotice(null);
+    try {
+      const opened = await openUrlAction(url, "Open from message");
+      setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
+      rememberOpenedTab(opened.actionId, "open_url", opened.tabId, url);
+      await readTabsNow();
+    } catch (caught) {
+      setTurnNotice(`Could not open the tab: ${String(caught)}`);
+    }
+  }
+
+  async function switchToActivityTab(entry: TabActivityEntry) {
+    setBrowserError(null);
+    let info: chrome.tabs.Tab;
+    try {
+      info = await chrome.tabs.get(entry.tabId);
+    } catch {
+      updateTabActivity((entries) => markTabClosed(entries, entry.tabId));
+      setBrowserError("Tab is no longer open");
+      return;
+    }
+    const tab: TabInfo = {
+      id: entry.tabId,
+      windowId: info.windowId ?? entry.windowId,
+      title: info.title ?? entry.title,
+      url: info.url ?? entry.url,
+      active: info.active,
+      pinned: info.pinned,
+      muted: info.mutedInfo?.muted ?? false,
+      discarded: info.discarded,
+      incognito: info.incognito,
+      groupId: info.groupId ?? -1,
+      index: info.index ?? 0,
+    };
+    try {
+      const result = await focusTabAction(tab, "Switch to tab");
+      setLastAction({
+        id: result.actionId,
+        kind: "focus_tab",
+        label: `Focused ${tab.title || tab.url}`,
+      });
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
   async function readTabsNow() {
     setTabsBusy(true);
     setBrowserError(null);
@@ -4149,6 +4349,7 @@ export function App() {
     try {
       const opened = await openSearchAction(query, "Search the web");
       setLastAction({ id: opened.actionId, kind: "open_search", label: `Searched ${query}` });
+      rememberOpenedTab(opened.actionId, "open_search", opened.tabId, "");
       setOpenUrlValue("");
       await readTabsNow();
     } catch (caught) {
@@ -4163,6 +4364,7 @@ export function App() {
     try {
       const opened = await openUrlAction(url, "Open URL");
       setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
+      rememberOpenedTab(opened.actionId, "open_url", opened.tabId, url);
       setOpenUrlValue("");
       await readTabsNow();
     } catch (caught) {
@@ -4175,6 +4377,7 @@ export function App() {
     try {
       const opened = await newTabAction("New tab");
       setLastAction({ id: opened.actionId, kind: "new_tab", label: "Opened a new tab" });
+      rememberOpenedTab(opened.actionId, "new_tab", opened.tabId, "");
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
@@ -4214,6 +4417,7 @@ export function App() {
           kind: "duplicate_tab",
           label: `Duplicated ${tab.title || tab.url}`,
         });
+        rememberOpenedTab(result.actionId, "duplicate_tab", result.tabId, tab.url);
       } else if (action === "move") {
         const result = await moveTabAction(tab, "Move tab to a new window");
         setLastAction({
@@ -9782,6 +9986,8 @@ export function App() {
                 key={`message:${item.message.id}`}
                 message={item.message}
                 workedFor={workedForTurn(messages, item.message)}
+                onUsePrompt={usePromptFromMessage}
+                onOpenUrl={(url) => void openUrlFromMessage(url)}
               />
             );
           }
@@ -9835,6 +10041,47 @@ export function App() {
             >
               Open diff
             </button>
+          </section>
+        ) : null}
+        {tabActivity.length > 0 ? (
+          <section className="tab-activity" data-tab-activity aria-label="Browser tabs opened">
+            <div className="tab-activity__head">
+              <h3>Browser tabs</h3>
+              <button
+                type="button"
+                className="tab-activity__clear"
+                data-action="clear-tab-activity"
+                onClick={clearTabActivity}
+              >
+                Clear
+              </button>
+            </div>
+            <ul className="tab-activity__list">
+              {tabActivity.map((entry) => (
+                <li
+                  key={`${entry.actionId}:${entry.tabId}`}
+                  className="tab-activity__row"
+                  data-tab-activity-row
+                  data-tab-activity-state={entry.state}
+                >
+                  <GlobeIcon aria-hidden width={13} height={13} className="tab-activity__icon" />
+                  <span className="tab-activity__title">{tabActivityLabel(entry)}</span>
+                  <span className="tab-activity__origin">{entry.origin || entry.url || "New tab"}</span>
+                  <span className="tab-activity__status" data-tab-activity-status>
+                    {tabActivityStatusLabel(entry.state)}
+                  </span>
+                  <button
+                    type="button"
+                    className="tab-activity__switch"
+                    data-action="switch-activity-tab"
+                    disabled={entry.state === "closed"}
+                    onClick={() => void switchToActivityTab(entry)}
+                  >
+                    Switch
+                  </button>
+                </li>
+              ))}
+            </ul>
           </section>
         ) : null}
       </section>

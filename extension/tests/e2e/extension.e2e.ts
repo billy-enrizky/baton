@@ -562,6 +562,7 @@ const forwardedEnv = {
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
   BATON_DEMO_WORKER_SECONDS: "10",
   BATON_DEMO_WORKER_GROUP_SECONDS: "10",
+  BATON_DEMO_TAB_URL: tabUrl,
   BATON_NATIVE_HOST_NO_AUTOSTART: autoStart ? "0" : "1",
   PATH: `${fakeBin}:/usr/bin:/bin`,
 };
@@ -3291,6 +3292,278 @@ try {
     undefined,
     { timeout: 5000 },
   );
+
+  // Rich transcript: nested Markdown, a GitHub alert callout, an inline SVG
+  // chart with legend toggles, hover readout, source toggle, and data table,
+  // a ui card with stats, checklist, progress, slider, and buttons, and the
+  // browser tab receipt for a tab opened from the message.
+  await waitForSendState(workspace, "ready");
+  await promptInput.fill("chart sample");
+  await workspace.locator('[data-action="send"]').click();
+  const richArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  await richArticle.locator("[data-rich-block='chart']").waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      const last = articles[articles.length - 1];
+      const body = last?.querySelector(".message-body__content");
+      if (!body) return false;
+      return (
+        body.getAttribute("data-collapsed") !== "true" ||
+        last?.querySelector(".message-body__toggle") !== null
+      );
+    },
+    undefined,
+    { timeout: 10000 },
+  );
+  const bodyToggle = richArticle.locator(".message-body__toggle");
+  if (
+    (await bodyToggle.count()) > 0 &&
+    (await bodyToggle.first().getAttribute("aria-expanded")) !== "true"
+  ) {
+    await bodyToggle.first().click();
+    await workspace.waitForFunction(
+      () => {
+        const articles = document.querySelectorAll(
+          '.transcript article[data-role="assistant"]',
+        );
+        const last = articles[articles.length - 1];
+        return (
+          last?.querySelector(".message-body__content")?.getAttribute("data-collapsed") !==
+          "true"
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+  }
+  const callout = richArticle.locator("[data-callout='note']");
+  await callout.waitFor({ timeout: 5000 });
+  if (!(await callout.textContent())?.includes("Sunset moves later each day until June 21.")) {
+    throw new Error(`markdown callout lost its body: ${await callout.textContent()}`);
+  }
+  const nestedBullets = await richArticle.locator(".message-body__prose ul ul li").count();
+  const nestedNumbers = await richArticle.locator(".message-body__prose ol ol li").count();
+  if (nestedBullets < 2 || nestedNumbers < 2) {
+    throw new Error(
+      `nested list markers missing: bullets ${nestedBullets}, numbers ${nestedNumbers}`,
+    );
+  }
+
+  const chartBlock = richArticle.locator("[data-rich-block='chart']");
+  await chartBlock.locator("svg.chart__svg").waitFor({ timeout: 15000 });
+  if ((await chartBlock.locator("[data-chart-mark]").count()) !== 8) {
+    throw new Error("bar chart should draw four categories across two series");
+  }
+  const firstLegend = chartBlock.locator("[data-chart-legend='0']");
+  await firstLegend.click();
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-rich-block='chart'] [data-chart-mark]").length === 4,
+    undefined,
+    { timeout: 5000 },
+  );
+  if ((await firstLegend.getAttribute("aria-pressed")) !== "false") {
+    throw new Error("chart legend did not mark the first series hidden");
+  }
+  await firstLegend.click();
+  await workspace.waitForFunction(
+    () => document.querySelectorAll("[data-rich-block='chart'] [data-chart-mark]").length === 8,
+    undefined,
+    { timeout: 5000 },
+  );
+  const readout = chartBlock.locator("[data-chart-readout]");
+  if (!(await readout.textContent())?.includes("Hover or focus")) {
+    throw new Error(`chart readout did not start with its hint: ${await readout.textContent()}`);
+  }
+  await chartBlock.locator("[data-chart-mark='0']").first().hover();
+  await workspace.waitForFunction(
+    () => {
+      const text = document.querySelector("[data-chart-readout]")?.textContent ?? "";
+      return text.includes("Jan") && text.includes("Sunrise") && text.includes("7.6 h");
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  const dataRows = chartBlock.locator("details.chart__data tbody tr");
+  if ((await dataRows.count()) !== 4) {
+    throw new Error(`chart data table should have four rows: ${await dataRows.count()}`);
+  }
+  const firstDataRow = (await dataRows.first().textContent()) ?? "";
+  if (
+    !firstDataRow.includes("Jan") ||
+    !firstDataRow.includes("7.6 h") ||
+    !firstDataRow.includes("16.9 h")
+  ) {
+    throw new Error(`chart data table row is wrong: ${firstDataRow}`);
+  }
+  const chartToggle = chartBlock.locator("[data-action='toggle-rich-code']");
+  await chartToggle.click();
+  await chartBlock.locator(".rich-block__code").waitFor({ timeout: 5000 });
+  if (!(await chartBlock.locator(".rich-block__code").textContent())?.includes('"type": "bar"')) {
+    throw new Error("chart source toggle did not show the JSON source");
+  }
+  if ((await chartBlock.locator("svg.chart__svg").count()) !== 0) {
+    throw new Error("chart SVG stayed mounted while the source was shown");
+  }
+  await chartToggle.click();
+  await chartBlock.locator("svg.chart__svg").waitFor({ timeout: 5000 });
+
+  const uiBlock = richArticle.locator("[data-rich-block='ui']");
+  await uiBlock.waitFor({ timeout: 15000 });
+  if ((await uiBlock.locator("[data-rich-ui='stats'] .rich-stat").count()) !== 2) {
+    throw new Error("ui stats block did not render both stats");
+  }
+  if ((await uiBlock.locator("[data-rich-ui='progress'] .rich-progress__segment").count()) !== 3) {
+    throw new Error("ui progress block did not render three segments");
+  }
+  if (
+    (await uiBlock.locator("[data-rich-checklist-count]").textContent())?.trim() !==
+    "0 of 2 done"
+  ) {
+    throw new Error("ui checklist did not start empty");
+  }
+  await uiBlock.locator("[data-rich-check]").first().check();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-rich-checklist-count]")?.textContent?.trim() ===
+      "1 of 2 done",
+    undefined,
+    { timeout: 5000 },
+  );
+  const slider = uiBlock.locator("[data-rich-slider]");
+  if ((await slider.inputValue()) !== "0") {
+    throw new Error(`ui slider did not start at its declared value: ${await slider.inputValue()}`);
+  }
+  const sliderValue = uiBlock.locator("[data-rich-slider-value]");
+  if ((await sliderValue.textContent())?.trim() !== "January 1") {
+    throw new Error(
+      `ui slider label did not start at January 1: ${await sliderValue.textContent()}`,
+    );
+  }
+  await slider.evaluate((element) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(element, "171");
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await workspace.waitForFunction(
+    () => document.querySelector("[data-rich-slider-value]")?.textContent?.trim() === "June 21",
+    undefined,
+    { timeout: 5000 },
+  );
+  if ((await slider.getAttribute("aria-valuetext")) !== "June 21") {
+    throw new Error(
+      `ui slider aria-valuetext did not follow the value: ${await slider.getAttribute("aria-valuetext")}`,
+    );
+  }
+  await uiBlock.locator("[data-rich-action='prompt']").click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.value ===
+      "Explain the sunset shift",
+    undefined,
+    { timeout: 5000 },
+  );
+  if (
+    (await uiBlock.locator("[data-rich-notice]").textContent())?.trim() !==
+    "Added to the composer"
+  ) {
+    throw new Error(
+      `ui prompt button notice is wrong: ${await uiBlock.locator("[data-rich-notice]").textContent()}`,
+    );
+  }
+  await promptInput.fill("");
+  await promptInput.press("Escape");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-composer-input]")?.getAttribute("data-expanded") ===
+      "false",
+    undefined,
+    { timeout: 5000 },
+  );
+
+  await uiBlock.locator("[data-rich-action='url']").click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-rich-notice]")?.textContent?.trim() ===
+      "Opened in a new tab",
+    undefined,
+    { timeout: 10000 },
+  );
+  await waitForAsyncCondition(
+    workspace,
+    async (url) => {
+      const tabs = await chrome.tabs.query({});
+      return tabs.some((tab) => tab.url === url || tab.pendingUrl === url);
+    },
+    tabUrl,
+    "rich URL button opened a tab",
+  );
+  await workspace.bringToFront();
+  const activity = workspace.locator("[data-tab-activity]");
+  await activity.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-tab-activity-row] [data-tab-activity-status]")
+        ?.textContent?.trim() === "Loaded",
+    undefined,
+    { timeout: 15000 },
+  );
+  const activityRow = activity.locator("[data-tab-activity-row]").first();
+  const richActivityText = (await activityRow.textContent()) ?? "";
+  if (
+    !richActivityText.includes("Tab fixture") ||
+    !richActivityText.includes(new URL(tabUrl).origin)
+  ) {
+    throw new Error(`tab activity row did not show the opened tab: ${richActivityText}`);
+  }
+  const richTabDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  const richTabAction = richTabDb
+    .query(
+      "select payload from browser_tab_actions where kind = 'open_url' order by created_at desc, rowid desc limit 1",
+    )
+    .get() as { payload: string } | null;
+  richTabDb.close();
+  if (
+    !richTabAction?.payload.includes(tabUrl) ||
+    !richTabAction.payload.includes("Open from message")
+  ) {
+    throw new Error(`rich URL button did not record a broker tab action: ${richTabAction?.payload}`);
+  }
+  if (process.env.BATON_E2E_CHART_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await chartBlock.scrollIntoViewIfNeeded();
+    await workspace.screenshot({ path: process.env.BATON_E2E_CHART_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const richTabId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url || tab.pendingUrl === url)?.id ?? null;
+  }, tabUrl);
+  if (richTabId === null) throw new Error("rich URL tab was not found before cleanup");
+  await workspace.evaluate(async (tabId) => {
+    await chrome.tabs.remove(tabId);
+  }, richTabId);
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-tab-activity-row]")
+        ?.getAttribute("data-tab-activity-state") === "closed",
+    undefined,
+    { timeout: 10000 },
+  );
+  if (!(await activity.locator('[data-action="switch-activity-tab"]').first().isDisabled())) {
+    throw new Error("a closed tab row should disable Switch");
+  }
+  await activity.locator('[data-action="clear-tab-activity"]').click();
+  await activity.waitFor({ state: "detached", timeout: 5000 });
 
   // Reasoning: a streamed thought shows a live Reasoning row, then a stored
   // collapsible Thought row whose markdown body opens on click.

@@ -1,5 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { renderMarkdown } from "./markdown";
+import { RichBlock } from "./RichBlock";
+import { splitRichBlocks } from "./richBlocks";
 import { sanitizeHtml } from "./sanitize";
 
 export const COLLAPSED_ROWS = 24;
@@ -22,13 +24,21 @@ type MessageBodyProps = {
   role: string;
   live?: boolean;
   sanitize?: (html: string) => string;
+  onUsePrompt?: (prompt: string) => void;
+  onOpenUrl?: (url: string) => void;
 };
+
+type RenderedSegment =
+  | { kind: "markdown"; html: string }
+  | Exclude<ReturnType<typeof splitRichBlocks>[number], { kind: "markdown" }>;
 
 export function MessageBody({
   text,
   role,
   live = false,
   sanitize = sanitizeHtml,
+  onUsePrompt,
+  onOpenUrl,
 }: MessageBodyProps) {
   const id = useId();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -51,8 +61,15 @@ export function MessageBody({
   }, [role, text]);
 
   const collapsed = overflowing && !expanded;
-  const html = useMemo(
-    () => (live ? "" : renderMarkdown(text, sanitize)),
+  const rendered = useMemo<RenderedSegment[]>(
+    () =>
+      live
+        ? []
+        : splitRichBlocks(text).map((segment) =>
+            segment.kind === "markdown"
+              ? { kind: "markdown" as const, html: renderMarkdown(segment.text, sanitize) }
+              : segment,
+          ),
     [live, sanitize, text],
   );
 
@@ -61,7 +78,7 @@ export function MessageBody({
     if (!element) return;
     const controls = generatedControls.current;
     const wrappers = generatedWrappers.current;
-    for (const code of Array.from(element.querySelectorAll("pre > code"))) {
+    for (const code of Array.from(element.querySelectorAll(".message-body__prose pre > code"))) {
       const pre = code.parentElement;
       if (!pre) continue;
       const parent = pre.parentElement;
@@ -91,7 +108,16 @@ export function MessageBody({
       pre.before(wrapper);
       wrapper.append(header, pre);
     }
+    const toggleTask = (target: EventTarget | null) => {
+      const box = (target as HTMLElement | null)?.closest?.("[data-md-task]");
+      if (!box || !element.contains(box)) return false;
+      const next = box.getAttribute("aria-checked") !== "true";
+      box.setAttribute("aria-checked", next ? "true" : "false");
+      box.closest("li")?.classList.toggle("md-task--done", next);
+      return true;
+    };
     const copy = (target: EventTarget | null) => {
+      if (toggleTask(target)) return;
       const trigger = (target as HTMLElement | null)?.closest?.(".code-block__copy");
       if (!trigger || !controls.has(trigger)) return;
       const code = trigger.closest(".code-block")?.querySelector("code")?.textContent ?? "";
@@ -120,6 +146,10 @@ export function MessageBody({
     const onClick = (event: MouseEvent) => copy(event.target);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Enter" && event.key !== " ") return;
+      if (toggleTask(event.target)) {
+        event.preventDefault();
+        return;
+      }
       const trigger = (event.target as HTMLElement | null)?.closest?.(".code-block__copy");
       if (!trigger || !controls.has(trigger)) return;
       event.preventDefault();
@@ -131,7 +161,7 @@ export function MessageBody({
       element.removeEventListener("click", onClick);
       element.removeEventListener("keydown", onKeyDown);
     };
-  }, [html]);
+  }, [rendered]);
 
   return (
     <div className="message-body">
@@ -144,7 +174,24 @@ export function MessageBody({
         {live ? (
           <pre className="message-body__text">{text}</pre>
         ) : (
-          <div className="message-body__markdown" dangerouslySetInnerHTML={{ __html: html }} />
+          <div className="message-body__markdown">
+            {rendered.map((segment, index) =>
+              segment.kind === "markdown" ? (
+                <div
+                  key={`md:${index}`}
+                  className="message-body__prose"
+                  dangerouslySetInnerHTML={{ __html: segment.html }}
+                />
+              ) : (
+                <RichBlock
+                  key={`rich:${index}`}
+                  segment={segment}
+                  onUsePrompt={onUsePrompt}
+                  onOpenUrl={onOpenUrl}
+                />
+              ),
+            )}
+          </div>
         )}
       </div>
       {overflowing ? (

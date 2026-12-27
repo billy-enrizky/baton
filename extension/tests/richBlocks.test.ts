@@ -76,3 +76,37 @@ describe("rich block splitting", () => {
     expect(richBlockKind(null)).toBeNull();
   });
 });
+
+describe("mermaid fence splitting", () => {
+  test("pulls a mermaid fence out of surrounding prose with its source", () => {
+    const text = "Before\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\nAfter";
+    const segments = splitRichBlocks(text);
+    expect(segments.map((segment) => segment.kind)).toEqual(["markdown", "mermaid", "markdown"]);
+    const mermaid = segments[1];
+    if (mermaid?.kind !== "mermaid") throw new Error("expected mermaid");
+    expect(mermaid.source).toBe("flowchart LR\n  A --> B");
+    expect(segments[0]?.kind === "markdown" ? segments[0].text : "").toContain("Before");
+    expect(segments[2]?.kind === "markdown" ? segments[2].text : "").toContain("After");
+  });
+
+  test("an empty mermaid fence stays Markdown", () => {
+    const text = "```mermaid\n\n```\n";
+    expect(splitRichBlocks(text)).toEqual([{ kind: "markdown", text }]);
+  });
+
+  test("renders an unclosed mermaid fence and never reads one inside a quote", () => {
+    const unclosed = "Intro\n\n```mermaid\nflowchart TD\n  A --> B\n";
+    expect(splitRichBlocks(unclosed).map((segment) => segment.kind)).toEqual([
+      "markdown",
+      "mermaid",
+    ]);
+    const quoted = "> ```mermaid\n> flowchart LR\n>   A --> B\n> ```\n";
+    expect(splitRichBlocks(quoted)).toEqual([{ kind: "markdown", text: quoted }]);
+  });
+
+  test("richBlockKind recognizes mermaid", () => {
+    expect(richBlockKind("mermaid")).toBe("mermaid");
+    expect(richBlockKind("Mermaid")).toBe("mermaid");
+    expect(richBlockKind("flowchart")).toBeNull();
+  });
+});

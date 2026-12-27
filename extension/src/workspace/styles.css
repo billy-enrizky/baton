@@ -9531,6 +9531,61 @@ button:active:not(:disabled) {
   font-size: 12px;
 }
 
+.rich-block--mermaid .mermaid-block__canvas {
+  overflow-x: auto;
+  padding: 12px;
+}
+
+.rich-block--mermaid .mermaid-block__canvas svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+/* Pele reads its colours through these, so a theme change recolours the
+   diagram without redrawing it. */
+.rich-block--mermaid .pele {
+  --pele-bg: var(--surface);
+  --pele-fg: var(--canvas-text);
+  --pele-muted: var(--muted);
+  --pele-line: var(--muted);
+  --pele-surface: var(--surface-raised);
+  --pele-surface-alt: var(--surface-hover);
+  --pele-border: var(--border-strong);
+  --pele-accent: var(--chart-1);
+  --pele-critical: var(--diff-del);
+  --pele-error: var(--diff-del);
+  --pele-fg-on-light: #1f1f1f;
+  --pele-fg-on-dark: #ffffff;
+  --pele-series-1: var(--chart-1);
+  --pele-series-2: var(--chart-2);
+  --pele-series-3: var(--chart-3);
+  --pele-series-4: var(--chart-4);
+  --pele-series-5: var(--chart-5);
+  --pele-series-6: var(--chart-6);
+  --pele-series-7: var(--chart-7);
+  --pele-series-8: var(--chart-8);
+}
+
+.mermaid-block__status {
+  margin: 0;
+  padding: 0 12px 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.mermaid-block__error-title {
+  margin: 0;
+  padding: 12px 12px 10px;
+  color: var(--diff-del);
+  font-size: 12px;
+}
+
+.mermaid-block__error .rich-block__code {
+  border-top: 1px solid var(--border);
+}
+
 .chart__legend {
   display: flex;
   flex-wrap: wrap;

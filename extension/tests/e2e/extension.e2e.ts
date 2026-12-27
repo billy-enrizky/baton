@@ -3565,6 +3565,136 @@ try {
   await activity.locator('[data-action="clear-tab-activity"]').click();
   await activity.waitFor({ state: "detached", timeout: 5000 });
 
+  // Mermaid: a flowchart and a sequence diagram draw to SVG through the lazy
+  // pele chunks, the toggle swaps a diagram for its source, and an unknown
+  // diagram keeps its source with a readable error.
+  await waitForSendState(workspace, "ready");
+  await promptInput.fill("mermaid sample");
+  await workspace.locator('[data-action="send"]').click();
+  const mermaidArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  const mermaidBlocks = mermaidArticle.locator("[data-rich-block='mermaid']");
+  await mermaidBlocks.first().waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  const mermaidBodyToggle = mermaidArticle.locator(".message-body__toggle");
+  if (
+    (await mermaidBodyToggle.count()) > 0 &&
+    (await mermaidBodyToggle.first().getAttribute("aria-expanded")) !== "true"
+  ) {
+    await mermaidBodyToggle.first().click();
+    await workspace.waitForFunction(
+      () => {
+        const articles = document.querySelectorAll(
+          '.transcript article[data-role="assistant"]',
+        );
+        const last = articles[articles.length - 1];
+        return (
+          last?.querySelector(".message-body__content")?.getAttribute("data-collapsed") !==
+          "true"
+        );
+      },
+      undefined,
+      { timeout: 5000 },
+    );
+  }
+  if ((await mermaidBlocks.count()) !== 3) {
+    throw new Error(`mermaid sample should render three blocks: ${await mermaidBlocks.count()}`);
+  }
+  const flowchartBlock = mermaidBlocks.nth(0);
+  await flowchartBlock.locator("[data-mermaid-diagram] svg").waitFor({ timeout: 30000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-rich-block='mermaid']")
+        ?.getAttribute("data-mermaid-state") === "ready",
+    undefined,
+    { timeout: 30000 },
+  );
+  if (
+    (await flowchartBlock.locator("[data-mermaid-diagram]").getAttribute("data-mermaid-type")) !==
+    "flowchart"
+  ) {
+    throw new Error("first mermaid block did not identify as a flowchart");
+  }
+  const flowchart = await flowchartBlock
+    .locator("[data-mermaid-diagram] svg")
+    .evaluate((svg) => ({
+      viewBox: svg.getAttribute("viewBox") ?? "",
+      nodes: svg.querySelectorAll(".pele-node").length,
+      text: svg.textContent ?? "",
+    }));
+  if (!flowchart.viewBox || flowchart.nodes < 3) {
+    throw new Error(`flowchart did not draw its nodes: ${JSON.stringify(flowchart)}`);
+  }
+  if (
+    !flowchart.text.includes("Prompt") ||
+    !flowchart.text.includes("Harness") ||
+    !flowchart.text.includes("Thread")
+  ) {
+    throw new Error(`flowchart labels are missing: ${flowchart.text}`);
+  }
+  const flowchartToggle = flowchartBlock.locator("[data-action='toggle-mermaid-code']");
+  await flowchartToggle.click();
+  await flowchartBlock.locator(".rich-block__code").waitFor({ timeout: 5000 });
+  if (
+    !(await flowchartBlock.locator(".rich-block__code").textContent())?.includes(
+      "A[Prompt] --> B{Harness}",
+    )
+  ) {
+    throw new Error("mermaid source toggle did not show the diagram source");
+  }
+  if ((await flowchartBlock.locator("[data-mermaid-diagram]").count()) !== 0) {
+    throw new Error("mermaid canvas stayed mounted while the source was shown");
+  }
+  await flowchartToggle.click();
+  await flowchartBlock.locator("[data-mermaid-diagram] svg").waitFor({ timeout: 5000 });
+
+  const sequenceBlock = mermaidBlocks.nth(1);
+  await sequenceBlock.locator("[data-mermaid-diagram] svg").waitFor({ timeout: 30000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelectorAll("[data-rich-block='mermaid']")[1]
+        ?.getAttribute("data-mermaid-state") === "ready",
+    undefined,
+    { timeout: 30000 },
+  );
+  const sequence = await sequenceBlock
+    .locator("[data-mermaid-diagram] svg")
+    .evaluate((svg) => ({
+      messages: svg.querySelectorAll(".pele-message").length,
+      text: svg.textContent ?? "",
+    }));
+  if (sequence.messages < 3 || !sequence.text.includes("Stream reply")) {
+    throw new Error(`sequence diagram did not draw its messages: ${JSON.stringify(sequence)}`);
+  }
+
+  const brokenBlock = mermaidBlocks.nth(2);
+  await brokenBlock.locator("[data-mermaid-error]").waitFor({ timeout: 30000 });
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelectorAll("[data-rich-block='mermaid']")[2]
+        ?.getAttribute("data-mermaid-state") === "error",
+    undefined,
+    { timeout: 30000 },
+  );
+  const brokenText = (await brokenBlock.locator("[data-mermaid-error]").textContent()) ?? "";
+  if (!brokenText.includes("not a diagram") || !brokenText.includes("cannot draw")) {
+    throw new Error(`broken mermaid block did not show its reason and source: ${brokenText}`);
+  }
+  if ((await brokenBlock.locator("[data-mermaid-diagram] svg").count()) !== 0) {
+    throw new Error("a broken mermaid block drew an SVG");
+  }
+  if (process.env.BATON_E2E_MERMAID_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await flowchartBlock.scrollIntoViewIfNeeded();
+    await workspace.screenshot({ path: process.env.BATON_E2E_MERMAID_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
   // Reasoning: a streamed thought shows a live Reasoning row, then a stored
   // collapsible Thought row whose markdown body opens on click.
   await workspace.waitForFunction(

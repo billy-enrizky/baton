@@ -1296,34 +1296,72 @@ enum ListKind {
     Todo(bool),
 }
 
-fn list_prefix(line: &str) -> Option<(String, ListKind, &str)> {
+struct ListPrefix<'a> {
+    prefix: String,
+    depth: usize,
+    kind: ListKind,
+    content: &'a str,
+}
+
+fn list_depth(indent: &str) -> usize {
+    let columns = indent
+        .chars()
+        .map(|character| if character == '\t' { 4 } else { 1 })
+        .sum::<usize>();
+    columns / 2
+}
+
+fn list_prefix(line: &str) -> Option<ListPrefix<'_>> {
     let indent_len = line.len() - line.trim_start().len();
     let indent = &line[..indent_len];
     let rest = &line[indent_len..];
+    let depth = list_depth(indent);
     for marker in ["- ", "* ", "+ "] {
         if let Some(content) = rest.strip_prefix(marker) {
             if let Some(task) = content.strip_prefix("[ ] ") {
-                return Some((format!("{indent}☐ "), ListKind::Todo(false), task));
+                return Some(ListPrefix {
+                    prefix: format!("{indent}☐ "),
+                    depth,
+                    kind: ListKind::Todo(false),
+                    content: task,
+                });
             }
             if let Some(task) = content
                 .strip_prefix("[x] ")
                 .or_else(|| content.strip_prefix("[X] "))
             {
-                return Some((format!("{indent}☑ "), ListKind::Todo(true), task));
+                return Some(ListPrefix {
+                    prefix: format!("{indent}☑ "),
+                    depth,
+                    kind: ListKind::Todo(true),
+                    content: task,
+                });
             }
-            let depth = indent.chars().filter(|character| *character == ' ').count() / 2;
-            let bullet = if depth == 0 { '•' } else { '◦' };
-            return Some((format!("{indent}{bullet} "), ListKind::Bullet, content));
+            let bullet = match depth {
+                0 => '•',
+                1 => '◦',
+                _ => '▪',
+            };
+            return Some(ListPrefix {
+                prefix: format!("{indent}{bullet} "),
+                depth,
+                kind: ListKind::Bullet,
+                content,
+            });
         }
     }
     let digits = rest.chars().take_while(char::is_ascii_digit).count();
     if digits > 0 {
-        if let Some(content) = rest.get(digits..).and_then(|tail| tail.strip_prefix(". ")) {
-            return Some((
-                format!("{indent}{}. ", &rest[..digits]),
-                ListKind::Ordered,
+        if let Some(content) = rest
+            .get(digits..)
+            .and_then(|tail| tail.strip_prefix(". ").or_else(|| tail.strip_prefix(") ")))
+        {
+            return Some(ListPrefix {
+                prefix: format!("{indent}{}. ", &rest[..digits]),
+                depth,
+                kind: ListKind::Ordered,
                 content,
-            ));
+            });
         }
     }
     None
@@ -1768,6 +1806,16 @@ fn colored_paragraph_lines(
             wrap_prose(inline_spans(line, start.apply(base)), width, 0, bidi),
             start,
         ),
+    }
+}
+
+/// Advances the carried SGR state across a line that a block branch
+/// formatted from its plain text, so a reset on that line still restores the
+/// default color for the lines after it.
+fn advance_sgr(source: &str, carried: SgrStyle) -> SgrStyle {
+    match sgr_segments(source, carried) {
+        Some((_, end)) => end,
+        None => carried,
     }
 }
 
@@ -2394,31 +2442,52 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             continue;
         }
         if let Some((level, content)) = heading(line) {
-            let text_color = match level {
-                1 => COLORS.accent,
-                2 => COLORS.secondary,
-                3 => COLORS.text,
-                _ => COLORS.muted,
+            let style = match level {
+                1 => Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                2 => Style::default()
+                    .fg(COLORS.secondary)
+                    .add_modifier(Modifier::BOLD),
+                3 => Style::default()
+                    .fg(COLORS.text)
+                    .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                _ => Style::default()
+                    .fg(COLORS.muted)
+                    .add_modifier(Modifier::ITALIC),
             };
-            let spans = inline_spans(
-                content,
-                Style::default().fg(text_color).add_modifier(Modifier::BOLD),
-            );
+            let spans = inline_spans(content, style);
             output.extend(wrap_prose(spans, width, 0, bidi));
+            carried = advance_sgr(source, carried);
             index += 1;
             continue;
         }
         if let Some(content) = trimmed.strip_prefix("> ") {
-            let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.border))];
+            let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.secondary))];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.muted)));
             output.extend(wrap_prose(spans, width, 2, bidi));
+            carried = advance_sgr(source, carried);
             index += 1;
             continue;
         }
-        if let Some((prefix, kind, content)) = list_prefix(line) {
+        if let Some(ListPrefix {
+            prefix,
+            depth,
+            kind,
+            content,
+        }) = list_prefix(line)
+        {
             let prefix_style = match kind {
-                ListKind::Bullet => Style::default().fg(COLORS.accent),
-                ListKind::Ordered => Style::default().fg(COLORS.secondary),
+                ListKind::Bullet => Style::default().fg(match depth {
+                    0 => COLORS.accent,
+                    1 => COLORS.secondary,
+                    _ => COLORS.muted,
+                }),
+                ListKind::Ordered => Style::default().fg(match depth {
+                    0 => COLORS.secondary,
+                    1 => COLORS.accent,
+                    _ => COLORS.muted,
+                }),
                 ListKind::Todo(false) => Style::default().fg(COLORS.muted),
                 ListKind::Todo(true) => Style::default().fg(COLORS.success),
             };
@@ -2426,6 +2495,7 @@ pub(super) fn render_document_with_bidi(text: &str, width: usize, bidi: bool) ->
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
             output.extend(wrap_prose(spans, width, prefix_width, bidi));
+            carried = advance_sgr(source, carried);
             index += 1;
             continue;
         }
@@ -2680,6 +2750,38 @@ mod tests {
         let rows = rendered.lines().collect::<Vec<_>>();
         assert_eq!(rows[0], "│ alpha beta", "{rendered}");
         assert_eq!(rows[1], "  gamma delta", "{rendered}");
+    }
+
+    #[test]
+    fn blockquote_gutter_uses_the_secondary_color() {
+        let lines = render("> quoted prose", 80);
+        let gutter = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains('│'))
+            .expect("blockquote gutter span");
+        assert_eq!(gutter.style.fg, Some(COLORS.secondary));
+        let prose = lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("quoted"))
+            .expect("blockquote prose span");
+        assert_eq!(prose.style.fg, Some(COLORS.muted));
+    }
+
+    #[test]
+    fn sgr_resets_survive_a_parenthesized_list() {
+        let lines = render("\x1b[31mred\n1) item\x1b[0m\nplain", 80);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(spans[0].style.fg, Some(Color::Red));
+        let plain = spans
+            .iter()
+            .find(|span| span.content.contains("plain"))
+            .expect("plain span after the reset");
+        assert_eq!(plain.style.fg, Some(COLORS.text));
     }
 
     #[test]
@@ -3122,6 +3224,42 @@ mod tests {
     }
 
     #[test]
+    fn heading_levels_use_distinct_colors_and_weight() {
+        let lines = render("# One\n## Two\n### Three\n#### Four", 80);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let span = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing span {needle}: {spans:?}"))
+        };
+        let one = span("One");
+        assert_eq!(one.style.fg, Some(COLORS.accent));
+        assert!(one
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::UNDERLINED));
+        let two = span("Two");
+        assert_eq!(two.style.fg, Some(COLORS.secondary));
+        assert!(two.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!two.style.add_modifier.contains(Modifier::UNDERLINED));
+        let three = span("Three");
+        assert_eq!(three.style.fg, Some(COLORS.text));
+        assert!(three
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::ITALIC));
+        let four = span("Four");
+        assert_eq!(four.style.fg, Some(COLORS.muted));
+        assert!(four.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(!four.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
     fn headings_parse_inline_markup() {
         let lines = render("## Use `baton` and **codex** now", 80);
         let rendered = text(&lines);
@@ -3184,6 +3322,77 @@ mod tests {
         assert!(rendered.contains("  ◦ nested"), "{rendered}");
         assert!(!rendered.contains("[ ]"), "{rendered}");
         assert!(!rendered.contains("[x]"), "{rendered}");
+    }
+
+    #[test]
+    fn nested_bullets_and_ordered_numbers_use_depth_colors() {
+        let lines = render(
+            "- top\n  - nested\n    - deep\n- [x] done\n1. one\n  1. sub\n2. two\n  2. sub two",
+            80,
+        );
+        let rendered = text(&lines);
+        assert!(rendered.contains("• top"), "{rendered}");
+        assert!(rendered.contains("  ◦ nested"), "{rendered}");
+        assert!(rendered.contains("    ▪ deep"), "{rendered}");
+        assert!(rendered.contains("  1. sub"), "{rendered}");
+        assert!(rendered.contains("  2. sub two"), "{rendered}");
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let span = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing span {needle}: {spans:?}"))
+        };
+        assert_eq!(span("•").style.fg, Some(COLORS.accent));
+        assert_eq!(span("◦").style.fg, Some(COLORS.secondary));
+        assert_eq!(span("▪").style.fg, Some(COLORS.muted));
+        assert_eq!(span("☑").style.fg, Some(COLORS.success));
+        let before = |needle: &str, index: usize| {
+            spans[..index]
+                .iter()
+                .rev()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {needle} before {index}: {spans:?}"))
+        };
+        let one = spans
+            .iter()
+            .position(|span| span.content == "one")
+            .expect("top-level ordered item");
+        let two = spans
+            .iter()
+            .position(|span| span.content == "two")
+            .expect("top-level ordered item two");
+        let sub = spans
+            .iter()
+            .position(|span| span.content == "sub")
+            .expect("sub-numbered item");
+        assert_eq!(before("1.", one).style.fg, Some(COLORS.secondary));
+        assert_eq!(before("2.", two).style.fg, Some(COLORS.secondary));
+        assert_eq!(before("1.", sub).style.fg, Some(COLORS.accent));
+        let second_sub = spans
+            .iter()
+            .enumerate()
+            .filter(|(_, span)| span.content == "sub")
+            .nth(1)
+            .map(|(index, _)| index)
+            .expect("second sub-numbered item");
+        let second_sub_text = spans[second_sub + 1..]
+            .iter()
+            .position(|span| span.content == "two")
+            .map(|offset| second_sub + 1 + offset)
+            .expect("second sub-numbered text");
+        assert_eq!(before("2.", second_sub_text).style.fg, Some(COLORS.accent));
+    }
+
+    #[test]
+    fn ordered_lists_accept_parenthesis_delimiters() {
+        let rendered = text(&render("1) one\n2) two", 80));
+        assert_eq!(rendered, "1. one\n2. two");
     }
 
     #[test]

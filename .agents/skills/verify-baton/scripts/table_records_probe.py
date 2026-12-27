@@ -97,7 +97,10 @@ def main() -> int:
         os.chdir(workdir)
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
+        env["BATON_TEST_NO_AUTO_IMPORT"] = "1"
         env["CLAUDE_CONFIG_DIR"] = str(claude)
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"

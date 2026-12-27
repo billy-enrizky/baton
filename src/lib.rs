@@ -1,4 +1,4 @@
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test_support;
 
 pub mod acp_registry;

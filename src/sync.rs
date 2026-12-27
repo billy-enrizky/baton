@@ -3462,6 +3462,7 @@ mod tests {
             .contains("no backup"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_restore_refuses_a_symlinked_config_or_backup() {
         let dir = tempfile::tempdir().unwrap();

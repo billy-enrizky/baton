@@ -5,13 +5,15 @@
 - A fenced code block shows its language in a tinted header rule and paints every code row as a full-width tinted band. A bare fence uses the label `code`.
 - Rust, JavaScript, TypeScript, Python, shell, JSON, TOML, YAML, and diff blocks use a small renderer-owned highlighter. Keywords, strings, numbers, comments, function names, type names, and diff additions or removals have distinct colors.
 - Inline `*italic*`, `**bold**`, `~~strikethrough~~`, code, and links keep their meaning. Arithmetic asterisks and snake_case words stay literal.
-- Task list items render as `☑` or `☐`. Nested bullet levels use a smaller marker.
+- Task list items render as `☑` or `☐`. Nested bullets use `•`, `◦`, and `▪` markers tinted accent, secondary, and muted by depth. Top-level ordered numbers use secondary, nested ordered numbers use accent, and both `1.` and `1)` delimiters are accepted.
+- Blockquote gutters use the secondary color with muted quote text.
 - A Markdown link keeps its label and destination unless both strings are equal, in which case it is shown once.
 - A link label can contain nested brackets, and its destination can contain nested parentheses. A zero-width non-joiner stays in the label, and sentence punctuation after the closing parenthesis stays plain.
 - A user prompt renders with an accent `›` gutter and no filled background block. Continuation rows use a two-space gutter.
-- An assistant identity row (`• provider | model`) appears once per response, and the response body is inset two columns. The row repeats only after a user prompt or when the identity changes.
+- An assistant identity row (`provider model`) appears once per response at the left edge, and the response body is inset two columns. The row repeats only after a user prompt or when the identity changes.
 - The stored final assistant message suppresses the identical live stream during the completion handoff, so one reply appears once. The check scans only the last eight history rows, so a long transcript costs a constant amount per frame.
-- Tables keep their columns and alignment. Headings lose their `#` markers and use `▌`, `▎`, `▸`, or `›` by level.
+- Tables keep their columns and alignment. Headings lose their `#` markers and distinguish levels by color and weight: level 1 is accent bold underlined, level 2 is secondary bold, level 3 is text bold italic, and level 4 and deeper are muted italic.
+- The composer tints a leading slash command in accent, `@` and `$` tokens in secondary, bare http and https links in underlined secondary, and backticked code with a tinted background and muted backtick delimiters.
 - A variation-selector emoji pair is compared across frames. When the glyph cell or its trailing cell changes, the viewport is cleared and rendered once more, so an overlay that moved onto or off the trailing cell lands at the new column instead of leaving a stale half-cell. A stable frame keeps one render pass.
 - At startup the TUI asks the terminal for its background color with an OSC 11 query and builds every frame for a light or dark background. A light background swaps each dark palette role for a dark-ink, tinted-fill equivalent at the color backend, so text, borders, selections, and diff tints keep their meaning and contrast. A terminal that does not answer within the short budget falls back to the dark palette and never blocks startup. The `theme` row in `/settings` overrides the detected background with `auto`, `light`, or `dark`, stores the choice as `theme` in `config.json`, and swaps the backend palette with a full repaint so caches cannot keep old colors. A focus gain or editor return re-checks the background after 250 ms of input silence; any key, mouse, or paste cancels the recheck, so the probe never reads an active keystroke.
 
@@ -22,10 +24,14 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::markdown::tests::soft_wrapped_paragraphs_reflow_to_the_terminal_width`
 - `tui::markdown::tests::fenced_code_names_its_language_and_fills_the_row`
 - `tui::markdown::tests::a_long_code_language_label_is_clipped_to_the_width`
-- `tui::markdown::tests::headings_use_a_level_prefix_instead_of_hashes`
+- `tui::markdown::tests::headings_render_as_plain_text_without_hashes`
+- `tui::markdown::tests::heading_levels_use_distinct_colors_and_weight`
 - `tui::markdown::tests::inline_italic_bold_and_strikethrough_carry_their_modifier`
 - `tui::markdown::tests::arithmetic_asterisks_and_snake_case_stay_literal`
 - `tui::markdown::tests::task_lists_get_checkboxes_and_nested_bullets_use_a_smaller_marker`
+- `tui::markdown::tests::nested_bullets_and_ordered_numbers_use_depth_colors`
+- `tui::markdown::tests::ordered_lists_accept_parenthesis_delimiters`
+- `tui::tests::composer_tints_links_and_backticked_code`
 - `tui::markdown::tests::rust_code_uses_distinct_token_colors`
 - `tui::markdown::tests::diff_code_tints_added_and_removed_lines`
 - `tui::markdown::tests::links_keep_the_label_and_url_unless_they_match`
@@ -54,7 +60,7 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::tests::a_vs16_pair_change_forces_one_extra_render_pass`
 - `tui::tests::a_vs16_pair_overlay_move_finishes_at_its_new_column`
 - PTY: `scripts/vs16_tab_repair_probe.py --binary target/debug/baton`. It renames a tab to a title with two VS16 emoji, opens a second tab, cycles back, and requires the changed tab style to clear the viewport and repaint the title.
-- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the two-column assistant body gutter, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
+- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the two-column assistant body gutter, the reflowed paragraph once, no raw heading marker, distinct heading-level colors, nested bullet colors, ordered and sub-numbered colors, the task checkbox, table and link colors, code language and token colors, the composer link and inline-code tints, and exactly one stored assistant message.
 - PTY: `scripts/table_records_probe.py --binary target/debug/baton`. At 36 columns it renders a six-column table as `Owner: alice` and five more labeled records, keeps the following prose, rejects raw pipes, `| ---`, and the grid separator, and checks exactly one stored assistant message.
 - PTY: the transcript probe also renders a wide table with `**alpha**`, `` `1` ``, `浙江`, and a local link. It requires the grid to remain aligned, the bold marker and backticks to disappear, the link label to appear once, and the full-width characters to reach one screen row.
 - PTY: `scripts/bidi_transcript_probe.py --binary target/debug/baton`. It sets `BATON_BIDI=1`, seeds Hebrew prose and a balanced-parenthesis URL, checks the visible screen is reordered, copies with F7, and requires the clipboard to hold the logical text with no visual-order text. The fixed binary passes 8/8; the previous main binary fails the visual URL and three clipboard checks.

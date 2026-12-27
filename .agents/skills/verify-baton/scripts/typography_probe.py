@@ -44,6 +44,12 @@ __LONG_PARAGRAPH__
 __LONG_LIST__
 - [x] syntax highlighting
 - [src/main.rs](src/main.rs)
+- top bullet
+  - nested bullet
+    - deep bullet
+1. first numbered
+2. second numbered
+  1. sub numbered
 
 **run `baton` now** and ***strong emphasis*** and [the `guide` page](https://baton.openbrowser.me)
 
@@ -114,6 +120,37 @@ def composer_tinted(transcript, prefix, color, length, width, height):
     return False
 
 
+def screen_tinted(transcript, needle, offset, length, color, width, height, occurrence=0):
+    screen = Screen(width, height)
+    screen.feed(bytes(transcript).decode("utf-8", "replace"))
+    seen = 0
+    for y, line in enumerate(screen.lines()):
+        start = 0
+        while True:
+            x = line.find(needle, start)
+            if x < 0:
+                break
+            if seen == occurrence:
+                values = [screen.cell_fg(x + offset + index, y) for index in range(length)]
+                return values == [color] * length
+            seen += 1
+            start = x + 1
+    return False
+
+
+def wait_for_screen_tint(
+    master, transcript, needle, offset, length, color, width, height, timeout, occurrence=0
+):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pump(master, 0.1, transcript)
+        if screen_tinted(
+            transcript, needle, offset, length, color, width, height, occurrence
+        ):
+            return True
+    return False
+
+
 def wait_for_tint(master, transcript, prefix, color, length, width, height, timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -127,7 +164,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--width", type=int, default=120)
-    parser.add_argument("--height", type=int, default=56)
+    parser.add_argument("--height", type=int, default=60)
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
@@ -226,6 +263,65 @@ def main() -> int:
         for _ in range(10):
             os.write(master, b"\x7f")
             pump(master, 0.05, transcript)
+        for character in "https://baton.openbrowser.me":
+            os.write(master, character.encode())
+            pump(master, 0.01, transcript)
+        checks.append(
+            (
+                "composer link tint",
+                wait_for_tint(
+                    master,
+                    transcript,
+                    "https://baton.openbrowser.me",
+                    (196, 181, 253),
+                    len("https://baton.openbrowser.me"),
+                    args.width,
+                    args.height,
+                    args.timeout,
+                ),
+            )
+        )
+        for _ in range(len("https://baton.openbrowser.me")):
+            os.write(master, b"\x7f")
+            pump(master, 0.02, transcript)
+        for character in "`cargo test`":
+            os.write(master, character.encode())
+            pump(master, 0.02, transcript)
+        checks.append(
+            (
+                "composer backtick delimiter tint",
+                wait_for_screen_tint(
+                    master,
+                    transcript,
+                    "`cargo",
+                    0,
+                    1,
+                    (148, 163, 184),
+                    args.width,
+                    args.height,
+                    args.timeout,
+                ),
+            )
+        )
+        checks.append(
+            (
+                "composer inline code tint",
+                wait_for_screen_tint(
+                    master,
+                    transcript,
+                    "cargo test",
+                    0,
+                    len("cargo test"),
+                    (196, 181, 253),
+                    args.width,
+                    args.height,
+                    args.timeout,
+                ),
+            )
+        )
+        for _ in range(len("`cargo test`")):
+            os.write(master, b"\x7f")
+            pump(master, 0.02, transcript)
         for character in "show the formatting":
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
@@ -235,6 +331,47 @@ def main() -> int:
         pump(master, 0.2, transcript)
         rendered = screen_text(transcript, args.width, args.height)
         checks.append(("user gutter", "› show the formatting" in rendered))
+        checks.append(
+            (
+                "heading level colors",
+                screen_tinted(transcript, "Formatting", 0, 10, (240, 198, 116), args.width, args.height)
+                and screen_tinted(transcript, "Result", 0, 6, (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "Use baton", 0, 3, (229, 231, 235), args.width, args.height)
+                and screen_tinted(transcript, "Use baton", 4, 5, (196, 181, 253), args.width, args.height),
+            )
+        )
+        checks.append(
+            (
+                "nested bullet colors",
+                screen_tinted(transcript, "• fast", 0, 1, (240, 198, 116), args.width, args.height)
+                and screen_tinted(transcript, "◦ nested", 0, 1, (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "▪ deep", 0, 1, (148, 163, 184), args.width, args.height),
+            )
+        )
+        checks.append(
+            (
+                "ordered and sub-numbered colors",
+                screen_tinted(transcript, "1. first", 0, 2, (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "2. second", 0, 2, (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "1. sub", 0, 2, (240, 198, 116), args.width, args.height),
+            )
+        )
+        checks.append(
+            (
+                "link and table colors",
+                screen_tinted(transcript, "the guide page", 0, len("the guide page"), (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "Name", 0, 4, (240, 198, 116), args.width, args.height),
+            )
+        )
+        checks.append(
+            (
+                "code block token colors",
+                screen_tinted(transcript, "rust ", 0, 4, (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "let answer", 0, 3, (196, 181, 253), args.width, args.height)
+                and screen_tinted(transcript, "42", 0, 2, (251, 191, 36), args.width, args.height)
+                and screen_tinted(transcript, "// proof", 0, 8, (148, 163, 184), args.width, args.height),
+            )
+        )
         checks.append(("assistant label", rendered.count("claude claude-test") == 1))
         checks.append(
             (

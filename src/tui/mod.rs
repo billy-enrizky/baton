@@ -15092,6 +15092,14 @@ fn finish_worktree_fork(
     } else {
         "task folder"
     };
+    let left_out = match &target {
+        WorktreeTarget::TaskFolder(record) => {
+            crate::worktree::skipped_repositories_detail(&record.skipped)
+        }
+        WorktreeTarget::Single(_) => None,
+    }
+    .map(|detail| format!(" | {detail}"))
+    .unwrap_or_default();
     {
         let guard = store.lock().unwrap();
         let _ = guard.add_message(
@@ -15100,7 +15108,7 @@ fn finish_worktree_fork(
             "orchestration",
             None,
             None,
-            &format!("{label} {short_fork} | run {short_run} | branch {worktree_branch}"),
+            &format!("{label} {short_fork} | run {short_run} | branch {worktree_branch}{left_out}"),
         );
         let _ = guard.add_message(
             &fork.id,
@@ -15108,7 +15116,7 @@ fn finish_worktree_fork(
             "orchestration",
             None,
             None,
-            &format!("{label} | run {short_run} | next successful turn commits here"),
+            &format!("{label} | run {short_run} | next successful turn commits here{left_out}"),
         );
     }
     let mut fork = fork;
@@ -15124,7 +15132,7 @@ fn finish_worktree_fork(
     state.input.clear();
     state.input_cursor = 0;
     state.notice = Some(format!(
-        "{label} {short_fork} | run {short_run} | next turn commits here"
+        "{label} {short_fork} | run {short_run} | next turn commits here{left_out}"
     ));
     if let Some(setup_root) = setup_root {
         spawn_worktree_setup(
@@ -72096,6 +72104,69 @@ JSON
             Some(state.thread.cwd.as_str())
         );
         assert_eq!(tasks[0].branch.as_deref(), Some(record.branch.as_str()));
+    }
+
+    #[test]
+    fn worktree_command_skips_an_unreadable_repository_and_names_it() {
+        let good = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(good.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@test"]);
+        run(&["config", "user.name", "test"]);
+        std::fs::write(good.path().join("base.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let missing = home.path().join("missing-repo");
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!(
+                "/worktree Partial --repo {} --repo {}",
+                good.path().display(),
+                missing.display()
+            ),
+        );
+        finish_task_folder_creation(&mut state, &store);
+
+        assert_ne!(state.thread.id, source_id);
+        assert_eq!(state.thread.title, "Partial");
+        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+            .expect("task folder marker")
+            .expect("valid marker");
+        assert_eq!(record.repositories.len(), 1);
+        assert_eq!(record.skipped.len(), 1);
+        assert_eq!(record.skipped[0].source, missing.display().to_string());
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("left out 1 repository"), "{notice}");
+        assert!(notice.contains(&missing.display().to_string()), "{notice}");
+        let source_messages = store.lock().unwrap().list_messages(&source_id).unwrap();
+        assert!(
+            source_messages.iter().any(|message| {
+                message.role == "orchestration"
+                    && message.text.contains("left out 1 repository")
+                    && message.text.contains(&missing.display().to_string())
+            }),
+            "{source_messages:?}"
+        );
     }
 
     #[test]

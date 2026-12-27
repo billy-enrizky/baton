@@ -2241,6 +2241,58 @@ fn worktrees_create_runs_each_trusted_setup_in_its_checkout() {
 
 #[cfg(unix)]
 #[test]
+fn worktrees_create_skips_an_unreadable_repository_and_names_it() {
+    let first = setup_repository("true");
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing-repo");
+    let plain = home.path().join("plain-dir");
+    std::fs::create_dir_all(&plain).unwrap();
+
+    let output = run_worktrees_create(
+        home.path(),
+        &[first.path(), missing.as_path(), plain.as_path()],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["repositories"].as_array().unwrap().len(), 1);
+    let skipped = value["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2, "{value}");
+    assert_eq!(skipped[0]["source"], missing.display().to_string());
+    assert!(
+        skipped[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No such file or directory"),
+        "{value}"
+    );
+    assert_eq!(skipped[1]["source"], plain.display().to_string());
+    assert!(
+        skipped[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not a git repository"),
+        "{value}"
+    );
+
+    let refused = run_worktrees_create(home.path(), &[missing.as_path()]);
+    assert!(
+        !refused.status.success(),
+        "a plan with no readable repository must fail"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("at least one readable repository"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&missing.display().to_string()), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_failed_task_folder_setup_retries_on_the_next_turn() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -5,6 +5,7 @@
 - `/worktree <title> --repo <path> [--repo <path>]... [--branch <name>]` creates the same folder and switches the thread into it.
 - The branch defaults to `baton/<short-run>/<slug>` and is shared by every checkout.
 - Every source repository must be clean, and the branch must not already exist in any of them.
+- A repository path Git cannot read is left out of the plan and named with its reason in the marker (`skipped`), the CLI output, and the `/worktree` notice; a plan with no readable repository fails without creating a folder.
 - A partial create rolls back every checkout and branch it created, then removes the marker and folder.
 - A `creating` marker lets `baton worktrees --clean --force` finish an interrupted removal.
 - `baton worktrees` lists a task folder as one entry with its shared branch and combined dirty/merged state.
@@ -27,7 +28,7 @@ BATON_HOME="$home" baton worktrees --json
 BATON_HOME="$home" baton worktrees --clean --json
 ```
 
-The JSON create result carries `path`, `branch`, and the `source`, `path`, and `baseRef` of every checkout. The list marks `dirty`, `merged`, and `error` for the whole folder. The clean result removes every checkout and branch.
+The JSON create result carries `path`, `branch`, the `source`, `path`, and `baseRef` of every checkout, and a `skipped` array with `source` and `reason` for each repository Git could not read. The list marks `dirty`, `merged`, and `error` for the whole folder. The clean result removes every checkout and branch.
 
 The formal gate is `local_docs/verification/task-folder-state-machine`:
 

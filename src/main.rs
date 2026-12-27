@@ -4455,6 +4455,10 @@ fn main_result(started: Instant) -> Result<()> {
                     error: turn.error,
                     provider_turn_id: turn.provider_turn_id,
                 });
+            let cooldown_reset =
+                baton::profile_cooldown::thread_cooldown_until(&store, &home, &thread)?;
+            let (last_error_class, usage_limit_reset_at) =
+                status::failure_fields(latest_turn.as_ref(), cooldown_reset.as_deref());
             let usage_rows = store.list_usage(Some(&thread.id))?;
             let usage = if usage_rows.is_empty() {
                 None
@@ -4474,6 +4478,8 @@ fn main_result(started: Instant) -> Result<()> {
                 goal_checks: thread.goal_checks,
                 goal_last_check: thread.goal_last_check.clone(),
                 latest_turn,
+                last_error_class: last_error_class.map(str::to_string),
+                usage_limit_reset_at,
                 turn_count,
                 queued: store.list_queued_messages(&thread.id)?,
                 usage,

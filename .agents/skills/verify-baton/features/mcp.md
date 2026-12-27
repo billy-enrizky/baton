@@ -6,6 +6,8 @@
 - `tools/list` exposes 20 tools
 - Read-only tools: status, wait, threads, turns, agents, activity, queue, messages, search, latest diff, doctor, processes, memories, orchestration runs, orchestration wait, and orchestration report
 - `baton_messages` reads a thread's durable stored history, including the summary pair left by a stored compaction: the newest page by default (oldest-first within the page), `before=<message id>` for an older page, and `has_more` plus `next_before` for the next cursor. The live reply is only on the newest page. The tool description and the read-only and full initialize instructions tell agents to page stored history there instead of parsing provider transcript files
+- `baton_status`, `baton_threads`, and the status carried by `baton_wait` include `last_error_class` and `usage_limit_reset_at`. A failed latest turn carries one of `usage_limit`, `provider_error`, `transport_error`, `permission_error`, `validation_error`, or `unknown`; only a usage-limit turn can carry an RFC 3339 UTC millisecond reset, the provider error reset wins over a cooldown, and the fallback is the cooldown of the thread's pinned profile or active profile. A non-failed turn (open, completed, or absent) returns null for both fields, and a non-usage failure carries no reset.
+- A missing thread returns `Thread <id> was not found.` `baton_wait` is synchronous polling inside the call, never registers a background wake, returns no `next` or `wake` field, and its description says a timed-out wait must be retried after a restart
 - `baton_orchestration_wait` blocks up to its `timeout_seconds` (positive, default 60, capped at 600) until a run leaves running status, returns `settled`, `timed_out`, `waited_ms`, the status, and the settled report; an id with no row yet is pending, so the wait reports `status: starting` and `timed_out: true` at expiry instead of failing; it is read-only and stays available on a read-only server; over HTTP it runs on a worker thread with a read-only store handle, so the shared server lock stays free and other tools keep answering; the HTTP path cancels its worker when the server stops and caps 16 concurrent waits, while stdio keeps one blocking call
 - The call blocks the stdio loop, so other tools wait until it returns or times out
 - `baton_orchestration_start` starts one durable orchestration run over stdio, requires `confirm: true`, uses the role registry, ignores provider, model, and effort fields, applies the MCP server permission mode, writes an `orchestration.start_request` row whose digest includes that mode, and returns the settled report or a timeout cancellation; `async: true` returns the run id and `status: starting` after the audit, with a detached `baton orchestrate --run-id` process running it after the server exits; a daily accepted-start budget from `mcp.maxStartsPerDay` or `--max-starts-per-day` (1 to 1000; config 0 or missing means no limit) refuses later starts after the cap
@@ -162,6 +164,16 @@ appears only on the newest page, the stored-compaction transcript is readable,
 a `before` of `0`, `-3`, or `"3"` is refused, omitting `thread` uses the newest
 thread in the cwd, the JSON schema exposes `before`, and the description and
 initialize instructions name paging and transcript files.
+
+The thread status probe seeds failed, completed, and running turns and drives the real read-only server and CLI:
+
+```sh
+.agents/skills/verify-baton/scripts/mcp_thread_status_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence
+```
+
+`mcp_thread_status_probe.py` creates six threads with `baton new`, pins some to the `work` profile, seeds profile cooldowns and turn rows, and starts `baton mcp --read-only`. It proves `baton_status` exposes the provider reset parsed from an error, the pinned and active profile cooldown fallbacks, and null fields for a transport failure and a completed turn; `baton_threads` carries the same failure class and reset for the pinned cooldown thread; `baton_wait` settles a completed thread with null failure fields and times out on a running thread without `next` or `wake`; the missing-thread error uses the exact wording; both tool descriptions name the relevant failure and polling terms; and `baton status --json` and text output carry the same fields while the text form hides them on a completed turn. The related unit tests are `mcp::tests::status_reports_a_failure_class_and_usage_limit_reset`, `status::tests::failure_fields_classifies_and_resolves_a_usage_limit_reset`, `profile_cooldown::tests::thread_cooldown_follows_the_pinned_profile`, `profile_cooldown::tests::a_configured_agent_thread_has_no_builtin_provider_cooldown`, `provider_failure::tests::classifies_each_structured_failure_kind`, `provider_failure::tests::usage_limit_reset_parses_provider_forms`, `provider_failure::tests::usage_limit_reset_at_keeps_millisecond_precision`, `provider_failure::tests::a_standalone_429_is_the_only_status_code_signal`, and `mcp::tests::resolve_thread_rejects_an_ambiguous_prefix`.
 
 The focused start probe spends one small Codex API turn:
 

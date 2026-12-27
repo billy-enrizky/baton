@@ -29,6 +29,8 @@ pub struct ThreadStatus {
     pub goal_checks: i64,
     pub goal_last_check: Option<String>,
     pub latest_turn: Option<TurnStatus>,
+    pub last_error_class: Option<String>,
+    pub usage_limit_reset_at: Option<String>,
     pub turn_count: usize,
     pub queued: Vec<String>,
     pub usage: Option<String>,
@@ -47,9 +49,7 @@ pub fn to_json(status: &ThreadStatus) -> serde_json::Value {
     let open_turn = status
         .latest_turn
         .as_ref()
-        .map(|turn| {
-            !turn.phase.is_terminal()
-        })
+        .map(|turn| !turn.phase.is_terminal())
         .unwrap_or(false);
     let stale_hint = if open_turn { Some(STALE_HINT) } else { None };
     let latest_turn = status.latest_turn.as_ref().map(|turn| {
@@ -77,6 +77,8 @@ pub fn to_json(status: &ThreadStatus) -> serde_json::Value {
         "goal_checks": status.goal_checks,
         "goal_last_check": status.goal_last_check,
         "latest_turn": latest_turn,
+        "last_error_class": status.last_error_class,
+        "usage_limit_reset_at": status.usage_limit_reset_at,
         "turn_count": status.turn_count,
         "queue": status.queued,
         "queue_count": status.queued.len(),
@@ -105,6 +107,8 @@ pub fn empty_json() -> serde_json::Value {
         "goal_checks": 0,
         "goal_last_check": null,
         "latest_turn": null,
+        "last_error_class": null,
+        "usage_limit_reset_at": null,
         "turn_count": 0,
         "queue": [],
         "queue_count": 0,
@@ -113,6 +117,44 @@ pub fn empty_json() -> serde_json::Value {
         "open_turn": false,
         "stale_hint": null,
     })
+}
+
+/// The T3-style structured failure summary for a failed latest turn. A
+/// completed or open turn has no failure class; a usage-limit class may carry
+/// the provider reset parsed from the error or the thread profile's cooldown.
+pub fn failure_fields(
+    latest_turn: Option<&TurnStatus>,
+    cooldown_reset_at: Option<&str>,
+) -> (Option<&'static str>, Option<String>) {
+    let Some(turn) = latest_turn.filter(|turn| turn.phase == TurnPhase::Failed) else {
+        return (None, None);
+    };
+    let error = turn.error.as_deref().unwrap_or("");
+    let class = crate::provider_failure::classify(error);
+    if class != crate::provider_failure::USAGE_LIMIT {
+        return (Some(class), None);
+    }
+    let reference = turn
+        .ended_at
+        .as_deref()
+        .or(Some(turn.started_at.as_str()))
+        .and_then(crate::snooze::parse_timestamp)
+        .map(|instant| instant.timestamp())
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let reset = crate::provider_failure::usage_limit_reset_at(error, reference)
+        .map(format_reset_at)
+        .or_else(|| cooldown_reset_at.and_then(normalize_reset_at));
+    (Some(class), reset)
+}
+
+fn normalize_reset_at(value: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|instant| format_reset_at(instant.with_timezone(&chrono::Utc)))
+}
+
+fn format_reset_at(instant: chrono::DateTime<chrono::Utc>) -> String {
+    instant.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// One plain-language answer to "what do I do now?" for humans and agents.
@@ -125,7 +167,9 @@ pub fn next_action(status: &ThreadStatus) -> &'static str {
         Some(TurnPhase::Completed) => "ready for the next message",
         Some(TurnPhase::Failed) => "read the error, then send another message",
         Some(TurnPhase::Interrupted) => "send another message to continue",
-        Some(TurnPhase::Unverified) => "check the running baton process; this turn is reconciled on next open",
+        Some(TurnPhase::Unverified) => {
+            "check the running baton process; this turn is reconciled on next open"
+        }
     }
 }
 
@@ -178,6 +222,12 @@ pub fn render(status: &ThreadStatus) -> String {
             if let Some(error) = &turn.error {
                 lines.push(format!("error: {}", preview(error)));
             }
+            if let Some(class) = &status.last_error_class {
+                lines.push(format!("error class: {class}"));
+            }
+            if let Some(reset) = &status.usage_limit_reset_at {
+                lines.push(format!("usage limit resets: {reset}"));
+            }
             if !turn.phase.is_terminal() {
                 lines.push(
                     "note: this turn is still open; if no baton process is running it is stale and will be marked unverified on the next open"
@@ -227,6 +277,8 @@ mod tests {
                 error: Some("provider died".into()),
                 provider_turn_id: Some("provider-turn-3".into()),
             }),
+            last_error_class: Some("provider_error".into()),
+            usage_limit_reset_at: None,
             turn_count: 3,
             queued: vec!["follow up".into(), "second\nline".into()],
             usage: Some("in 1.0k, out 100, cache 50%".into()),
@@ -273,9 +325,12 @@ mod tests {
         };
         assert!(render(&complete).contains("goal: ship the fix (complete)"));
         assert!(text.contains("turns: 3"));
-        assert!(text.contains("turn: 3 failed (started 2026-11-11T00:00:00Z, ended 2026-11-11T00:00:05Z)"));
+        assert!(text
+            .contains("turn: 3 failed (started 2026-11-11T00:00:00Z, ended 2026-11-11T00:00:05Z)"));
         assert!(text.contains("provider turn: provider-turn-3"));
         assert!(text.contains("error: provider died"));
+        assert!(text.contains("error class: provider_error"));
+        assert!(!text.contains("usage limit resets:"));
         assert!(text.contains("queue: 2 waiting"));
         assert!(text.contains("  - follow up"));
         assert!(text.contains("  - second"));
@@ -297,7 +352,12 @@ mod tests {
         assert_eq!(value["turn_count"], 3);
         assert_eq!(value["queue_count"], 2);
         assert_eq!(value["queue"][0], "follow up");
-        assert_eq!(value["next_action"], "read the error, then send another message");
+        assert_eq!(
+            value["next_action"],
+            "read the error, then send another message"
+        );
+        assert_eq!(value["last_error_class"], "provider_error");
+        assert!(value["usage_limit_reset_at"].is_null());
         assert_eq!(value["open_turn"], false);
         assert_eq!(value["stale_hint"], serde_json::Value::Null);
     }
@@ -308,6 +368,8 @@ mod tests {
         assert_eq!(value["schema_version"], SCHEMA_VERSION);
         assert!(value["thread_id"].is_null());
         assert!(value["latest_turn"].is_null());
+        assert!(value["last_error_class"].is_null());
+        assert!(value["usage_limit_reset_at"].is_null());
         assert_eq!(value["turn_count"], 0);
         assert_eq!(value["queue_count"], 0);
         assert_eq!(value["next_action"], "start a thread with baton");
@@ -326,7 +388,10 @@ mod tests {
             (TurnPhase::Running, "working; wait or interrupt with Ctrl+C"),
             (TurnPhase::Settling, "finishing up"),
             (TurnPhase::Completed, "ready for the next message"),
-            (TurnPhase::Failed, "read the error, then send another message"),
+            (
+                TurnPhase::Failed,
+                "read the error, then send another message",
+            ),
             (TurnPhase::Interrupted, "send another message to continue"),
             (
                 TurnPhase::Unverified,
@@ -336,6 +401,43 @@ mod tests {
             value.latest_turn.as_mut().unwrap().phase = phase;
             assert_eq!(next_action(&value), expected);
         }
+    }
+
+    #[test]
+    fn failure_fields_classifies_and_resolves_a_usage_limit_reset() {
+        let mut turn = TurnStatus {
+            turn: 4,
+            phase: TurnPhase::Failed,
+            started_at: "2029-12-31T00:00:00Z".into(),
+            ended_at: Some("2029-12-31T00:00:05Z".into()),
+            error: Some("usage limit reached; resets at 2030-01-02T03:04:05Z".into()),
+            provider_turn_id: None,
+        };
+        assert_eq!(
+            failure_fields(Some(&turn), None),
+            (Some("usage_limit"), Some("2030-01-02T03:04:05.000Z".into()))
+        );
+        turn.error = Some("usage limit reached; resets at 2030-01-02T03:04:05.123Z".into());
+        assert_eq!(
+            failure_fields(Some(&turn), None),
+            (Some("usage_limit"), Some("2030-01-02T03:04:05.123Z".into())),
+            "status keeps the provider-reported millisecond precision"
+        );
+        turn.error = Some("usage limit reached".into());
+        assert_eq!(
+            failure_fields(Some(&turn), Some("2031-02-03T04:05:06Z")),
+            (Some("usage_limit"), Some("2031-02-03T04:05:06.000Z".into()))
+        );
+        turn.error = Some("request timed out".into());
+        assert_eq!(
+            failure_fields(Some(&turn), Some("2031-02-03T04:05:06Z")),
+            (Some("transport_error"), None)
+        );
+        turn.error = None;
+        assert_eq!(failure_fields(Some(&turn), None), (Some("unknown"), None));
+        turn.phase = TurnPhase::Completed;
+        assert_eq!(failure_fields(Some(&turn), None), (None, None));
+        assert_eq!(failure_fields(None, None), (None, None));
     }
 
     #[test]

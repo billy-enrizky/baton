@@ -108,6 +108,7 @@ for line in sys.stdin:
                         {{"reasoningEffort": "low"}},
                         {{"reasoningEffort": "high"}},
                         {{"reasoningEffort": "ultra"}},
+                        {{"reasoningEffort": "persistent"}},
                     ],
                 }},
                 {{"id": "gpt-work-fast", "model": "gpt-work-fast", "hidden": False}},

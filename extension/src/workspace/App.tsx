@@ -235,14 +235,18 @@ import {
 import {
   auditTabs,
   closeTab as closeTabAction,
+  closeTabs as closeTabsAction,
   closeTabsMatching,
   discardTab as discardTabAction,
   duplicateTab as duplicateTabAction,
+  focusTab as focusTabAction,
   grantOrigin,
   groupTabs as groupTabsAction,
   hasSessionsPermission,
   listGrants,
   moveTab as moveTabAction,
+  newTab as newTabAction,
+  normalizeTabUrl,
   openSearch as openSearchAction,
   openUrl as openUrlAction,
   originOf,
@@ -250,11 +254,13 @@ import {
   readTab,
   readTabs,
   reloadTab as reloadTabAction,
+  renameTab as renameTabAction,
   requestSessionsPermission,
   revokeOrigin,
   setMuted as setMutedAction,
   setPinned as setPinnedAction,
   undoTabAction,
+  updateTabUrl as updateTabUrlAction,
   type Snapshot,
   type TabActionKind,
   type TabInfo,
@@ -466,7 +472,18 @@ function ConversationMessage({
 }
 
 function isCloseAction(kind: TabActionKind) {
-  return kind === "close_tab" || kind === "close_tabs_matching";
+  return kind === "close_tab" || kind === "close_tabs" || kind === "close_tabs_matching";
+}
+
+function tabClosePreview(targets: TabInfo[]) {
+  const windowIds = Array.from(new Set(targets.map((tab) => tab.windowId)));
+  const names = targets.slice(0, 3).map((tab) => tab.title || tab.url || "Untitled");
+  const rest = targets.length - names.length;
+  const where =
+    windowIds.length === 1 ? `window ${windowIds[0]}` : `windows ${windowIds.join(", ")}`;
+  return `Close ${countLabel(targets.length, "tab")} in ${where}: ${names.join(", ")}${
+    rest > 0 ? `, and ${rest} more` : ""
+  }`;
 }
 
 function countLabel(count: number, singular: string, plural = `${singular}s`) {
@@ -719,6 +736,15 @@ export function App() {
   const [openUrlValue, setOpenUrlValue] = useState("");
   const [pendingClose, setPendingClose] = useState<number | null>(null);
   const [pendingCloseOrigin, setPendingCloseOrigin] = useState<string | null>(null);
+  const [selectedTabs, setSelectedTabs] = useState<number[]>([]);
+  const [pendingCloseSelected, setPendingCloseSelected] = useState(false);
+  const [pendingRename, setPendingRename] = useState<{ id: number; value: string } | null>(
+    null,
+  );
+  const [pendingNavigate, setPendingNavigate] = useState<{
+    id: number;
+    value: string;
+  } | null>(null);
   const [lastAction, setLastAction] = useState<{
     id: string;
     kind: TabActionKind;
@@ -3963,6 +3989,15 @@ export function App() {
       const found = await readTabs();
       setTabs(found);
       setTabsLoaded(true);
+      setSelectedTabs((current) =>
+        current.filter((id) => found.some((tab) => tab.id === id)),
+      );
+      setPendingRename((current) =>
+        current && found.some((tab) => tab.id === current.id) ? current : null,
+      );
+      setPendingNavigate((current) =>
+        current && found.some((tab) => tab.id === current.id) ? current : null,
+      );
       await auditTabs(found);
       await refreshGrants();
       setSessionsGranted(await hasSessionsPermission());
@@ -3995,6 +4030,17 @@ export function App() {
       const opened = await openUrlAction(url, "Open URL");
       setLastAction({ id: opened.actionId, kind: "open_url", label: `Opened ${url}` });
       setOpenUrlValue("");
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function newTabNow() {
+    setBrowserError(null);
+    try {
+      const opened = await newTabAction("New tab");
+      setLastAction({ id: opened.actionId, kind: "new_tab", label: "Opened a new tab" });
       await readTabsNow();
     } catch (caught) {
       setBrowserError(String(caught));
@@ -4055,6 +4101,21 @@ export function App() {
           kind: "group_tabs",
           label: `Grouped ${result.count} tabs from ${originOf(tab.url) ?? "this site"}`,
         });
+      } else if (action === "focus") {
+        const result = await focusTabAction(tab, "Focus tab");
+        setLastAction({
+          id: result.actionId,
+          kind: "focus_tab",
+          label: `Focused ${tab.title || tab.url}`,
+        });
+      } else if (action === "rename") {
+        setPendingNavigate(null);
+        setPendingRename({ id: tab.id, value: tab.title });
+        return;
+      } else if (action === "navigate") {
+        setPendingRename(null);
+        setPendingNavigate({ id: tab.id, value: tab.url });
+        return;
       } else if (action === "close-origin") {
         const origin = originOf(tab.url);
         if (origin) setPendingCloseOrigin(origin);
@@ -4101,6 +4162,98 @@ export function App() {
     } catch (caught) {
       setBrowserError(String(caught));
       setPendingClose(null);
+    }
+  }
+
+  async function confirmRename(tab: TabInfo) {
+    const draft = pendingRename;
+    if (!draft || draft.id !== tab.id) return;
+    const name = draft.value.trim();
+    if (!name) {
+      setBrowserError("Enter a tab name");
+      return;
+    }
+    setBrowserError(null);
+    try {
+      const result = await renameTabAction(tab, name, "Rename tab");
+      setLastAction({
+        id: result.actionId,
+        kind: "rename_tab",
+        label: `Renamed ${tab.title || tab.url} to ${name}`,
+      });
+      setPendingRename(null);
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  async function grantAndRename(tab: TabInfo) {
+    const origin = originOf(tab.url);
+    if (!origin) return;
+    setBrowserError(null);
+    try {
+      await grantOrigin(origin);
+      await refreshGrants();
+    } catch (caught) {
+      setBrowserError(String(caught));
+      return;
+    }
+    await confirmRename(tab);
+  }
+
+  async function confirmNavigate(tab: TabInfo) {
+    const draft = pendingNavigate;
+    if (!draft || draft.id !== tab.id) return;
+    const value = draft.value.trim();
+    if (!normalizeTabUrl(value)) {
+      setBrowserError("Enter an http or https URL");
+      return;
+    }
+    setBrowserError(null);
+    try {
+      const result = await updateTabUrlAction(tab, value, "Update tab URL");
+      setLastAction({
+        id: result.actionId,
+        kind: "update_tab",
+        label: `Updated ${tab.title || tab.url} to ${value}`,
+      });
+      setPendingNavigate(null);
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+    }
+  }
+
+  function toggleTabSelected(tabId: number) {
+    setPendingCloseSelected(false);
+    setSelectedTabs((current) =>
+      current.includes(tabId)
+        ? current.filter((entry) => entry !== tabId)
+        : [...current, tabId],
+    );
+  }
+
+  async function confirmCloseSelected() {
+    const targets = tabs.filter((tab) => selectedTabs.includes(tab.id));
+    if (targets.length === 0) {
+      setPendingCloseSelected(false);
+      return;
+    }
+    setBrowserError(null);
+    try {
+      const result = await closeTabsAction(targets, "Close selected tabs");
+      setLastAction({
+        id: result.actionId,
+        kind: "close_tabs",
+        label: `Closed ${countLabel(result.count, "tab")}`,
+      });
+      setPendingCloseSelected(false);
+      setSelectedTabs([]);
+      await readTabsNow();
+    } catch (caught) {
+      setBrowserError(String(caught));
+      setPendingCloseSelected(false);
     }
   }
 
@@ -8718,6 +8871,9 @@ export function App() {
         <div className="section-header">
           <h2 id="tabs-heading">Browser tabs</h2>
           <div className="section-header__actions">
+            <button type="button" data-action="new-tab" onClick={() => void newTabNow()}>
+              New tab
+            </button>
             <button
               type="button"
               data-action="read-active-tab"
@@ -8823,85 +8979,239 @@ export function App() {
         ) : null}
         {tabsLoaded && tabs.length === 0 ? <p>No tabs found.</p> : null}
         {tabs.length > 0 ? (
+          <div className="tab-select-bar">
+            <label className="tab-select-bar__all">
+              <input
+                type="checkbox"
+                data-action="select-all-tabs"
+                checked={selectedTabs.length > 0 && tabs.every((tab) => selectedTabs.includes(tab.id))}
+                onChange={(event) =>
+                  setSelectedTabs(event.target.checked ? tabs.map((tab) => tab.id) : [])
+                }
+              />
+              Select all
+            </label>
+            {selectedTabs.length > 0 ? (
+              <>
+                <span className="tab-select-bar__count" role="status">
+                  {countLabel(selectedTabs.length, "tab")} selected
+                </span>
+                {pendingCloseSelected ? null : (
+                  <button
+                    type="button"
+                    data-action="close-selected"
+                    onClick={() => setPendingCloseSelected(true)}
+                  >
+                    Close selected
+                  </button>
+                )}
+              </>
+            ) : null}
+          </div>
+        ) : null}
+        {pendingCloseSelected ? (
+          <div className="undo-bar" role="alert">
+            <span>
+              {tabClosePreview(tabs.filter((tab) => selectedTabs.includes(tab.id)))}
+            </span>
+            <button
+              type="button"
+              data-action="confirm-close-selected"
+              onClick={() => void confirmCloseSelected()}
+            >
+              Confirm close
+            </button>
+            <button
+              type="button"
+              data-action="cancel-close-selected"
+              onClick={() => setPendingCloseSelected(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        ) : null}
+        {tabs.length > 0 ? (
           <ul className="tab-list">
             {tabs.map((tab) => {
               const origin = originOf(tab.url);
               const granted = origin !== null && grants.includes(origin);
               return (
                 <li key={tab.id} className="tab-row" data-tab-id={tab.id}>
-                  <span className="tab-title">{tab.title || "Untitled"}</span>
-                  <span className="tab-origin">{origin ?? "Unsupported page"}</span>
-                  {origin ? (
-                    granted ? (
+                  <input
+                    type="checkbox"
+                    className="tab-row__select"
+                    data-action="select-tab"
+                    aria-label={`Select ${tab.title || "tab"}`}
+                    checked={selectedTabs.includes(tab.id)}
+                    onChange={() => toggleTabSelected(tab.id)}
+                  />
+                  {pendingRename?.id === tab.id ? (
+                    <div className="tab-edit">
+                      <input
+                        name="renameTab"
+                        type="text"
+                        aria-label="Tab name"
+                        value={pendingRename.value}
+                        onChange={(event) =>
+                          setPendingRename({ id: tab.id, value: event.target.value })
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void confirmRename(tab);
+                          } else if (event.key === "Escape") {
+                            setPendingRename(null);
+                          }
+                        }}
+                      />
                       <button
                         type="button"
-                        data-action="read-tab"
-                        onClick={() => void readGranted(tab)}
+                        data-action="confirm-rename"
+                        onClick={() => void confirmRename(tab)}
                       >
-                        Read page
+                        Save
                       </button>
-                    ) : (
+                      {origin && !granted ? (
+                        <button
+                          type="button"
+                          data-action="grant-rename-tab"
+                          onClick={() => void grantAndRename(tab)}
+                        >
+                          Allow and rename
+                        </button>
+                      ) : null}
                       <button
                         type="button"
-                        data-action="grant-read-tab"
-                        onClick={() => void allowAndRead(tab)}
-                      >
-                        Allow and read
-                      </button>
-                    )
-                  ) : null}
-                  {pendingClose === tab.id ? (
-                    <>
-                      <button
-                        type="button"
-                        data-action="confirm-close"
-                        onClick={() => void confirmClose(tab)}
-                      >
-                        Confirm close
-                      </button>
-                      <button
-                        type="button"
-                        data-action="cancel-close"
-                        onClick={() => setPendingClose(null)}
+                        data-action="cancel-rename"
+                        onClick={() => setPendingRename(null)}
                       >
                         Cancel
                       </button>
-                    </>
+                    </div>
+                  ) : pendingNavigate?.id === tab.id ? (
+                    <div className="tab-edit">
+                      <input
+                        name="navigateTab"
+                        type="text"
+                        aria-label="Tab URL"
+                        value={pendingNavigate.value}
+                        onChange={(event) =>
+                          setPendingNavigate({ id: tab.id, value: event.target.value })
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void confirmNavigate(tab);
+                          } else if (event.key === "Escape") {
+                            setPendingNavigate(null);
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        data-action="confirm-navigate"
+                        onClick={() => void confirmNavigate(tab)}
+                      >
+                        Go
+                      </button>
+                      <button
+                        type="button"
+                        data-action="cancel-navigate"
+                        onClick={() => setPendingNavigate(null)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   ) : (
-                    <button
-                      type="button"
-                      data-action="close-tab"
-                      onClick={() => setPendingClose(tab.id)}
-                    >
-                      Close
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="tab-title"
+                        data-action="focus-tab"
+                        title="Switch to this tab"
+                        onClick={() => void runRowAction(tab, "focus")}
+                      >
+                        {tab.title || "Untitled"}
+                      </button>
+                      <span className="tab-origin">{origin ?? "Unsupported page"}</span>
+                      {origin ? (
+                        granted ? (
+                          <button
+                            type="button"
+                            data-action="read-tab"
+                            onClick={() => void readGranted(tab)}
+                          >
+                            Read page
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-action="grant-read-tab"
+                            onClick={() => void allowAndRead(tab)}
+                          >
+                            Allow and read
+                          </button>
+                        )
+                      ) : null}
+                      {pendingClose === tab.id ? (
+                        <>
+                          <button
+                            type="button"
+                            data-action="confirm-close"
+                            onClick={() => void confirmClose(tab)}
+                          >
+                            Confirm close
+                          </button>
+                          <button
+                            type="button"
+                            data-action="cancel-close"
+                            onClick={() => setPendingClose(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          data-action="close-tab"
+                          onClick={() => setPendingClose(tab.id)}
+                        >
+                          Close
+                        </button>
+                      )}
+                      <select
+                        data-action="tab-more"
+                        aria-label={`Actions for ${tab.title || "tab"}`}
+                        defaultValue=""
+                        onChange={(event) => {
+                          const action = event.target.value;
+                          event.target.value = "";
+                          void runRowAction(tab, action);
+                        }}
+                      >
+                        <option value="" disabled>
+                          More
+                        </option>
+                        <option value="focus">Switch to tab</option>
+                        <option value="navigate">Change URL</option>
+                        <option value="rename">Rename</option>
+                        <option value="pin">{tab.pinned ? "Unpin" : "Pin"}</option>
+                        <option value="mute">{tab.muted ? "Unmute" : "Mute"}</option>
+                        <option value="reload">Reload</option>
+                        <option value="duplicate">Duplicate</option>
+                        <option value="move">Move to new window</option>
+                        {!tab.discarded ? (
+                          <option value="discard">Discard</option>
+                        ) : null}
+                        {origin && tab.groupId === -1 ? (
+                          <option value="group">Group with same origin</option>
+                        ) : null}
+                        {origin ? (
+                          <option value="close-origin">Close all from this origin</option>
+                        ) : null}
+                      </select>
+                    </>
                   )}
-                  <select
-                    data-action="tab-more"
-                    aria-label={`Actions for ${tab.title || "tab"}`}
-                    defaultValue=""
-                    onChange={(event) => {
-                      const action = event.target.value;
-                      event.target.value = "";
-                      void runRowAction(tab, action);
-                    }}
-                  >
-                    <option value="" disabled>
-                      More
-                    </option>
-                    <option value="pin">{tab.pinned ? "Unpin" : "Pin"}</option>
-                    <option value="mute">{tab.muted ? "Unmute" : "Mute"}</option>
-                    <option value="reload">Reload</option>
-                    <option value="duplicate">Duplicate</option>
-                    <option value="move">Move to new window</option>
-                    {!tab.discarded ? (
-                      <option value="discard">Discard</option>
-                    ) : null}
-                    {origin && tab.groupId === -1 ? (
-                      <option value="group">Group with same origin</option>
-                    ) : null}
-                    {origin ? <option value="close-origin">Close all from this origin</option> : null}
-                  </select>
                 </li>
               );
             })}

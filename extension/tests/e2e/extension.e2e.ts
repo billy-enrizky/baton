@@ -5217,6 +5217,211 @@ try {
   );
   await workspace.evaluate(async (id) => chrome.tabs.remove(id), pinnedId);
 
+  // Tab management: create, focus, navigate, rename, close, and close a
+  // selection, each through the broker with an undo path.
+  await workspace.bringToFront();
+  const workspaceTabId = await workspace.evaluate(async () => {
+    const current = await chrome.tabs.getCurrent();
+    if (current?.id === undefined) throw new Error("workspace tab not found");
+    return current.id;
+  });
+  const tabsBeforeNew = await workspace.evaluate(async () => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.flatMap((tab) => (tab.id === undefined ? [] : [tab.id]));
+  });
+  await workspace.locator('[data-action="new-tab"]').click();
+  let newTabId: number | null = null;
+  const newTabDeadline = Date.now() + 15000;
+  while (Date.now() < newTabDeadline && newTabId === null) {
+    newTabId = await workspace.evaluate(async (before) => {
+      const tabs = await chrome.tabs.query({});
+      const created = tabs.find((tab) => tab.id !== undefined && !before.includes(tab.id));
+      return created?.id ?? null;
+    }, tabsBeforeNew);
+    if (newTabId === null) await Bun.sleep(50);
+  }
+  if (newTabId === null) throw new Error("new tab action did not create a tab");
+  await workspace.bringToFront();
+  await workspace.locator(".undo-bar").waitFor({ timeout: 15000 });
+  const newTabLabel = await workspace.locator(".undo-bar").textContent();
+  if (!newTabLabel?.includes("Opened a new tab")) {
+    throw new Error(`new tab action label is wrong: ${newTabLabel}`);
+  }
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => {
+      try {
+        await chrome.tabs.get(id);
+        return false;
+      } catch {
+        return true;
+      }
+    },
+    newTabId,
+    "new tab undo to close the tab",
+  );
+
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const focusTabId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, `${tabUrl}?group=1`);
+  if (focusTabId === null) throw new Error("focus fixture was not listed");
+  const focusRow = workspace.locator(`[data-tab-id="${focusTabId}"]`);
+  await focusRow.locator('[data-action="focus-tab"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabs.get(id)).active === true,
+    focusTabId,
+    "focus tab switch",
+  );
+  await workspace
+    .locator('[data-action="undo-tab-action"]')
+    .dispatchEvent("click");
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async ({ workspaceId, focusedId }) => {
+      const workspaceTab = await chrome.tabs.get(workspaceId);
+      const focusedTab = await chrome.tabs.get(focusedId);
+      return workspaceTab.active === true && focusedTab.active === false;
+    },
+    { workspaceId: workspaceTabId, focusedId: focusTabId },
+    "focus undo to reactivate the workspace tab",
+  );
+
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const navigateFrom = `${tabUrl}?group=2`;
+  const navigateTabId = await workspace.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    return tabs.find((tab) => tab.url === url)?.id ?? null;
+  }, navigateFrom);
+  if (navigateTabId === null) throw new Error("navigate fixture was not listed");
+  const navigateRow = workspace.locator(`[data-tab-id="${navigateTabId}"]`);
+  await navigateRow.locator('[data-action="tab-more"]').selectOption("navigate");
+  const navigateInput = navigateRow.locator('input[name="navigateTab"]');
+  await navigateInput.waitFor({ timeout: 15000 });
+  const navigateTo = `${tabUrl}?navigated=1`;
+  await navigateInput.fill(navigateTo);
+  await navigateRow.locator('[data-action="confirm-navigate"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async ({ id, url }) => {
+      const tab = await chrome.tabs.get(id);
+      return tab.url === url || tab.pendingUrl === url;
+    },
+    { id: navigateTabId, url: navigateTo },
+    "tab navigate",
+  );
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async ({ id, url }) => (await chrome.tabs.get(id)).url === url,
+    { id: navigateTabId, url: navigateFrom },
+    "tab navigate undo",
+  );
+
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const renameTitleBefore = await workspace.evaluate(
+    async (id) => (await chrome.tabs.get(id)).title,
+    navigateTabId,
+  );
+  const renameRow = workspace.locator(`[data-tab-id="${navigateTabId}"]`);
+  await renameRow.locator('[data-action="tab-more"]').selectOption("rename");
+  const renameInput = renameRow.locator('input[name="renameTab"]');
+  await renameInput.waitFor({ timeout: 15000 });
+  await renameInput.fill("Renamed fixture");
+  await renameRow.locator('[data-action="confirm-rename"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (id) => (await chrome.tabs.get(id)).title === "Renamed fixture",
+    navigateTabId,
+    "tab rename",
+  );
+  const renameLabel = await workspace.locator(".undo-bar").textContent();
+  if (!renameLabel?.includes("Renamed")) {
+    throw new Error(`rename action label is wrong: ${renameLabel}`);
+  }
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async ({ id, title }) => (await chrome.tabs.get(id)).title === title,
+    { id: navigateTabId, title: renameTitleBefore },
+    "tab rename undo",
+  );
+
+  const multiOne = await context.newPage();
+  const multiTwo = await context.newPage();
+  const multiUrlOne = `${tabUrl}?multi=1`;
+  const multiUrlTwo = `${tabUrl}?multi=2`;
+  const multiUrls = [multiUrlOne, multiUrlTwo];
+  await multiOne.goto(multiUrlOne);
+  await multiTwo.goto(multiUrlTwo);
+  await workspace.bringToFront();
+  await workspace.locator('[data-action="read-tabs"]').click();
+  const multiIds = await workspace.evaluate(async (urls) => {
+    const tabs = await chrome.tabs.query({});
+    return urls.map((url) => tabs.find((tab) => tab.url === url)?.id ?? null);
+  }, multiUrls);
+  if (multiIds.some((id) => id === null)) {
+    throw new Error("multi close fixtures were not listed");
+  }
+  for (const id of multiIds) {
+    const row = workspace.locator(`[data-tab-id="${id}"]`);
+    await row.locator('[data-action="select-tab"]').check();
+  }
+  await workspace.locator('[data-action="close-selected"]').click();
+  const closeSelectedPreview = await workspace
+    .locator('.undo-bar[role="alert"]')
+    .textContent();
+  if (!closeSelectedPreview?.includes("Close 2 tabs in window")) {
+    throw new Error(`close selected preview is wrong: ${closeSelectedPreview}`);
+  }
+  const previewLeftTabs = await workspace.evaluate(async (ids) => {
+    const tabs = await chrome.tabs.query({});
+    return ids.every((id) => tabs.some((tab) => tab.id === id));
+  }, multiIds);
+  if (!previewLeftTabs) {
+    throw new Error("close selected closed a tab before confirmation");
+  }
+  await workspace.locator('[data-action="confirm-close-selected"]').click();
+  await waitForAsyncCondition(
+    workspace,
+    async (ids) => {
+      const tabs = await chrome.tabs.query({});
+      return ids.every((id) => !tabs.some((tab) => tab.id === id));
+    },
+    multiIds,
+    "close selected tabs removal",
+  );
+  const closeSelectedLabel = await workspace.locator(".undo-bar").textContent();
+  if (!closeSelectedLabel?.includes("Closed 2 tabs")) {
+    throw new Error(`close selected label is wrong: ${closeSelectedLabel}`);
+  }
+  await workspace.locator('[data-action="undo-tab-action"]').click();
+  await waitForUndoClear(workspace);
+  await waitForAsyncCondition(
+    workspace,
+    async (urls) => {
+      const tabs = await chrome.tabs.query({});
+      return urls.every((url) => tabs.some((tab) => tab.url === url));
+    },
+    multiUrls,
+    "close selected undo restore",
+  );
+  await workspace.evaluate(async (urls) => {
+    const tabs = await chrome.tabs.query({});
+    const ids = tabs.flatMap((tab) =>
+      tab.id !== undefined && tab.url && urls.includes(tab.url) ? [tab.id] : [],
+    );
+    if (ids.length > 0) await chrome.tabs.remove(ids).catch(() => undefined);
+  }, multiUrls);
+
   await workspace.reload();
   await workspace.waitForLoadState("domcontentloaded");
   await workspace.bringToFront();

@@ -3375,8 +3375,13 @@ fn handle_socket_line_with_pty(
             kind,
             "open_url"
                 | "open_search"
+                | "new_tab"
                 | "close_tab"
+                | "close_tabs"
                 | "close_tabs_matching"
+                | "focus_tab"
+                | "update_tab"
+                | "rename_tab"
                 | "move_tab"
                 | "pin_tab"
                 | "mute_tab"
@@ -3392,7 +3397,7 @@ fn handle_socket_line_with_pty(
             .and_then(|args| args.get("approved"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if matches!(kind, "close_tab" | "close_tabs_matching") && !approved {
+        if matches!(kind, "close_tab" | "close_tabs" | "close_tabs_matching") && !approved {
             return error_response(id, "approval_required", "closing a tab needs user approval");
         }
         let target = args
@@ -13893,6 +13898,37 @@ exit 1
             json!({"kind": "close_tabs_matching", "target": {"origin": "https://example.com"}, "reason": "close", "approved": false}),
         );
         assert_eq!(refused_matching["error"]["code"], "approval_required");
+        let refused_tabs = call(
+            "tab-action",
+            21,
+            json!({"kind": "close_tabs", "target": {"tabIds": [7, 8]}, "reason": "close", "approved": false}),
+        );
+        assert_eq!(refused_tabs["error"]["code"], "approval_required");
+        for (id, kind, target) in [
+            (
+                22,
+                "close_tabs",
+                json!({"tabIds": [7, 8], "urls": ["https://example.com/a", "https://example.com/b"]}),
+            ),
+            (23, "new_tab", json!({})),
+            (24, "focus_tab", json!({"tabId": 7, "windowId": 1})),
+            (
+                25,
+                "update_tab",
+                json!({"tabId": 7, "url": "https://example.com/next"}),
+            ),
+            (26, "rename_tab", json!({"tabId": 7, "title": "Renamed"})),
+        ] {
+            let accepted = call(
+                "tab-action",
+                id,
+                json!({"kind": kind, "target": target, "reason": "manage", "approved": true}),
+            );
+            assert!(
+                accepted["result"]["actionId"].as_str().is_some(),
+                "{kind}: {accepted}"
+            );
+        }
         let pin = call(
             "tab-action",
             3,

@@ -103701,6 +103701,40 @@ exit 1
     /// terminal test gets the same tens-of-seconds headroom.
     const TERMINAL_TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+    /// Pumps a full-screen terminal until `needle` renders, so a failed open
+    /// or a stuck child is reported with the pane's notice instead of a later
+    /// assertion that only describes the symptom.
+    fn pump_terminal_until(state: &mut TuiState, needle: &str, wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(state, 120, 40)).join("\n");
+            if screen.contains(needle) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Names the pane state at the end of a terminal wait so a timeout says
+    /// whether the child never started, exited without output, or the parser
+    /// dropped bytes.
+    fn terminal_timeout_detail(state: &TuiState) -> String {
+        match &state.overlay {
+            Overlay::Terminal { pane } => format!(
+                "notice: {:?}, exit: {:?}, lost_output: {}, size: {:?}",
+                state.notice,
+                pane.exit(),
+                pane.lost_output(),
+                pane.size()
+            ),
+            _ => format!("notice: {:?}, overlay is not a terminal", state.notice),
+        }
+    }
+
     #[test]
     fn the_terminal_command_opens_a_pane_and_ctrl_g_closes_it() {
         let home = tempfile::tempdir().unwrap();
@@ -103869,20 +103903,12 @@ exit 1
             "/term /bin/echo capture-me",
         );
 
-        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
-        let mut seen = false;
-        while std::time::Instant::now() < deadline {
-            if let Overlay::Terminal { pane } = &mut state.overlay {
-                pane.pump().unwrap();
-            }
-            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-            if screen.contains("capture-me") {
-                seen = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(seen, "the child never wrote to the pane");
+        let seen = pump_terminal_until(&mut state, "capture-me", TERMINAL_TEST_WAIT);
+        assert!(
+            seen,
+            "the child never wrote to the pane; {}",
+            terminal_timeout_detail(&state)
+        );
 
         handle_key(
             &mut state,
@@ -103932,10 +103958,6 @@ exit 1
 
     #[test]
     fn f6_copy_mode_copies_the_line_with_y() {
-        // Another clipboard test can temporarily clear the pinned command
-        // while this test copies, so hold the same lock and pin it here.
-        let _env = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
-        std::env::set_var("BATON_CLIPBOARD_COMMAND", "cat");
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -103947,17 +103969,12 @@ exit 1
             "/term /bin/echo copy-me",
         );
 
-        let deadline = std::time::Instant::now() + TERMINAL_TEST_WAIT;
-        while std::time::Instant::now() < deadline {
-            if let Overlay::Terminal { pane } = &mut state.overlay {
-                pane.pump().unwrap();
-            }
-            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-            if screen.contains("copy-me") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let seen = pump_terminal_until(&mut state, "copy-me", TERMINAL_TEST_WAIT);
+        assert!(
+            seen,
+            "the child never wrote to the pane; {}",
+            terminal_timeout_detail(&state)
+        );
 
         handle_key(
             &mut state,
@@ -103973,12 +103990,17 @@ exit 1
         // The child's cursor sits on the empty line below its output, so the
         // test moves onto the text before copying, as a user would.
         handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
+        // Another clipboard test can temporarily clear the pinned command
+        // while this test copies, so hold the shared lock for the copy only.
+        let env = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("BATON_CLIPBOARD_COMMAND", "cat");
         handle_key(
             &mut state,
             &store,
             &engine_command_sender,
             key(KeyCode::Char('y')),
         );
+        drop(env);
         let Overlay::Terminal { pane } = &state.overlay else {
             panic!("the pane closed when copying");
         };

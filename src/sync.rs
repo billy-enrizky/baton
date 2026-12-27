@@ -2026,15 +2026,156 @@ fn plugin_key_parts(key: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn plugin_record_applies(record: &InstalledPlugin, cwd: Option<&Path>) -> bool {
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+#[cfg(windows)]
+fn path_for_comparison(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn path_for_comparison(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path_for_comparison(&resolved)
+}
+
+fn gitfile_target(contents: &str) -> Option<&str> {
+    let target = contents
+        .strip_prefix("gitdir: ")?
+        .trim_end_matches(['\r', '\n']);
+    (!target.is_empty()).then_some(target)
+}
+
+/// The closest ancestor holding a `.git` marker, the walk Claude Code uses to
+/// find the repository root.
+fn enclosing_repository_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// A linked worktree's `.git` file names the main checkout's metadata, and
+/// Claude Code shares plugin install records across the two through that
+/// common repository. Follow the file only when `commondir` and the `gitdir`
+/// backlink agree that this checkout is a worktree of that repository;
+/// anything else keeps the checkout's own root.
+fn plugin_repository_root(cwd: &Path) -> Option<PathBuf> {
+    let root = enclosing_repository_root(&absolute_lexical(cwd))?;
+    let git_file = std::fs::read_to_string(root.join(".git")).unwrap_or_default();
+    let Some(target) = gitfile_target(&git_file) else {
+        return Some(root);
+    };
+    let git_directory = absolute_lexical(&root.join(target));
+    let common_file = std::fs::read_to_string(git_directory.join("commondir")).unwrap_or_default();
+    let worktree_file = std::fs::read_to_string(git_directory.join("gitdir")).unwrap_or_default();
+    let common_file = common_file.trim();
+    let worktree_file = worktree_file.trim();
+    if common_file.is_empty() || worktree_file.is_empty() {
+        return Some(root);
+    }
+    let common_directory = absolute_lexical(&git_directory.join(common_file));
+    if git_directory.parent() != Some(common_directory.join("worktrees").as_path()) {
+        return Some(root);
+    }
+    let backlink = std::fs::canonicalize(git_directory.join(worktree_file)).ok();
+    let worktree_git = std::fs::canonicalize(root.join(".git")).ok();
+    if backlink.is_none() || backlink != worktree_git {
+        return Some(root);
+    }
+    if common_directory.file_name() == Some(std::ffi::OsStr::new(".git")) {
+        common_directory.parent().map(Path::to_path_buf)
+    } else {
+        Some(common_directory)
+    }
+}
+
+/// The workspace a plugin install record is matched against. The working
+/// directory is resolved through symlinks like the CLI's `process.cwd()`,
+/// while a record's `projectPath` stays lexical.
+struct PluginWorkspace {
+    real: PathBuf,
+    repository: Option<PathBuf>,
+    projects: BTreeMap<PathBuf, Option<PathBuf>>,
+}
+
+impl PluginWorkspace {
+    fn new(cwd: &Path) -> Self {
+        let real = canonical_or_lexical(&absolute_lexical(cwd));
+        let repository = plugin_repository_root(&real);
+        Self {
+            real,
+            repository,
+            projects: BTreeMap::new(),
+        }
+    }
+
+    fn matches_project(&mut self, project: &str) -> bool {
+        let project = absolute_lexical(Path::new(project));
+        if path_for_comparison(&project) == path_for_comparison(&self.real) {
+            return true;
+        }
+        let Some(repository) = self.repository.as_ref() else {
+            return false;
+        };
+        let project_root = self
+            .projects
+            .entry(project.clone())
+            .or_insert_with(|| plugin_repository_root(&project));
+        project_root
+            .as_ref()
+            .is_some_and(|root| path_for_comparison(root) == path_for_comparison(repository))
+    }
+}
+
+fn plugin_record_applies(
+    record: &InstalledPlugin,
+    workspace: Option<&mut PluginWorkspace>,
+) -> bool {
     match record.scope.as_str() {
         "user" | "managed" => true,
-        "project" => cwd.is_some_and(|cwd| {
-            record
-                .project_path
-                .as_deref()
-                .is_some_and(|project| Path::new(project) == cwd)
-        }),
+        "project" | "local" => {
+            let (Some(workspace), Some(project)) = (workspace, record.project_path.as_deref())
+            else {
+                return false;
+            };
+            workspace.matches_project(project)
+        }
         _ => false,
     }
 }
@@ -2052,10 +2193,14 @@ fn resolve_install_path(value: Option<&str>, cwd: Option<&Path>) -> Option<PathB
     }
 }
 
-fn choose_plugin_record(records: &[InstalledPlugin], cwd: Option<&Path>) -> Option<PathBuf> {
+fn choose_plugin_record(
+    records: &[InstalledPlugin],
+    cwd: Option<&Path>,
+    mut workspace: Option<&mut PluginWorkspace>,
+) -> Option<PathBuf> {
     let mut first = None;
     for record in records {
-        if !plugin_record_applies(record, cwd) {
+        if !plugin_record_applies(record, workspace.as_deref_mut()) {
             continue;
         }
         let Some(install_path) = resolve_install_path(record.install_path.as_deref(), cwd) else {
@@ -2143,11 +2288,12 @@ fn plugin_skills(
     )
     .unwrap_or_default();
 
+    let mut workspace = cwd.map(PluginWorkspace::new);
     for (key, _) in enabled_plugins.iter().filter(|(_, enabled)| **enabled) {
         let Some(records) = installed.plugins.get(key) else {
             continue;
         };
-        let Some(install_path) = choose_plugin_record(records, cwd) else {
+        let Some(install_path) = choose_plugin_record(records, cwd, workspace.as_mut()) else {
             continue;
         };
         let (plugin_name, marketplace_name) = plugin_key_parts(key);
@@ -2234,14 +2380,6 @@ fn read_claude_skill_settings(layers: &[Value]) -> ClaudeSkillSettings {
         }
     }
     resolved
-}
-
-/// The closest ancestor holding a `.git` marker, the walk Claude Code uses to
-/// find the repository root.
-fn enclosing_repository_root(cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
-        .map(Path::to_path_buf)
 }
 
 /// Claude Code settings files whose `skillOverrides` apply, lowest priority
@@ -3725,6 +3863,24 @@ mod tests {
         std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
     }
 
+    fn linked_worktree_fixture(main: &Path, worktree: &Path, name: &str) -> PathBuf {
+        let git_directory = main.join(".git").join("worktrees").join(name);
+        std::fs::create_dir_all(&git_directory).unwrap();
+        std::fs::create_dir_all(worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_directory.display()),
+        )
+        .unwrap();
+        std::fs::write(git_directory.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            git_directory.join("gitdir"),
+            worktree.join(".git").display().to_string(),
+        )
+        .unwrap();
+        git_directory
+    }
+
     fn scan_roots_without_plugins(claude: &Path, codex: &Path) -> Vec<DiscoveredSkill> {
         let settings = tempfile::tempdir().unwrap();
         scan_skill_roots_with_settings(claude, codex, settings.path(), None)
@@ -4555,7 +4711,8 @@ mod tests {
     #[test]
     fn a_project_plugin_record_is_only_listed_for_the_matching_workspace() {
         let settings = tempfile::tempdir().unwrap();
-        let cwd = tempfile::tempdir().unwrap();
+        let cwd_root = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(cwd_root.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
         let claude = tempfile::tempdir().unwrap();
         let codex = tempfile::tempdir().unwrap();
@@ -4580,7 +4737,7 @@ mod tests {
                 "plugins": {
                     "demo@market": [{
                         "scope": "project",
-                        "projectPath": cwd.path().to_str().unwrap(),
+                        "projectPath": cwd.to_str().unwrap(),
                         "installPath": plugin.path().to_str().unwrap()
                     }]
                 }
@@ -4588,7 +4745,7 @@ mod tests {
         );
 
         let matching =
-            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+            scan_skills_with_settings(&cwd, claude.path(), codex.path(), settings.path());
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].name, "project-plugin");
         assert_eq!(matching[0].path, installed_skill);
@@ -4600,6 +4757,338 @@ mod tests {
         let global =
             scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
         assert!(global.is_empty());
+    }
+
+    #[test]
+    fn a_project_plugin_record_matches_a_linked_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let worktree = root.path().join("worktree");
+        linked_worktree_fixture(&main, &worktree, "fixture");
+        let nested = worktree.join("packages").join("app");
+        std::fs::create_dir_all(&nested).unwrap();
+        let separate = root.path().join("separate");
+        std::fs::create_dir_all(separate.join(".git")).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let project_plugin = root.path().join("plugin-project");
+        let user_plugin = root.path().join("plugin-user");
+        let managed_plugin = root.path().join("plugin-managed");
+        let project_skill = skill_with_description(
+            &project_plugin.join("skills"),
+            "project-copy",
+            "project copy",
+        );
+        skill_with_description(&user_plugin.join("skills"), "user-copy", "user copy");
+        skill_with_description(
+            &managed_plugin.join("skills"),
+            "managed-copy",
+            "managed copy",
+        );
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [
+                        {
+                            "scope": "project",
+                            "projectPath": main.to_str().unwrap(),
+                            "installPath": project_plugin.to_str().unwrap()
+                        },
+                        {"scope": "user", "installPath": user_plugin.to_str().unwrap()},
+                        {"scope": "managed", "installPath": managed_plugin.to_str().unwrap()}
+                    ]
+                }
+            }),
+        );
+
+        let skills =
+            scan_skills_with_settings(&worktree, claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        assert_eq!(skills[0].name, "project-copy");
+        assert_eq!(skills[0].path, project_skill);
+
+        let nested_skills =
+            scan_skills_with_settings(&nested, claude.path(), codex.path(), settings.path());
+        assert_eq!(nested_skills.len(), 1, "{nested_skills:?}");
+        assert_eq!(nested_skills[0].path, project_skill);
+
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("worktree-alias");
+            std::os::unix::fs::symlink(&worktree, &alias).unwrap();
+            let alias_skills =
+                scan_skills_with_settings(&alias, claude.path(), codex.path(), settings.path());
+            assert_eq!(alias_skills.len(), 1, "{alias_skills:?}");
+            assert_eq!(alias_skills[0].path, project_skill);
+        }
+
+        for cwd in [&separate, &elsewhere] {
+            let fallback =
+                scan_skills_with_settings(cwd, claude.path(), codex.path(), settings.path());
+            assert_eq!(fallback.len(), 1, "{cwd:?}: {fallback:?}");
+            assert_eq!(fallback[0].name, "user-copy");
+        }
+    }
+
+    #[test]
+    fn local_scope_plugin_records_follow_project_matching() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let worktree = root.path().join("worktree");
+        linked_worktree_fixture(&main, &worktree, "fixture");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let local_plugin = root.path().join("plugin-local");
+        let user_plugin = root.path().join("plugin-user");
+        let invalid_plugin = root.path().join("plugin-invalid");
+        let local_skill =
+            skill_with_description(&local_plugin.join("skills"), "local-copy", "local copy");
+        skill_with_description(&user_plugin.join("skills"), "user-copy", "user copy");
+        skill_with_description(
+            &invalid_plugin.join("skills"),
+            "invalid-copy",
+            "invalid copy",
+        );
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({
+                "enabledPlugins": {"demo@market": true, "invalid@market": true}
+            }),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [
+                        {
+                            "scope": "local",
+                            "projectPath": main.to_str().unwrap(),
+                            "installPath": local_plugin.to_str().unwrap()
+                        },
+                        {"scope": "user", "installPath": user_plugin.to_str().unwrap()}
+                    ],
+                    "invalid@market": [{
+                        "scope": "worktree",
+                        "projectPath": main.to_str().unwrap(),
+                        "installPath": invalid_plugin.to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+
+        let skills =
+            scan_skills_with_settings(&worktree, claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        assert_eq!(skills[0].name, "local-copy");
+        assert_eq!(skills[0].path, local_skill);
+
+        let fallback =
+            scan_skills_with_settings(&elsewhere, claude.path(), codex.path(), settings.path());
+        assert_eq!(fallback.len(), 1, "{fallback:?}");
+        assert_eq!(fallback[0].name, "user-copy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_project_path_record_stays_lexical() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        let alias = root.path().join("main-alias");
+        std::os::unix::fs::symlink(&main, &alias).unwrap();
+
+        let alias_plugin = root.path().join("plugin-alias");
+        let user_plugin = root.path().join("plugin-user");
+        skill_with_description(&alias_plugin.join("skills"), "alias-copy", "alias copy");
+        skill_with_description(&user_plugin.join("skills"), "user-copy", "user copy");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [
+                        {
+                            "scope": "project",
+                            "projectPath": alias.to_str().unwrap(),
+                            "installPath": alias_plugin.to_str().unwrap()
+                        },
+                        {"scope": "user", "installPath": user_plugin.to_str().unwrap()}
+                    ]
+                }
+            }),
+        );
+
+        let skills = scan_skills_with_settings(&main, claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        assert_eq!(skills[0].name, "user-copy");
+    }
+
+    #[test]
+    fn plugin_repository_root_rejects_untrusted_worktree_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        let good_worktree = root.path().join("good-worktree");
+        let good_git_directory = linked_worktree_fixture(&main, &good_worktree, "good");
+        std::fs::write(
+            good_worktree.join(".git"),
+            format!("gitdir: {}\r\n", good_git_directory.display()),
+        )
+        .unwrap();
+        assert_eq!(plugin_repository_root(&good_worktree), Some(main.clone()));
+
+        let misplaced_git_directory = main.join(".git").join("other").join("fixture");
+        let misplaced_worktree = root.path().join("misplaced-worktree");
+        std::fs::create_dir_all(&misplaced_git_directory).unwrap();
+        std::fs::create_dir_all(&misplaced_worktree).unwrap();
+        std::fs::write(
+            misplaced_worktree.join(".git"),
+            format!("gitdir: {}\n", misplaced_git_directory.display()),
+        )
+        .unwrap();
+        std::fs::write(misplaced_git_directory.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            misplaced_git_directory.join("gitdir"),
+            misplaced_worktree.join(".git").display().to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_repository_root(&misplaced_worktree),
+            Some(misplaced_worktree.clone())
+        );
+
+        let mismatched_git_directory = main.join(".git").join("worktrees").join("mismatch");
+        let mismatched_worktree = root.path().join("mismatched-worktree");
+        let other_worktree = root.path().join("other-worktree");
+        std::fs::create_dir_all(&mismatched_git_directory).unwrap();
+        std::fs::create_dir_all(&mismatched_worktree).unwrap();
+        std::fs::create_dir_all(&other_worktree).unwrap();
+        std::fs::write(other_worktree.join(".git"), "gitdir: elsewhere\n").unwrap();
+        std::fs::write(
+            mismatched_worktree.join(".git"),
+            format!("gitdir: {}\n", mismatched_git_directory.display()),
+        )
+        .unwrap();
+        std::fs::write(mismatched_git_directory.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            mismatched_git_directory.join("gitdir"),
+            other_worktree.join(".git").display().to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_repository_root(&mismatched_worktree),
+            Some(mismatched_worktree.clone())
+        );
+
+        let missing_backlink_directory = main.join(".git").join("worktrees").join("missing");
+        let missing_backlink_worktree = root.path().join("missing-backlink-worktree");
+        std::fs::create_dir_all(&missing_backlink_directory).unwrap();
+        std::fs::create_dir_all(&missing_backlink_worktree).unwrap();
+        std::fs::write(
+            missing_backlink_worktree.join(".git"),
+            format!("gitdir: {}\n", missing_backlink_directory.display()),
+        )
+        .unwrap();
+        std::fs::write(missing_backlink_directory.join("commondir"), "../..\n").unwrap();
+        assert_eq!(
+            plugin_repository_root(&missing_backlink_worktree),
+            Some(missing_backlink_worktree.clone())
+        );
+
+        let bare_container = root.path().join("bare-container");
+        std::fs::create_dir_all(bare_container.join(".bare")).unwrap();
+        std::fs::write(bare_container.join(".git"), "gitdir: ./.bare\n").unwrap();
+        assert_eq!(
+            plugin_repository_root(&bare_container),
+            Some(bare_container.clone())
+        );
+
+        let common_directory = root.path().join("common-directory");
+        let custom_git_directory = common_directory.join("worktrees").join("fixture");
+        let custom_worktree = root.path().join("custom-worktree");
+        std::fs::create_dir_all(&custom_git_directory).unwrap();
+        std::fs::create_dir_all(&custom_worktree).unwrap();
+        std::fs::write(
+            custom_worktree.join(".git"),
+            "gitdir: ../common-directory/worktrees/fixture\n",
+        )
+        .unwrap();
+        std::fs::write(custom_git_directory.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            custom_git_directory.join("gitdir"),
+            custom_worktree.join(".git").display().to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            plugin_repository_root(&custom_worktree),
+            Some(common_directory)
+        );
+    }
+
+    #[test]
+    fn relative_plugin_install_paths_resolve_against_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("workspace");
+        let plugin = cwd.join("plugins").join("demo");
+        let installed_skill =
+            skill_with_description(&plugin.join("skills"), "relative-copy", "relative copy");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": "plugins/demo"
+                    }]
+                }
+            }),
+        );
+
+        let skills = scan_skills_with_settings(&cwd, claude.path(), codex.path(), settings.path());
+        assert_eq!(skills.len(), 1, "{skills:?}");
+        assert_eq!(skills[0].name, "relative-copy");
+        assert_eq!(skills[0].path, installed_skill);
     }
 
     #[test]

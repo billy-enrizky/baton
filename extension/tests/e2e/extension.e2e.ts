@@ -3650,6 +3650,74 @@ try {
   await flowchartToggle.click();
   await flowchartBlock.locator("[data-mermaid-diagram] svg").waitFor({ timeout: 5000 });
 
+  // The expanded diagram viewer: the whole window fits the diagram, the
+  // toolbar and keyboard zoom it, Escape returns focus, and the empty stage
+  // closes it.
+  const expandDiagram = flowchartBlock.locator("[data-action='expand-mermaid']");
+  await expandDiagram.waitFor({ timeout: 5000 });
+  await expandDiagram.click();
+  const diagramViewer = workspace.locator("[data-diagram-viewer]");
+  await diagramViewer.waitFor({ timeout: 5000 });
+  if ((await diagramViewer.getAttribute("role")) !== "dialog") {
+    throw new Error("diagram viewer did not open as a dialog");
+  }
+  if ((await diagramViewer.locator("[data-diagram-content] svg .pele-node").count()) < 3) {
+    throw new Error("expanded diagram viewer did not carry the drawn nodes");
+  }
+  if (!(await diagramViewer.locator("[data-diagram-title]").textContent())?.includes("flowchart")) {
+    throw new Error("diagram viewer title did not name the diagram type");
+  }
+  const diagramZoom = diagramViewer.locator("[data-diagram-zoom]");
+  if ((await diagramZoom.textContent()) !== "100%") {
+    throw new Error(`diagram viewer should open fitted: ${await diagramZoom.textContent()}`);
+  }
+  const diagramFrameWidth = () =>
+    diagramViewer
+      .locator("[data-diagram-frame]")
+      .evaluate((frame) => frame.getBoundingClientRect().width);
+  const fittedDiagramWidth = await diagramFrameWidth();
+  await diagramViewer.locator("[data-action='diagram-zoom-in']").click();
+  if ((await diagramZoom.textContent()) !== "125%") {
+    throw new Error(`diagram zoom in did not step to 125%: ${await diagramZoom.textContent()}`);
+  }
+  const zoomedDiagramWidth = await diagramFrameWidth();
+  if (!(zoomedDiagramWidth > fittedDiagramWidth)) {
+    throw new Error(
+      `diagram viewer frame did not grow on zoom: ${fittedDiagramWidth} -> ${zoomedDiagramWidth}`,
+    );
+  }
+  await diagramViewer.locator("[data-action='diagram-fit']").click();
+  if ((await diagramZoom.textContent()) !== "100%") {
+    throw new Error(`diagram fit did not return to 100%: ${await diagramZoom.textContent()}`);
+  }
+  await diagramViewer.locator("[data-action='diagram-zoom-in']").focus();
+  await workspace.keyboard.press("=");
+  if ((await diagramZoom.textContent()) !== "125%") {
+    throw new Error(`diagram keyboard zoom did not step to 125%: ${await diagramZoom.textContent()}`);
+  }
+  await workspace.keyboard.press("0");
+  if ((await diagramZoom.textContent()) !== "100%") {
+    throw new Error(`diagram keyboard fit did not return to 100%: ${await diagramZoom.textContent()}`);
+  }
+  if (process.env.BATON_E2E_DIAGRAM_VIEWER_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await workspace.screenshot({ path: process.env.BATON_E2E_DIAGRAM_VIEWER_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.keyboard.press("Escape");
+  await diagramViewer.waitFor({ state: "detached", timeout: 5000 });
+  const focusAfterViewer = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-action") ?? "",
+  );
+  if (focusAfterViewer !== "expand-mermaid") {
+    throw new Error(`diagram viewer did not return focus to the expand button: ${focusAfterViewer}`);
+  }
+  await flowchartBlock.locator("[data-mermaid-diagram]").click();
+  await diagramViewer.waitFor({ timeout: 5000 });
+  await diagramViewer.locator("[data-diagram-stage]").click({ position: { x: 4, y: 4 } });
+  await diagramViewer.waitFor({ state: "detached", timeout: 5000 });
+
   const sequenceBlock = mermaidBlocks.nth(1);
   await sequenceBlock.locator("[data-mermaid-diagram] svg").waitFor({ timeout: 30000 });
   await workspace.waitForFunction(

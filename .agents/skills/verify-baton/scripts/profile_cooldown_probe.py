@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Prove /profile skips a cooling profile and /new advances past it."""
+"""Prove /profile skips a cooling profile, /new advances past it, and an early
+reset snapshot clears the stored cooldown."""
 
 from __future__ import annotations
 
@@ -30,6 +31,51 @@ CONFIG = {
 }
 
 
+FAKE_CODEX = r'''#!/usr/bin/env python3
+import json
+import sys
+import time
+
+if "app-server" not in sys.argv:
+    print("codex 0.0.0")
+    sys.exit(0)
+
+
+def send(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+
+
+for line in sys.stdin:
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = frame.get("method")
+    request_id = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "account/rateLimits/read":
+        snapshot = {
+            "primary": {
+                "usedPercent": 20,
+                "windowDurationMins": 300,
+                "resetsAt": int(time.time()) + 3 * 3600,
+            }
+        }
+        send({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "rateLimits": snapshot,
+                "rateLimitsByLimitId": {"codex": snapshot},
+            },
+        })
+    elif request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+'''
+
+
 def write_config(home: Path) -> Path:
     path = home / "config.json"
     path.write_text(json.dumps(CONFIG, indent=2) + "\n")
@@ -46,6 +92,8 @@ def run_tui(
     expect: list[str],
     evidence_dir: Path,
     escape_after: bool = False,
+    reject: list[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[dict, Path]:
     output = subprocess.run(
         [
@@ -65,6 +113,7 @@ def run_tui(
             command,
             *sum((["--key", key] for key in keys), []),
             *sum((["--expect", value] for value in expect), []),
+            *sum((["--reject", value] for value in (reject or [])), []),
             *(["--after-escape"] if escape_after else []),
             "--evidence-dir",
             str(evidence_dir),
@@ -72,6 +121,7 @@ def run_tui(
         capture_output=True,
         text=True,
         timeout=30,
+        env=env,
     )
     if output.returncode != 0:
         raise RuntimeError(output.stdout + output.stderr)
@@ -201,6 +251,65 @@ def main() -> int:
             "cooling; using personal for new threads" in cli.stdout
             and cli_config.get("activeProfiles", {}).get("codex") == "personal"
         )
+
+        # An early reset snapshot clears the stale cooldown row. Clear the
+        # thread pin that /profile set above so the thread follows the active
+        # work profile again.
+        write_config(home)
+        connection = sqlite3.connect(home / "baton.sqlite")
+        connection.execute("DELETE FROM thread_profiles WHERE thread_id = ?", (thread_id,))
+        connection.commit()
+        connection.close()
+        fake_bin = root / "bin"
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        fake_codex = fake_bin / "codex"
+        fake_codex.write_text(FAKE_CODEX)
+        fake_codex.chmod(0o755)
+        codex_home = root / "codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        probe_env = {
+            **os.environ,
+            "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            "CODEX_HOME": str(codex_home),
+        }
+        for key_name in ("CODEX_API_KEY", "OPENAI_API_KEY"):
+            probe_env.pop(key_name, None)
+        limits, limits_evidence = run_tui(
+            binary,
+            home,
+            project,
+            thread_id,
+            "/limits",
+            ["wait:1.5"],
+            ["20% used"],
+            Path(args.evidence_dir),
+            escape_after=True,
+            env=probe_env,
+        )
+        evidence_paths.append(str(limits_evidence))
+        connection = sqlite3.connect(home / "baton.sqlite")
+        remaining = connection.execute(
+            "SELECT COUNT(*) FROM profile_cooldowns WHERE provider = 'codex' AND profile = 'work'"
+        ).fetchone()[0]
+        connection.close()
+        checks["early reset cleared the stored cooldown"] = (
+            limits["passed"] and remaining == 0
+        )
+
+        cleared, cleared_evidence = run_tui(
+            binary,
+            home,
+            project,
+            thread_id,
+            "/profile codex",
+            [],
+            ["personal"],
+            Path(args.evidence_dir),
+            escape_after=True,
+            reject=["cooling"],
+        )
+        evidence_paths.append(str(cleared_evidence))
+        checks["picker no longer marks the profile cooling"] = cleared["passed"]
     except Exception as failure:
         error = str(failure)
     finally:
@@ -213,7 +322,7 @@ def main() -> int:
         "error": error,
         "tui_evidence": evidence_paths,
         "binary": binary_identity(binary),
-        "passed": error is None and len(checks) == 4 and all(checks.values()),
+        "passed": error is None and len(checks) == 6 and all(checks.values()),
         "evidence": str(evidence),
     }
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

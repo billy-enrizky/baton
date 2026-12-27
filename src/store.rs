@@ -5601,6 +5601,48 @@ impl BatonStore {
             .map_err(Into::into)
     }
 
+    /// The whole cooldown row for one profile and native binding, including
+    /// the instant the row was written, which reconciliation compares with a
+    /// snapshot's `reported_at`.
+    pub fn get_profile_cooldown_row_for(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        codex_profile_digest: Option<&str>,
+    ) -> Result<Option<ProfileCooldownRow>> {
+        self.db
+            .query_row(
+                "SELECT until, updated_at, codex_profile_digest FROM profile_cooldowns WHERE provider = ? AND profile = ? AND codex_profile_digest IS ?",
+                params![provider.as_str(), profile, codex_profile_digest],
+                |row| {
+                    Ok(ProfileCooldownRow {
+                        provider,
+                        profile: profile.to_string(),
+                        until: row.get(0)?,
+                        updated_at: row.get(1)?,
+                        codex_profile_digest: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Removes the cooldown row for one profile and native binding. A row
+    /// recorded under another binding belongs to that binding and stays.
+    pub fn clear_profile_cooldown_for(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        codex_profile_digest: Option<&str>,
+    ) -> Result<()> {
+        self.write_execute(
+            "DELETE FROM profile_cooldowns WHERE provider = ? AND profile = ? AND codex_profile_digest IS ?",
+            params![provider.as_str(), profile, codex_profile_digest],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_profile_cooldown(&self, provider: ProviderId, profile: &str) -> Result<()> {
         self.write_execute(
             "DELETE FROM profile_cooldowns WHERE provider = ? AND profile = ?",
@@ -8263,7 +8305,10 @@ impl BatonStore {
             })
         };
         let rows = statement
-            .query_map(params![folded_query, cwd, limit, folded_query.is_ascii()], map)?
+            .query_map(
+                params![folded_query, cwd, limit, folded_query.is_ascii()],
+                map,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -14771,7 +14816,10 @@ CREATE TABLE audit_events (
             "the retired native session stays excluded from discovery"
         );
         assert!(keys.contains(&(ProviderId::Codex, "native-kept".to_string())));
-        assert_eq!(count_thread_rows(&store, "provider_sessions", &doomed.id), 0);
+        assert_eq!(
+            count_thread_rows(&store, "provider_sessions", &doomed.id),
+            0
+        );
         let tombstones: i64 = store
             .db
             .query_row(
@@ -16974,6 +17022,45 @@ CREATE TABLE audit_events (
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_digest_scoped_clear_leaves_another_binding_cooldown() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .set_profile_cooldown_for(
+                ProviderId::Codex,
+                "work",
+                Some("digest-a"),
+                "2026-12-30T18:00:00Z",
+            )
+            .unwrap();
+        let row = store
+            .get_profile_cooldown_row_for(ProviderId::Codex, "work", Some("digest-a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.until, "2026-12-30T18:00:00Z");
+        assert!(!row.updated_at.is_empty());
+        assert_eq!(row.codex_profile_digest.as_deref(), Some("digest-a"));
+        assert!(store
+            .get_profile_cooldown_row_for(ProviderId::Codex, "work", Some("digest-b"))
+            .unwrap()
+            .is_none());
+
+        store
+            .clear_profile_cooldown_for(ProviderId::Codex, "work", Some("digest-b"))
+            .unwrap();
+        assert!(store
+            .get_profile_cooldown_row_for(ProviderId::Codex, "work", Some("digest-a"))
+            .unwrap()
+            .is_some());
+        store
+            .clear_profile_cooldown_for(ProviderId::Codex, "work", Some("digest-a"))
+            .unwrap();
+        assert!(store
+            .get_profile_cooldown_row_for(ProviderId::Codex, "work", Some("digest-a"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

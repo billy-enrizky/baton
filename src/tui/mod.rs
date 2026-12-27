@@ -12339,11 +12339,7 @@ fn delete_confirmation_width(running: bool, thread_id: &str, title: &str) -> usi
 /// it. Deleting that thread, or a source whose saved side chats include it,
 /// would leave those rows behind. The check runs before confirmation and
 /// again at the store call, in case a shell starts while a delete waits.
-fn shell_blocks_delete(
-    state: &TuiState,
-    store: &Arc<Mutex<BatonStore>>,
-    target_id: &str,
-) -> bool {
+fn shell_blocks_delete(state: &TuiState, store: &Arc<Mutex<BatonStore>>, target_id: &str) -> bool {
     if !state.shell_running {
         return false;
     }
@@ -12657,8 +12653,7 @@ fn perform_delete_thread(
         }
         crate::store::DeleteOutcome::NotFound => {
             let active = state.thread.id == target_id;
-            let started_fresh =
-                leave_deleted_threads(state, store, &[target_id.to_string()]);
+            let started_fresh = leave_deleted_threads(state, store, &[target_id.to_string()]);
             state.notice = Some(if active && started_fresh {
                 format!("{title} was already gone. Started a new thread.")
             } else {
@@ -27291,10 +27286,19 @@ fn record_profile_cooldown(
     show_notice: bool,
 ) {
     let now = chrono::Utc::now();
+    let profile = profile.unwrap_or("");
     let Some(until) = limit_cooldown_after(info, now.timestamp()) else {
+        reconcile_profile_cooldown(
+            state,
+            provider,
+            profile,
+            codex_profile_digest,
+            info,
+            now,
+            show_notice,
+        );
         return;
     };
-    let profile = profile.unwrap_or("");
     let Some(until_at) = chrono::DateTime::from_timestamp(until, 0) else {
         return;
     };
@@ -27338,6 +27342,57 @@ fn record_profile_cooldown(
     state.notice = Some(format!(
         "{provider} profile {label} cooling | {}",
         reset.trim_start_matches(" | ")
+    ));
+}
+
+/// A snapshot with no reached window can still prove a stored cooldown stale:
+/// when the provider reset the window early, the new reset moved past the
+/// stored deadline by the renewal margin and the profile is usable again.
+fn reconcile_profile_cooldown(
+    state: &mut TuiState,
+    provider: ProviderId,
+    profile: &str,
+    codex_profile_digest: Option<&str>,
+    info: &crate::types::RateLimitInfo,
+    now: chrono::DateTime<chrono::Utc>,
+    show_notice: bool,
+) {
+    let row = match state.store.lock() {
+        Ok(guard) => guard
+            .get_profile_cooldown_row_for(provider, profile, codex_profile_digest)
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    };
+    let Some(row) = row else {
+        return;
+    };
+    let Some(until) = crate::snooze::parse_timestamp(&row.until) else {
+        return;
+    };
+    let now_ts = now.timestamp();
+    if until.timestamp() <= now_ts
+        || !crate::profile_cooldown::snapshot_is_newer(&info.reported_at, &row.updated_at)
+        || !crate::profile_cooldown::snapshot_renews_cooldown(info, until.timestamp(), now_ts)
+    {
+        return;
+    }
+    let cleared = match state.store.lock() {
+        Ok(guard) => guard
+            .clear_profile_cooldown_for(provider, profile, codex_profile_digest)
+            .is_ok(),
+        Err(_) => false,
+    };
+    if !cleared || !show_notice {
+        return;
+    }
+    let label = if profile.is_empty() {
+        "default"
+    } else {
+        profile
+    };
+    state.notice = Some(format!(
+        "{provider} profile {label} is usable again | reset earlier than expected"
     ));
 }
 
@@ -82693,6 +82748,187 @@ exit 1
         assert!(notice.contains("in 1h"), "{notice}");
     }
 
+    fn room_rate_limits(reset: i64) -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: Some(crate::types::RateLimitWindow {
+                used_percent: 20,
+                window_duration_mins: Some(300),
+                resets_at: Some(reset),
+            }),
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }
+    }
+
+    #[test]
+    fn an_early_reset_snapshot_clears_the_stored_cooldown() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &later)
+            .unwrap();
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(room_rate_limits(now + 3 * 3600)),
+                profile: TurnProfileSnapshot::Unspecified,
+                codex_profile_digest: None,
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert!(
+            rows.is_empty(),
+            "the early reset cleared the stale cooldown"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("usable again"), "{notice}");
+    }
+
+    #[test]
+    fn a_room_snapshot_inside_the_margin_keeps_the_stored_cooldown() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &later)
+            .unwrap();
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(room_rate_limits(now + 2 * 3600 + 300)),
+                profile: TurnProfileSnapshot::Unspecified,
+                codex_profile_digest: None,
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].until, later,
+            "a reset inside the margin cannot clear it"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_older_than_the_cooldown_row_does_not_clear_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &later)
+            .unwrap();
+        let mut info = room_rate_limits(now + 3 * 3600);
+        info.reported_at = (chrono::Utc::now() - chrono::Duration::minutes(5))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(info),
+                profile: TurnProfileSnapshot::Unspecified,
+                codex_profile_digest: None,
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].until, later, "a stale reading cannot clear it");
+    }
+
+    #[test]
+    fn a_reached_window_still_extends_when_another_window_reports_room() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &later)
+            .unwrap();
+        let mut info = reached_rate_limits(now + 900);
+        info.secondary = Some(crate::types::RateLimitWindow {
+            used_percent: 10,
+            window_duration_mins: Some(10_080),
+            resets_at: Some(now + 3 * 3600),
+        });
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(info),
+                profile: TurnProfileSnapshot::Unspecified,
+                codex_profile_digest: None,
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].until, later,
+            "a reached window keeps the later stored deadline"
+        );
+    }
+
     #[test]
     fn a_rate_limit_response_cools_the_profile_it_queried() {
         let home = tempfile::tempdir().unwrap();
@@ -92202,7 +92438,11 @@ exit 1
         let excerpts = find("/find résumé");
         assert_eq!(excerpts.len(), 2, "{excerpts:?}");
 
-        assert_eq!(find("/find ทำ").len(), 1, "composed Thai finds decomposed text");
+        assert_eq!(
+            find("/find ทำ").len(),
+            1,
+            "composed Thai finds decomposed text"
+        );
         assert_eq!(find("/find ක්‍ය").len(), 1, "Sinhala conjunct");
         assert_eq!(find("/find οδοσ").len(), 1, "Greek final sigma folds");
         assert_eq!(find("/find straße").len(), 1, "sharp s expands");

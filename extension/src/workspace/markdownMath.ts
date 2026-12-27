@@ -20,6 +20,13 @@ export type PreparedMarkdownMath = {
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*(.*)$/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const BLOCKQUOTE_LINE = /^( {0,3}(?:> ?)+)(.*)$/;
+const REFERENCE_DEFINITION = /^(?: {0,3}> ?)* {0,3}\[([^\]]+)\]:/;
+const CODE_ELEMENTS = new Set(["code", "pre", "kbd", "samp", "textarea"]);
+const LINK_SCAN_BUDGET = 250_000;
+const DELIMITER_SCAN_BUDGET = 250_000;
+
+type ScanBudget = { remaining: number };
+type ScanBudgets = { link: ScanBudget; delimiter: ScanBudget };
 
 export function mayContainMath(text: string): boolean {
   if (text.includes("\\(") || text.includes("\\[")) return true;
@@ -56,8 +63,9 @@ export function prepareMarkdownMath(text: string): PreparedMarkdownMath {
   if (!mayContainMath(text)) return { text, tokens: [], expressions: [] };
   const expressions: MarkdownMathExpression[] = [];
   const tokens: string[] = [];
+  const decoded = decodeNumericCharacterReferences(text);
   let prefix = "\uE000BATONMATH";
-  while (text.includes(prefix)) prefix += "X";
+  while (text.includes(prefix) || decoded.includes(prefix)) prefix += "X";
   const add: AddMath = (tex, display) => {
     const normalized = tex.trim();
     if (
@@ -73,17 +81,53 @@ export function prepareMarkdownMath(text: string): PreparedMarkdownMath {
     tokens.push(token);
     return token;
   };
+  const references = collectReferenceLabels(text);
+  const budgets: ScanBudgets = {
+    link: { remaining: LINK_SCAN_BUDGET },
+    delimiter: { remaining: DELIMITER_SCAN_BUDGET },
+  };
 
-  return { text: transformMathText(text, add), tokens, expressions };
+  return { text: transformMathText(text, add, references, budgets), tokens, expressions };
 }
 
-function transformMathText(text: string, add: AddMath): string {
+function decodeNumericCharacterReferences(text: string): string {
+  return text.replace(
+    /&#(?:[xX]([0-9a-fA-F]+)|(\d+));?/g,
+    (match, hex: string | undefined, decimal: string | undefined) => {
+      const code = hex !== undefined ? Number.parseInt(hex, 16) : Number.parseInt(decimal ?? "", 10);
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return match;
+      return String.fromCodePoint(code);
+    },
+  );
+}
+
+function normalizeReferenceLabel(label: string): string {
+  return label.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function collectReferenceLabels(text: string): Set<string> {
+  const labels = new Set<string>();
+  for (const line of text.split("\n")) {
+    const match = REFERENCE_DEFINITION.exec(line);
+    if (!match) continue;
+    const label = normalizeReferenceLabel(match[1] ?? "");
+    if (label) labels.add(label);
+  }
+  return labels;
+}
+
+function transformMathText(
+  text: string,
+  add: AddMath,
+  references: ReadonlySet<string>,
+  budgets: ScanBudgets,
+): string {
   const lines = text.split("\n");
   const out: string[] = [];
   let prose: string[] = [];
   const flush = () => {
     if (prose.length === 0) return;
-    out.push(scanInlineMath(prose.join("\n"), add));
+    out.push(scanInlineMath(prose.join("\n"), add, references, budgets));
     prose = [];
   };
 
@@ -103,7 +147,7 @@ function transformMathText(text: string, add: AddMath): string {
         inner.push(candidate.slice(quoteContentStart(candidate, depth)));
         next += 1;
       }
-      const transformed = transformMathText(inner.join("\n"), add).split("\n");
+      const transformed = transformMathText(inner.join("\n"), add, references, budgets).split("\n");
       for (const innerLine of transformed) {
         out.push(innerLine ? `${quotePrefix}${innerLine}` : quotePrefix.trimEnd());
       }
@@ -131,7 +175,8 @@ function transformMathText(text: string, add: AddMath): string {
       closing += 1;
     }
     if (!closed) {
-      for (let index = i; index < lines.length; index += 1) prose.push(lines[index] ?? "");
+      flush();
+      for (let index = i; index < lines.length; index += 1) out.push(lines[index] ?? "");
       i = lines.length;
       break;
     }
@@ -145,7 +190,8 @@ function transformMathText(text: string, add: AddMath): string {
         continue;
       }
     }
-    for (let index = i; index <= closing; index += 1) prose.push(lines[index] ?? "");
+    flush();
+    for (let index = i; index <= closing; index += 1) out.push(lines[index] ?? "");
     i = closing + 1;
   }
   flush();
@@ -158,14 +204,76 @@ export function restoreMarkdownMath(
   expressions: MarkdownMathExpression[],
 ): string {
   if (tokens.length === 0) return html;
-  let output = html;
+  const replacements = new Map<string, { html: string; text: string }>();
   for (let index = 0; index < tokens.length; index += 1) {
-    const expression = expressions[index];
     const token = tokens[index];
-    if (!expression || !token) continue;
-    output = output.split(token).join(mathPlaceholderHtml(expression, index));
+    const expression = expressions[index];
+    if (!token || !expression) continue;
+    replacements.set(token, {
+      html: mathPlaceholderHtml(expression, index),
+      text: escapeHtml(expression.tex),
+    });
+  }
+  if (replacements.size === 0) return html;
+
+  let output = "";
+  let index = 0;
+  let codeDepth = 0;
+  while (index < html.length) {
+    const tagStart = html.indexOf("<", index);
+    const textEnd = tagStart < 0 ? html.length : tagStart;
+    if (textEnd > index) {
+      const text = html.slice(index, textEnd);
+      output += codeDepth > 0 ? text : replaceMathTokens(text, replacements, "html");
+      index = textEnd;
+      continue;
+    }
+    const tagEnd = findTagEnd(html, index);
+    if (tagEnd < 0) {
+      output += html.slice(index);
+      break;
+    }
+    const tag = html.slice(index, tagEnd + 1);
+    output += replaceMathTokens(tag, replacements, "text");
+    const name = /^<(\/?)\s*([a-zA-Z][a-zA-Z0-9-]*)/.exec(tag);
+    if (name) {
+      const tagName = (name[2] ?? "").toLowerCase();
+      if (CODE_ELEMENTS.has(tagName)) {
+        if (name[1] === "/") codeDepth = Math.max(0, codeDepth - 1);
+        else if (!tag.endsWith("/>")) codeDepth += 1;
+      }
+    }
+    index = tagEnd + 1;
   }
   return output;
+}
+
+function findTagEnd(html: string, start: number): number {
+  let quote: string | null = null;
+  for (let index = start + 1; index < html.length; index += 1) {
+    const character = html[index];
+    if (quote) {
+      if (character === quote) quote = null;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (character === ">") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function replaceMathTokens(
+  segment: string,
+  replacements: ReadonlyMap<string, { html: string; text: string }>,
+  style: "html" | "text",
+): string {
+  let result = segment;
+  for (const [token, replacement] of replacements) {
+    if (!result.includes(token)) continue;
+    result = result.split(token).join(style === "html" ? replacement.html : replacement.text);
+  }
+  return result;
 }
 
 function mathPlaceholderHtml(expression: MarkdownMathExpression, index: number): string {
@@ -204,14 +312,19 @@ function escapeHtml(text: string): string {
   });
 }
 
-function scanInlineMath(text: string, add: AddMath): string {
+function scanInlineMath(
+  text: string,
+  add: AddMath,
+  references: ReadonlySet<string>,
+  budgets: ScanBudgets,
+): string {
   const out: string[] = [];
   let index = 0;
   while (index < text.length) {
     const character = text[index] ?? "";
     if (character === "`") {
       const run = runLength(text, index, "`");
-      const close = findBacktickClose(text, index + run, run);
+      const close = findBacktickClose(text, index + run, run, budgets.delimiter);
       const end = close >= 0 ? close + run : index + run;
       out.push(text.slice(index, end));
       index = end;
@@ -226,18 +339,30 @@ function scanInlineMath(text: string, add: AddMath): string {
       }
     }
     if (character === "!" && text[index + 1] === "[") {
-      const end = skipLink(text, index + 1);
+      const end = skipLink(text, index + 1, budgets.link);
       if (end > 0) {
         out.push(text.slice(index, end));
         index = end;
         continue;
       }
+      const reference = skipReferenceLabel(text, index + 1, references, budgets.link);
+      if (reference > 0) {
+        out.push(text.slice(index, reference));
+        index = reference;
+        continue;
+      }
     }
     if (character === "[") {
-      const end = skipLink(text, index);
+      const end = skipLink(text, index, budgets.link);
       if (end > 0) {
         out.push(text.slice(index, end));
         index = end;
+        continue;
+      }
+      const reference = skipReferenceLabel(text, index, references, budgets.link);
+      if (reference > 0) {
+        out.push(text.slice(index, reference));
+        index = reference;
         continue;
       }
     }
@@ -245,7 +370,7 @@ function scanInlineMath(text: string, add: AddMath): string {
       const next = text[index + 1];
       if (next === "(" || next === "[") {
         const display = next === "[";
-        const close = findBackslashCloser(text, index + 2, display ? "]" : ")", !display);
+        const close = findBackslashCloser(text, index + 2, display ? "]" : ")", !display, budgets.delimiter);
         if (close >= 0) {
           const tex = text.slice(index + 2, close);
           if (tex.trim() && !(display && isCitationBracketMath(tex))) {
@@ -265,7 +390,7 @@ function scanInlineMath(text: string, add: AddMath): string {
     if (character === "$") {
       const run = runLength(text, index, "$");
       if (run >= 2) {
-        const close = findDollarRun(text, index + run, run, false, false);
+        const close = findDollarRun(text, index + run, run, false, false, budgets.delimiter);
         if (close >= 0) {
           const tex = text.slice(index + run, close);
           if (tex.trim()) {
@@ -288,7 +413,7 @@ function scanInlineMath(text: string, add: AddMath): string {
         index += 1;
         continue;
       }
-      const close = findDollarRun(text, index + 1, 1, true, true);
+      const close = findDollarRun(text, index + 1, 1, true, true, budgets.delimiter);
       if (close >= 0) {
         const tex = text.slice(index + 1, close);
         const closePrevious = text[close - 1];
@@ -322,8 +447,14 @@ function runLength(text: string, start: number, character: string): number {
   return length;
 }
 
-function findBacktickClose(text: string, from: number, size: number): number {
+function findBacktickClose(
+  text: string,
+  from: number,
+  size: number,
+  budget: ScanBudget,
+): number {
   for (let index = from; index < text.length; index += 1) {
+    if (!spendBudget(budget)) return -1;
     if (text[index] !== "`") continue;
     const run = runLength(text, index, "`");
     if (run === size) return index;
@@ -332,14 +463,21 @@ function findBacktickClose(text: string, from: number, size: number): number {
   return -1;
 }
 
+function spendBudget(budget: ScanBudget): boolean {
+  budget.remaining -= 1;
+  return budget.remaining > 0;
+}
+
 function findDollarRun(
   text: string,
   from: number,
   size: number,
   singleLine: boolean,
   stopAtBacktick: boolean,
+  budget: ScanBudget,
 ): number {
   for (let index = from; index < text.length; index += 1) {
+    if (!spendBudget(budget)) return -1;
     const character = text[index] ?? "";
     if (singleLine && (character === "\n" || character === "\r")) return -1;
     if (stopAtBacktick && character === "`") return -1;
@@ -360,8 +498,10 @@ function findBackslashCloser(
   from: number,
   close: string,
   singleLine: boolean,
+  budget: ScanBudget,
 ): number {
   for (let index = from; index < text.length; index += 1) {
+    if (!spendBudget(budget)) return -1;
     const character = text[index] ?? "";
     if (singleLine && (character === "\n" || character === "\r")) return -1;
     if (character === "`") return -1;
@@ -372,24 +512,38 @@ function findBackslashCloser(
   return -1;
 }
 
-function skipLink(text: string, labelStart: number): number {
-  const labelEnd = findMatchingBracket(text, labelStart);
+function skipLink(text: string, labelStart: number, budget: ScanBudget): number {
+  const labelEnd = findMatchingBracket(text, labelStart, budget);
   if (labelEnd < 0) return -1;
   const tail = text[labelEnd + 1];
   if (tail === "(") {
-    const close = findMatchingParen(text, labelEnd + 1);
+    const close = findMatchingParen(text, labelEnd + 1, budget);
     return close >= 0 ? close + 1 : labelEnd + 1;
   }
   if (tail === "[") {
-    const close = findMatchingBracket(text, labelEnd + 1);
+    const close = findMatchingBracket(text, labelEnd + 1, budget);
     return close >= 0 ? close + 1 : labelEnd + 1;
   }
   return -1;
 }
 
-function findMatchingBracket(text: string, start: number): number {
+function skipReferenceLabel(
+  text: string,
+  labelStart: number,
+  references: ReadonlySet<string>,
+  budget: ScanBudget,
+): number {
+  if (references.size === 0) return -1;
+  const labelEnd = findMatchingBracket(text, labelStart, budget);
+  if (labelEnd < 0) return -1;
+  const label = normalizeReferenceLabel(text.slice(labelStart + 1, labelEnd));
+  return label && references.has(label) ? labelEnd + 1 : -1;
+}
+
+function findMatchingBracket(text: string, start: number, budget: ScanBudget): number {
   let depth = 0;
   for (let index = start; index < text.length; index += 1) {
+    if (!spendBudget(budget)) return -1;
     const character = text[index] ?? "";
     if (character === "\\") {
       index += 1;
@@ -397,7 +551,7 @@ function findMatchingBracket(text: string, start: number): number {
     }
     if (character === "`") {
       const run = runLength(text, index, "`");
-      const close = findBacktickClose(text, index + run, run);
+      const close = findBacktickClose(text, index + run, run, budget);
       if (close >= 0) {
         index = close + run - 1;
         continue;
@@ -413,9 +567,10 @@ function findMatchingBracket(text: string, start: number): number {
   return -1;
 }
 
-function findMatchingParen(text: string, start: number): number {
+function findMatchingParen(text: string, start: number, budget: ScanBudget): number {
   let depth = 0;
   for (let index = start; index < text.length; index += 1) {
+    if (!spendBudget(budget)) return -1;
     const character = text[index] ?? "";
     if (character === "\\") {
       index += 1;

@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import katex from "katex";
 import { JSDOM } from "jsdom";
 import { renderMarkdown } from "../src/workspace/markdown";
+import { prepareMarkdownMath } from "../src/workspace/markdownMath";
 import {
   MARKDOWN_MATH_KATEX_SETTINGS,
   typesetMathInElement,
@@ -184,6 +185,57 @@ describe("markdown prose math parsing", () => {
     expect(unclosed).toContain("<blockquote>");
   });
 
+  test("restores table header math in the cell and keeps attribute labels plain", () => {
+    const html = renderMarkdown("| $x^2$ | Value |\n| --- | --- |\n| 42 | 7 |", sanitize);
+    expect(mathSources(html)).toEqual(["x^2"]);
+    const host = document.createElement("div");
+    host.innerHTML = html;
+    const header = host.querySelector("th");
+    expect(header?.querySelector("[data-baton-math]")).not.toBeNull();
+    const cells = Array.from(host.querySelectorAll("td"));
+    expect(cells[0]?.textContent).toBe("42");
+    expect(cells[0]?.querySelector("[data-baton-math]")).toBeNull();
+    expect(cells[0]?.getAttribute("data-label")).toBe("x^2");
+    expect(html).not.toContain('data-label="<span');
+    host.remove();
+  });
+
+  test("keeps ordinary and unclosed fences out of the math scanner", () => {
+    expect(mathSources(renderMarkdown("~~~\n$x$ and \\(y\\)\n~~~", sanitize))).toEqual([]);
+    expect(mathSources(renderMarkdown("```\n$x$", sanitize))).toEqual([]);
+    expect(mathSources(renderMarkdown("~~~text\n$a$\n~~~", sanitize))).toEqual([]);
+    const mixed = renderMarkdown(
+      "Before $a$\n\n```ts\nconst x = \"$b$\";\n```\n\nAfter $c$",
+      sanitize,
+    );
+    expect(mathSources(mixed)).toEqual(["a", "c"]);
+  });
+
+  test("keeps shortcut reference links and their definitions intact", () => {
+    const html = renderMarkdown("See [$x$].\n\n[$x$]: https://example.test/", sanitize);
+    expect(mathSources(html)).toEqual([]);
+    expect(html).toContain('href="https://example.test/"');
+    expect(html).toContain(">$x$</a>");
+  });
+
+  test("does not let entity-encoded tokens collide with generated placeholders", () => {
+    const html = renderMarkdown("$x$ <code>&#xE000;BATONMATH0&#xE001;</code>", sanitize);
+    expect(mathSources(html)).toEqual(["x"]);
+    const host = document.createElement("div");
+    host.innerHTML = html;
+    const code = host.querySelector("code");
+    expect(code?.querySelector("[data-baton-math]")).toBeNull();
+    expect(code?.textContent).toBe("\uE000BATONMATH0\uE001");
+    host.remove();
+    const prose = renderMarkdown("&#xE000;BATONMATH0&#xE001; and $y$", sanitize);
+    expect(mathSources(prose)).toEqual(["y"]);
+  });
+
+  test("bounds link scanning on a long run of unmatched brackets", () => {
+    const prepared = prepareMarkdownMath(`${"[".repeat(65536)}$x$`);
+    expect(prepared.expressions.map((expression) => expression.tex)).toEqual(["x"]);
+  });
+
   test("strips model-authored math markers while keeping generated ones", () => {
     const spoofed = renderMarkdown(
       '<span class="md-math" data-baton-math="0" data-math-source="x">fake</span>',
@@ -299,6 +351,24 @@ describe("markdown prose math typesetting", () => {
     host.remove();
   });
 
+  test("keeps KaTeX's radical and cancel SVG inside the math allowlist", async () => {
+    const host = fixture("Root $\\sqrt{x}$ and $\\cancel{y}$.");
+    const count = await typesetMathInElement(host, async () => katex);
+    expect(count).toBe(2);
+    const spans = Array.from(host.querySelectorAll<HTMLElement>("[data-baton-math]"));
+    const radical = spans[0]?.querySelector("svg");
+    const cancel = spans[1]?.querySelector("svg");
+    expect(radical?.querySelector("path")).not.toBeNull();
+    expect(radical?.getAttribute("viewBox")).toBeTruthy();
+    expect(cancel?.querySelector("line")).not.toBeNull();
+    for (const span of spans) {
+      expect(span.querySelector("script")).toBeNull();
+      expect(span.querySelector("[href]")).toBeNull();
+      expect(span.querySelector("[src]")).toBeNull();
+    }
+    host.remove();
+  });
+
   test("sanitizes KaTeX output and uses bounded KaTeX settings", () => {
     expect(MARKDOWN_MATH_KATEX_SETTINGS).toEqual({
       trust: false,
@@ -316,5 +386,14 @@ describe("markdown prose math typesetting", () => {
     expect(clean).not.toContain("javascript:");
     expect(clean).toContain("<math");
     expect(clean).toContain("<mi>x</mi>");
+    const svg = sanitizeMathHtml(
+      '<span class="katex"><svg viewBox="0 0 10 10" onload="alert(1)"><path d="M0 0"/><script>alert(1)</script><a href="javascript:alert(1)">x</a></svg></span>',
+    );
+    expect(svg).toContain('<svg viewBox="0 0 10 10">');
+    expect(svg).toContain('<path d="M0 0">');
+    expect(svg).not.toContain("onload");
+    expect(svg).not.toContain("<script");
+    expect(svg).not.toContain("<a ");
+    expect(svg).not.toContain("href");
   });
 });

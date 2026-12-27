@@ -3897,6 +3897,7 @@ try {
       ),
       katex: article.querySelectorAll(".md-math--typeset .katex").length,
       katexHtml: article.querySelectorAll(".md-math--typeset .katex-html").length,
+      svgPath: article.querySelectorAll(".md-math--typeset svg path").length,
       mathml: article.querySelectorAll(".md-math--typeset .katex-mathml math").length,
       msup: article.querySelectorAll(".md-math--typeset msup").length,
       mfrac: article.querySelectorAll(".md-math--typeset mfrac").length,
@@ -3924,7 +3925,8 @@ try {
     proseMath.mathml !== 5 ||
     proseMath.msup < 1 ||
     proseMath.mfrac < 2 ||
-    proseMath.munderover < 1
+    proseMath.munderover < 1 ||
+    proseMath.svgPath < 1
   ) {
     throw new Error(`prose math did not typeset to KaTeX HTML and MathML: ${JSON.stringify(proseMath)}`);
   }

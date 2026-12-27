@@ -29,11 +29,23 @@ export const SANITIZE_OPTIONS: Config = {
 // scripts, links, images, and remote fetches forbidden.
 export const MATH_SANITIZE_OPTIONS: Config = {
   USE_PROFILES: { html: true, mathMl: true },
-  ADD_TAGS: ["semantics", "annotation"],
+  ADD_TAGS: ["semantics", "annotation", "svg", "path", "line"],
+  ADD_ATTR: [
+    "xmlns",
+    "width",
+    "height",
+    "viewBox",
+    "preserveAspectRatio",
+    "d",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "stroke-width",
+  ],
   FORBID_TAGS: [
     "style",
     "script",
-    "svg",
     "img",
     "image",
     "a",

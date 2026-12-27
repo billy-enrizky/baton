@@ -421,7 +421,7 @@ for line in sys.stdin:
                 "\\frac{a}{b}\n"
                 "$$\n\n"
                 "\\[\n"
-                "\\sum_{i=1}^{n} i\n"
+                "\\sum_{i=1}^{n} \\sqrt{i}\n"
                 "\\]\n\n"
                 "```math\n"
                 "\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n"

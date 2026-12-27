@@ -1249,12 +1249,17 @@ body {
   padding: 8px 0;
 }
 
+.tab-row {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
 .grant-list li span {
   overflow-wrap: anywhere;
 }
 
 .tab-title {
-  flex: 1;
+  flex: 1 1 120px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1418,6 +1423,60 @@ body {
   font: inherit;
 }
 
+.tab-select-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.tab-select-bar__all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.tab-select-bar__count {
+  opacity: 0.65;
+}
+
+.tab-select-bar button {
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tab-row__select {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.tab-edit {
+  display: flex;
+  flex: 1 1 200px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tab-edit input {
+  flex: 1 1 160px;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--canvas-text) 25%, transparent);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--canvas-text);
+  padding: 4px 8px;
+  font: inherit;
+}
+
 .local-import {
   margin-top: 16px;
 }
@@ -1466,7 +1525,15 @@ body {
 }
 
 .tab-row button.tab-title {
+  flex: 1 1 120px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
   text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 :root[data-theme="dark"] {

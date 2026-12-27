@@ -144,8 +144,13 @@ export async function readActiveTab(): Promise<Snapshot> {
 export type TabActionKind =
   | "open_url"
   | "open_search"
+  | "new_tab"
   | "close_tab"
+  | "close_tabs"
   | "close_tabs_matching"
+  | "focus_tab"
+  | "update_tab"
+  | "rename_tab"
   | "move_tab"
   | "pin_tab"
   | "mute_tab"
@@ -169,7 +174,34 @@ export type UndoResult = {
   muted?: boolean;
   reloaded?: boolean;
   ungrouped?: boolean;
+  focused?: boolean;
+  updated?: boolean;
+  renamed?: boolean;
 };
+
+/// A tab navigation target must be an ordinary web page. A bare host gets
+/// https, and script or data URLs are refused because tabs.update would run
+/// them as a page the user did not ask to open.
+export function normalizeTabUrl(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    // A colon after a word is a scheme unless it opens a port, as in
+    // localhost:3000, so only those two forms reach the URL parser.
+    if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(trimmed)) return null;
+    candidate = `https://${trimmed}`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.hostname) return null;
+  return parsed.toString();
+}
 
 const GROUP_COLORS = [
   "grey",
@@ -223,10 +255,12 @@ export async function openUrl(
   url: string,
   reason: string,
 ): Promise<{ actionId: string; tabId: number }> {
-  const { actionId } = await beginTabAction("open_url", { url }, reason, true);
+  const target = normalizeTabUrl(url);
+  if (!target) throw new Error("Enter an http or https URL");
+  const { actionId } = await beginTabAction("open_url", { url: target }, reason, true);
   let tab: chrome.tabs.Tab;
   try {
-    tab = await chrome.tabs.create({ url });
+    tab = await chrome.tabs.create({ url: target });
   } catch (error) {
     await completeTabAction(actionId, { opened: false, error: String(error) }, {}).catch(
       () => undefined,
@@ -240,7 +274,7 @@ export async function openUrl(
     );
     throw new Error("Chrome did not return the opened tab");
   }
-  await completeTabAction(actionId, { opened: true, tabId }, { tabId, url });
+  await completeTabAction(actionId, { opened: true, tabId }, { tabId, url: target });
   return { actionId, tabId };
 }
 
@@ -270,6 +304,31 @@ export async function openSearch(
   return { actionId, tabId };
 }
 
+export async function newTab(
+  reason: string,
+): Promise<{ actionId: string; tabId: number }> {
+  const { actionId } = await beginTabAction("new_tab", {}, reason, true);
+  let tab: chrome.tabs.Tab;
+  try {
+    tab = await chrome.tabs.create({});
+  } catch (error) {
+    await completeTabAction(actionId, { opened: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  const tabId = tab.id;
+  if (tabId === undefined) {
+    await completeTabAction(actionId, { opened: false, error: "no tab id" }, {}).catch(
+      () => undefined,
+    );
+    throw new Error("Chrome did not return the opened tab");
+  }
+  const url = tab.url || tab.pendingUrl || "";
+  await completeTabAction(actionId, { opened: true, tabId }, { tabId, url });
+  return { actionId, tabId };
+}
+
 export async function closeTab(
   tab: TabInfo,
   reason: string,
@@ -292,6 +351,37 @@ export async function closeTab(
   }
   await completeTabAction(actionId, { closed: true }, { urls: [tab.url] });
   return { actionId };
+}
+
+export async function closeTabs(
+  tabs: TabInfo[],
+  reason: string,
+): Promise<{ actionId: string; count: number }> {
+  if (tabs.length === 0) throw new Error("No tabs are selected");
+  const tabIds = tabs.map((tab) => tab.id);
+  const urls = tabs.map((tab) => tab.url);
+  const { actionId } = await beginTabAction(
+    "close_tabs",
+    {
+      tabIds,
+      urls,
+      windows: tabs.map((tab) => ({ tabId: tab.id, windowId: tab.windowId })),
+    },
+    reason,
+    true,
+  );
+  try {
+    await chrome.tabs.remove(tabIds);
+  } catch (error) {
+    await completeTabAction(
+      actionId,
+      { closed: false, error: String(error) },
+      { urls },
+    ).catch(() => undefined);
+    throw error;
+  }
+  await completeTabAction(actionId, { closed: tabIds.length }, { urls });
+  return { actionId, count: tabIds.length };
 }
 
 export async function reopenUrls(
@@ -339,6 +429,106 @@ export async function moveTab(
     actionId,
     { moved: true },
     { tabId: tab.id, windowId: tab.windowId, index: tab.index },
+  );
+  return { actionId };
+}
+
+export async function focusTab(
+  tab: TabInfo,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const { actionId } = await beginTabAction(
+    "focus_tab",
+    { tabId: tab.id, windowId: tab.windowId },
+    reason,
+    true,
+  );
+  const active = await chrome.tabs
+    .query({ windowId: tab.windowId, active: true })
+    .catch(() => []);
+  const previousTabId = active.find((entry) => entry.id !== undefined)?.id ?? null;
+  try {
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  } catch (error) {
+    await completeTabAction(actionId, { focused: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(
+    actionId,
+    { focused: true, tabId: tab.id },
+    { previousTabId, previousWindowId: tab.windowId },
+  );
+  return { actionId };
+}
+
+export async function updateTabUrl(
+  tab: TabInfo,
+  url: string,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const next = normalizeTabUrl(url);
+  if (!next) throw new Error("Enter an http or https URL");
+  const { actionId } = await beginTabAction(
+    "update_tab",
+    { tabId: tab.id, url: next, previousUrl: tab.url },
+    reason,
+    true,
+  );
+  try {
+    await chrome.tabs.update(tab.id, { url: next });
+  } catch (error) {
+    await completeTabAction(actionId, { updated: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(
+    actionId,
+    { updated: true, tabId: tab.id, url: next },
+    { tabId: tab.id, previousUrl: tab.url, url: next },
+  );
+  return { actionId };
+}
+
+export async function renameTab(
+  tab: TabInfo,
+  title: string,
+  reason: string,
+): Promise<{ actionId: string }> {
+  const name = title.trim();
+  if (!name) throw new Error("Enter a tab name");
+  if (name.length > 120) throw new Error("Keep the tab name under 120 characters");
+  const origin = originOf(tab.url);
+  if (!origin) throw new Error("This page cannot be renamed");
+  const allowed = await chrome.permissions.contains({ origins: [originPattern(origin)] });
+  if (!allowed) throw new Error(`Grant ${origin} to rename this tab`);
+  const { actionId } = await beginTabAction(
+    "rename_tab",
+    { tabId: tab.id, title: name, previousTitle: tab.title, origin },
+    reason,
+    true,
+  );
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (value: string) => {
+        document.title = value;
+      },
+      args: [name],
+    });
+  } catch (error) {
+    await completeTabAction(actionId, { renamed: false, error: String(error) }, {}).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+  await completeTabAction(
+    actionId,
+    { renamed: true, tabId: tab.id, title: name },
+    { tabId: tab.id, title: tab.title, origin },
   );
   return { actionId };
 }
@@ -568,20 +758,36 @@ export async function requestSessionsPermission(): Promise<boolean> {
 }
 
 async function undoClosedUrls(urls: string[]): Promise<UndoResult> {
+  const remaining = [...urls];
+  let restored = 0;
   if (await hasSessionsPermission()) {
     const sessions = await chrome.sessions.getRecentlyClosed({ maxResults: 25 });
-    const match =
-      sessions.find((session) => session.tab?.url && urls.includes(session.tab.url)) ??
-      sessions.find((session) =>
-        session.window?.tabs?.some((tab) => tab.url && urls.includes(tab.url)),
-      );
-    if (match) {
-      await chrome.sessions.restore(match.tab?.sessionId ?? match.window?.sessionId);
-      return { restored: true };
+    for (const session of sessions) {
+      const tabUrl = session.tab?.url;
+      const windowUrls = (session.window?.tabs ?? [])
+        .map((tab) => tab.url)
+        .filter((url): url is string => typeof url === "string");
+      const matched = tabUrl
+        ? remaining.includes(tabUrl)
+          ? [tabUrl]
+          : []
+        : windowUrls.filter((url) => remaining.includes(url));
+      if (matched.length === 0) continue;
+      await chrome.sessions.restore(session.tab?.sessionId ?? session.window?.sessionId);
+      for (const url of matched) {
+        const index = remaining.indexOf(url);
+        if (index !== -1) remaining.splice(index, 1);
+      }
+      restored += matched.length;
     }
   }
-  const reopened = await reopenUrls(urls, "Reopen last closed tab");
-  return { reopened: reopened.tabIds.length };
+  let reopened = 0;
+  if (remaining.length > 0) {
+    const reopenedTabs = await reopenUrls(remaining, "Reopen last closed tab");
+    reopened = reopenedTabs.tabIds.length;
+  }
+  if (restored === 0 && reopened === 0) return {};
+  return { restored: restored > 0, reopened };
 }
 
 export async function undoTabAction(actionId: string): Promise<UndoResult> {
@@ -590,7 +796,23 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
     { actionId },
   );
   let result: UndoResult = {};
-  if (record.kind === "open_url" || record.kind === "open_search") {
+  if (record.kind === "new_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const url = typeof record.undo.url === "string" ? record.undo.url : "";
+    if (tabId !== null) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const current = tab?.url || tab?.pendingUrl || "";
+      if (
+        tab &&
+        (current === "" ||
+          current.startsWith("chrome://newtab") ||
+          (url !== "" && current === url))
+      ) {
+        await chrome.tabs.remove(tabId).catch(() => undefined);
+        result = { closed: true };
+      }
+    }
+  } else if (record.kind === "open_url" || record.kind === "open_search") {
     const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
     const url = typeof record.undo.url === "string" ? record.undo.url : null;
     if (tabId !== null) {
@@ -616,11 +838,63 @@ export async function undoTabAction(actionId: string): Promise<UndoResult> {
       await chrome.tabs.remove(closable).catch(() => undefined);
       result = { closed: true };
     }
-  } else if (record.kind === "close_tab" || record.kind === "close_tabs_matching") {
+  } else if (
+    record.kind === "close_tab" ||
+    record.kind === "close_tabs" ||
+    record.kind === "close_tabs_matching"
+  ) {
     const urls = Array.isArray(record.undo.urls)
       ? record.undo.urls.filter((url): url is string => typeof url === "string")
       : [];
     result = await undoClosedUrls(urls);
+  } else if (record.kind === "focus_tab") {
+    const previousTabId =
+      typeof record.undo.previousTabId === "number" ? record.undo.previousTabId : null;
+    if (previousTabId !== null) {
+      const previous = await chrome.tabs.get(previousTabId).catch(() => null);
+      if (previous) {
+        await chrome.tabs.update(previousTabId, { active: true }).catch(() => undefined);
+        if (previous.windowId !== undefined) {
+          await chrome.windows
+            .update(previous.windowId, { focused: true })
+            .catch(() => undefined);
+        }
+        result = { focused: true };
+      }
+    }
+  } else if (record.kind === "update_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const previousUrl =
+      typeof record.undo.previousUrl === "string" ? record.undo.previousUrl : null;
+    if (tabId !== null && previousUrl !== null && previousUrl !== "") {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab) {
+        await chrome.tabs.update(tabId, { url: previousUrl }).catch(() => undefined);
+        result = { updated: true };
+      }
+    }
+  } else if (record.kind === "rename_tab") {
+    const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
+    const title = typeof record.undo.title === "string" ? record.undo.title : null;
+    const origin = typeof record.undo.origin === "string" ? record.undo.origin : null;
+    if (tabId !== null && title !== null && origin !== null) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const allowed = await chrome.permissions
+        .contains({ origins: [originPattern(origin)] })
+        .catch(() => false);
+      if (tab && allowed && originOf(tab.url ?? "") === origin) {
+        await chrome.scripting
+          .executeScript({
+            target: { tabId },
+            func: (value: string) => {
+              document.title = value;
+            },
+            args: [title],
+          })
+          .catch(() => undefined);
+        result = { renamed: true };
+      }
+    }
   } else if (record.kind === "move_tab") {
     const tabId = typeof record.undo.tabId === "number" ? record.undo.tabId : null;
     const windowId = typeof record.undo.windowId === "number" ? record.undo.windowId : null;

@@ -86,6 +86,9 @@ jobs:
       - name: Windows cross-check
         run: |
           base/ci/budget.sh 300 cargo check --locked --target x86_64-pc-windows-gnu
+      - name: Windows cross-check test target
+        run: |
+          base/ci/budget.sh 300 cargo check --locked --tests --lib --target x86_64-pc-windows-gnu
 
   verify:
     if: always()

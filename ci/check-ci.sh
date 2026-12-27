@@ -263,7 +263,24 @@ end
 # A job may be added only when it moves an existing gate into a parallel job
 # without changing what that gate proves. The Windows cross-check is the one
 # accepted addition: it runs the same target check outside pull requests.
+# The test-target command compiles cfg(test) code on the same target, which the
+# release job compiles before it runs any Windows test.
 WINDOWS_COMMAND = "cargo check --locked --target x86_64-pc-windows-gnu".freeze
+WINDOWS_TEST_COMMAND = "cargo check --locked --tests --lib --target x86_64-pc-windows-gnu".freeze
+WINDOWS_COMMANDS = [WINDOWS_COMMAND, WINDOWS_TEST_COMMAND].freeze
+
+# Both Windows cross-checks must be present and budgeted. Release run
+# 52114945699 failed the Windows lib test compile on a Unix-only test item that
+# no pull-request gate had compiled, so a changed windows job that drops or
+# unbudgets either command is refused.
+def windows_cross_check_text!(text)
+  fail!("CI013", "windows job lost the cross-check") unless text.include?(WINDOWS_COMMAND)
+  fail!("CI013", "windows job lost the test-target cross-check") unless text.include?(WINDOWS_TEST_COMMAND)
+  WINDOWS_COMMANDS.each do |command|
+    budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(command))
+    fail!("CI013", "windows job runs #{command} outside ci/budget.sh") unless text.match?(budgeted)
+  end
+end
 
 SELECT_TESTS = "select-tests.sh".freeze
 SELECTION_OUTPUTS = %w[test_scope test_group test_lib_filter test_integration_targets test_plan_reason].freeze
@@ -301,12 +318,21 @@ def without_focused_test_steps(steps)
 end
 
 
-# Steps that only carry the Windows cross-check. They may move from Check into
+# Steps that only carry the Windows cross-checks. They may move from Check into
 # the allowed windows job without counting as a Check wiring change.
 def without_windows_steps(steps)
   Array(steps).reject do |step|
     step["name"].to_s.start_with?("Windows cross-check") ||
-      step["run"].to_s.include?(WINDOWS_COMMAND)
+      WINDOWS_COMMANDS.any? { |command| step["run"].to_s.include?(command) }
+  end
+end
+
+# The windows job may change its cross-compiler setup (for example from a
+# warned skip to a fail-closed step) while keeping the same two cross-checks.
+def without_windows_job_steps(steps)
+  Array(steps).reject do |step|
+    step["name"].to_s.start_with?("Windows cross-compiler", "Windows cross-check") ||
+      WINDOWS_COMMANDS.any? { |command| step["run"].to_s.include?(command) }
   end
 end
 
@@ -492,7 +518,7 @@ end
 
 ALLOWED_ADDED_JOBS = {
   "windows" => {
-    "command" => WINDOWS_COMMAND,
+    "commands" => WINDOWS_COMMANDS,
     "if" => "github.event_name != pull_request",
   },
 }.freeze
@@ -564,9 +590,11 @@ elsif File.file?(base_path)
     if_value = job["if"].to_s.delete("\x27\x22")
     fail!("CI013", "added job #{name} must be push-only") unless if_value.include?(spec["if"])
     text = Array(job["steps"]).map { |step| step["run"].to_s }.join("\n")
-    budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(spec["command"]))
-    unless text.match?(budgeted)
-      fail!("CI013", "added job #{name} must run #{spec["command"]} under budget.sh")
+    spec["commands"].each do |command|
+      budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(command))
+      unless text.match?(budgeted)
+        fail!("CI013", "added job #{name} must run #{command} under budget.sh")
+      end
     end
   end
   allowed_added = added
@@ -608,7 +636,7 @@ elsif File.file?(base_path)
     end
     if name == "check" && allowed_added.include?("windows")
       windows_text = Array(jobs["windows"]["steps"]).map { |step| step["run"].to_s }.join("\n")
-      fail!("CI013", "windows job lost the cross-check") unless windows_text.include?(WINDOWS_COMMAND)
+      windows_cross_check_text!(windows_text)
       head_job = head_job.merge("steps" => without_windows_steps(head_job["steps"]))
       base_job = base_job.merge("steps" => without_windows_steps(base_job["steps"]))
     end
@@ -619,18 +647,12 @@ elsif File.file?(base_path)
       # It must keep the cross-check command and must not keep an exit-0 skip.
       windows_steps = Array(head_job["steps"])
       windows_text = windows_steps.map { |step| step["run"].to_s }.join("\n")
-      fail!("CI013", "windows job lost the cross-check") unless windows_text.include?(WINDOWS_COMMAND)
+      windows_cross_check_text!(windows_text)
       if windows_steps.any? { |step| step["run"].to_s.lines.any? { |line| line.match?(/^\s*exit\s+0\s*$/) } }
         fail!("CI013", "windows job still contains an exit-0 skip")
       end
-      strip_windows = lambda do |steps|
-        Array(steps).reject do |step|
-          step["name"].to_s.start_with?("Windows cross-compiler", "Windows cross-check") ||
-            step["run"].to_s.include?(WINDOWS_COMMAND)
-        end
-      end
-      head_job = head_job.merge("steps" => strip_windows.call(windows_steps))
-      base_job = base_job.merge("steps" => strip_windows.call(base_job["steps"]))
+      head_job = head_job.merge("steps" => without_windows_job_steps(windows_steps))
+      base_job = base_job.merge("steps" => without_windows_job_steps(base_job["steps"]))
     end
     if changes_text.include?(SELECT_TESTS) && %w[changes selection].include?(name)
       plan_steps = selection_steps(head_job["steps"])

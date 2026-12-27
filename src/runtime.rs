@@ -675,6 +675,41 @@ enum ToolOutcome {
     Declined,
 }
 
+/// Persists the thinking a turn streamed as its own transcript row. The live
+/// block only shows a bounded preview while the turn runs; a settled thread
+/// keeps the full text so a reload or another surface can show it. Before the
+/// first tool call the row lands at once, ahead of the text and the tool it
+/// produced. After a tool call the row waits for the turn-end pass that writes
+/// the tool rows, so the row lands after the tool it followed.
+struct ReasoningSink<'a> {
+    store: &'a SharedStore,
+    late: &'a Arc<Mutex<Vec<String>>>,
+    turn: i64,
+    key: &'a str,
+    model: &'a str,
+}
+
+impl ReasoningSink<'_> {
+    fn flush(&self, after_tool: bool, thread_id: &str, text: &mut String) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if after_tool {
+                self.late.lock().unwrap().push(trimmed.to_string());
+            } else if let Ok(store) = self.store.lock() {
+                let _ = store.add_message(
+                    thread_id,
+                    self.turn,
+                    "reasoning",
+                    Some(self.key),
+                    Some(self.model),
+                    trimmed,
+                );
+            }
+        }
+        text.clear();
+    }
+}
+
 /// Pairs ToolStarted/ToolCompleted events the same way the live TUI list does:
 /// a completion settles the most recent still-running record with that label.
 fn record_tool_event(records: &mut Vec<ToolRecord>, event: &TurnEvent) {
@@ -2834,6 +2869,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let harness_diff_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let harness_fallback_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let reasoning_late_slot: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let profile_for_forwarder = turn_profile.clone();
     let codex_profile_for_forwarder = codex_profile.clone();
     let codex_profile_digest_for_forwarder = codex_profile_digest.clone();
@@ -2842,6 +2878,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let failure_for_thread = failure_slot.clone();
     let interrupted_for_thread = interrupted_slot.clone();
     let tools_for_thread = tools_slot.clone();
+    let reasoning_late_for_thread = reasoning_late_slot.clone();
     let subagents_for_thread = subagents_slot.clone();
     let harness_diff_for_thread = harness_diff_slot.clone();
     let harness_fallback_for_thread = harness_fallback_slot.clone();
@@ -2850,6 +2887,15 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
     let secrets_for_forwarder = secrets.clone();
     let forwarder = std::thread::spawn(move || {
         let mut pre_tool_text = String::new();
+        let mut reasoning_text = String::new();
+        let mut saw_tool = false;
+        let reasoning = ReasoningSink {
+            store: &store_for_forwarder,
+            late: &reasoning_late_for_thread,
+            turn,
+            key: key_for_forwarder.as_str(),
+            model: &model_for_forwarder,
+        };
         for mut event in event_receiver {
             // Redaction can rewrite a secret inside a goal name, but the store
             // matches checks against the objective it already holds, so keep
@@ -2925,6 +2971,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     native_session_id,
                     rollout_path,
                 } => {
+                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
                     pre_tool_text.clear();
                     *outcome_for_thread.lock().unwrap() = Some(TurnOutcome {
                         final_text: final_text.clone(),
@@ -2936,6 +2983,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     break;
                 }
                 TurnEvent::TurnInterrupted { reason } => {
+                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
                     pre_tool_text.clear();
                     *interrupted_for_thread.lock().unwrap() =
                         Some(reason.clone().unwrap_or_else(|| "turn interrupted".into()));
@@ -2943,6 +2991,7 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     break;
                 }
                 TurnEvent::TurnFailed { error } => {
+                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
                     pre_tool_text.clear();
                     *failure_for_thread.lock().unwrap() = Some(error.clone());
                     let _ = tui_sender.send((event_thread_id.clone(), event));
@@ -2966,7 +3015,12 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
+                TurnEvent::ReasoningDelta { text } => {
+                    reasoning_text.push_str(text);
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
                 TurnEvent::TextDelta { text } => {
+                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
                     pre_tool_text.push_str(text);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
@@ -2980,6 +3034,8 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::ToolStarted { .. } => {
+                    reasoning.flush(saw_tool, &event_thread_id, &mut reasoning_text);
+                    saw_tool = true;
                     if !pre_tool_text.is_empty() {
                         if let Ok(store) = store_for_forwarder.lock() {
                             let _ = store.add_message(
@@ -3046,6 +3102,21 @@ async fn execute_turn(input: ExecuteTurn<'_>) -> Result<()> {
             let _ = record_turn_checkpoint(store, thread_id, turn, &checkpoint);
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
             return Err(error);
+        }
+    }
+
+    let late_reasoning: Vec<String> = reasoning_late_slot.lock().unwrap().drain(..).collect();
+    if !late_reasoning.is_empty() {
+        let store = store.lock().unwrap();
+        for text in &late_reasoning {
+            store.add_message(
+                thread_id,
+                turn,
+                "reasoning",
+                Some(key.as_str()),
+                Some(&model),
+                text,
+            )?;
         }
     }
 
@@ -4282,6 +4353,7 @@ mod tests {
         Panic,
         Subagents,
         PreTool,
+        Reasoning,
     }
 
     struct ScriptAdapter {
@@ -4408,6 +4480,35 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::TurnCompleted {
                         final_text: "post-tool".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::Reasoning => {
+                    let _ = emit.send(TurnEvent::ReasoningDelta {
+                        text: "Weighing the parser first.".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "shell".into(),
+                        detail: Some("echo hi".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "shell".into(),
+                        detail: Some("echo hi".into()),
+                        exit_code: Some(0),
+                        declined: false,
+                    });
+                    let _ = emit.send(TurnEvent::ReasoningDelta {
+                        text: "Then the tests.".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "answer".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "answer".into(),
                         usage: None,
                         native_session_id: None,
                         rollout_path: None,
@@ -9839,6 +9940,27 @@ mod tests {
             1,
             "the pre-tool reply is stored once"
         );
+    }
+
+    #[tokio::test]
+    async fn reasoning_deltas_are_stored_in_the_order_the_turn_produced_them() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::Reasoning).await;
+        result.expect("reasoning turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "reasoning", "tool", "reasoning", "assistant"],
+            "{messages:?}"
+        );
+        assert_eq!(messages[1].text, "Weighing the parser first.");
+        assert_eq!(messages[1].turn, 1);
+        assert_eq!(messages[1].provider.as_deref(), Some("codex"));
+        assert_eq!(messages[3].text, "Then the tests.");
+        assert_eq!(messages[4].text, "answer");
     }
 
     #[tokio::test]

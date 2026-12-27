@@ -62,4 +62,14 @@ describe("turn status clock", () => {
     expect(workedForTurn(messages, messages[4]!)).toBeNull();
     expect(workedForTurn(messages, messages[0]!)).toBeNull();
   });
+
+  test("keeps the worked-for label when a reasoning row comes first", () => {
+    const messages = [
+      message(1, 1, "user", "2026-12-25T00:00:00.000Z"),
+      message(2, 1, "reasoning", "2026-12-25T00:00:02.000Z"),
+      message(3, 1, "assistant", "2026-12-25T00:00:05.000Z"),
+    ];
+    expect(workedForTurn(messages, messages[2]!)).toBe("5s");
+    expect(workedForTurn(messages, messages[1]!)).toBeNull();
+  });
 });

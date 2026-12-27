@@ -49109,6 +49109,21 @@ fn draw_secondary_body(
                 lines.extend(rendered.iter().cloned());
                 lines.push(Line::raw(" "));
             }
+            "reasoning" => {
+                lines.push(Line::styled(
+                    "thinking",
+                    Style::default()
+                        .fg(COLORS.muted)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for line in wrap_transcript_text(&reasoning_preview(&message.text), width) {
+                    lines.push(Line::styled(
+                        format!("  {line}"),
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
+                lines.push(Line::raw(" "));
+            }
             "user" => {
                 for line in wrap(&message.text) {
                     lines.push(Line::styled(
@@ -49978,6 +49993,23 @@ impl TuiState {
                             "… {} more lines. {expand_label} expands.",
                             rendered.len().saturating_sub(preview.len())
                         ),
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
+                all_lines.push(Line::from(vec![Span::raw(" ")]));
+                continue;
+            }
+            if message.role == "reasoning" {
+                last_assistant_label = None;
+                all_lines.push(Line::styled(
+                    "thinking",
+                    Style::default()
+                        .fg(COLORS.muted)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for line in wrap(&reasoning_preview(&message.text)) {
+                    all_lines.push(Line::styled(
+                        format!("  {line}"),
                         Style::default().fg(COLORS.muted),
                     ));
                 }
@@ -61012,6 +61044,34 @@ mod tests {
         assert!(state.reasoning_text.is_empty());
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(!text.contains("checking the parser"), "{text}");
+    }
+
+    #[test]
+    fn a_stored_reasoning_row_renders_its_preview_under_the_thinking_label() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "reasoning".to_string(),
+            provider: Some("codex".to_string()),
+            model: Some("default".to_string()),
+            text: "**Planning the change**\nRead the parser.".to_string(),
+            created_at: String::new(),
+        }];
+        let (lines, _, _) = state.transcript_static_lines(&[], 100);
+        let text = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("thinking"), "{text}");
+        assert!(text.contains("Planning the change"), "{text}");
+        assert!(!text.contains("Read the parser."), "{text}");
+        assert!(!text.contains("codex/default"), "{text}");
     }
 
     #[test]

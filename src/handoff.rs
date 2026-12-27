@@ -118,6 +118,12 @@ pub fn windowed_messages(
                 }
                 continue;
             }
+            if row.role == "reasoning" {
+                if scanned >= HANDOFF_MAX_FETCH_ROWS {
+                    break 'pages;
+                }
+                continue;
+            }
             loaded_considered += 1;
             used += handoff_block_cost(&row.text);
             rows.push(row);
@@ -656,6 +662,54 @@ mod tests {
         assert_eq!(windowed.unseen, 1);
         assert_eq!(windowed.messages.len(), 1);
         assert_eq!(windowed.messages[0].text, "unseen after the shell");
+    }
+
+    #[test]
+    fn reasoning_rows_stay_out_of_the_handoff() {
+        let (_home, store, thread) = seeded();
+        store
+            .add_message(
+                "thread-handoff",
+                3,
+                "reasoning",
+                Some("claude"),
+                None,
+                "PRIVATE_REASONING_TOKEN",
+            )
+            .unwrap();
+        store
+            .add_message(
+                "thread-handoff",
+                3,
+                "assistant",
+                Some("claude"),
+                None,
+                "the answer",
+            )
+            .unwrap();
+        let windowed = windowed_messages(&store, &thread.id, 2, &[], None)
+            .unwrap()
+            .expect("one unseen conversation row");
+        assert_eq!(windowed.unseen, 1);
+        assert_eq!(windowed.messages.len(), 1);
+        assert_eq!(windowed.messages[0].text, "the answer");
+        let preview = preview_from_inputs(
+            &thread,
+            ProviderId::Claude,
+            "next",
+            PreviewInputs {
+                messages: windowed.messages,
+                unseen: windowed.unseen,
+                omitted: windowed.omitted,
+                has_session: false,
+            },
+        );
+        assert!(
+            !preview.payload.contains("PRIVATE_REASONING_TOKEN"),
+            "{}",
+            preview.payload
+        );
+        assert!(preview.payload.contains("the answer"));
     }
 
     #[test]

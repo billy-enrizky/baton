@@ -8058,16 +8058,17 @@ impl BatonStore {
     }
 
     /// Total messages after a covered turn and how many of them are real
-    /// conversation rows. A bare `/compact` is excluded from the second count
-    /// because the handoff never renders it.
+    /// conversation rows. A bare `/compact` and a `reasoning` row are excluded
+    /// because the handoff never renders either; the reasoning stays private
+    /// to the harness that produced it.
     pub fn handoff_message_counts(
         &self,
         thread_id: &str,
         covered_turn: i64,
     ) -> Result<(usize, usize)> {
         let (total, considered): (i64, i64) = self.db.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN role = 'user' AND TRIM(text, char(9) || char(10) || char(11) || char(12) || char(13) || ' ') = '/compact' THEN 0 ELSE 1 END), 0)
+            "SELECT COALESCE(SUM(CASE WHEN role = 'reasoning' THEN 0 ELSE 1 END), 0),
+                    COALESCE(SUM(CASE WHEN role = 'reasoning' THEN 0 WHEN role = 'user' AND TRIM(text, char(9) || char(10) || char(11) || char(12) || char(13) || ' ') = '/compact' THEN 0 ELSE 1 END), 0)
              FROM messages WHERE thread_id = ? AND turn > ?",
             params![thread_id, covered_turn],
             |row| Ok((row.get(0)?, row.get(1)?)),

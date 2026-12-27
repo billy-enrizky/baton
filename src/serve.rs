@@ -407,22 +407,34 @@ impl RemoteApprovals {
 const MAX_LIVE_TEXT_BYTES: usize = BatonStore::MAX_LIVE_TEXT_BYTES;
 
 #[derive(Default)]
+struct LiveReply {
+    text: String,
+    reasoning: String,
+}
+
+#[derive(Default)]
 struct LiveReplies {
-    by_thread: std::collections::HashMap<String, String>,
+    by_thread: std::collections::HashMap<String, LiveReply>,
 }
 
 impl LiveReplies {
     fn append(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
-        entry.push_str(text);
-        crate::store::trim_live_text(entry);
+        entry.text.push_str(text);
+        crate::store::trim_live_text(&mut entry.text);
+    }
+
+    fn append_reasoning(&mut self, thread_id: &str, text: &str) {
+        let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        entry.reasoning.push_str(text);
+        crate::store::trim_live_text(&mut entry.reasoning);
     }
 
     fn set(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
-        entry.clear();
-        entry.push_str(text);
-        crate::store::trim_live_text(entry);
+        entry.text.clear();
+        entry.text.push_str(text);
+        crate::store::trim_live_text(&mut entry.text);
     }
 
     fn clear(&mut self, thread_id: &str) {
@@ -432,8 +444,15 @@ impl LiveReplies {
     fn get(&self, thread_id: &str) -> Option<String> {
         self.by_thread
             .get(thread_id)
-            .filter(|text| !text.is_empty())
-            .cloned()
+            .filter(|reply| !reply.text.is_empty())
+            .map(|reply| reply.text.clone())
+    }
+
+    fn get_reasoning(&self, thread_id: &str) -> Option<String> {
+        self.by_thread
+            .get(thread_id)
+            .filter(|reply| !reply.reasoning.is_empty())
+            .map(|reply| reply.reasoning.clone())
     }
 }
 
@@ -543,6 +562,13 @@ impl EngineLink {
 
     pub fn live_text(&self, thread: &str) -> Option<String> {
         self.live.lock().ok().and_then(|live| live.get(thread))
+    }
+
+    pub fn live_reasoning(&self, thread: &str) -> Option<String> {
+        self.live
+            .lock()
+            .ok()
+            .and_then(|live| live.get_reasoning(thread))
     }
 
     fn clear_live(&self, thread: &str) {
@@ -862,6 +888,25 @@ impl EnginePool {
         None
     }
 
+    fn live_reasoning(
+        &self,
+        grant: Option<&crate::store::GrantSummary>,
+        thread: &str,
+    ) -> Option<String> {
+        let state = self.inner.lock().ok()?;
+        for (root, engine) in &state.engines {
+            if grant
+                .is_some_and(|grant| !crate::grants::allows_project(&grant.project_allowlist, root))
+            {
+                continue;
+            }
+            if let Some(text) = engine.link.live_reasoning(thread) {
+                return Some(text);
+            }
+        }
+        None
+    }
+
     fn last_turn_rejection(
         &self,
         grant: Option<&crate::store::GrantSummary>,
@@ -1098,6 +1143,11 @@ fn start_engine(
                                 ),
                             );
                         }
+                    }
+                }
+                crate::adapters::TurnEvent::ReasoningDelta { text } => {
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.append_reasoning(thread_id.as_str(), &text);
                     }
                 }
                 crate::adapters::TurnEvent::AssistantText { text } => {
@@ -8615,22 +8665,23 @@ fn messages(
                 "retry": rejection.retry,
             })
         });
-    let live = engine
-        .and_then(|pool| pool.live_text(grant, thread))
-        .map(|text| {
-            let model = rows
-                .last()
-                .and_then(|message| message.model.clone())
-                .or_else(|| row.current_model.clone());
-            json!({
-                "thread_id": thread,
-                "turn": rows.last().map(|message| message.turn).unwrap_or(0),
-                "provider": row.provider_key.as_str(),
-                "model": model,
-                "text": text,
-                "streaming": true,
-            })
-        });
+    let live_text = engine.and_then(|pool| pool.live_text(grant, thread));
+    let live_reasoning = engine.and_then(|pool| pool.live_reasoning(grant, thread));
+    let live = (live_text.is_some() || live_reasoning.is_some()).then(|| {
+        let model = rows
+            .last()
+            .and_then(|message| message.model.clone())
+            .or_else(|| row.current_model.clone());
+        json!({
+            "thread_id": thread,
+            "turn": rows.last().map(|message| message.turn).unwrap_or(0),
+            "provider": row.provider_key.as_str(),
+            "model": model,
+            "text": live_text.unwrap_or_default(),
+            "reasoning": live_reasoning,
+            "streaming": true,
+        })
+    });
     Ok(response(
         Value::Null,
         json!({
@@ -10596,8 +10647,19 @@ mod tests {
         assert!(text.bytes().all(|byte| byte == b'x'));
         live.set("thread", "final");
         assert_eq!(live.get("thread").as_deref(), Some("final"));
+        live.append_reasoning("thread", "weighing ");
+        live.append_reasoning("thread", "the parser");
+        assert_eq!(
+            live.get_reasoning("thread").as_deref(),
+            Some("weighing the parser")
+        );
+        live.append_reasoning("thread", &"y".repeat(MAX_LIVE_TEXT_BYTES + 32));
+        let reasoning = live.get_reasoning("thread").expect("live reasoning");
+        assert_eq!(reasoning.len(), MAX_LIVE_TEXT_BYTES);
+        assert_eq!(live.get("thread").as_deref(), Some("final"));
         live.clear("thread");
         assert!(live.get("thread").is_none());
+        assert!(live.get_reasoning("thread").is_none());
     }
 
     #[test]
@@ -10624,7 +10686,40 @@ mod tests {
         assert_eq!(page["result"]["live"]["streaming"], true);
         assert_eq!(page["result"]["live"]["provider"], "codex");
         assert_eq!(page["result"]["live"]["turn"], 1);
+        assert!(page["result"]["live"]["reasoning"].is_null());
         assert!(page["result"]["turn_started_at"].is_null());
+        link.live.lock().unwrap().clear(&thread.id);
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert!(page["result"]["live"].is_null());
+    }
+
+    #[test]
+    fn messages_include_live_reasoning_before_the_answer() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "question")
+            .unwrap();
+        let (pool, link, _receiver) = fake_pool_with_link(home.path(), work.path());
+        link.live
+            .lock()
+            .unwrap()
+            .append_reasoning(&thread.id, "weighing the parser");
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":21,"command":"messages","grant_id":"{}","secret":"{}","args":{{"thread":"{}"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "");
+        assert_eq!(page["result"]["live"]["reasoning"], "weighing the parser");
+        assert_eq!(page["result"]["live"]["streaming"], true);
+        link.live.lock().unwrap().append(&thread.id, "answer");
+        let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "answer");
+        assert_eq!(page["result"]["live"]["reasoning"], "weighing the parser");
         link.live.lock().unwrap().clear(&thread.id);
         let page = handle_socket_line(&store, home.path(), &request, Some(&pool));
         assert!(page["result"]["live"].is_null());

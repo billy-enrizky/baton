@@ -4833,6 +4833,87 @@ details[open] > summary > .disclosure-chevron {
   font-variant-numeric: tabular-nums;
 }
 
+/* Reasoning rows, Orca anatomy: quiet headline, disclosure chevron, markdown body. */
+.reasoning-row {
+  padding: 3px 0;
+  animation: baton-message-in var(--motion-card) var(--ease-out-expo) both;
+}
+
+.reasoning-row__trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.reasoning-row__trigger:hover,
+.reasoning-row__trigger:focus-visible,
+.reasoning-row__trigger[aria-expanded="true"] {
+  color: var(--canvas-text);
+}
+
+.reasoning-row__trigger:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: 1px;
+}
+
+.reasoning-row__icon {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.reasoning-row__headline {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.reasoning-row__chevron {
+  flex: 0 0 auto;
+  color: var(--muted);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+
+.reasoning-row__chevron[data-expanded="true"] {
+  transform: rotate(90deg);
+}
+
+.reasoning-row__body {
+  margin: 4px 0 6px 18px;
+  border-left: 1px solid var(--border);
+  padding-left: 10px;
+}
+
+.reasoning-row__body .message-body__markdown {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reasoning-row {
+    animation: none;
+  }
+
+  .reasoning-row__chevron {
+    transition: none;
+  }
+}
+
 .transcript__message .message-copy {
   border: 0;
   border-radius: 6px;

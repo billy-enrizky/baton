@@ -25,6 +25,13 @@ describe("message body", () => {
     expect(markup).not.toContain("Show more");
   });
 
+  test("a reasoning body never collapses inside its own disclosure", () => {
+    const text = Array.from({ length: COLLAPSED_ROWS + 1 }, (_, index) => `line ${index}`).join("\n");
+    expect(shouldStartCollapsed(text, "reasoning")).toBe(false);
+    const markup = renderToStaticMarkup(<MessageBody text={text} role="reasoning" sanitize={sanitize} />);
+    expect(markup).not.toContain("Show more");
+  });
+
   test("a live stream starts open and can be collapsed", () => {
     const text = "line\n".repeat(COLLAPSED_ROWS * 2);
     const markup = renderToStaticMarkup(<MessageBody text={text} role="assistant" live sanitize={sanitize} />);

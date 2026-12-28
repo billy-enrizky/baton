@@ -60,7 +60,7 @@ From a shell, run `baton auth <provider> api` for the API mode. `baton auth <pro
 
 `/login` runs the same browser sign-in as a subscription choice, without changing the billing mode. `/login` opens a picker for every harness; `/login <provider>` runs one directly. Baton hands the terminal to the harness, the harness opens its browser, and Baton resumes when the login exits. From a shell, run `baton login <provider>`, or run `baton auth <provider> subscription` in an interactive terminal to save the mode and start the same sign-in.
 
-From the Chrome extension's setup screen, the same sign-in runs without a terminal: Baton starts the harness's login, shows the browser page or the device code, and writes subscription mode when the sign-in finishes. If the harness is not installed yet, the setup screen can install it from the harness's official installer for macOS, Windows, or Linux, and reports success only after the installed binary answers.
+The host also exposes browser-surface sign-in and install commands (`auth-login` and `harness-install`) behind a settings or operate grant: they start the harness's login, return the browser page or the device code, and write subscription mode when the sign-in finishes. If the harness is not installed yet, the host can install it from the harness's official installer for macOS, Windows, or Linux, and reports success only after the installed binary answers. The guided extension setup screen that calls these commands ships separately.
 
 ## Find the key Baton will use
 

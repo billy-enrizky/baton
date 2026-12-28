@@ -1303,6 +1303,7 @@ fn form_question_prompts(form: &Value) -> Vec<QuestionPrompt> {
                 options,
                 multi_select,
                 secret: false,
+                single_line: false,
             })
         })
         .collect()

@@ -1077,6 +1077,7 @@ fn question_prompts(tool_input: &Value) -> Vec<QuestionPrompt> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 secret: false,
+                single_line: false,
             })
         })
         .collect()

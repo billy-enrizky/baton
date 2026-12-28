@@ -241,6 +241,7 @@ impl RemoteQuestions {
                         "allow_custom": prompt.allow_custom,
                         "multi_select": prompt.multi_select,
                         "secret": prompt.secret,
+                        "single_line": prompt.single_line,
                     })).collect::<Vec<_>>(),
                 })
             })
@@ -17044,6 +17045,7 @@ exit 1
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             source: None,
             respond,
@@ -17111,6 +17113,7 @@ exit 1
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             respond,
         );
@@ -17155,6 +17158,7 @@ exit 1
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             respond,
         );
@@ -17223,6 +17227,7 @@ exit 1
                 allow_custom: false,
                 multi_select: true,
                 secret: false,
+                single_line: false,
             },
             QuestionPrompt {
                 id: "note".into(),
@@ -17232,6 +17237,7 @@ exit 1
                 allow_custom: true,
                 multi_select: false,
                 secret: true,
+                single_line: false,
             },
         ];
         link.questions.lock().unwrap().insert(

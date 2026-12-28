@@ -1203,6 +1203,7 @@ fn xai_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 secret: false,
+                single_line: false,
             })
         })
         .collect()
@@ -1298,6 +1299,8 @@ fn antigravity_question_choices(params: &Value) -> Vec<(String, String)> {
 
 /// One Antigravity `ask_question` elicitation form. Each `qN` field is a
 /// choice whose field title is the question, and `qN_other` is the Other text.
+/// A plain string field is a free-text answer, single-line unless the schema
+/// gives a string default.
 struct ElicitationForm {
     questions: Vec<QuestionPrompt>,
     shapes: Vec<ElicitationShape>,
@@ -1308,6 +1311,8 @@ struct ElicitationShape {
     values: Vec<String>,
     multi: bool,
     other: bool,
+    /// A free-text answer is sent under the field's own key.
+    text: bool,
 }
 
 fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
@@ -1342,16 +1347,44 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
     let mut shapes = Vec::new();
     for (position, (_, id)) in ids.iter().enumerate() {
         let field = properties.get(id)?;
-        let (entries, multi) = match field.get("type").and_then(Value::as_str)? {
-            "string" => (field.get("oneOf").and_then(Value::as_array)?, false),
-            "array" => (
-                field
-                    .get("items")
-                    .and_then(|items| items.get("anyOf"))
-                    .and_then(Value::as_array)?,
-                true,
-            ),
+        let question_text = field
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(message);
+        let choices = match field.get("type").and_then(Value::as_str)? {
+            "string" => match field.get("oneOf").filter(|one_of| !one_of.is_null()) {
+                None => None,
+                Some(Value::Array(entries)) if !entries.is_empty() => Some((entries, false)),
+                Some(_) => return None,
+            },
+            "array" => match field.get("items").and_then(|items| items.get("anyOf")) {
+                Some(Value::Array(entries)) if !entries.is_empty() => Some((entries, true)),
+                _ => return None,
+            },
             _ => return None,
+        };
+        let Some((entries, multi)) = choices else {
+            let single_line = field.get("default").is_none_or(|value| !value.is_string());
+            questions.push(QuestionPrompt {
+                id: id.clone(),
+                header: format!("Question {}", position + 1),
+                question: question_text.to_string(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+                single_line,
+            });
+            shapes.push(ElicitationShape {
+                id: id.clone(),
+                values: Vec::new(),
+                multi: false,
+                other: false,
+                text: true,
+            });
+            continue;
         };
         let entries = entries
             .iter()
@@ -1405,12 +1438,6 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
             field.get("type").and_then(Value::as_str) == Some("string")
                 && field.get("title").and_then(Value::as_str) == Some("Other")
         });
-        let question_text = field
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
-            .unwrap_or(message);
         questions.push(QuestionPrompt {
             id: id.clone(),
             header: format!("Question {}", position + 1),
@@ -1427,12 +1454,14 @@ fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
             allow_custom: other,
             multi_select: multi,
             secret: false,
+            single_line: false,
         });
         shapes.push(ElicitationShape {
             id: id.clone(),
             values: entries.iter().map(|(value, _, _)| value.clone()).collect(),
             multi,
             other,
+            text: false,
         });
     }
     Some(ElicitationForm { questions, shapes })
@@ -1447,6 +1476,12 @@ fn elicitation_form_response(shapes: &[ElicitationShape], answers: &[QuestionAns
         let Some(answer) = answers.iter().find(|answer| answer.id == shape.id) else {
             continue;
         };
+        if shape.text {
+            if let Some(value) = answer.answers.first() {
+                content.insert(shape.id.clone(), json!(value));
+            }
+            continue;
+        }
         let mut known = Vec::new();
         let mut custom = Vec::new();
         for value in &answer.answers {
@@ -1527,6 +1562,7 @@ fn antigravity_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
         allow_custom: false,
         multi_select: false,
         secret: false,
+        single_line: false,
     }]
 }
 
@@ -7534,6 +7570,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "interaction_1".into(),
@@ -7623,6 +7660,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "interaction_1".into(),
@@ -7694,6 +7732,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "interaction_1".into(),
@@ -7805,7 +7844,7 @@ mod tests {
         .is_none());
         assert!(antigravity_elicitation_form(&json!({
             "mode": "form",
-            "requestedSchema": { "properties": { "q1": { "type": "string" } } }
+            "requestedSchema": { "properties": { "q1": { "type": "number" } } }
         }))
         .is_none());
         assert!(antigravity_elicitation_form(&json!({
@@ -7813,6 +7852,53 @@ mod tests {
             "requestedSchema": { "properties": { "q1": { "type": "string", "oneOf": [] } } }
         }))
         .is_none());
+    }
+
+    #[test]
+    fn antigravity_elicitation_form_free_text_fields_are_single_line() {
+        let params = json!({
+            "mode": "form",
+            "message": "2 questions",
+            "requestedSchema": { "properties": {
+                "q1": { "type": "string", "title": "Task name?" },
+                "q2": { "type": "string", "title": "Notes?", "default": "seed" }
+            }}
+        });
+        let form = antigravity_elicitation_form(&params).expect("form");
+        assert_eq!(form.questions.len(), 2);
+        let name = &form.questions[0];
+        assert_eq!(name.header, "Question 1");
+        assert_eq!(name.question, "Task name?");
+        assert!(name.options.is_empty());
+        assert!(name.allow_custom);
+        assert!(
+            name.single_line,
+            "a plain string field is a one-line answer"
+        );
+        let notes = &form.questions[1];
+        assert_eq!(notes.question, "Notes?");
+        assert!(notes.allow_custom);
+        assert!(
+            !notes.single_line,
+            "a string default marks a multiline answer"
+        );
+        let response = elicitation_form_response(
+            &form.shapes,
+            &[
+                QuestionAnswer {
+                    id: "q1".into(),
+                    answers: vec!["Ship it".into()],
+                },
+                QuestionAnswer {
+                    id: "q2".into(),
+                    answers: vec!["line one\nline two".into()],
+                },
+            ],
+        );
+        assert_eq!(response["action"], "accept");
+        assert_eq!(response["content"]["q1"], "Ship it");
+        assert_eq!(response["content"]["q2"], "line one\nline two");
+        assert!(response["content"].get("q1_other").is_none());
     }
 
     #[test]
@@ -7916,6 +8002,7 @@ mod tests {
             allow_custom: true,
             multi_select: false,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "scope".into(),
@@ -7941,6 +8028,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "scope".into(),
@@ -7960,6 +8048,7 @@ mod tests {
             allow_custom: true,
             multi_select: true,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "features".into(),

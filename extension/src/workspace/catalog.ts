@@ -251,6 +251,7 @@ export type QuestionPrompt = {
   allow_custom: boolean;
   multi_select: boolean;
   secret: boolean;
+  single_line: boolean;
 };
 
 export type QuestionRequest = {

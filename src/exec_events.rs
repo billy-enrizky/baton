@@ -640,6 +640,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond,

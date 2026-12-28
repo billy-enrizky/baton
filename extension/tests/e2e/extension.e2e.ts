@@ -1078,7 +1078,7 @@ try {
 
   const workspace = await workspacePromise;
   await workspace.waitForLoadState("domcontentloaded");
-  const heading = await workspace.locator("h1").textContent();
+  const heading = await workspace.locator(".workspace__header h1").textContent();
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
   const harnessCatalog = await workspace.evaluate(async () => {
@@ -1927,7 +1927,7 @@ try {
     .locator(".transcript")
     .getByText("Codex local reply")
     .waitFor({ timeout: 15000 });
-  const codexHeading = await workspace.locator("h1").textContent();
+  const codexHeading = await workspace.locator(".workspace__header h1").textContent();
   if (codexHeading?.trim() !== "Codex local prompt") {
     throw new Error(`workspace header did not show the thread title: ${codexHeading}`);
   }
@@ -1956,7 +1956,7 @@ try {
     .locator(".transcript")
     .getByText("Imported local reply")
     .waitFor({ timeout: 15000 });
-  const importedHeading = await workspace.locator("h1").textContent();
+  const importedHeading = await workspace.locator(".workspace__header h1").textContent();
   if (importedHeading?.trim() !== "Imported local prompt") {
     throw new Error(`workspace header did not follow the thread: ${importedHeading}`);
   }
@@ -2873,7 +2873,7 @@ try {
     throw new Error(`OpenBrowser MCP was not written: ${openBrowserMcp}`);
   }
   await workspace.locator('.sidebar [data-action="new-thread"]').click();
-  const newThreadHeading = await workspace.locator("h1").textContent();
+  const newThreadHeading = await workspace.locator(".workspace__header h1").textContent();
   if (newThreadHeading?.trim() !== "New thread") {
     throw new Error(`new thread header is wrong: ${newThreadHeading}`);
   }
@@ -3087,7 +3087,7 @@ try {
     await workspace.screenshot({ path: process.env.BATON_E2E_ATTACH_SCREENSHOT });
   }
   await promptInput.fill("Write the demo file");
-  await workspace.locator("h1").click();
+  await workspace.locator(".workspace__header h1").click();
   await workspace.waitForFunction(
     () =>
       document
@@ -3385,6 +3385,131 @@ try {
     undefined,
     { timeout: 5000 },
   );
+
+  // Heading hierarchy and nested list markers follow the terminal transcript:
+  // levels descend in size, the deepest heading is muted, bullet and ordered
+  // markers cycle their shapes, and marker colors tint by depth.
+  await waitForSendState(workspace, "ready");
+  await promptInput.fill("heading sample");
+  await workspace.locator('[data-action="send"]').click();
+  const headingArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  await headingArticle.locator("h1", { hasText: "Release notes" }).waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  const headingMetrics = await headingArticle.evaluate((article) => {
+    const body = article.querySelector(".message-body__markdown");
+    if (!body) return null;
+    const heading = (tag: string) => {
+      const node = body.querySelector(tag);
+      if (!node) return null;
+      const style = getComputedStyle(node);
+      return {
+        fontSize: parseFloat(style.fontSize),
+        fontWeight: parseFloat(style.fontWeight),
+        color: style.color,
+      };
+    };
+    const list = (selector: string) => {
+      const node = body.querySelector(selector);
+      if (!node) return null;
+      const item = node.querySelector("li");
+      return {
+        listStyle: getComputedStyle(node).listStyleType,
+        markerColor: item ? getComputedStyle(item, "::marker").color : "",
+      };
+    };
+    return {
+      h1: heading("h1"),
+      h2: heading("h2"),
+      h3: heading("h3"),
+      h4: heading("h4"),
+      h5: heading("h5"),
+      h6: heading("h6"),
+      topUl: list("ul"),
+      nestedUl: list("ul ul"),
+      deepUl: list("ul ul ul"),
+      topOl: list("ol"),
+      nestedOl: list("ol ol"),
+      deepOl: list("ol ol ol"),
+    };
+  });
+  if (
+    !headingMetrics?.h1 ||
+    !headingMetrics.h2 ||
+    !headingMetrics.h3 ||
+    !headingMetrics.h4 ||
+    !headingMetrics.h5 ||
+    !headingMetrics.h6
+  ) {
+    throw new Error(`heading sample missing a level: ${JSON.stringify(headingMetrics)}`);
+  }
+  const headingSizes = [
+    headingMetrics.h1.fontSize,
+    headingMetrics.h2.fontSize,
+    headingMetrics.h3.fontSize,
+    headingMetrics.h4.fontSize,
+    headingMetrics.h5.fontSize,
+    headingMetrics.h6.fontSize,
+  ];
+  if (!headingSizes.every((size, index) => index === 0 || size < headingSizes[index - 1]!)) {
+    throw new Error(`heading sizes do not descend: ${headingSizes.join(", ")}`);
+  }
+  if (
+    headingMetrics.h1.fontWeight !== 650 ||
+    headingMetrics.h2.fontWeight !== 620 ||
+    headingMetrics.h3.fontWeight !== 600 ||
+    headingMetrics.h6.fontWeight !== 600
+  ) {
+    throw new Error(`heading weights drifted: ${JSON.stringify(headingMetrics)}`);
+  }
+  if (
+    headingMetrics.h5.color === headingMetrics.h1.color ||
+    headingMetrics.h6.color === headingMetrics.h1.color ||
+    headingMetrics.h6.color === headingMetrics.h5.color
+  ) {
+    throw new Error(`heading colors do not step down: ${JSON.stringify(headingMetrics)}`);
+  }
+  const listChecks: Array<
+    [string, { listStyle: string; markerColor: string } | null, string]
+  > = [
+    ["top bullet", headingMetrics.topUl, "disc"],
+    ["nested bullet", headingMetrics.nestedUl, "circle"],
+    ["deep bullet", headingMetrics.deepUl, "square"],
+    ["top ordered", headingMetrics.topOl, "decimal"],
+    ["nested ordered", headingMetrics.nestedOl, "lower-alpha"],
+    ["deep ordered", headingMetrics.deepOl, "lower-roman"],
+  ];
+  for (const [label, metric, expected] of listChecks) {
+    if (!metric) throw new Error(`heading sample missing the ${label} list`);
+    if (metric.listStyle !== expected) {
+      throw new Error(`${label} list style is ${metric.listStyle}, expected ${expected}`);
+    }
+  }
+  const bulletColors = [
+    headingMetrics.topUl!.markerColor,
+    headingMetrics.nestedUl!.markerColor,
+    headingMetrics.deepUl!.markerColor,
+  ];
+  if (new Set(bulletColors).size !== bulletColors.length) {
+    throw new Error(`bullet marker colors repeat by depth: ${bulletColors.join(", ")}`);
+  }
+  const orderedColors = [
+    headingMetrics.topOl!.markerColor,
+    headingMetrics.nestedOl!.markerColor,
+    headingMetrics.deepOl!.markerColor,
+  ];
+  if (new Set(orderedColors).size !== orderedColors.length) {
+    throw new Error(`ordered marker colors repeat by depth: ${orderedColors.join(", ")}`);
+  }
+
+  if (process.env.BATON_E2E_HEADING_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1400 });
+    await headingArticle.scrollIntoViewIfNeeded();
+    await workspace.screenshot({ path: process.env.BATON_E2E_HEADING_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
 
   // Rich transcript: nested Markdown, a GitHub alert callout, an inline SVG
   // chart with legend toggles, hover readout, source toggle, and data table,
@@ -4407,7 +4532,7 @@ try {
   }
   // Ctrl+T expands every tool group like the TUI and collapses them again;
   // Alt+Shift+T is the chord Chrome passes through to the page.
-  await workspace.locator("h1").click();
+  await workspace.locator(".workspace__header h1").click();
   for (const chord of ["Control+t", "Alt+Shift+T"]) {
     await workspace.keyboard.press(chord);
     await workspace.waitForFunction(
@@ -5414,7 +5539,7 @@ try {
   await mentionInput.fill("");
 
   // Orca/T3 keyboard shortcuts: Ctrl+Shift+E (Files), Ctrl+Shift+G (Changes), Alt+L (right panel).
-  await workspace.locator("h1").click();
+  await workspace.locator(".workspace__header h1").click();
   await workspace.keyboard.press("Control+Shift+KeyE");
   await workspace.locator('[data-surface="files"], [data-files]').first().waitFor({ timeout: 10000 });
   await workspace.keyboard.press("Control+Shift+KeyG");

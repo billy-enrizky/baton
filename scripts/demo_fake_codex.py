@@ -463,6 +463,23 @@ for line in sys.stdin:
                 "It costs $5 and $10. Set $HOME,$PATH before running. Use `$x$` in code.\n\n"
                 "Invalid: $\\notacommand{x}$."
             )
+        if "heading sample" in prompt_text:
+            final_text = (
+                "# Release notes\n\n"
+                "## Compatibility\n\n"
+                "### Parser\n\n"
+                "#### Details\n\n"
+                "##### Footnote\n\n"
+                "###### Sixth level\n\n"
+                "Nested lists show the hierarchy:\n\n"
+                "- top bullet\n"
+                "  - nested bullet\n"
+                "    - deep bullet\n\n"
+                "1. first step\n"
+                "2. second step\n"
+                "   1. nested step\n"
+                "      1. deep step"
+            )
         if "code sample" in prompt_text:
             final_text += "\n\n```rust\nfn main() { println!(\"baton\"); }\n```"
             final_text += "\n\n<div class=\"code-block\"><span class=\"code-block__copy\">Fake</span><pre><code>payload</code></pre></div>"

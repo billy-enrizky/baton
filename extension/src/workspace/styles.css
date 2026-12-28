@@ -10785,3 +10785,224 @@ button:active:not(:disabled) {
   align-items: center;
   gap: 6px;
 }
+
+.provider-setup__steps {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.provider-setup__steps li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+}
+
+.provider-setup__steps li > svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.provider-setup__step-label {
+  color: var(--canvas-text);
+  font-size: 13px;
+}
+
+.provider-setup__step-detail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.provider-setup__step-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--border-strong);
+}
+
+.provider-setup__link {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.provider-setup__link:hover,
+.provider-setup__link:focus-visible {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.provider-setup__tour {
+  justify-self: start;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.provider-setup__tour:hover,
+.provider-setup__tour:focus-visible {
+  color: var(--canvas-text);
+}
+
+.tour {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+}
+
+.tour__scrim {
+  position: absolute;
+  inset: 0;
+}
+
+.tour__scrim[data-dim="true"] {
+  background: rgb(0 0 0 / 62%);
+}
+
+:root[data-theme="light"] .tour__scrim[data-dim="true"] {
+  background: rgb(15 17 20 / 45%);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .tour__scrim[data-dim="true"] {
+    background: rgb(15 17 20 / 45%);
+  }
+}
+
+.tour__spot {
+  position: absolute;
+  border: 2px solid var(--accent);
+  border-radius: 10px;
+  box-shadow: 0 0 0 9999px rgb(0 0 0 / 62%);
+  pointer-events: none;
+  transition:
+    top var(--motion-fast) var(--ease-standard),
+    left var(--motion-fast) var(--ease-standard),
+    width var(--motion-fast) var(--ease-standard),
+    height var(--motion-fast) var(--ease-standard);
+}
+
+:root[data-theme="light"] .tour__spot {
+  box-shadow: 0 0 0 9999px rgb(15 17 20 / 45%);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .tour__spot {
+    box-shadow: 0 0 0 9999px rgb(15 17 20 / 45%);
+  }
+}
+
+.tour__bubble {
+  position: fixed;
+  display: grid;
+  gap: 6px;
+  width: 336px;
+  max-width: calc(100vw - 32px);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface-raised);
+  padding: 14px 16px 12px;
+  box-shadow: 0 18px 40px rgb(0 0 0 / 45%);
+  outline: none;
+}
+
+.tour__progress {
+  margin: 0 auto 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tour__title {
+  margin: 0;
+  color: var(--canvas-text);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.tour__body {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.tour__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.tour__nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tour__skip {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  padding: 6px 4px;
+  cursor: pointer;
+}
+
+.tour__skip:hover,
+.tour__skip:focus-visible {
+  color: var(--canvas-text);
+}
+
+.tour__back,
+.tour__next {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.tour__back {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--canvas-text);
+}
+
+.tour__back:hover,
+.tour__back:focus-visible {
+  background: var(--surface-hover);
+}
+
+.tour__next {
+  border: 0;
+  background: var(--accent);
+  color: #0a0a0b;
+  font-weight: 550;
+}
+
+.tour__next:hover,
+.tour__next:focus-visible {
+  background: color-mix(in srgb, var(--accent) 88%, white);
+}

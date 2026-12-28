@@ -112,6 +112,8 @@ import {
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { BrandLogo } from "./BrandLogo";
 import { ProviderSetup } from "./ProviderSetup";
+import { Tour } from "./Tour";
+import { TOUR_DONE_KEY } from "./tourModel";
 import { parseRailHidden, toggleRailHidden } from "./rail";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
 import { TasksPage } from "./TasksPage";
@@ -847,6 +849,8 @@ export function App() {
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
   const [providerOnboardingDismissed, setProviderOnboardingDismissed] = useState(false);
+  const [tourStep, setTourStep] = useState<number | null>(null);
+  const [tourDone, setTourDone] = useState(false);
   const [projectForm, setProjectForm] = useState<ProjectSettings>({
     name: "",
     model: "",
@@ -1004,6 +1008,7 @@ export function App() {
   const promptLatest = useRef("");
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
+  const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const statusThreads = threads.filter((entry) => {
     if (threadStatus === "active") return !entry.archived;
@@ -1336,6 +1341,7 @@ export function App() {
           "themeText",
           "notificationsEnabled",
           "providerOnboardingDismissed",
+          TOUR_DONE_KEY,
           "defaultCwd",
           "projectSettings",
           "launchDefaults",
@@ -1380,6 +1386,7 @@ export function App() {
         if (active && stored.providerOnboardingDismissed === true) {
           setProviderOnboardingDismissed(true);
         }
+        if (active && stored[TOUR_DONE_KEY] === true) setTourDone(true);
         const savedDefaultCwd = stored.defaultCwd;
         if (active && typeof savedDefaultCwd === "string") {
           setDefaultCwd(savedDefaultCwd);
@@ -1877,6 +1884,44 @@ export function App() {
     void chrome.storage.local.set({ providerOnboardingDismissed: true });
   }
 
+  function focusComposer() {
+    requestAnimationFrame(() =>
+      document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus(),
+    );
+  }
+
+  function startTour() {
+    if (tourStep !== null) return;
+    const active = document.activeElement;
+    tourReturnFocus.current =
+      active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+        ? active
+        : null;
+    setTourStep(0);
+  }
+
+  function closeTour() {
+    setTourStep(null);
+    setTourDone(true);
+    void chrome.storage.local.set({ [TOUR_DONE_KEY]: true });
+    const target = tourReturnFocus.current;
+    tourReturnFocus.current = null;
+    requestAnimationFrame(() => {
+      if (target?.isConnected) target.focus();
+      else document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+    });
+  }
+
+  function startFirstThread() {
+    dismissProviderOnboarding();
+    if (tourDone) {
+      focusComposer();
+      return;
+    }
+    tourReturnFocus.current = null;
+    setTourStep(0);
+  }
+
   async function handleProviderConnected(providerId: string) {
     const updated = await refreshHarnesses();
     const catalog = await refreshProfiles();
@@ -1892,7 +1937,6 @@ export function App() {
       const selection = await loadHarness(harness, remembered, profile);
       if (selection) rememberHarnessSelection(selectionKey, selection.model, selection.effort);
     }
-    dismissProviderOnboarding();
   }
 
   async function switchProfile(provider: string, profile: string) {
@@ -4867,15 +4911,16 @@ export function App() {
       : `${omitted} mentioned tabs were sent without page content; grant the origins in Browser to include them.`;
   }
 
-  async function send() {
-    if (!selected || !prompt.trim() || sending || handoffBusy) return;
+  async function send(override?: string) {
+    const outboundText = override ?? prompt;
+    if (!selected || !outboundText.trim() || sending || handoffBusy) return;
     setSending(true);
     setError(null);
     if (!providerOnboardingDismissed && !thread && messages.length === 0) {
       dismissProviderOnboarding();
     }
     try {
-      const expanded = await expandTabMentions(withAttachmentMarkers(prompt, attachments));
+      const expanded = await expandTabMentions(withAttachmentMarkers(outboundText, attachments));
       const outbound = expanded.text;
       const direct = !shouldQueueSubmit({
         turnRunning,
@@ -4909,6 +4954,13 @@ export function App() {
     } finally {
       setSending(false);
     }
+  }
+
+  function runOrchestrationDemo() {
+    dismissProviderOnboarding();
+    void send(
+      "Run an orchestration demo: dispatch three parallel subagents, one per approach, to compare three ways to split a small utilities folder, then summarize their findings in one short answer.",
+    );
   }
 
   const projectKey = (thread?.cwd ?? cwd).trim();
@@ -10013,15 +10065,11 @@ export function App() {
           <ProviderSetup
             harnesses={harnesses}
             profiles={profileCatalog}
+            projectName={projectLabel}
             onConnected={handleProviderConnected}
-            onStartChatting={() => {
-              dismissProviderOnboarding();
-              requestAnimationFrame(() =>
-                document
-                  .querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
-                  ?.focus(),
-              );
-            }}
+            onStartChatting={startFirstThread}
+            onDemo={runOrchestrationDemo}
+            onTour={startTour}
             onDismiss={dismissProviderOnboarding}
           />
         ) : null}
@@ -11172,6 +11220,9 @@ export function App() {
             </div>
           </Command>
         </div>
+      ) : null}
+      {tourStep !== null ? (
+        <Tour step={tourStep} onStep={setTourStep} onDone={closeTour} />
       ) : null}
     </div>
   );

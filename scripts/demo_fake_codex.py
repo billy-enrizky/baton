@@ -174,6 +174,11 @@ for line in sys.stdin:
             })
             continue
         if "approval" in prompt_text:
+            approval_delay = float(
+                os.environ.get("BATON_DEMO_APPROVAL_DELAY_SECONDS", "0")
+            )
+            if approval_delay > 0:
+                time.sleep(approval_delay)
             send({
                 "jsonrpc": "2.0",
                 "id": 9001,

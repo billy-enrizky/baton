@@ -36,6 +36,7 @@ import {
   ArrowDownIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
+  ArrowTopRightIcon,
   ArrowUpIcon,
   BarChartIcon,
   ChatBubbleIcon,
@@ -123,6 +124,12 @@ import {
   type FollowState,
   type ScrollMetrics,
 } from "./transcriptFollow";
+import { anyInteractionVisible, firstNeedsYou, type NeedsYouAsk } from "./needsYou";
+import {
+  anchorDelta,
+  firstVisibleAnchor,
+  type ScrollAnchor,
+} from "./scrollAnchor";
 import { GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
 import {
@@ -473,7 +480,13 @@ function TranscriptMessage({
   onOpenUrl?: (url: string) => void;
 }) {
   if (message.role === "reasoning") {
-    return <ReasoningRow messageId={message.id} text={message.text} />;
+    return (
+      <ReasoningRow
+        messageId={message.id}
+        text={message.text}
+        anchorKey={`reasoning:${message.id}`}
+      />
+    );
   }
   return (
     <ConversationMessage
@@ -548,6 +561,7 @@ function ConversationMessage({
     <article
       className={`transcript__message transcript__message--${message.role}`}
       data-role={message.role}
+      data-anchor-key={`message:${message.id}`}
     >
       {message.role === "assistant" ? (
         <div className="transcript__assistant-head">
@@ -1005,6 +1019,7 @@ export function App() {
   const [threadDeleteBusy, setThreadDeleteBusy] = useState<ThreadDeleteBusy>(null);
   const [threadDeleteError, setThreadDeleteError] = useState<string | null>(null);
   const [followState, setFollowState] = useState<FollowState>(INITIAL_FOLLOW);
+  const [needsYouOffscreen, setNeedsYouOffscreen] = useState(false);
   const [threadQuery, setThreadQuery] = useState("");
   const [settledOpen, setSettledOpen] = useState(false);
   const [threadStatus, setThreadStatus] = useState<"active" | "archived" | "all">(
@@ -1070,10 +1085,12 @@ export function App() {
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const threadDeleteReturnFocus = useRef<HTMLElement | null>(null);
   const followRef = useRef<FollowState>(INITIAL_FOLLOW);
+  const scrollAnchorRef = useRef<ScrollAnchor | null>(null);
   const scrollGuardUntil = useRef(0);
 
   function applyFollow(event: FollowEvent) {
     const next = reduceFollow(followRef.current, event);
+    if (next.following) scrollAnchorRef.current = null;
     if (next === followRef.current) return next;
     followRef.current = next;
     setFollowState(next);
@@ -1089,6 +1106,48 @@ export function App() {
         document.body.scrollHeight,
       ),
     };
+  }
+
+  function transcriptAnchorRows(): HTMLElement[] {
+    const root = document.querySelector<HTMLElement>(".transcript");
+    if (!root) return [];
+    return Array.from(root.children).filter(
+      (child): child is HTMLElement =>
+        child instanceof HTMLElement && Boolean(child.dataset.anchorKey),
+    );
+  }
+
+  function readTranscriptAnchor(): ScrollAnchor | null {
+    if (!transcriptVisibleRef.current || followRef.current.following) return null;
+    const rows = transcriptAnchorRows()
+      .map((row) => {
+        const rect = row.getBoundingClientRect();
+        return {
+          key: row.dataset.anchorKey ?? "",
+          top: rect.top,
+          bottom: rect.bottom,
+          height: rect.height,
+        };
+      })
+      .filter((row) => row.key !== "" && row.height > 0);
+    return firstVisibleAnchor(rows);
+  }
+
+  function restoreScrollAnchor() {
+    const anchor = scrollAnchorRef.current;
+    if (!anchor || followRef.current.following || !transcriptVisibleRef.current) {
+      return;
+    }
+    const row = transcriptAnchorRows().find(
+      (child) => child.dataset.anchorKey === anchor.key,
+    );
+    if (!row) {
+      scrollAnchorRef.current = readTranscriptAnchor();
+      return;
+    }
+    const delta = anchorDelta(anchor, row.getBoundingClientRect().top);
+    if (Math.abs(delta) < 0.5) return;
+    window.scrollBy(0, delta);
   }
 
   function scrollToTranscriptEnd(behavior: ScrollBehavior = "auto") {
@@ -1115,13 +1174,21 @@ export function App() {
   useEffect(() => {
     const next = applyFollow({ type: "thread", threadId: thread?.id ?? null });
     if (transcriptVisible && next.following) scrollToTranscriptEnd("auto");
+    if (transcriptVisible && !next.following) {
+      scrollAnchorRef.current = readTranscriptAnchor();
+    }
   }, [thread?.id, transcriptVisible]);
 
   useEffect(() => {
     if (!transcriptVisible) return;
     const onScroll = () => {
       if (performance.now() < scrollGuardUntil.current) return;
-      applyFollow({ type: "user-scroll", metrics: documentScrollMetrics() });
+      const next = applyFollow({
+        type: "user-scroll",
+        metrics: documentScrollMetrics(),
+      });
+      if (next.following) scrollAnchorRef.current = null;
+      else scrollAnchorRef.current = readTranscriptAnchor();
     };
     const releaseGuard = () => {
       scrollGuardUntil.current = 0;
@@ -1135,9 +1202,21 @@ export function App() {
     const onResize = () => {
       if (followRef.current.following) {
         scrollToTranscriptEnd("auto");
+        scrollAnchorRef.current = null;
         return;
       }
-      applyFollow({ type: "user-scroll", metrics: documentScrollMetrics() });
+      const next = applyFollow({
+        type: "user-scroll",
+        metrics: documentScrollMetrics(),
+      });
+      if (next.following) {
+        scrollAnchorRef.current = null;
+        return;
+      }
+      // Reflow moves rows before this event fires, so keep the anchor saved
+      // before the resize and restore it instead of recording the new offset.
+      scrollAnchorRef.current ??= readTranscriptAnchor();
+      restoreScrollAnchor();
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("wheel", releaseGuard, { passive: true });
@@ -1164,10 +1243,14 @@ export function App() {
         return;
       }
       // A body resize is layout, not transcript output, so it only keeps a
-      // following reader at the end; content updates raise the pill.
+      // following reader at the end and anchors a paused reader to the first
+      // visible row; content updates raise the pill.
       if (followRef.current.following) scrollToTranscriptEnd("auto");
+      else restoreScrollAnchor();
     });
     observer.observe(document.body);
+    const transcript = document.querySelector<HTMLElement>(".transcript");
+    if (transcript) observer.observe(transcript);
     return () => observer.disconnect();
   }, [transcriptVisible]);
 
@@ -1181,6 +1264,102 @@ export function App() {
     }
     if (transcriptVisibleRef.current) scrollToTranscriptEnd("auto");
   }, [messages, live, liveReasoning]);
+
+  // Keep the first visible transcript row at the same viewport offset when
+  // content above it changes while follow is paused. Native scroll anchoring
+  // is disabled so the app owns this behavior across browsers.
+  useLayoutEffect(() => {
+    if (!transcriptVisible || followRef.current.following) return;
+    restoreScrollAnchor();
+  }, [
+    approvals,
+    questions,
+    messages,
+    subagents,
+    findQuery,
+    live,
+    liveReasoning,
+    toolGroupsExpanded,
+    toolGroupOverrides,
+    rightPanelOpen,
+    transcriptVisible,
+  ]);
+
+  const needsYou = firstNeedsYou(approvals, questions);
+  const needsYouKey = needsYou ? `${needsYou.kind}:${needsYou.id}` : "";
+
+  // A new pending ask is new off-screen content too, but key it on the ask
+  // identity so a poll that re-reads the same list cannot snap a fresh scroll
+  // back to the end.
+  useEffect(() => {
+    if (needsYouKey === "" || followRef.current.following) return;
+    applyFollow({ type: "content" });
+  }, [needsYouKey]);
+
+  // The pill is only for an offscreen interaction card. Wide layouts keep the
+  // cards fixed in view, while inline layouts raise it when the reader has
+  // scrolled away from an approval or question.
+  useLayoutEffect(() => {
+    if (!transcriptVisible || needsYouKey === "") {
+      setNeedsYouOffscreen(false);
+      return;
+    }
+    const read = () => {
+      const cards = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-approvals], [data-questions]"),
+      );
+      if (cards.length === 0) {
+        setNeedsYouOffscreen(false);
+        return;
+      }
+      const boxes = cards.map((card) => {
+        const rect = card.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom };
+      });
+      setNeedsYouOffscreen(!anyInteractionVisible(boxes, window.innerHeight));
+    };
+    read();
+    window.addEventListener("scroll", read, { passive: true });
+    window.addEventListener("resize", read);
+    const observer =
+      typeof ResizeObserver === "undefined" ? null : new ResizeObserver(read);
+    if (observer) {
+      observer.observe(document.body);
+      for (const card of document.querySelectorAll<HTMLElement>(
+        "[data-approvals], [data-questions]",
+      )) {
+        observer.observe(card);
+      }
+    }
+    return () => {
+      window.removeEventListener("scroll", read);
+      window.removeEventListener("resize", read);
+      observer?.disconnect();
+    };
+  }, [transcriptVisible, needsYouKey, rightPanelOpen]);
+
+  function jumpToNeedsYou(ask: NeedsYouAsk) {
+    const card = document.querySelector<HTMLElement>(
+      ask.kind === "approval" ? "[data-approvals]" : "[data-questions]",
+    );
+    if (!card) return;
+    const reducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const control = card.querySelector<HTMLElement>(
+      ask.kind === "approval"
+        ? '[data-action="approval-choice"]'
+        : '[data-action="question-option"], [data-action="question-custom"]',
+    );
+    // A tall question section can leave its first choice above the viewport
+    // when the whole section is centered.
+    (control ?? card).scrollIntoView({
+      block: "center",
+      behavior: followScrollBehavior(reducedMotion),
+    });
+    control?.focus({ preventScroll: true });
+    setNeedsYouOffscreen(false);
+  }
   const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const statusThreads = threads.filter((entry) => {
@@ -10758,13 +10937,19 @@ export function App() {
           );
         })}
         {liveReasoning ? (
-          <ReasoningRow key="live-reasoning" text={liveReasoning} live />
+          <ReasoningRow
+            key="live-reasoning"
+            text={liveReasoning}
+            live
+            anchorKey="live-reasoning"
+          />
         ) : null}
         {live ? (
           <article
             className="transcript__message transcript__message--assistant transcript__message--live"
             data-role="assistant"
             data-live="true"
+            data-anchor-key="live"
           >
             <div className="transcript__assistant-head">
               <span className="transcript__worked transcript__worked--live">
@@ -10776,13 +10961,13 @@ export function App() {
             <MessageBody text={live} role="assistant" live />
           </article>
         ) : turnRunning ? (
-          <div className="transcript__working" data-working>
+          <div className="transcript__working" data-working data-anchor-key="working">
             <span className="live-dot" aria-hidden="true" />
             {workingDuration ? `Working for ${workingDuration}` : "Working..."}
           </div>
         ) : null}
         {changeStats.files > 0 ? (
-          <section className="change-summary" data-change-summary>
+          <section className="change-summary" data-change-summary data-anchor-key="change-summary">
             <div className="change-summary__stat">
               <strong>{countLabel(changeStats.files, "changed file")}</strong>
               <span className="diff-add">+{changeStats.additions}</span>
@@ -10798,7 +10983,12 @@ export function App() {
           </section>
         ) : null}
         {tabActivity.length > 0 ? (
-          <section className="tab-activity" data-tab-activity aria-label="Browser tabs opened">
+          <section
+            className="tab-activity"
+            data-tab-activity
+            aria-label="Browser tabs opened"
+            data-anchor-key="tab-activity"
+          >
             <div className="tab-activity__head">
               <h3>Browser tabs</h3>
               <button
@@ -11081,6 +11271,22 @@ export function App() {
           data-transcript-follow
           data-following={followState.following ? "true" : "false"}
         >
+          {needsYou && needsYouOffscreen ? (
+            <button
+              type="button"
+              className="transcript__follow-button"
+              data-action="needs-you"
+              data-needs-you={needsYou.kind}
+              title={needsYou.summary}
+              onClick={() => jumpToNeedsYou(needsYou)}
+            >
+              <ArrowTopRightIcon aria-hidden width={12} height={12} />
+              <span>Needs you</span>
+              <span className="transcript__follow-summary">
+                {needsYou.summary}
+              </span>
+            </button>
+          ) : null}
           {showScrollToEnd(followState) ? (
             <button
               type="button"

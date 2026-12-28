@@ -686,6 +686,41 @@ export type GitWorkflowStatus = {
   error: string | null;
 };
 
+export type GitBranchEntry = {
+  name: string;
+  current: boolean;
+  upstream: string | null;
+  committed_at: number | null;
+};
+
+export type GitRemoteBranchEntry = {
+  name: string;
+  local_name: string;
+  committed_at: number | null;
+};
+
+export type GitBranchList = {
+  cwd: string;
+  is_repo: boolean;
+  current: string | null;
+  detached: boolean;
+  branches: GitBranchEntry[];
+  remotes: GitRemoteBranchEntry[];
+  changed_files: number;
+  operation: string | null;
+  conflicts: boolean;
+  status_error: string | null;
+  error: string | null;
+};
+
+export type GitSwitchResult = {
+  cwd: string;
+  branch: string;
+  previous: string | null;
+  created: boolean;
+  tracking: string | null;
+};
+
 export type GitPushResult = {
   remote: string;
   branch: string;

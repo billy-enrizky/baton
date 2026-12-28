@@ -157,6 +157,41 @@ pub struct PushTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchEntry {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+    pub committed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteBranchEntry {
+    pub name: String,
+    pub local_name: String,
+    pub committed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchList {
+    pub root: PathBuf,
+    pub current: Option<String>,
+    pub branches: Vec<BranchEntry>,
+    pub remotes: Vec<RemoteBranchEntry>,
+    pub changed_files: usize,
+    pub operation: Option<String>,
+    pub conflicts: bool,
+    pub status_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchSwitchOutcome {
+    pub branch: String,
+    pub previous: Option<String>,
+    pub created: bool,
+    pub tracking: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushPlan {
     pub root: PathBuf,
     pub branch: String,
@@ -641,6 +676,305 @@ fn upstream_target(root: &Path, branch: &str) -> Option<(String, String)> {
         return None;
     }
     Some((remote, branch.to_string()))
+}
+
+const MAX_BRANCH_NAME_CHARS: usize = 200;
+const MAX_REMOTE_BRANCH_ROWS: usize = 50;
+
+fn current_branch_name(root: &Path) -> Option<String> {
+    git_text(root, &["symbolic-ref", "--quiet", "HEAD"])
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| value.starts_with("refs/heads/"))
+        .map(|value| value.trim_start_matches("refs/heads/").to_string())
+}
+
+/// Mirrors the branch-name rules the Orca composer picker enforces, so a name
+/// that the picker offers to create is either a valid git branch or refused
+/// before git runs.
+pub fn validate_branch_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("branch name cannot be empty");
+    }
+    if name.chars().count() > MAX_BRANCH_NAME_CHARS {
+        bail!("branch name is too long");
+    }
+    if name == "@" || name == "HEAD" {
+        bail!("{name} is not a branch name");
+    }
+    if name.starts_with('-') {
+        bail!("branch name cannot start with a dash");
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.ends_with('.') {
+        bail!("branch name cannot start or end with / or end with .");
+    }
+    if name.contains("..") || name.contains("@{") {
+        bail!("branch name cannot contain .. or at-sign braces");
+    }
+    if name.chars().any(|ch| {
+        ch.is_control() || ch == ' ' || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        bail!("branch name contains a character git does not allow");
+    }
+    if name.split('/').any(|part| {
+        part.is_empty() || part.trim() != part || part.starts_with('.') || part.ends_with(".lock")
+    }) {
+        bail!("branch name has an empty or reserved segment");
+    }
+    Ok(())
+}
+
+fn split_remote_ref(remotes: &[String], short: &str) -> Option<(String, String)> {
+    remotes
+        .iter()
+        .filter(|remote| {
+            short.len() > remote.len() + 1
+                && short.starts_with(remote.as_str())
+                && short.as_bytes().get(remote.len()) == Some(&b'/')
+        })
+        .max_by_key(|remote| remote.len())
+        .map(|remote| {
+            let branch = &short[remote.len() + 1..];
+            (remote.clone(), branch.to_string())
+        })
+}
+
+pub fn list_branches(cwd: &Path, query: Option<&str>) -> Result<BranchList> {
+    let root = repo_root(cwd)?;
+    let current = current_branch_name(&root);
+    let raw = git_bytes(
+        &root,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)%00%(upstream:short)%00%(committerdate:unix)",
+            "refs/heads",
+        ],
+    )?;
+    let mut branches = Vec::new();
+    for line in raw.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split(|byte| *byte == 0);
+        let Some(name) = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+        else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let upstream = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let committed_at = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|value| value.trim().parse::<i64>().ok());
+        branches.push(BranchEntry {
+            name: name.to_string(),
+            current: current.as_deref() == Some(name),
+            upstream,
+            committed_at,
+        });
+    }
+    branches.sort_by(|left, right| {
+        right
+            .current
+            .cmp(&left.current)
+            .then_with(|| right.committed_at.cmp(&left.committed_at))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+
+    let mut remotes = Vec::new();
+    if let Some(needle) = query.map(str::trim).filter(|value| !value.is_empty()) {
+        let needle = needle.to_lowercase();
+        let remote_names: Vec<String> = git_text(&root, &["remote"])?
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !remote_names.is_empty() {
+            let raw = git_bytes(
+                &root,
+                &[
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    "--format=%(refname:short)%00%(committerdate:unix)",
+                    "refs/remotes",
+                ],
+            )
+            .unwrap_or_default();
+            let mut seen = std::collections::BTreeSet::new();
+            for line in raw.split(|byte| *byte == b'\n') {
+                if line.is_empty() || remotes.len() >= MAX_REMOTE_BRANCH_ROWS {
+                    continue;
+                }
+                let mut fields = line.split(|byte| *byte == 0);
+                let Some(name) = fields
+                    .next()
+                    .and_then(|field| std::str::from_utf8(field).ok())
+                else {
+                    continue;
+                };
+                let Some((_, local_name)) = split_remote_ref(&remote_names, name) else {
+                    continue;
+                };
+                if local_name == "HEAD"
+                    || !name.to_lowercase().contains(&needle)
+                    || branches.iter().any(|branch| branch.name == local_name)
+                    || !seen.insert(local_name.clone())
+                {
+                    continue;
+                }
+                let committed_at = fields
+                    .next()
+                    .and_then(|field| std::str::from_utf8(field).ok())
+                    .and_then(|value| value.trim().parse::<i64>().ok());
+                remotes.push(RemoteBranchEntry {
+                    name: name.to_string(),
+                    local_name,
+                    committed_at,
+                });
+            }
+        }
+    }
+    let (changed_files, operation, conflicts, status_error) = match inspect(&root) {
+        Ok(status) => (
+            status.changed_files().len(),
+            status.operation,
+            status.conflicts,
+            None,
+        ),
+        Err(error) => (0, None, false, Some(error.to_string())),
+    };
+    Ok(BranchList {
+        root,
+        current,
+        branches,
+        remotes,
+        changed_files,
+        operation,
+        conflicts,
+        status_error,
+    })
+}
+
+fn dirty_branch_message(changed: usize) -> String {
+    if changed == 1 {
+        "Commit or discard 1 changed file before switching branches.".to_string()
+    } else {
+        format!("Commit or discard {changed} changed files before switching branches.")
+    }
+}
+
+/// Switches the repository to an existing local branch, or creates a branch
+/// from the current HEAD or a local or remote-tracking start point. Like the
+/// Orca picker, it refuses checked-out switches while the worktree has changed
+/// files, and still lets a new branch be created from the current HEAD.
+pub fn switch_branch(
+    cwd: &Path,
+    branch: &str,
+    create: bool,
+    start_point: Option<&str>,
+) -> Result<BranchSwitchOutcome> {
+    validate_branch_name(branch)?;
+    if let Some(start_point) = start_point {
+        if !create {
+            bail!("start point is only used when creating a branch");
+        }
+        validate_branch_name(start_point)?;
+    }
+    let status = inspect(cwd)?;
+    if let Some(operation) = status.operation.as_deref() {
+        bail!("{operation} is in progress; finish it before switching branches");
+    }
+    if status.conflicts {
+        bail!("unresolved conflicts; resolve them before switching branches");
+    }
+    let changed = status.changed_files().len();
+    if changed > 0 && (!create || start_point.is_some()) {
+        bail!("{}", dirty_branch_message(changed));
+    }
+    let previous = current_branch_name(&status.root);
+    let mut args: Vec<String> = vec!["switch".to_string()];
+    let mut tracking = None;
+    if create {
+        if git_bytes(
+            &status.root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+        .is_ok()
+        {
+            bail!("branch {branch} already exists");
+        }
+        args.push("--create".to_string());
+        args.push(branch.to_string());
+        args.push("--no-guess".to_string());
+        if let Some(start_point) = start_point {
+            let remote_ref = format!("refs/remotes/{start_point}");
+            let local_ref = format!("refs/heads/{start_point}");
+            if git_bytes(
+                &status.root,
+                &["rev-parse", "--verify", "--quiet", &remote_ref],
+            )
+            .is_ok()
+            {
+                args.push("--track".to_string());
+                args.push("--".to_string());
+                args.push(start_point.to_string());
+                tracking = Some(start_point.to_string());
+            } else if git_bytes(
+                &status.root,
+                &["rev-parse", "--verify", "--quiet", &local_ref],
+            )
+            .is_ok()
+            {
+                args.push("--".to_string());
+                args.push(start_point.to_string());
+            } else {
+                bail!("start point {start_point} does not exist");
+            }
+        }
+    } else {
+        if previous.as_deref() == Some(branch) {
+            bail!("already on branch {branch}");
+        }
+        args.push("--no-guess".to_string());
+        args.push("--".to_string());
+        args.push(branch.to_string());
+    }
+    let output = Command::new("git")
+        .args(&args)
+        .current_dir(&status.root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("cannot run git switch in {}", status.root.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if detail.is_empty() {
+            bail!("git switch failed");
+        }
+        bail!("{detail}");
+    }
+    let after = inspect(&status.root)?;
+    Ok(BranchSwitchOutcome {
+        branch: branch.to_string(),
+        previous,
+        created: create,
+        tracking: tracking.or(after.upstream),
+    })
 }
 
 pub fn plan_push(cwd: &Path, remote: &str) -> Result<PushPlan> {
@@ -4643,6 +4977,190 @@ exit 1"#,
         assert!(
             error.to_string().contains("unresolved conflicts"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn branches_list_current_upstream_and_remote_matches() {
+        let repo = repo();
+        let bare = tempfile::tempdir().unwrap();
+        git(bare.path(), &["init", "--bare", "-q"]);
+        git(
+            repo.path(),
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+        );
+        git(repo.path(), &["push", "-q", "-u", "origin", "main"]);
+        git(repo.path(), &["checkout", "-q", "-b", "feature"]);
+        git(repo.path(), &["push", "-q", "origin", "feature:topic"]);
+        git(repo.path(), &["checkout", "-q", "main"]);
+
+        let list = list_branches(repo.path(), None).unwrap();
+        assert_eq!(list.current.as_deref(), Some("main"));
+        assert!(list.branches[0].current, "the current branch sorts first");
+        assert_eq!(list.branches[0].name, "main");
+        assert_eq!(list.branches[0].upstream.as_deref(), Some("origin/main"));
+        assert!(list.branches.iter().any(|branch| branch.name == "feature"));
+        assert!(
+            list.remotes.is_empty(),
+            "remote rows only appear while searching"
+        );
+
+        let searched = list_branches(repo.path(), Some("TOP")).unwrap();
+        assert_eq!(searched.remotes.len(), 1, "{:?}", searched.remotes);
+        assert_eq!(searched.remotes[0].name, "origin/topic");
+        assert_eq!(searched.remotes[0].local_name, "topic");
+
+        let local_match = list_branches(repo.path(), Some("feat")).unwrap();
+        assert!(
+            local_match.remotes.is_empty(),
+            "a local branch hides its remote-tracking copy"
+        );
+    }
+
+    #[test]
+    fn switch_branch_switches_existing_and_creates_from_start_point() {
+        let repo = repo();
+        git(repo.path(), &["branch", "feature"]);
+        let switched = switch_branch(repo.path(), "feature", false, None).unwrap();
+        assert_eq!(switched.branch, "feature");
+        assert_eq!(switched.previous.as_deref(), Some("main"));
+        assert!(!switched.created);
+        assert_eq!(
+            git_text(repo.path(), &["branch", "--show-current"]).unwrap(),
+            "feature"
+        );
+
+        let created = switch_branch(repo.path(), "feature-two", true, Some("feature")).unwrap();
+        assert!(created.created);
+        assert_eq!(created.previous.as_deref(), Some("feature"));
+        assert_eq!(created.branch, "feature-two");
+        assert_eq!(
+            git_text(repo.path(), &["branch", "--show-current"]).unwrap(),
+            "feature-two"
+        );
+
+        let from_head = switch_branch(repo.path(), "from-head", true, None).unwrap();
+        assert!(from_head.created);
+        assert_eq!(from_head.previous.as_deref(), Some("feature-two"));
+
+        git(repo.path(), &["checkout", "-q", "--detach", "HEAD"]);
+        let detached = switch_branch(repo.path(), "main", false, None).unwrap();
+        assert_eq!(detached.previous, None);
+        assert_eq!(detached.branch, "main");
+
+        let same = switch_branch(repo.path(), "main", false, None).unwrap_err();
+        assert!(same.to_string().contains("already on branch"), "{same}");
+        let exists = switch_branch(repo.path(), "feature", true, None).unwrap_err();
+        assert!(exists.to_string().contains("already exists"), "{exists}");
+    }
+
+    #[test]
+    fn switch_branch_validates_names_and_start_points() {
+        let repo = repo();
+        for bad in [
+            "",
+            " ",
+            "-force",
+            "bad name",
+            "a..b",
+            "a@{b}",
+            "repo.lock",
+            "/lead",
+            "trail/",
+            "end.",
+        ] {
+            assert!(
+                validate_branch_name(bad).is_err(),
+                "{bad:?} must be refused"
+            );
+            assert!(switch_branch(repo.path(), bad, false, None).is_err());
+        }
+        for good in ["feature", "feature/two", "fix-123", "release/1.2"] {
+            assert!(
+                validate_branch_name(good).is_ok(),
+                "{good:?} should be allowed"
+            );
+        }
+        let missing =
+            switch_branch(repo.path(), "brand-new", true, Some("does-not-exist")).unwrap_err();
+        assert!(missing.to_string().contains("does not exist"), "{missing}");
+        let error = switch_branch(repo.path(), "brand-new", false, Some("main")).unwrap_err();
+        assert!(error.to_string().contains("creating"), "{error}");
+    }
+
+    #[test]
+    fn switch_branch_tracks_a_remote_branch_from_start_point() {
+        let repo = repo();
+        let bare = tempfile::tempdir().unwrap();
+        git(bare.path(), &["init", "--bare", "-q"]);
+        git(
+            repo.path(),
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+        );
+        git(repo.path(), &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(repo.path().join("topic.txt"), "topic\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "topic"]);
+        git(repo.path(), &["push", "-q", "origin", "topic"]);
+        git(repo.path(), &["checkout", "-q", "main"]);
+        git(repo.path(), &["branch", "-q", "-D", "topic"]);
+        git(repo.path(), &["fetch", "-q", "origin"]);
+
+        let outcome = switch_branch(repo.path(), "topic", true, Some("origin/topic")).unwrap();
+        assert_eq!(outcome.branch, "topic");
+        assert_eq!(outcome.tracking.as_deref(), Some("origin/topic"));
+        assert_eq!(
+            git_text(repo.path(), &["branch", "--show-current"]).unwrap(),
+            "topic"
+        );
+        assert_eq!(
+            git_text(
+                repo.path(),
+                &["rev-parse", "--abbrev-ref", "topic@{upstream}"]
+            )
+            .unwrap(),
+            "origin/topic"
+        );
+    }
+
+    #[test]
+    fn switch_branch_refuses_dirty_changes_git_would_overwrite() {
+        let repo = repo();
+        git(repo.path(), &["checkout", "-q", "-b", "other"]);
+        std::fs::write(repo.path().join("base.txt"), "other\n").unwrap();
+        git(repo.path(), &["commit", "-qam", "other"]);
+        git(repo.path(), &["checkout", "-q", "main"]);
+        std::fs::write(repo.path().join("base.txt"), "uncommitted\n").unwrap();
+
+        let error = switch_branch(repo.path(), "other", false, None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Commit or discard 1 changed file before switching branches."
+        );
+        assert_eq!(
+            git_text(repo.path(), &["branch", "--show-current"]).unwrap(),
+            "main"
+        );
+
+        let list = list_branches(repo.path(), None).unwrap();
+        assert_eq!(list.changed_files, 1, "the picker sees the changed file");
+        assert_eq!(list.operation, None);
+        assert!(!list.conflicts);
+        assert_eq!(list.status_error, None);
+
+        let created = switch_branch(repo.path(), "from-dirty-head", true, None).unwrap();
+        assert!(created.created);
+        assert_eq!(
+            git_text(repo.path(), &["branch", "--show-current"]).unwrap(),
+            "from-dirty-head"
+        );
+
+        std::fs::write(repo.path().join("second.txt"), "two\n").unwrap();
+        let created_from_start = switch_branch(repo.path(), "blocked-start", true, Some("main"));
+        let message = created_from_start.unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "Commit or discard 2 changed files before switching branches."
         );
     }
 

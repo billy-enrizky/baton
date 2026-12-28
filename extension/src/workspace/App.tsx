@@ -100,6 +100,8 @@ import { groupToolMessages } from "./toolGroupModel";
 import { ComposerPicker } from "./ComposerPicker";
 import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
+import { BranchChip } from "./BranchChip";
+import { branchSwitchNotice, type BranchRow } from "./branchModel";
 import { GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
 import {
@@ -216,6 +218,7 @@ import {
   type FilePreview,
   type GrepListing,
   type GrepMatch,
+  type GitBranchList,
   type GitChecksReport,
   type GitCommitResult,
   type GitPrCreateResult,
@@ -225,6 +228,7 @@ import {
   type GitPrReviewResult,
   type GitPushResult,
   type GitSettings,
+  type GitSwitchResult,
   type GitWorkflowStatus,
   type Harness,
   type HarnessProfile,
@@ -703,6 +707,13 @@ export function App() {
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [goalBusy, setGoalBusy] = useState(false);
   const [goalMenuOpen, setGoalMenuOpen] = useState(false);
+  const [branchOpen, setBranchOpen] = useState(false);
+  const [branchList, setBranchList] = useState<GitBranchList | null>(null);
+  const [branchLoading, setBranchLoading] = useState(false);
+  const [branchBusy, setBranchBusy] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
+  const branchRequestSeq = useRef(0);
+  const branchLoadedKey = useRef("");
   const [goalClock, setGoalClock] = useState(() => Date.now());
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
@@ -1114,6 +1125,19 @@ export function App() {
     worktrees.find((entry) => entry.path === thread?.cwd);
   const branchLabel =
     activeWorktree?.branch ?? (activeWorktree?.detached ? "detached HEAD" : "");
+  const composerBranchState = branchList
+    ? branchList.is_repo
+      ? branchList.current
+        ? { branch: branchList.current, detached: false }
+        : branchList.detached
+          ? { branch: "detached HEAD", detached: true }
+          : null
+      : null
+    : activeWorktree?.branch
+      ? { branch: activeWorktree.branch, detached: false }
+      : activeWorktree?.detached
+        ? { branch: "detached HEAD", detached: true }
+        : null;
   const changeStats = diffStats(latestDiff?.diff ?? null);
   const providerLabel = selectedHarness?.name ?? thread?.provider ?? "Harness";
   const configuredHarnessCount = localImport
@@ -3382,6 +3406,54 @@ export function App() {
     }
   }
 
+  async function refreshBranches(query = "", targetCwd = (thread?.cwd ?? cwd).trim()) {
+    if (!thread?.id && !targetCwd) return;
+    const seq = ++branchRequestSeq.current;
+    setBranchLoading(true);
+    try {
+      const args: Record<string, unknown> = {};
+      if (thread?.id) args.thread = thread.id;
+      else args.cwd = targetCwd;
+      if (query.trim()) args.query = query.trim();
+      const list = await request<GitBranchList>("git-branches", args);
+      if (seq !== branchRequestSeq.current) return;
+      setBranchList(list);
+      setBranchError(list.error);
+    } catch (caught) {
+      if (seq !== branchRequestSeq.current) return;
+      setBranchError(String(caught));
+    } finally {
+      if (seq === branchRequestSeq.current) setBranchLoading(false);
+    }
+  }
+
+  async function switchBranch(row: BranchRow) {
+    if (branchBusy) return;
+    setBranchBusy(true);
+    setBranchError(null);
+    try {
+      const args: Record<string, unknown> = {
+        branch: row.kind === "remote" ? row.localName : row.name,
+      };
+      if (row.kind === "create" || row.kind === "remote") args.create = true;
+      if (row.kind === "remote") args.start_point = row.name;
+      if (thread?.id) args.thread = thread.id;
+      else if (cwd.trim()) args.cwd = cwd.trim();
+      const result = await request<GitSwitchResult>("git-switch-branch", args);
+      setTurnNotice(branchSwitchNotice(result));
+      setBranchOpen(false);
+      setBranchError(null);
+      void refreshBranches("", thread?.cwd ?? cwd);
+      void refreshWorktrees();
+      if (thread?.id) void refreshChanges(thread.id);
+      else void refreshGitWorkflowStatus();
+    } catch (caught) {
+      setBranchError(String(caught));
+    } finally {
+      setBranchBusy(false);
+    }
+  }
+
   async function runGitPush() {
     if (pushBusy) return;
     setPushBusy(true);
@@ -4071,6 +4143,10 @@ export function App() {
     setEditingQueueText("");
     setHandoff(null);
     setGoalMenuOpen(false);
+    setBranchOpen(false);
+    setBranchList(null);
+    setBranchError(null);
+    branchLoadedKey.current = "";
     setPrompt(drafts[summary.id] ?? "");
     setTurnRunning(summary.running_turns > 0);
     setTurnStartedAt(null);
@@ -5275,6 +5351,19 @@ export function App() {
     gitWorkflowLoadedKey,
     gitWorkflowBusy,
   ]);
+
+  useEffect(() => {
+    if (chooseProjectView) return;
+    const cleanCwd = (thread?.cwd ?? cwd).trim();
+    const targetKey = thread?.id ? `thread:${thread.id}` : cleanCwd ? `cwd:${cleanCwd}` : "";
+    if (!targetKey || targetKey === branchLoadedKey.current) return;
+    branchLoadedKey.current = targetKey;
+    setBranchOpen(false);
+    setBranchList(null);
+    setBranchError(null);
+    const timer = window.setTimeout(() => void refreshBranches("", cleanCwd), 200);
+    return () => window.clearTimeout(timer);
+  }, [chooseProjectView, thread?.id, thread?.cwd, cwd]);
 
   useEffect(() => {
     if (paletteOpen) return;
@@ -10972,6 +11061,25 @@ export function App() {
                   busy={permissionBusy}
                   onSelect={(mode) => void changePermission(mode)}
                 />
+                {composerBranchState ? (
+                  <BranchChip
+                    branch={composerBranchState.branch}
+                    open={branchOpen}
+                    list={branchList}
+                    loading={branchLoading}
+                    busy={branchBusy}
+                    error={branchError}
+                    blockedReason={
+                      turnRunning ? "Wait for this chat's turn to finish." : null
+                    }
+                    onOpenChange={(open) => {
+                      setBranchOpen(open);
+                      if (open) setBranchError(null);
+                    }}
+                    onSearch={(query) => void refreshBranches(query)}
+                    onSelect={(row) => void switchBranch(row)}
+                  />
+                ) : null}
                 {thread ? (
                   <GoalChip
                     goal={goalState}

@@ -2551,6 +2551,209 @@ pub fn git_workflow_status(
     }
 }
 
+pub fn git_branches(store: &BatonStore, grant: &GrantSummary, id: Value, value: &Value) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, _thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let query = match args.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.trim()),
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-branches args.query must be a string",
+            )
+        }
+    };
+    match crate::git_workflow::list_branches(&cwd, query) {
+        Ok(list) => {
+            let detached = list.current.is_none();
+            let branches: Vec<Value> = list
+                .branches
+                .iter()
+                .map(|branch| {
+                    json!({
+                        "name": branch.name,
+                        "current": branch.current,
+                        "upstream": branch.upstream,
+                        "committed_at": branch.committed_at,
+                    })
+                })
+                .collect();
+            let remotes: Vec<Value> = list
+                .remotes
+                .iter()
+                .map(|remote| {
+                    json!({
+                        "name": remote.name,
+                        "local_name": remote.local_name,
+                        "committed_at": remote.committed_at,
+                    })
+                })
+                .collect();
+            crate::serve::response(
+                id,
+                json!({
+                    "cwd": cwd.display().to_string(),
+                    "is_repo": true,
+                    "current": list.current,
+                    "detached": detached,
+                    "branches": branches,
+                    "remotes": remotes,
+                    "changed_files": list.changed_files,
+                    "operation": list.operation,
+                    "conflicts": list.conflicts,
+                    "status_error": list.status_error,
+                    "error": Value::Null,
+                }),
+            )
+        }
+        Err(error) => crate::serve::response(
+            id,
+            json!({
+                "cwd": cwd.display().to_string(),
+                "is_repo": false,
+                "current": Value::Null,
+                "detached": false,
+                "branches": [],
+                "remotes": [],
+                "changed_files": 0,
+                "operation": Value::Null,
+                "conflicts": false,
+                "status_error": Value::Null,
+                "error": error.to_string(),
+            }),
+        ),
+    }
+}
+
+pub fn git_switch_branch(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let args = match args(value) {
+        Ok(args) => args,
+        Err(mut error) => {
+            error["id"] = id;
+            return error;
+        }
+    };
+    let (cwd, thread_id) = match resolve_git_target_cwd(store, grant, id.clone(), args) {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let branch = match args.get("branch") {
+        None => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-switch-branch args.branch is required",
+            )
+        }
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-switch-branch args.branch must be a string",
+            )
+        }
+    };
+    if branch.is_empty() {
+        return crate::serve::error_response(
+            id,
+            "malformed_line",
+            "git-switch-branch args.branch must not be empty",
+        );
+    }
+    let create = match args.get("create") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-switch-branch args.create must be a boolean",
+            )
+        }
+    };
+    let start_point = match args.get("start_point") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                "git-switch-branch args.start_point must be a string",
+            )
+        }
+    };
+    if start_point.is_some() && !create {
+        return crate::serve::error_response(
+            id,
+            "malformed_line",
+            "git-switch-branch args.start_point needs create",
+        );
+    }
+    if let Err(message) = crate::git_workflow::validate_branch_name(&branch) {
+        return crate::serve::error_response(id, "malformed_line", message.to_string());
+    }
+    if let Some(start_point) = start_point.as_deref() {
+        if let Err(message) = crate::git_workflow::validate_branch_name(start_point) {
+            return crate::serve::error_response(
+                id,
+                "malformed_line",
+                format!("start point: {message}"),
+            );
+        }
+    }
+    let outcome =
+        match crate::git_workflow::switch_branch(&cwd, &branch, create, start_point.as_deref()) {
+            Ok(outcome) => outcome,
+            Err(error) => return crate::serve::error_response(id, "git_error", error.to_string()),
+        };
+    let payload = json!({
+        "branch": outcome.branch.clone(),
+        "previous": outcome.previous.clone(),
+        "created": outcome.created,
+        "tracking": outcome.tracking.clone(),
+    });
+    record_git_audit(
+        store,
+        engine,
+        grant,
+        thread_id.as_deref(),
+        &cwd,
+        AuditAction::GitSwitch,
+        &payload,
+    );
+    crate::serve::response(
+        id,
+        json!({
+            "cwd": cwd.display().to_string(),
+            "branch": outcome.branch,
+            "previous": outcome.previous,
+            "created": outcome.created,
+            "tracking": outcome.tracking,
+        }),
+    )
+}
+
 pub fn git_checks(store: &BatonStore, grant: &GrantSummary, id: Value, value: &Value) -> Value {
     let args = match args(value) {
         Ok(args) => args,
@@ -3592,6 +3795,148 @@ mod tests {
             .any(|event| event.action == "git.push"));
         let remote_head = git(&remote, &["rev-parse", "refs/heads/main"]);
         assert_eq!(remote_head, git(&repo, &["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn git_branches_and_switch_branch_validate_and_audit() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Baton Tester"]);
+        git(&repo, &["config", "user.email", "tester@baton.test"]);
+        std::fs::write(repo.join("README.md"), "initial\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        git(&repo, &["branch", "feature"]);
+
+        let store = BatonStore::memory().unwrap();
+        let grant = GrantSummary {
+            grant_id: "grant-branches".to_string(),
+            label: Some("test".to_string()),
+            scopes: vec!["read".to_string(), "operate".to_string()],
+            permission_ceiling: crate::types::PermissionMode::Default.as_str().to_string(),
+            project_allowlist: Vec::new(),
+            issued_at: "2026-12-25T00:00:00Z".to_string(),
+            expires_at: "2026-12-26T00:00:00Z".to_string(),
+            revoked_at: None,
+        };
+
+        let listed = git_branches(&store, &grant, json!(1), &json!({"args": {"cwd": repo}}));
+        assert_eq!(listed["ok"], true, "{listed}");
+        assert_eq!(listed["result"]["is_repo"], true);
+        assert_eq!(listed["result"]["current"], "main");
+        assert_eq!(listed["result"]["changed_files"], 0);
+        assert_eq!(listed["result"]["conflicts"], false);
+        assert_eq!(listed["result"]["branches"][0]["name"], "main");
+        assert!(listed["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|branch| branch["name"] == "feature"));
+
+        let bad_query = git_branches(
+            &store,
+            &grant,
+            json!(2),
+            &json!({"args": {"cwd": repo, "query": 4}}),
+        );
+        assert_eq!(bad_query["error"]["code"], "malformed_line");
+
+        let switched = git_switch_branch(
+            &store,
+            None,
+            &grant,
+            json!(3),
+            &json!({"args": {"cwd": repo, "branch": "feature"}}),
+        );
+        assert_eq!(switched["ok"], true, "{switched}");
+        assert_eq!(switched["result"]["branch"], "feature");
+        assert_eq!(switched["result"]["previous"], "main");
+        assert_eq!(switched["result"]["created"], false);
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "feature");
+
+        std::fs::write(repo.join("dirty.txt"), "changed\n").unwrap();
+        let dirty_list = git_branches(&store, &grant, json!(31), &json!({"args": {"cwd": repo}}));
+        assert_eq!(dirty_list["result"]["changed_files"], 1, "{dirty_list}");
+        let blocked = git_switch_branch(
+            &store,
+            None,
+            &grant,
+            json!(32),
+            &json!({"args": {"cwd": repo, "branch": "main"}}),
+        );
+        assert_eq!(blocked["error"]["code"], "git_error");
+        assert_eq!(
+            blocked["error"]["message"],
+            "Commit or discard 1 changed file before switching branches."
+        );
+        std::fs::remove_file(repo.join("dirty.txt")).unwrap();
+
+        let created = git_switch_branch(
+            &store,
+            None,
+            &grant,
+            json!(4),
+            &json!({"args": {"cwd": repo, "branch": "feature-two", "create": true}}),
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["created"], true);
+
+        assert_eq!(
+            store
+                .list_audit_events(20)
+                .unwrap()
+                .iter()
+                .filter(|event| event.action == "git.switch")
+                .count(),
+            2
+        );
+
+        for (id, args) in [
+            (5, json!({"cwd": repo, "branch": "bad name"})),
+            (6, json!({"cwd": repo})),
+            (7, json!({"cwd": repo, "branch": "x", "create": "yes"})),
+            (
+                8,
+                json!({"cwd": repo, "branch": "main", "start_point": "feature"}),
+            ),
+        ] {
+            let refused =
+                git_switch_branch(&store, None, &grant, json!(id), &json!({"args": args}));
+            assert_eq!(
+                refused["error"]["code"], "malformed_line",
+                "{id}: {refused}"
+            );
+        }
+        let missing = git_switch_branch(
+            &store,
+            None,
+            &grant,
+            json!(9),
+            &json!({"args": {"cwd": repo, "branch": "no-such-branch"}}),
+        );
+        assert_eq!(missing["error"]["code"], "git_error");
+        assert_eq!(
+            store
+                .list_audit_events(20)
+                .unwrap()
+                .iter()
+                .filter(|event| event.action == "git.switch")
+                .count(),
+            2,
+            "failed switches write no audit row"
+        );
+
+        let not_repo = git_branches(
+            &store,
+            &grant,
+            json!(10),
+            &json!({"args": {"cwd": temp.path()}}),
+        );
+        assert_eq!(not_repo["ok"], true, "{not_repo}");
+        assert_eq!(not_repo["result"]["is_repo"], false);
+        assert!(not_repo["result"]["error"].is_string());
     }
 
     fn mock_http(

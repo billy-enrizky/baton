@@ -21,6 +21,31 @@ describe("markdown rendering", () => {
     expect(html).toContain("<em>italic</em>");
   });
 
+  test("heading levels and nested lists keep their structure", () => {
+    const html = renderMarkdown(
+      [
+        "# One",
+        "## Two",
+        "### Three",
+        "#### Four",
+        "##### Five",
+        "###### Six",
+        "",
+        "- outer",
+        "  - inner",
+        "",
+        "1. first",
+        "   1. nested",
+      ].join("\n"),
+      raw,
+    );
+    for (const tag of ["h1", "h2", "h3", "h4", "h5", "h6"]) {
+      expect(html).toContain(`<${tag}>`);
+    }
+    expect(html).toContain("<li>outer<ul>\n<li>inner</li>\n</ul>\n</li>");
+    expect(html).toContain("<li>first<ol>\n<li>nested</li>\n</ol>\n</li>");
+  });
+
   test("a known code fence gets highlight classes", () => {
     const html = renderMarkdown("```rust\nfn main() {}\n```", raw);
     expect(html).toContain('class="hljs language-rust"');

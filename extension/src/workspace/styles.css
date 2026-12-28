@@ -9752,14 +9752,26 @@ button:active:not(:disabled) {
 }
 
 .message-body__markdown ul > li::marker {
-  color: color-mix(in srgb, var(--canvas-text) 72%, transparent);
+  color: var(--accent);
 }
 
 .message-body__markdown ul ul > li::marker {
-  color: color-mix(in srgb, var(--canvas-text) 55%, transparent);
+  color: color-mix(in srgb, var(--accent) 55%, var(--muted));
 }
 
 .message-body__markdown ul ul ul > li::marker {
+  color: var(--muted);
+}
+
+.message-body__markdown ol > li::marker {
+  color: color-mix(in srgb, var(--accent) 75%, var(--canvas-text));
+}
+
+.message-body__markdown ol ol > li::marker {
+  color: var(--accent);
+}
+
+.message-body__markdown ol ol ol > li::marker {
   color: var(--muted);
 }
 

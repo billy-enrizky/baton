@@ -294,6 +294,26 @@ for line in sys.stdin:
             },
         })
         final_text = "rewrote the file"
+        if "orchestration demo" in prompt_text:
+            workers = (
+                ("demo-worker-orchestration-1", "Feature split"),
+                ("demo-worker-orchestration-2", "Layer split"),
+                ("demo-worker-orchestration-3", "Size split"),
+            )
+            for worker_id, name in workers:
+                subagent_activity(worker_id, name, "started")
+                time.sleep(0.05)
+            time.sleep(float(os.environ.get("BATON_DEMO_ORCHESTRATION_SECONDS", "0.8")))
+            for worker_id, name in workers:
+                subagent_activity(worker_id, name, "completed")
+                time.sleep(0.05)
+            final_text = (
+                "Three subagents compared ways to split the utilities folder.\n\n"
+                "- **By feature.** Group related helpers so changes stay local.\n"
+                "- **By layer.** Separate parsing, formatting, and file access for easier testing.\n"
+                "- **By size.** Keep files small and split one when it grows.\n\n"
+                "The feature split is the easiest to grow."
+            )
         if "rich sample" in prompt_text:
             final_text = (
                 "Offline edits now survive a reload and sync when the connection returns.\n\n"

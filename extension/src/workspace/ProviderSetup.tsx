@@ -33,9 +33,12 @@ import {
 export type ProviderSetupProps = {
   harnesses: Harness[];
   profiles: ProfileCatalog | null;
+  projectName?: string;
   initialOpen?: boolean;
   onConnected: (provider: string) => Promise<void> | void;
   onStartChatting?: () => void;
+  onDemo?: () => void;
+  onTour?: () => void;
   onDismiss?: () => void;
 };
 
@@ -66,9 +69,12 @@ function Field({
 export function ProviderSetup({
   harnesses,
   profiles,
+  projectName,
   initialOpen = false,
   onConnected,
   onStartChatting,
+  onDemo,
+  onTour,
   onDismiss,
 }: ProviderSetupProps) {
   const [options, setOptions] = useState<AuthOptions | null>(null);
@@ -203,6 +209,10 @@ export function ProviderSetup({
         if (snapshot.kind === "login") {
           setFeedback({ tone: "ok", message: "Signed in." });
           await onConnected(provider);
+          if (mounted.current && onStartChatting) {
+            setOpen(false);
+            setMethod(null);
+          }
         } else {
           setFeedback({ tone: "ok", message: "Installed. Sign in next." });
           await refreshPlan(provider);
@@ -305,6 +315,10 @@ export function ProviderSetup({
       setStorage(saved.storage);
       setFeedback({ tone: "ok", message: "Connected. It is ready to use." });
       await onConnected(saved.provider);
+      if (mounted.current && onStartChatting) {
+        setOpen(false);
+        setMethod(null);
+      }
     } catch (caught) {
       if (mounted.current) setFeedback({ tone: "error", message: errorMessage(caught) });
     } finally {
@@ -711,6 +725,7 @@ export function ProviderSetup({
   }
 
   if (ready && !open) {
+    const onboarding = Boolean(onStartChatting);
     return (
       <section
         className="provider-setup"
@@ -718,7 +733,7 @@ export function ProviderSetup({
         aria-labelledby="provider-setup-heading"
       >
         <div className="provider-setup__head">
-          <h2 id="provider-setup-heading">Connected</h2>
+          <h2 id="provider-setup-heading">{onboarding ? "Get started" : "Connected"}</h2>
           {onDismiss ? (
             <button
               type="button"
@@ -732,33 +747,85 @@ export function ProviderSetup({
             </button>
           ) : null}
         </div>
-        <div className="provider-setup__ready">
-          <span className="provider-setup__ready-name">
-            <BrandLogo id={ready.id} size={18} />
-            <span>{ready.name}</span>
-            <CheckIcon aria-hidden width={14} height={14} />
-          </span>
-          <div className="provider-setup__actions">
-            {onStartChatting ? (
+        {onboarding ? (
+          <ol className="provider-setup__steps">
+            <li data-setup-step="project" data-state="done">
+              <CheckIcon aria-hidden width={14} height={14} />
+              <span className="provider-setup__step-label">Choose a project</span>
+              {projectName ? (
+                <span className="provider-setup__step-detail">{projectName}</span>
+              ) : null}
+            </li>
+            <li data-setup-step="connect" data-state="done">
+              <CheckIcon aria-hidden width={14} height={14} />
+              <span className="provider-setup__step-label">Connect AI</span>
+              <span className="provider-setup__step-detail">
+                <BrandLogo id={ready.id} size={14} />
+                {ready.name}
+              </span>
+              <button
+                type="button"
+                className="provider-setup__link"
+                data-action="add-provider"
+                onClick={() => setOpen(true)}
+              >
+                Add provider
+              </button>
+            </li>
+            <li data-setup-step="thread">
+              <span className="provider-setup__step-dot" aria-hidden="true" />
               <button
                 type="button"
                 className="provider-setup__primary"
                 data-action="start-chatting"
                 onClick={onStartChatting}
               >
-                Start chatting
+                Start a thread
               </button>
+            </li>
+            {onDemo ? (
+              <li data-setup-step="demo">
+                <span className="provider-setup__step-dot" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="provider-setup__secondary"
+                  data-action="run-orchestration-demo"
+                  onClick={onDemo}
+                >
+                  Run the orchestration demo
+                </button>
+              </li>
             ) : null}
-            <button
-              type="button"
-              className="provider-setup__secondary"
-              data-action="add-provider"
-              onClick={() => setOpen(true)}
-            >
-              Add provider
-            </button>
+          </ol>
+        ) : (
+          <div className="provider-setup__ready">
+            <span className="provider-setup__ready-name">
+              <BrandLogo id={ready.id} size={18} />
+              <span>{ready.name}</span>
+              <CheckIcon aria-hidden width={14} height={14} />
+            </span>
+            <div className="provider-setup__actions">
+              <button
+                type="button"
+                className="provider-setup__secondary"
+                data-action="add-provider"
+                onClick={() => setOpen(true)}
+              >
+                Add provider
+              </button>
+            </div>
           </div>
-        </div>
+        )}
+        {onboarding && onTour ? (
+          <button
+            type="button"
+            className="provider-setup__tour"
+            data-action="start-tour"
+            onClick={onTour}
+          >
+            Take the tour
+          </button>
+        ) : null}
       </section>
     );
   }

@@ -4987,6 +4987,21 @@ fn handle_paste(state: &mut TuiState, text: &str) {
         }
         return;
     }
+    if let Some(question) = state.questions.last_mut() {
+        if let Some(custom) = question.custom.as_mut() {
+            let single_line = question
+                .questions
+                .get(question.index)
+                .is_some_and(|prompt| prompt.single_line);
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            if single_line {
+                custom.push_str(&fold_single_line_breaks(&normalized));
+            } else {
+                custom.push_str(&normalized);
+            }
+        }
+        return;
+    }
     if let Overlay::AuthValue {
         field,
         value,
@@ -47537,7 +47552,14 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
             _ => {}
         }
     }
+    let single_line = question
+        .questions
+        .get(question.index)
+        .is_some_and(|prompt| prompt.single_line);
+    // A single-line answer submits on Shift+Enter and Alt+Enter too; a
+    // multiline answer keeps those keys for its own newlines.
     let enter_newline = key.code == KeyCode::Enter
+        && !single_line
         && key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
@@ -47578,7 +47600,11 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                 return QuestionKey::None;
             }
             KeyCode::Char(character) if is_text_input_key(key) => {
-                custom.push(character);
+                custom.push(if single_line {
+                    fold_single_line_break(character)
+                } else {
+                    character
+                });
                 question.custom = Some(custom);
                 return QuestionKey::None;
             }
@@ -48018,6 +48044,21 @@ const QUESTION_PAGE_ROWS: usize = 5;
 /// cursor and the footer inside a short terminal.
 const QUESTION_ANSWER_ROWS: usize = 5;
 
+/// A line break folded to a space in a single-line answer: the Unicode line
+/// and paragraph separators, plus the raw breaks a paste can carry.
+fn fold_single_line_break(character: char) -> char {
+    if matches!(character, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+        ' '
+    } else {
+        character
+    }
+}
+
+/// Folds every line break in pasted text for a single-line answer.
+fn fold_single_line_breaks(text: &str) -> String {
+    text.chars().map(fold_single_line_break).collect()
+}
+
 /// The rows a typed answer occupies. A secret answer stays one masked line;
 /// an answer with hard line breaks wraps under its `answer:` prefix.
 fn custom_answer_rows(
@@ -48235,7 +48276,12 @@ fn draw_question(
             ));
         }
     }
-    let (footer, compact) = if question.custom.is_some() {
+    let (footer, compact) = if question.custom.is_some() && prompt.single_line {
+        (
+            "type an answer, enter submit, esc",
+            "type an answer, enter, esc",
+        )
+    } else if question.custom.is_some() {
         (
             "type an answer, enter submit, shift+enter newline, esc",
             "type an answer, enter, shift+enter, esc",
@@ -56245,6 +56291,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         };
         state.questions.push(QuestionState {
             thread_id: active.clone(),
@@ -56320,6 +56367,7 @@ mod tests {
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -56699,6 +56747,7 @@ mod tests {
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -56770,6 +56819,7 @@ mod tests {
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -56824,6 +56874,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -56870,6 +56921,7 @@ mod tests {
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -56937,6 +56989,7 @@ mod tests {
                         allow_custom: false,
                         multi_select: false,
                         secret: false,
+                        single_line: false,
                     },
                     QuestionPrompt {
                         id: "second".into(),
@@ -56957,6 +57010,7 @@ mod tests {
                         allow_custom: false,
                         multi_select: false,
                         secret: false,
+                        single_line: false,
                     },
                 ],
                 respond: sender,
@@ -57055,6 +57109,7 @@ mod tests {
                     allow_custom: false,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 respond: sender,
             },
@@ -57116,6 +57171,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: true,
+                    single_line: false,
                 }],
                 respond: sender,
             },
@@ -57173,6 +57229,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -57222,6 +57279,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -57287,6 +57345,7 @@ mod tests {
                     allow_custom: false,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond,
@@ -57370,6 +57429,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret,
+                    single_line: false,
                 }],
                 index: 0,
                 page: 0,
@@ -57623,6 +57683,7 @@ mod tests {
             allow_custom: true,
             multi_select: false,
             secret: true,
+            single_line: false,
         };
         prompt.assign_option_ids();
         assert_eq!(
@@ -57715,6 +57776,7 @@ mod tests {
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -57750,6 +57812,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: true,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -57810,6 +57873,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: true,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -57873,6 +57937,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         };
         prompt.assign_option_ids();
         apply_turn_event_for_thread(
@@ -57925,6 +57990,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -57988,6 +58054,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -58042,6 +58109,167 @@ mod tests {
     }
 
     #[test]
+    fn question_picker_single_line_submits_on_shift_enter_and_folds_breaks() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::QuestionRequest {
+                id: "single-line".into(),
+                questions: vec![QuestionPrompt {
+                    id: "name".into(),
+                    header: "Name".into(),
+                    question: "Task name?".into(),
+                    options: Vec::new(),
+                    allow_custom: true,
+                    multi_select: false,
+                    secret: false,
+                    single_line: true,
+                }],
+                source: None,
+                respond: sender,
+            },
+        );
+        let type_text = |state: &mut TuiState, text: &str| {
+            for character in text.chars() {
+                handle_key(
+                    state,
+                    &store,
+                    &engine_command_sender,
+                    key(KeyCode::Char(character)),
+                );
+            }
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        type_text(&mut state, "first");
+        handle_paste(&mut state, " one\r\ntwo\nthree");
+        assert_eq!(
+            state.questions[0].custom.as_deref(),
+            Some("first one two three"),
+            "a paste into a single-line answer folds every break to a space"
+        );
+        let repeat_shift = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: KeyModifiers::SHIFT,
+            kind: KeyEventKind::Repeat,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        handle_key(&mut state, &store, &engine_command_sender, repeat_shift);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            state.questions.len(),
+            1,
+            "a held Shift+Enter does not submit a single-line answer"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::SHIFT),
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers[0].answers, vec!["first one two three".to_string()]);
+        assert!(state.questions.is_empty());
+    }
+
+    #[test]
+    fn question_picker_single_line_submits_on_alt_enter() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::QuestionRequest {
+                id: "single-line-alt".into(),
+                questions: vec![QuestionPrompt {
+                    id: "name".into(),
+                    header: "Name".into(),
+                    question: "Task name?".into(),
+                    options: Vec::new(),
+                    allow_custom: true,
+                    multi_select: false,
+                    secret: false,
+                    single_line: true,
+                }],
+                source: None,
+                respond: sender,
+            },
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        for character in "deploy".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::ALT),
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers[0].answers, vec!["deploy".to_string()]);
+        assert!(state.questions.is_empty());
+    }
+
+    #[test]
+    fn a_single_line_question_footer_omits_the_newline_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "single-line".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "name".into(),
+                header: "Name".into(),
+                question: "Task name?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+                single_line: true,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: Some("deploy".into()),
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        let screen = buffer_lines(&render_state(&state, 100, 24)).join("\n");
+        assert!(
+            screen.contains("type an answer, enter submit, esc"),
+            "{screen}"
+        );
+        assert!(!screen.contains("shift+enter newline"), "{screen}");
+    }
+
+    #[test]
     fn question_picker_ignores_a_held_enter_on_the_next_question() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -58067,6 +58295,7 @@ mod tests {
                         allow_custom: false,
                         multi_select: false,
                         secret: false,
+                        single_line: false,
                     },
                     QuestionPrompt {
                         id: "second".into(),
@@ -58080,6 +58309,7 @@ mod tests {
                         allow_custom: false,
                         multi_select: false,
                         secret: false,
+                        single_line: false,
                     },
                 ],
                 source: None,
@@ -58134,6 +58364,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -58166,6 +58397,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             }],
             index: 0,
             page: 0,
@@ -58226,6 +58458,7 @@ mod tests {
                     allow_custom: false,
                     multi_select: true,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -58326,6 +58559,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -58366,6 +58600,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: true,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -58427,6 +58662,7 @@ mod tests {
                     allow_custom: true,
                     multi_select: false,
                     secret: false,
+                    single_line: false,
                 }],
                 source: None,
                 respond: sender,
@@ -65989,6 +66225,7 @@ mod tests {
                     allow_custom,
                     multi_select,
                     secret: false,
+                    single_line: false,
                 })
                 .collect(),
         }

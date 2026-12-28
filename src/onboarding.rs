@@ -248,7 +248,8 @@ impl JobRegistry {
         handle
     }
 
-    pub(crate) fn get(&self, job_id: &str) -> Option<JobHandle> {
+    pub(crate) fn get(&mut self, job_id: &str) -> Option<JobHandle> {
+        self.prune(unix_now());
         self.jobs.get(job_id).cloned()
     }
 
@@ -341,17 +342,20 @@ pub(crate) fn cancel(handle: &JobHandle) -> JobSnapshot {
     record.snapshot.clone()
 }
 
-pub(crate) fn take_finalization(handle: &JobHandle) -> Option<TerminalJob> {
-    let mut record = handle.lock().unwrap();
+pub(crate) fn pending_finalization(handle: &JobHandle) -> Option<TerminalJob> {
+    let record = handle.lock().unwrap();
     if !record.snapshot.state.is_terminal() || record.finalized {
         return None;
     }
-    record.finalized = true;
     Some(TerminalJob {
         snapshot: record.snapshot.clone(),
         grant_id: record.grant_id.clone(),
         environment: record.environment.clone(),
     })
+}
+
+pub(crate) fn mark_finalized(handle: &JobHandle) {
+    handle.lock().unwrap().finalized = true;
 }
 
 fn finish_job(
@@ -390,14 +394,17 @@ fn cancel_worker(handle: &JobHandle, message: &str) {
 }
 
 fn record_line(handle: &JobHandle, raw: &str) {
-    let clean = sanitize_output_line(raw);
-    if clean.is_empty() {
+    let full = sanitize_output_text(raw);
+    if full.is_empty() {
         return;
     }
     let mut record = handle.lock().unwrap();
+    if record.snapshot.state != JobState::Running {
+        return;
+    }
     if record.snapshot.kind == JobKind::Login {
-        let url = extract_https_url(&clean);
-        let device = extract_device_code(&clean);
+        let url = extract_https_url(&full);
+        let device = extract_device_code(&full);
         if let Some(url) = url.as_deref() {
             if record.snapshot.oauth_url.is_none() {
                 record.snapshot.oauth_url = Some(url.to_string());
@@ -419,9 +426,10 @@ fn record_line(handle: &JobHandle, raw: &str) {
             };
         }
     }
-    if clean.starts_with('{') {
+    if full.starts_with('{') {
         return;
     }
+    let clean: String = full.chars().take(MAX_JOB_LINE_CHARS).collect();
     let bytes = clean.len();
     if record.snapshot.output_bytes.saturating_add(bytes) > MAX_JOB_OUTPUT_BYTES {
         return;
@@ -433,11 +441,18 @@ fn record_line(handle: &JobHandle, raw: &str) {
     record.snapshot.lines.push(clean);
 }
 
-pub(crate) fn sanitize_output_line(raw: &str) -> String {
+fn sanitize_output_text(raw: &str) -> String {
     let stripped = crate::sanitize::strip_terminal_sequences(raw);
     let cleaned = crate::sanitize::sanitize_terminal_text(&stripped);
-    let trimmed = cleaned.trim();
-    trimmed.chars().take(MAX_JOB_LINE_CHARS).collect()
+    cleaned.trim().to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn sanitize_output_line(raw: &str) -> String {
+    sanitize_output_text(raw)
+        .chars()
+        .take(MAX_JOB_LINE_CHARS)
+        .collect()
 }
 
 fn valid_https_url(candidate: &str) -> bool {
@@ -935,7 +950,14 @@ pub(crate) fn augmented_path() -> std::ffi::OsString {
     std::env::join_paths(entries).unwrap_or(current)
 }
 
-fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, sender: mpsc::Sender<String>) {
+fn try_send_line(sender: &mpsc::SyncSender<String>, text: String) -> bool {
+    match sender.try_send(text) {
+        Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, sender: mpsc::SyncSender<String>) {
     std::thread::spawn(move || {
         let mut line = Vec::new();
         let mut overflow = false;
@@ -951,7 +973,7 @@ fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, sender: mpsc::Send
                     b'\n' => {
                         if !line.is_empty() && !overflow {
                             let text = String::from_utf8_lossy(&line).into_owned();
-                            if sender.send(text).is_err() {
+                            if !try_send_line(&sender, text) {
                                 return;
                             }
                         }
@@ -971,7 +993,7 @@ fn spawn_line_reader<R: Read + Send + 'static>(mut reader: R, sender: mpsc::Send
         }
         if !line.is_empty() && !overflow {
             let text = String::from_utf8_lossy(&line).into_owned();
-            let _ = sender.send(text);
+            let _ = try_send_line(&sender, text);
         }
     });
 }
@@ -987,7 +1009,7 @@ fn run_streaming_command(
         Ok(child) => child,
         Err(error) => return StepOutcome::Failed(format!("Could not start {label}: {error}")),
     };
-    let (sender, receiver) = mpsc::channel::<String>();
+    let (sender, receiver) = mpsc::sync_channel::<String>(64);
     if let Some(stdout) = child.take_stdout() {
         spawn_line_reader(stdout, sender.clone());
     }
@@ -999,8 +1021,11 @@ fn run_streaming_command(
     let mut status = None;
     let mut outcome = None;
     loop {
-        while let Ok(line) = receiver.try_recv() {
-            on_line(&line);
+        for _ in 0..64 {
+            match receiver.try_recv() {
+                Ok(line) => on_line(&line),
+                Err(_) => break,
+            }
         }
         if cancel.load(Ordering::Relaxed) {
             child.kill_tree();
@@ -1040,10 +1065,33 @@ fn run_streaming_command(
         if now >= drain_deadline {
             break;
         }
+        if cancel.load(Ordering::Relaxed) {
+            outcome = Some(StepOutcome::Cancelled);
+            break;
+        }
+        if started.elapsed() >= timeout {
+            outcome = Some(StepOutcome::TimedOut);
+            break;
+        }
         match receiver.recv_timeout((drain_deadline - now).min(Duration::from_millis(100))) {
             Ok(line) => on_line(&line),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // The immediate child can exit while a descendant still holds the pipes.
+    // Keep the process-tree ownership until both streams close, then stop any
+    // remaining descendants before reporting success.
+    if outcome.is_none() {
+        loop {
+            match receiver.try_recv() {
+                Ok(line) => on_line(&line),
+                Err(mpsc::TryRecvError::Empty) => {
+                    child.kill_tree();
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
         }
     }
     outcome.unwrap_or_else(|| match status {
@@ -1332,7 +1380,7 @@ fn compute_plan(provider: ProviderId, backend: &dyn OnboardingBackend) -> Instal
         steps: recipe.steps,
         supported: recipe.supported,
         unsupported_reason: recipe.unsupported_reason,
-        installed: executable.is_some(),
+        installed: version.is_some(),
         path: executable.map(|path| path.to_string_lossy().to_string()),
         version,
         prerequisites,
@@ -1646,26 +1694,7 @@ pub(crate) fn execute_login_job(handle: &JobHandle, home: &Path, backend: &dyn O
         StepOutcome::Exited {
             code,
             success: true,
-        } => match mark_subscription_profile(home, provider, &profile) {
-            Ok(()) => {
-                finish_job(
-                    handle,
-                    JobState::Succeeded,
-                    format!("Signed in to {name}."),
-                    String::new(),
-                    code,
-                );
-            }
-            Err(error) => {
-                finish_job(
-                    handle,
-                    JobState::Failed,
-                    "The sign-in finished, but Baton could not save the profile.".to_string(),
-                    error,
-                    code,
-                );
-            }
-        },
+        } => complete_login_success(handle, home, provider, &profile, name, code),
         StepOutcome::Exited {
             success: false,
             code,
@@ -1681,6 +1710,39 @@ pub(crate) fn execute_login_job(handle: &JobHandle, home: &Path, backend: &dyn O
                 hint,
                 code,
             );
+        }
+    }
+}
+
+/// Commits the profile and the terminal state under the job lock so a cancel
+/// that arrives during the save cannot leave subscription mode behind.
+fn complete_login_success(
+    handle: &JobHandle,
+    home: &Path,
+    provider: ProviderId,
+    profile: &str,
+    name: &str,
+    code: Option<i32>,
+) {
+    let mut record = handle.lock().unwrap();
+    if record.snapshot.state != JobState::Running {
+        return;
+    }
+    match mark_subscription_profile(home, provider, profile) {
+        Ok(()) => {
+            record.snapshot.state = JobState::Succeeded;
+            record.snapshot.finished_at = Some(unix_now());
+            record.snapshot.message = format!("Signed in to {name}.");
+            record.snapshot.hint = String::new();
+            record.snapshot.exit_code = code;
+        }
+        Err(error) => {
+            record.snapshot.state = JobState::Failed;
+            record.snapshot.finished_at = Some(unix_now());
+            record.snapshot.message =
+                "The sign-in finished, but Baton could not save the profile.".to_string();
+            record.snapshot.hint = error;
+            record.snapshot.exit_code = code;
         }
     }
 }
@@ -1928,6 +1990,24 @@ mod tests {
     }
 
     #[test]
+    fn long_oauth_urls_survive_display_truncation() {
+        let handle = fake_handle(JobKind::Login, ProviderId::Codex);
+        let url = format!(
+            "https://auth.example.com/oauth?code_challenge={}",
+            "a".repeat(900)
+        );
+        record_line(&handle, &format!("Open this link: {url}"));
+        let snapshot = super::snapshot(&handle);
+        assert_eq!(snapshot.oauth_url.as_deref(), Some(url.as_str()));
+        assert!(snapshot.lines[0].chars().count() <= MAX_JOB_LINE_CHARS);
+        cancel(&handle);
+        record_line(&handle, "Go to https://auth.example.com/other");
+        let snapshot = super::snapshot(&handle);
+        assert_eq!(snapshot.oauth_url.as_deref(), Some(url.as_str()));
+        assert_eq!(snapshot.message, "Sign-in cancelled.");
+    }
+
+    #[test]
     fn extract_device_code_reads_common_shapes() {
         assert_eq!(
             extract_device_code("Enter code: ABCD-EFGH").as_deref(),
@@ -2009,13 +2089,15 @@ mod tests {
         let snapshot = super::snapshot(&handle);
         assert_eq!(snapshot.state, JobState::Cancelled);
         assert_eq!(snapshot.oauth_url, None);
-        assert!(take_finalization(&handle).is_some());
-        assert!(take_finalization(&handle).is_none());
+        assert!(pending_finalization(&handle).is_some());
+        mark_finalized(&handle);
+        assert!(pending_finalization(&handle).is_none());
     }
 
     #[test]
     fn registry_reuses_a_running_job_and_prunes_terminal_ones() {
         let mut registry = JobRegistry::default();
+        let now = unix_now();
         let mut first = new_login_record(
             "job-a".to_string(),
             ProviderId::Codex,
@@ -2023,7 +2105,7 @@ mod tests {
             "grant-a",
             "test",
         );
-        first.snapshot.started_at = 100;
+        first.snapshot.started_at = now;
         let handle = registry.insert(first);
         assert_eq!(
             registry
@@ -2038,7 +2120,7 @@ mod tests {
         {
             let mut record = handle.lock().unwrap();
             record.snapshot.state = JobState::Succeeded;
-            record.snapshot.finished_at = Some(100);
+            record.snapshot.finished_at = Some(now);
         }
         assert!(registry
             .running_login(ProviderId::Codex, "default")
@@ -2050,7 +2132,7 @@ mod tests {
             "grant-b",
             "test",
         );
-        newer.snapshot.started_at = 100;
+        newer.snapshot.started_at = now;
         registry.insert(newer);
         assert!(registry.get("job-a").is_some());
         let mut later = new_login_record(
@@ -2060,9 +2142,20 @@ mod tests {
             "grant-c",
             "test",
         );
-        later.snapshot.started_at = 100 + JOB_RETENTION_SECS + 1;
+        later.snapshot.started_at = now + JOB_RETENTION_SECS + 1;
         registry.insert(later);
         assert!(registry.get("job-a").is_none());
+        let mut expired = new_login_record(
+            "job-d".to_string(),
+            ProviderId::Codex,
+            "default",
+            "grant-d",
+            "test",
+        );
+        expired.snapshot.state = JobState::Succeeded;
+        expired.snapshot.finished_at = Some(now - JOB_RETENTION_SECS - 1);
+        registry.insert(expired);
+        assert!(registry.get("job-d").is_none());
     }
 
     #[test]
@@ -2587,5 +2680,17 @@ mod tests {
         let installed = plan_json(ProviderId::Codex, &backend);
         assert_eq!(installed["installed"], true);
         assert_eq!(installed["version"], "1.2.3");
+    }
+
+    #[test]
+    fn an_unverified_binary_is_not_reported_as_installed() {
+        let mut backend = FakeBackend::new(InstallPlatform::Linux);
+        backend.executable =
+            Mutex::new(Some(PathBuf::from("/home/someone/.local/bin/claude")));
+        *backend.version.lock().unwrap() = None;
+        let plan = plan_json(ProviderId::Claude, &backend);
+        assert_eq!(plan["installed"], false);
+        assert_eq!(plan["path"], "/home/someone/.local/bin/claude");
+        assert_eq!(plan["version"], Value::Null);
     }
 }

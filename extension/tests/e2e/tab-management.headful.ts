@@ -1,5 +1,5 @@
 import { chromium } from "playwright";
-import { createHash } from "node:crypto";
+import { extensionIdForDir } from "./extensionId";
 import {
   chmodSync,
   existsSync,
@@ -23,16 +23,11 @@ const extensionRoot = join(import.meta.dirname, "..", "..");
 const extensionDir = realpathSync(
   process.env.BATON_TAB_EXTENSION_DIR ?? join(extensionRoot, "dist"),
 );
-const extensionId = (() => {
-  const hex = createHash("sha256").update(extensionDir).digest("hex").slice(0, 32);
-  return hex.replace(/[0-9a-f]/g, (char) =>
-    String.fromCharCode(97 + Number.parseInt(char, 16)),
-  );
-})();
-const expectedId = process.env.BATON_TAB_EXTENSION_ID ?? "agkhhihjjmlipdanapcnbkcfmoofphoe";
+const extensionId = extensionIdForDir(extensionDir);
+const expectedId = process.env.BATON_TAB_EXTENSION_ID ?? extensionId;
 if (extensionId !== expectedId) {
   throw new Error(
-    `extension dir ${extensionDir} hashes to ${extensionId}, not ${expectedId}; ` +
+    `extension dir ${extensionDir} has id ${extensionId}, not ${expectedId}; ` +
       "point BATON_TAB_EXTENSION_DIR at the installed extension directory",
   );
 }

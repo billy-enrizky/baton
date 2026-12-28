@@ -6167,7 +6167,9 @@ fn apply_engine_event(
                         state.notice = Some(format!(
                             "sending queued message ({remaining} remaining): {preview}"
                         ));
-                        submit(state, store, engine_command_sender, next);
+                        if !submit(state, store, engine_command_sender, next.clone()) {
+                            restore_queued_message(state, store, 0, next);
+                        }
                     }
                 }
             } else if !state.queued_messages.is_empty() {
@@ -6600,13 +6602,24 @@ fn apply_engine_event(
                 } else {
                     // The turn ended before the harness took the steer. Run it
                     // now instead of leaving it in a queue no turn will drain.
-                    submit(state, store, engine_command_sender, text);
-                    let notice = if reason.contains("turn ended") {
-                        "the turn ended; sending as a new message".to_string()
+                    if submit(state, store, engine_command_sender, text.clone()) {
+                        let notice = if reason.contains("turn ended") {
+                            "the turn ended; sending as a new message".to_string()
+                        } else {
+                            format!("steer not delivered ({reason}); sending as a new message")
+                        };
+                        state.notice = Some(notice);
                     } else {
-                        format!("steer not delivered ({reason}); sending as a new message")
-                    };
-                    state.notice = Some(notice);
+                        enqueue_message(state, store, text);
+                        let prefix = state.notice.take();
+                        state.notice = Some(join_notices(
+                            prefix,
+                            format!(
+                                "steer not delivered ({reason}); queued ({} waiting)",
+                                state.queued_messages.len()
+                            ),
+                        ));
+                    }
                 }
             }
         }
@@ -22572,10 +22585,11 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 if workspace_send_blocked(state) {
+                    state.overlay = Overlay::HandoffPreview { pending };
                     return;
                 }
                 state.overlay = Overlay::None;
-                dispatch_submit(
+                if !dispatch_submit(
                     state,
                     store,
                     engine_command_sender,
@@ -22585,15 +22599,18 @@ fn handle_key(
                         drain_queued: pending.drain_queued,
                         ..Default::default()
                     },
-                );
+                ) {
+                    state.overlay = Overlay::HandoffPreview { pending };
+                }
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 if workspace_send_blocked(state) {
+                    state.overlay = Overlay::HandoffPreview { pending };
                     return;
                 }
                 state.overlay = Overlay::None;
                 state.notice = Some("sending without a handoff".into());
-                dispatch_submit(
+                if !dispatch_submit(
                     state,
                     store,
                     engine_command_sender,
@@ -22605,7 +22622,9 @@ fn handle_key(
                         drain_queued: pending.drain_queued,
                         ..Default::default()
                     },
-                );
+                ) {
+                    state.overlay = Overlay::HandoffPreview { pending };
+                }
             }
             KeyCode::Esc => {
                 state.overlay = Overlay::None;
@@ -22622,6 +22641,10 @@ fn handle_key(
                 state.notice = Some("plan cancelled and returned to the composer".into());
             }
             KeyCode::Enter | KeyCode::Char('r') | KeyCode::Char('R') => {
+                if workspace_send_blocked(state) {
+                    state.overlay = Overlay::OrchestrationPreview { preview };
+                    return;
+                }
                 start_previewed_orchestration(state, *preview);
             }
             _ => {
@@ -22634,6 +22657,14 @@ fn handle_key(
             plan_file,
         } => match key.code {
             KeyCode::Enter => {
+                if workspace_send_blocked(state) {
+                    state.overlay = Overlay::DirtyConfirm {
+                        goal,
+                        max_tasks,
+                        plan_file,
+                    };
+                    return;
+                }
                 state.notice = None;
                 start_orchestration(state, goal, max_tasks, plan_file, None);
             }
@@ -22649,7 +22680,13 @@ fn handle_key(
                     );
                 } else {
                     state.notice = None;
-                    submit(state, store, engine_command_sender, goal);
+                    if !submit(state, store, engine_command_sender, goal.clone()) {
+                        state.overlay = Overlay::DirtyConfirm {
+                            goal,
+                            max_tasks,
+                            plan_file,
+                        };
+                    }
                 }
             }
             KeyCode::Esc => {
@@ -22669,11 +22706,14 @@ fn handle_key(
         Overlay::HarnessCommandConfirm { text } => match key.code {
             KeyCode::Enter => {
                 if workspace_send_blocked(state) {
+                    state.overlay = Overlay::HarnessCommandConfirm { text };
                     return;
                 }
                 let command = text.split_whitespace().next().unwrap_or("/").to_string();
                 state.notice = Some(format!("sent {command} to the active harness"));
-                submit(state, store, engine_command_sender, text);
+                if !submit(state, store, engine_command_sender, text.clone()) {
+                    state.overlay = Overlay::HarnessCommandConfirm { text };
+                }
             }
             KeyCode::Esc | KeyCode::Char('e') | KeyCode::Char('E') => {
                 state.set_input(text);
@@ -24749,6 +24789,23 @@ fn enqueue_message(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, text: S
     state.queued_messages.push(text);
 }
 
+/// Puts a message back at its place in the thread queue after a send was
+/// rejected after the caller had already taken it out.
+fn restore_queued_message(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    index: usize,
+    text: String,
+) {
+    let index = index.min(state.queued_messages.len());
+    state.queued_messages.insert(index, text);
+    let _ = store.lock().unwrap().replace_queued_messages(
+        &state.thread.id,
+        &state.queued_messages,
+        state.queued_messages.len(),
+    );
+}
+
 /// Records a prompt the user typed, whichever path consumes it. A steered or
 /// queued message must be recallable too, and the consecutive duplicate rule
 /// matches the store so a later drain does not add it twice.
@@ -24799,10 +24856,16 @@ fn send_queued_item(
         Ok(Some(text)) => {
             state.queued_messages.remove(index);
             state.notice = Some(format!("sent queued item {}", index + 1));
-            dispatch_message(state, store, engine_command_sender, text, false);
+            if !dispatch_message(state, store, engine_command_sender, text.clone(), false) {
+                restore_queued_message(state, store, index, text);
+                return false;
+            }
             true
         }
-        Ok(None) => false,
+        Ok(None) => {
+            state.notice = Some("queue: no item at that position".into());
+            false
+        }
         Err(error) => {
             state.notice = Some(format!("cannot send from queue: {error}"));
             false
@@ -25684,15 +25747,13 @@ fn dispatch_message_with_drain(
             return true;
         }
         if orchestrate::is_conversational_greeting(&text) {
-            submit_with_drain(state, store, engine_command_sender, text, drain_queued);
-            return true;
+            return submit_with_drain(state, store, engine_command_sender, text, drain_queued);
         }
         if crate::worktree::repo_root(std::path::Path::new(&state.thread.cwd)).is_err() {
             state.notice = Some(
                 "orchestrate needs a git repository; this prompt runs on a single harness".into(),
             );
-            submit_with_drain(state, store, engine_command_sender, text, drain_queued);
-            return true;
+            return submit_with_drain(state, store, engine_command_sender, text, drain_queued);
         }
         remember_prompt(state, store, &text);
         let text = if let Some(goal) = &state.goal {
@@ -25717,7 +25778,7 @@ fn dispatch_message_with_drain(
         });
         state.notice = Some("steering the current turn...".into());
     } else {
-        submit_with_drain(state, store, engine_command_sender, text, drain_queued);
+        return submit_with_drain(state, store, engine_command_sender, text, drain_queued);
     }
     true
 }
@@ -26087,7 +26148,10 @@ fn handle_review_key(
             let ids: Vec<i64> = review.notes.iter().map(|note| note.id).collect();
             let text = format_review_notes(review.turn, &review.notes);
             let steering = state.running;
-            dispatch_message(state, store, engine_command_sender, text, false);
+            if !dispatch_message(state, store, engine_command_sender, text, false) {
+                state.review = Some(review);
+                return;
+            }
             let marked = store
                 .lock()
                 .unwrap()
@@ -26612,7 +26676,16 @@ fn handle_composer_key_inner(
                     .unwrap()
                     .list_queued_messages(&state.thread.id)
                     .unwrap_or_default();
-                dispatch_message_with_drain(state, store, engine_command_sender, next, false, true);
+                if !dispatch_message_with_drain(
+                    state,
+                    store,
+                    engine_command_sender,
+                    next.clone(),
+                    false,
+                    true,
+                ) {
+                    restore_queued_message(state, store, 0, next);
+                }
                 return;
             }
             if !text.starts_with('/') && !text.starts_with('!') && workspace_send_blocked(state) {
@@ -26621,7 +26694,9 @@ fn handle_composer_key_inner(
             state.set_input(String::new());
             state.suggestion_index = 0;
             state.esc_primed = false;
-            dispatch_message(state, store, engine_command_sender, text, true);
+            if !dispatch_message(state, store, engine_command_sender, text.clone(), true) {
+                state.set_input(text);
+            }
         }
         KeyCode::Backspace => {
             state.backspace_input();
@@ -26974,8 +27049,8 @@ fn submit(
     store: &Arc<Mutex<BatonStore>>,
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     text: String,
-) {
-    submit_with_drain(state, store, engine_command_sender, text, false);
+) -> bool {
+    submit_with_drain(state, store, engine_command_sender, text, false)
 }
 
 fn submit_with_drain(
@@ -26984,9 +27059,9 @@ fn submit_with_drain(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     text: String,
     drain_queued: bool,
-) {
+) -> bool {
     if workspace_send_blocked(state) {
-        return;
+        return false;
     }
     let text = if let Some(goal) = &state.goal {
         if state.goal_status.is_active() {
@@ -27006,7 +27081,7 @@ fn submit_with_drain(
         drain_queued,
     ) {
         state.set_input(String::new());
-        return;
+        return true;
     }
     dispatch_submit(
         state,
@@ -27017,7 +27092,7 @@ fn submit_with_drain(
             drain_queued,
             ..Default::default()
         },
-    );
+    )
 }
 
 /// The provider a confirmed send would hand off to and how many turns are
@@ -27641,39 +27716,53 @@ fn fire_due_limit_resume(
         return false;
     }
     let now = chrono::Utc::now().timestamp();
-    let Some(index) = state
+    let due: Vec<usize> = state
         .pending_resumes
         .iter()
-        .position(|pending| pending.due_at <= now)
-    else {
-        return false;
-    };
-    let pending = state.pending_resumes[index].clone();
-    let thread = store.lock().unwrap().get_thread(&pending.thread_id);
-    let Ok(Some(thread)) = thread else {
-        state.pending_resumes.remove(index);
-        let _ = store
-            .lock()
-            .unwrap()
-            .remove_pending_resume(&pending.thread_id);
-        return false;
-    };
-    if thread.archived_at.is_some() || thread.provider_key != pending.provider {
-        state.pending_resumes.remove(index);
-        let _ = store
-            .lock()
-            .unwrap()
-            .remove_pending_resume(&pending.thread_id);
-        state.notice = Some(if thread.archived_at.is_some() {
-            "limit retry cancelled: thread archived".to_string()
-        } else {
-            "limit retry cancelled: provider changed".to_string()
-        });
-        return true;
-    }
-    if crate::projects::workspace_folder(std::path::Path::new(&thread.cwd)).is_missing() {
+        .enumerate()
+        .filter(|(_, pending)| pending.due_at <= now)
+        .map(|(index, _)| index)
+        .collect();
+    if due.is_empty() {
         return false;
     }
+    let mut removed = 0usize;
+    let mut chosen = None;
+    for candidate in due {
+        let index = candidate - removed;
+        let pending = state.pending_resumes[index].clone();
+        let thread = store.lock().unwrap().get_thread(&pending.thread_id);
+        let Ok(Some(thread)) = thread else {
+            state.pending_resumes.remove(index);
+            let _ = store
+                .lock()
+                .unwrap()
+                .remove_pending_resume(&pending.thread_id);
+            removed += 1;
+            continue;
+        };
+        if thread.archived_at.is_some() || thread.provider_key != pending.provider {
+            state.pending_resumes.remove(index);
+            let _ = store
+                .lock()
+                .unwrap()
+                .remove_pending_resume(&pending.thread_id);
+            state.notice = Some(if thread.archived_at.is_some() {
+                "limit retry cancelled: thread archived".to_string()
+            } else {
+                "limit retry cancelled: provider changed".to_string()
+            });
+            return true;
+        }
+        if crate::projects::workspace_folder(std::path::Path::new(&thread.cwd)).is_missing() {
+            continue;
+        }
+        chosen = Some((index, pending, thread));
+        break;
+    }
+    let Some((index, pending, thread)) = chosen else {
+        return false;
+    };
     let active = thread.id == state.thread.id;
     if active && (state.running || !state.queued_messages.is_empty()) {
         return false;
@@ -29298,7 +29387,9 @@ fn handle_command(
                     } else if parsed.plan_file.is_none()
                         && orchestrate::is_conversational_greeting(&parsed.goal)
                     {
-                        submit(state, store, engine_command_sender, parsed.goal);
+                        if !submit(state, store, engine_command_sender, parsed.goal) {
+                            state.set_input(raw.to_string());
+                        }
                     } else {
                         request_orchestration(
                             state,
@@ -29695,9 +29786,7 @@ fn handle_command(
                         ));
                         return;
                     };
-                    if !send_queued_item(state, store, engine_command_sender, index) {
-                        state.notice = Some("queue: no item at that position".into());
-                    }
+                    send_queued_item(state, store, engine_command_sender, index);
                 }
                 "edit" => {
                     let Some(mut index) = parse_queue_index(args.get(1), state.queued_messages.len()) else {
@@ -30731,6 +30820,14 @@ fn handle_command(
                 state.notice = Some(format!("already in {target}"));
                 return;
             }
+            let project_root =
+                match crate::worktree::moved_project_root(std::path::Path::new(&target)) {
+                    Ok(root) => root.map(|path| path.to_string_lossy().to_string()),
+                    Err(error) => {
+                        state.notice = Some(format!("cannot move thread: {error}"));
+                        return;
+                    }
+                };
             let stored = store.lock().unwrap().get_thread(&state.thread.id);
             match stored {
                 Ok(Some(_)) => {
@@ -30739,11 +30836,13 @@ fn handle_command(
                         .unwrap()
                         .move_thread_cwd(&state.thread.id, &target);
                     match moved {
-                        Ok(cleared) => apply_thread_move(state, store, target, cleared, false),
+                        Ok(cleared) => {
+                            apply_thread_move(state, store, target, cleared, false, project_root)
+                        }
                         Err(error) => state.notice = Some(format!("cannot move thread: {error}")),
                     }
                 }
-                Ok(None) => apply_thread_move(state, store, target, 0, true),
+                Ok(None) => apply_thread_move(state, store, target, 0, true, project_root),
                 Err(error) => state.notice = Some(format!("cannot move thread: {error}")),
             }
         }
@@ -31901,10 +32000,8 @@ fn handle_command(
                     .replace("{{cwd}}", &state.thread.cwd);
                 if let Some(command) = expanded.strip_prefix('!') {
                     run_shell_command(state, command.trim().to_string());
-                } else if workspace_send_blocked(state) {
+                } else if !submit(state, store, engine_command_sender, expanded) {
                     state.set_input(raw.to_string());
-                } else {
-                    submit(state, store, engine_command_sender, expanded);
                 }
             } else {
                 state.overlay = Overlay::HarnessCommandConfirm {
@@ -34413,12 +34510,11 @@ fn apply_thread_move(
     cwd: String,
     cleared: usize,
     draft: bool,
+    project_root: Option<String>,
 ) {
     let previous_cwd = state.thread.cwd.clone();
     state.thread.cwd = cwd.clone();
-    state.thread.project_root = crate::worktree::project_identity_root(std::path::Path::new(&cwd))
-        .map(|path| path.to_string_lossy().to_string())
-        .or_else(|| std::path::Path::new(&cwd).is_dir().then(|| cwd.clone()));
+    state.thread.project_root = project_root;
     clear_workspace_warning(state);
     let terminal_note = terminal_follow_note(restart_terminal_for_cwd(
         state,
@@ -87433,6 +87529,175 @@ exit 1
             "{:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn a_missing_workspace_keeps_the_harness_command_confirm() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::HarnessCommandConfirm {
+            text: "/status".into(),
+        };
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            matches!(
+                &state.overlay,
+                Overlay::HarnessCommandConfirm { text } if text == "/status"
+            ),
+            "the overlay must stay open"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("workspace folder missing"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_missing_workspace_keeps_the_dirty_confirm() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::DirtyConfirm {
+            goal: "build the feature".into(),
+            max_tasks: 2,
+            plan_file: None,
+        };
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            matches!(&state.overlay, Overlay::DirtyConfirm { goal, .. } if goal == "build the feature"),
+            "the overlay must stay open"
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('s')));
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            matches!(&state.overlay, Overlay::DirtyConfirm { goal, .. } if goal == "build the feature"),
+            "the overlay must stay open"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("workspace folder missing"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_missing_workspace_keeps_the_orchestration_preview() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::OrchestrationPreview {
+            preview: Box::new(OrchestrationPreview {
+                goal: "build the feature".into(),
+                plan: orchestrate::Plan {
+                    summary: None,
+                    reply: None,
+                    tasks: Vec::new(),
+                    role_defaults_applied: false,
+                },
+                coordinator: ProviderId::Codex,
+                coordinator_model: "gpt-5".into(),
+                dirty_source: false,
+            }),
+        };
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(receiver.try_recv().is_err());
+        assert!(!state.orchestration_pending);
+        assert!(
+            matches!(&state.overlay, Overlay::OrchestrationPreview { preview } if preview.goal == "build the feature"),
+            "the overlay must stay open"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("workspace folder missing"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_missing_workspace_does_not_hold_another_threads_due_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let ready = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let missing_thread = state.thread.id.clone();
+        let missing_provider = state.thread.provider_key.clone();
+        let ready_thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "ready".into(),
+                cwd: ready.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: state.thread.current_provider,
+                current_model: None,
+            })
+            .unwrap();
+        let reset = chrono::Utc::now().timestamp() - 1;
+        state.pending_resumes.push(PendingResume {
+            thread_id: missing_thread.clone(),
+            provider: missing_provider,
+            prompt: "blocked resume".to_string(),
+            turn: 1,
+            due_at: reset,
+            reset_stamp: reset,
+        });
+        state.pending_resumes.push(PendingResume {
+            thread_id: ready_thread.id.clone(),
+            provider: ready_thread.provider_key.clone(),
+            prompt: "ready resume".to_string(),
+            turn: 1,
+            due_at: reset,
+            reset_stamp: reset,
+        });
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        assert!(fire_due_limit_resume(&mut state, &store, &sender));
+        assert_eq!(state.pending_resumes.len(), 1);
+        assert_eq!(state.pending_resumes[0].thread_id, missing_thread);
+        match receiver.try_recv().expect("the ready thread resumes") {
+            EngineCommand::Submit {
+                thread_id, text, ..
+            } => {
+                assert_eq!(thread_id, ready_thread.id);
+                assert_eq!(text, "ready resume");
+            }
+            _ => panic!("expected a submit command"),
+        }
+        assert!(
+            !fire_due_limit_resume(&mut state, &store, &sender),
+            "the missing one stays pending"
+        );
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(state.pending_resumes.len(), 1);
     }
 
     #[test]

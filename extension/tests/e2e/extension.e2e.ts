@@ -770,6 +770,136 @@ async function settleTransitions(page: import("playwright").Page) {
   );
 }
 
+async function assertStaticStatusMark(
+  page: import("playwright").Page,
+  selector: string,
+  label: string,
+) {
+  const result = await page.evaluate((target) => {
+    const elements = Array.from(document.querySelectorAll<HTMLElement>(target));
+    return {
+      count: elements.length,
+      animations: elements.flatMap((element) =>
+        element
+          .getAnimations({ subtree: true })
+          .map((animation) => animation.playState),
+      ),
+      animationNames: elements.map(
+        (element) => getComputedStyle(element).animationName,
+      ),
+    };
+  }, selector);
+  if (result.count === 0) {
+    throw new Error(`${label} is missing: ${selector}`);
+  }
+  if (
+    result.animations.length > 0 ||
+    result.animationNames.some((name) => name !== "none")
+  ) {
+    throw new Error(`${label} is still animated: ${JSON.stringify(result)}`);
+  }
+}
+
+async function readRightPanelTabs(page: import("playwright").Page) {
+  return page.evaluate(() =>
+    Array.from(document.querySelectorAll<HTMLElement>("[data-right-tab]")).map(
+      (tab) => {
+        const rect = tab.getBoundingClientRect();
+        const style = getComputedStyle(tab);
+        return {
+          id: tab.getAttribute("data-right-tab") ?? "",
+          left: Math.round(rect.left),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          fontWeight: style.fontWeight,
+          text: (tab.textContent ?? "").trim(),
+        };
+      },
+    ),
+  );
+}
+
+async function assertRightPanelTabsStable(
+  page: import("playwright").Page,
+  nextTab: string,
+) {
+  const before = await readRightPanelTabs(page);
+  if (before.length === 0) {
+    throw new Error("right panel has no surface tabs");
+  }
+  if (!before.some((tab) => tab.id === nextTab)) {
+    throw new Error(`right panel is missing the ${nextTab} tab`);
+  }
+  await page.locator(`[data-right-tab="${nextTab}"]`).click();
+  await page
+    .locator(`[data-right-tab="${nextTab}"][aria-selected="true"]`)
+    .waitFor({ timeout: 15000 });
+  const after = await readRightPanelTabs(page);
+  if (after.length !== before.length) {
+    throw new Error(
+      `right panel tab count changed after switching to ${nextTab}: ${JSON.stringify({ before, after })}`,
+    );
+  }
+  for (const [index, tab] of after.entries()) {
+    const prior = before[index];
+    if (!prior || tab.id !== prior.id) {
+      throw new Error(
+        `right panel tab order changed after switching to ${nextTab}: ${JSON.stringify({ before, after })}`,
+      );
+    }
+    if (
+      tab.left !== prior.left ||
+      tab.width !== prior.width ||
+      tab.height !== prior.height
+    ) {
+      throw new Error(
+        `right panel tab ${tab.id} shifted after switching to ${nextTab}: ${JSON.stringify({ before, after })}`,
+      );
+    }
+    if (tab.text !== "") {
+      throw new Error(
+        `right panel tab ${tab.id} shows a text label: ${JSON.stringify(tab)}`,
+      );
+    }
+  }
+  const weights = new Set(after.map((tab) => tab.fontWeight));
+  if (weights.size !== 1) {
+    throw new Error(
+      `right panel tab font weight changes with selection: ${JSON.stringify(after)}`,
+    );
+  }
+}
+
+async function assertResizeFocusOutline(
+  page: import("playwright").Page,
+  selector: string,
+  label: string,
+) {
+  const handle = page.locator(selector);
+  await handle.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  const focus = await handle.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return {
+      active: document.activeElement === element,
+      focusVisible: element.matches(":focus-visible"),
+      outlineStyle: style.outlineStyle,
+      outlineWidth: style.outlineWidth,
+    };
+  });
+  if (
+    !focus.active ||
+    !focus.focusVisible ||
+    focus.outlineStyle === "none" ||
+    focus.outlineWidth === "0px"
+  ) {
+    throw new Error(
+      `${label} has no visible focus outline: ${JSON.stringify(focus)}`,
+    );
+  }
+}
+
 async function assertPullRequestTableLayout(
   page: import("playwright").Page,
   label: string,
@@ -5911,11 +6041,11 @@ try {
   await workspace
     .locator('.right-panel [data-surface="files"]')
     .waitFor({ timeout: 15000 });
-  await workspace.locator('[data-right-tab="activity"]').click();
+  await assertRightPanelTabsStable(workspace, "activity");
   await workspace
     .locator('.right-panel [data-surface="activity"]')
     .waitFor({ timeout: 15000 });
-  await workspace.locator('[data-right-tab="agents"]').click();
+  await assertRightPanelTabsStable(workspace, "agents");
   await workspace.locator("[data-agent-threads]").waitFor({ timeout: 15000 });
   await workspace.locator('input[name="agentQuery"]').fill("Codex local");
   await workspace.waitForFunction(
@@ -5941,11 +6071,31 @@ try {
     .locator(".transcript")
     .getByText("Codex local prompt")
     .waitFor({ timeout: 15000 });
-  await workspace.locator(".right-panel__resize").focus();
+  await assertResizeFocusOutline(
+    workspace,
+    ".right-panel__resize",
+    "right panel resize handle",
+  );
+  const rightResize = workspace.locator(".right-panel__resize");
+  await rightResize.hover();
+  await settleTransitions(workspace);
+  const rightResizeSeam = await rightResize.evaluate((element) => {
+    const style = getComputedStyle(element, "::before");
+    return {
+      background: style.backgroundColor,
+      width: style.width,
+    };
+  });
+  if (
+    rightResizeSeam.width !== "2px" ||
+    rightResizeSeam.background === "rgba(0, 0, 0, 0)"
+  ) {
+    throw new Error(
+      `right panel resize seam is not visible on hover: ${JSON.stringify(rightResizeSeam)}`,
+    );
+  }
   await workspace.keyboard.press("ArrowLeft");
-  const resized = await workspace
-    .locator(".right-panel__resize")
-    .getAttribute("aria-valuenow");
+  const resized = await rightResize.getAttribute("aria-valuenow");
   if (resized !== "496") {
     throw new Error(`right panel did not resize: ${resized}`);
   }
@@ -6031,7 +6181,11 @@ try {
     { timeout: 15000 },
   );
   const resizeHandle = workspace.locator(".sidebar__resize");
-  await resizeHandle.focus();
+  await assertResizeFocusOutline(
+    workspace,
+    ".sidebar__resize",
+    "sidebar resize handle",
+  );
   await resizeHandle.press("ArrowRight");
   const resizedWidth = await workspace.locator("#thread-sidebar").evaluate(
     (element) => Math.round(element.getBoundingClientRect().width),
@@ -7291,6 +7445,11 @@ try {
     undefined,
     { timeout: 15000 },
   );
+  await assertStaticStatusMark(
+    workspace,
+    "[data-worker-dock-pill] [data-worker-glyph-dot-grid]",
+    "worker dock running mark",
+  );
   await workspace.locator("[data-worker-dock-pill]").click();
   const dockRow = workspace.locator(
     '[data-worker-dock-row][data-worker-dock-state="running"]',
@@ -7787,6 +7946,11 @@ try {
       ) === true,
     undefined,
     { timeout: 5000 },
+  );
+  await assertStaticStatusMark(
+    workspace,
+    '[data-worker-pane="task-worker-tax"] .worker-pane__live-dot',
+    "worker pane live mark",
   );
   const firstWorkerElapsed = (
     await taxPane.locator("[data-worker-elapsed]").textContent()

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const dist = join(import.meta.dirname, "..", "dist");
@@ -13,5 +13,24 @@ describe("built extension", () => {
     const html = readFileSync(join(dist, "workspace.html"), "utf8");
     expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
     expect(html).not.toMatch(/https?:\/\//i);
+  });
+
+  test("keeps status marks static and the sidebar skeleton gradient-free", () => {
+    const assets = readdirSync(join(dist, "assets"));
+    const stylesheet = assets.find(
+      (name) => name.startsWith("workspace-") && name.endsWith(".css"),
+    );
+    if (!stylesheet) throw new Error("workspace stylesheet is missing");
+    const css = readFileSync(join(dist, "assets", stylesheet), "utf8");
+    for (const removed of [
+      "baton-dot",
+      "baton-skeleton",
+      "baton-worker-glyph-wave",
+      "baton-worker-pane-live",
+      "right-panel__tab-label",
+    ]) {
+      expect(css).not.toContain(removed);
+    }
+    expect(css).not.toMatch(/\.sidebar__skeleton[^}]*gradient/s);
   });
 });

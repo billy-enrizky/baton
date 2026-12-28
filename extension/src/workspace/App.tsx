@@ -102,6 +102,15 @@ import { DiffView } from "./DiffView";
 import { PermissionChip } from "./PermissionChip";
 import { BranchChip } from "./BranchChip";
 import { branchSwitchNotice, type BranchRow } from "./branchModel";
+import { ThreadRowMenu } from "./ThreadRowMenu";
+import { ThreadDeleteDialog } from "./ThreadDeleteDialog";
+import {
+  awaitThreadIdle,
+  errorText,
+  isThreadGoneError,
+  neighborThreadAfterDelete,
+  type ThreadDeleteBusy,
+} from "./threadDeleteModel";
 import { GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
 import {
@@ -978,6 +987,9 @@ export function App() {
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [threadsLoaded, setThreadsLoaded] = useState(false);
   const [threadsError, setThreadsError] = useState<string | null>(null);
+  const [threadDeleteTarget, setThreadDeleteTarget] = useState<ThreadSummary | null>(null);
+  const [threadDeleteBusy, setThreadDeleteBusy] = useState<ThreadDeleteBusy>(null);
+  const [threadDeleteError, setThreadDeleteError] = useState<string | null>(null);
   const [threadQuery, setThreadQuery] = useState("");
   const [settledOpen, setSettledOpen] = useState(false);
   const [threadStatus, setThreadStatus] = useState<"active" | "archived" | "all">(
@@ -1041,6 +1053,7 @@ export function App() {
   const promptLatest = useRef("");
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
+  const threadDeleteReturnFocus = useRef<HTMLElement | null>(null);
   const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const statusThreads = threads.filter((entry) => {
@@ -1285,6 +1298,10 @@ export function App() {
         >
           <ArchiveIcon aria-hidden width={13} height={13} />
         </button>
+        <ThreadRowMenu
+          title={entry.title}
+          onDelete={(opener) => openThreadDelete(entry, opener)}
+        />
       </li>
     );
   };
@@ -1715,8 +1732,8 @@ export function App() {
         if (page.rejection && Number.isFinite(page.rejection.seq)) {
           rejectionSeq.current = Math.max(rejectionSeq.current, page.rejection.seq);
         }
-        const activity =
-          page.messages.length > 0 || page.running_turns > 0 || Boolean(page.live);
+        const hostRunning = page.running_turns > 0 || Boolean(page.live);
+        const activity = page.messages.length > 0 || hostRunning;
         const pending = pendingSubmit.current;
         if (activity && pending?.threadId === pollThreadId) {
           pendingSubmit.current = null;
@@ -1751,7 +1768,14 @@ export function App() {
           cursor.current = page.cursor;
         }
         void refreshInteractions(pollThreadId);
-        const running = page.running_turns > 0 || Boolean(page.live);
+        // The submit response returns before the engine records the turn. Hold
+        // the optimistic running state for a short grace window so the first
+        // poll cannot briefly flip the composer and delete warning to idle.
+        const awaitingStart =
+          !activity &&
+          pending?.threadId === pollThreadId &&
+          Date.now() - startedAt < 3000;
+        const running = hostRunning || awaitingStart;
         setTurnRunning(running);
         setTurnStartedAt(running ? (page.turn_started_at ?? null) : null);
         if (running) {
@@ -3629,6 +3653,191 @@ export function App() {
       await refreshThreads();
     } catch (caught) {
       setError(String(caught));
+    }
+  }
+
+  function focusAfterDelete() {
+    const newThread = document.querySelector<HTMLButtonElement>(
+      '[data-action="new-thread"]',
+    );
+    if (newThread) {
+      newThread.focus();
+      return;
+    }
+    document.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')?.focus();
+  }
+
+  function focusAfterDeleteCancel() {
+    const prompt = document.querySelector<HTMLTextAreaElement>(
+      'textarea[name="prompt"]',
+    );
+    if (prompt) {
+      prompt.focus();
+      return;
+    }
+    focusAfterDelete();
+  }
+
+  function openThreadDelete(entry: ThreadSummary, opener?: HTMLElement | null) {
+    const active = document.activeElement;
+    threadDeleteReturnFocus.current =
+      opener ?? (active instanceof HTMLElement ? active : null);
+    setThreadDeleteError(null);
+    setThreadDeleteBusy(null);
+    setThreadDeleteTarget(entry);
+  }
+
+  function closeThreadDelete(restoreFocus = true) {
+    if (threadDeleteBusy !== null) return;
+    setThreadDeleteTarget(null);
+    setThreadDeleteError(null);
+    if (!restoreFocus) return;
+    requestAnimationFrame(() => {
+      const opener = threadDeleteReturnFocus.current;
+      threadDeleteReturnFocus.current = null;
+      const active = document.activeElement;
+      // A keyboard user can open the command palette before this frame runs.
+      // Never pull focus away from a control that already moved on.
+      if (
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active.isConnected
+      ) {
+        return;
+      }
+      if (opener?.isConnected) opener.focus();
+      else focusAfterDeleteCancel();
+    });
+  }
+
+  function openThreadDeleteForActive() {
+    if (!thread) {
+      setError("Choose or start a thread before deleting it");
+      return;
+    }
+    const summary: ThreadSummary =
+      threads.find((entry) => entry.id === thread.id) ?? {
+        id: thread.id,
+        title: thread.title,
+        cwd: thread.cwd,
+        provider: thread.provider,
+        model: thread.model,
+        effort: thread.effort,
+        permission_mode: thread.permission_mode,
+        running_turns: turnRunning ? 1 : 0,
+        archived: false,
+      };
+    const active = document.activeElement;
+    openThreadDelete(
+      summary,
+      active instanceof HTMLElement ? active : null,
+    );
+  }
+
+  function forgetDeletedThreads(ids: readonly string[]) {
+    const deleted = new Set(ids);
+    setPinnedThreads((current) => {
+      const next = current.filter((id) => !deleted.has(id));
+      if (next.length === current.length) return current;
+      void chrome.storage.local.set({ pinnedThreads: next });
+      return next;
+    });
+    setDrafts((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const id of deleted) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      if (!changed) return current;
+      void chrome.storage.local.set({ drafts: next });
+      return next;
+    });
+    if (sideThread && deleted.has(sideThread.id)) {
+      setSideThread(null);
+      setSideMessages([]);
+      setRightPanelTab("agents");
+    }
+    if (thread && deleted.has(thread.id)) {
+      const neighbor = neighborThreadAfterDelete(threads, ids, thread.id);
+      if (neighbor) {
+        openThread(neighbor, false);
+        window.history.replaceState({ batonThread: neighbor.id }, "");
+      } else {
+        resetThread();
+        window.history.replaceState({ batonThread: null }, "");
+      }
+    }
+  }
+
+  async function confirmThreadDelete() {
+    const target = threadDeleteTarget;
+    if (!target || threadDeleteBusy !== null) return;
+    setThreadDeleteError(null);
+    const current = threads.find((entry) => entry.id === target.id) ?? target;
+    const running =
+      current.running_turns > 0 || (thread?.id === target.id && turnRunning);
+    try {
+      if (running) {
+        setThreadDeleteBusy("stopping");
+        await request<InterruptResult>("interrupt", {
+          thread: target.id,
+          idempotency_key: crypto.randomUUID(),
+        });
+        const outcome = await awaitThreadIdle(async () => {
+          const listed = await request<{ threads: ThreadSummary[] }>("threads", {
+            include_archived: true,
+          });
+          return listed.threads;
+        }, target.id);
+        if (outcome === "timeout") {
+          setThreadDeleteBusy(null);
+          setThreadDeleteError(
+            "The turn did not stop in time. Wait a moment and try again.",
+          );
+          void refreshThreads();
+          return;
+        }
+        if (outcome === "gone") {
+          setThreadDeleteTarget(null);
+          setThreadDeleteBusy(null);
+          forgetDeletedThreads([target.id]);
+          void refreshThreads();
+          requestAnimationFrame(focusAfterDelete);
+          return;
+        }
+      }
+      setThreadDeleteBusy("deleting");
+      const result = await request<{
+        thread_id: string;
+        deleted: boolean;
+        deleted_threads?: string[];
+      }>("thread-delete", { thread: target.id });
+      const deletedIds =
+        Array.isArray(result.deleted_threads) && result.deleted_threads.length > 0
+          ? result.deleted_threads
+          : [target.id];
+      setThreadDeleteTarget(null);
+      setThreadDeleteBusy(null);
+      forgetDeletedThreads(deletedIds);
+      await refreshThreads();
+      requestAnimationFrame(focusAfterDelete);
+    } catch (caught) {
+      const message = errorText(caught);
+      if (isThreadGoneError(message)) {
+        setThreadDeleteTarget(null);
+        setThreadDeleteBusy(null);
+        forgetDeletedThreads([target.id]);
+        await refreshThreads();
+        requestAnimationFrame(focusAfterDelete);
+        return;
+      }
+      setThreadDeleteBusy(null);
+      setThreadDeleteError(message);
+      void refreshThreads();
     }
   }
 
@@ -5664,6 +5873,12 @@ export function App() {
       icon: <PlusIcon aria-hidden width={12} height={12} />,
       action: startNewThread,
     },
+    {
+      id: "delete",
+      label: "/delete",
+      icon: <TrashIcon aria-hidden width={12} height={12} />,
+      action: openThreadDeleteForActive,
+    },
   ];
   const slashQuery = prompt.startsWith("/") && !prompt.includes(" ") ? prompt : "";
   const slashMatches = slashQuery
@@ -5896,6 +6111,7 @@ export function App() {
     "switch-account": <IdCardIcon aria-hidden width={14} height={14} />,
     "add-quick-command": <LightningBoltIcon aria-hidden width={14} height={14} />,
     "pop-out": <ExternalLinkIcon aria-hidden width={14} height={14} />,
+    "delete-thread": <TrashIcon aria-hidden width={14} height={14} />,
   };
 
   const paletteActions: Record<PaletteCommandId, () => void> = {
@@ -5960,6 +6176,7 @@ export function App() {
       );
     },
     "pop-out": popOut,
+    "delete-thread": openThreadDeleteForActive,
   };
 
   const palettePlatform =
@@ -11507,6 +11724,23 @@ export function App() {
             </div>
           </Command>
         </div>
+      ) : null}
+      {threadDeleteTarget ? (
+        <ThreadDeleteDialog
+          target={{
+            id: threadDeleteTarget.id,
+            title: threadDeleteTarget.title,
+            project: projectLabelFor(threadDeleteTarget.cwd),
+            running:
+              (threads.find((entry) => entry.id === threadDeleteTarget.id)
+                ?.running_turns ?? 0) > 0 ||
+              (thread?.id === threadDeleteTarget.id && turnRunning),
+          }}
+          busy={threadDeleteBusy}
+          error={threadDeleteError}
+          onCancel={() => closeThreadDelete(true)}
+          onConfirm={() => void confirmThreadDelete()}
+        />
       ) : null}
       {tourStep !== null ? (
         <Tour step={tourStep} onStep={setTourStep} onDone={closeTour} />

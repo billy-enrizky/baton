@@ -632,7 +632,7 @@ const forwardedEnv = {
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
   BATON_DEMO_REASONING_HOLD_SECONDS: "1.2",
   BATON_DEMO_SLOW_SECONDS: "14",
-  BATON_DEMO_STEER_WINDOW_SECONDS: "5",
+  BATON_DEMO_STEER_WINDOW_SECONDS: "20",
   BATON_DEMO_WORKER_SECONDS: "10",
   BATON_DEMO_WORKER_GROUP_SECONDS: "10",
   BATON_DEMO_ORCHESTRATION_SECONDS: "4",
@@ -4891,6 +4891,191 @@ try {
     undefined,
     { timeout: 15000 },
   );
+
+  // Thread actions menu and delete confirmation: the ellipsis opens one
+  // destructive item, Cancel keeps the thread and writes nothing, /delete and
+  // the command palette open the same dialog, and confirming a running thread
+  // interrupts it, waits for settle, deletes the thread, and writes exactly
+  // one thread.delete audit row.
+  await workspace.locator('.sidebar [data-action="new-thread"]').click();
+  await workspace.locator('textarea[name="prompt"]').fill("steer delete target");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  const activeDeleteRow = workspace.locator(
+    '.sidebar .thread-row-wrap:has(.thread-row[aria-current="true"])',
+  );
+  await activeDeleteRow.waitFor({ timeout: 15000 });
+  const deleteThreadId = await activeDeleteRow
+    .locator(".thread-row")
+    .getAttribute("data-thread-id");
+  if (!deleteThreadId) throw new Error("missing active thread id before delete");
+  const deleteTitle = (
+    await activeDeleteRow.locator(".thread-row__title").textContent()
+  )?.trim();
+  const deleteRow = workspace.locator(
+    `.sidebar .thread-row-wrap:has(.thread-row[data-thread-id="${deleteThreadId}"])`,
+  );
+  await deleteRow.locator('[data-action="thread-actions"]').click();
+  const threadMenu = workspace.locator("[data-thread-menu]");
+  await threadMenu.waitFor({ timeout: 10000 });
+  const deleteMenuItem = threadMenu.locator('[data-action="delete-thread"]');
+  if ((await deleteMenuItem.count()) !== 1) {
+    throw new Error("thread actions menu should hold one Delete thread item");
+  }
+  await deleteMenuItem.click();
+  const deleteDialog = workspace.locator("[data-thread-delete-dialog]");
+  await deleteDialog.waitFor({ timeout: 10000 });
+  const deleteDialogText = (await deleteDialog.textContent()) ?? "";
+  if (
+    !deleteTitle ||
+    !deleteDialogText.includes(`Delete thread "${deleteTitle}"?`) ||
+    !deleteDialogText.includes(
+      "This permanently deletes the thread and its transcript, checkpoints, queue, and saved side chats. Workspace files stay on disk. This cannot be undone.",
+    ) ||
+    !deleteDialogText.includes(
+      "A turn is running. Confirming stops it before deleting.",
+    )
+  ) {
+    throw new Error(`delete dialog copy is wrong: ${deleteDialogText}`);
+  }
+  if (deleteDialogText.includes("·") || deleteDialogText.includes("|")) {
+    throw new Error(`delete dialog contains a separator character: ${deleteDialogText}`);
+  }
+  const deleteCancelFocused = await workspace.evaluate(
+    () =>
+      document.activeElement?.getAttribute("data-action") ===
+      "cancel-delete-thread",
+  );
+  if (!deleteCancelFocused) {
+    throw new Error("Cancel should start focused in the delete dialog");
+  }
+  if (process.env.BATON_E2E_THREAD_DELETE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_THREAD_DELETE_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await deleteDialog.locator('[data-action="cancel-delete-thread"]').click();
+  await deleteDialog.waitFor({ state: "detached", timeout: 10000 });
+  await deleteRow.waitFor({ timeout: 10000 });
+  const deleteAuditCount = async () => {
+    const reply = await workspace.evaluate(async () => {
+      const response = await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: {
+          v: 1,
+          kind: "request",
+          id: 9932,
+          command: "audit",
+          args: { limit: 200 },
+        },
+      });
+      return (response?.response?.result?.events ?? []) as {
+        action: string;
+        thread_id: string | null;
+        scope: string;
+      }[];
+    });
+    return reply.filter((event) => event.action === "thread.delete").length;
+  };
+  if ((await deleteAuditCount()) !== 0) {
+    throw new Error("a cancelled delete wrote a thread.delete audit row");
+  }
+
+  // /delete opens the same confirmation for the active thread.
+  await workspace.locator('textarea[name="prompt"]').fill("/delete");
+  const deleteSlash = workspace.locator(
+    '[data-slash-command][data-command="delete"]',
+  );
+  await deleteSlash.waitFor({ timeout: 10000 });
+  await deleteSlash.click();
+  await deleteDialog.waitFor({ timeout: 10000 });
+  await deleteDialog.locator('[data-action="cancel-delete-thread"]').click();
+  await deleteDialog.waitFor({ state: "detached", timeout: 10000 });
+
+  // The command palette exposes the same action.
+  await workspace.keyboard.press("Control+k");
+  await workspace.locator(".command-palette").waitFor({ timeout: 10000 });
+  await workspace.keyboard.type("Delete active thread");
+  await workspace.locator('[data-palette-command="delete-thread"]').click();
+  await deleteDialog.waitFor({ timeout: 10000 });
+  await deleteDialog.locator('[data-action="cancel-delete-thread"]').click();
+  await deleteDialog.waitFor({ state: "detached", timeout: 10000 });
+
+  // Confirm while the turn is still running: the extension interrupts, waits
+  // for the settle, then deletes the row and its audit trail lands host-side.
+  await deleteRow.locator('[data-action="thread-actions"]').click();
+  await workspace
+    .locator('[data-thread-menu] [data-action="delete-thread"]')
+    .click();
+  await deleteDialog.waitFor({ timeout: 10000 });
+  await deleteDialog.locator('[data-action="confirm-delete-thread"]').click();
+  await deleteDialog.waitFor({ state: "detached", timeout: 30000 });
+  await deleteRow.waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    (id) =>
+      document.querySelector(`.thread-row[data-thread-id="${id}"]`) === null,
+    deleteThreadId,
+    { timeout: 15000 },
+  );
+  const deleteAuditReply = await workspace.evaluate(async () => {
+    const response = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 9933,
+        command: "audit",
+        args: { limit: 200 },
+      },
+    });
+    return (response?.response?.result?.events ?? []) as {
+      action: string;
+      thread_id: string | null;
+      scope: string;
+    }[];
+  });
+  const threadDeletes = deleteAuditReply.filter(
+    (event) => event.action === "thread.delete",
+  );
+  if (
+    threadDeletes.length !== 1 ||
+    threadDeletes[0]?.thread_id !== deleteThreadId ||
+    threadDeletes[0]?.scope !== "operate"
+  ) {
+    throw new Error(
+      `thread.delete audit row is wrong: ${JSON.stringify(threadDeletes)}`,
+    );
+  }
+  if (
+    !deleteAuditReply.some(
+      (event) =>
+        event.action === "turn.interrupt" && event.thread_id === deleteThreadId,
+    )
+  ) {
+    throw new Error("confirming the delete did not interrupt the running turn");
+  }
+  const deleteDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  try {
+    const remaining = deleteDb
+      .query("select count(*) as count from threads where id = ?")
+      .get(deleteThreadId) as { count: number };
+    if (remaining.count !== 0) {
+      throw new Error("the deleted thread row is still in the database");
+    }
+  } finally {
+    deleteDb.close();
+  }
 
   // Retry and resume controls: a failed turn offers retry, and an
   // unimported local session resumes as a new thread.

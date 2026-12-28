@@ -166,11 +166,14 @@ describe("branch model", () => {
       dirtyOnly: false,
     });
 
-    const rows = branchRows(list, "brand-new");
-    const create = rows.at(-1)!;
-    const local = rows[0]!;
+    const create = branchRows(list, "brand-new").at(-1)!;
+    const otherLocal = branchRows(list, "").find(
+      (row) => row.kind === "local" && !row.current,
+    )!;
+    const remote = branchRows(list, "topic-new")[0]!;
     expect(branchRowBlocked(create, dirty, false)).toBe(false);
-    expect(branchRowBlocked(local, dirty, false)).toBe(true);
+    expect(branchRowBlocked(otherLocal, dirty, false)).toBe(true);
+    expect(branchRowBlocked(remote, dirty, false)).toBe(true);
     expect(branchRowBlocked(currentRow(list), dirty, false)).toBe(false);
     expect(branchRowBlocked(create, dirty, true)).toBe(true);
     const hard = branchBlockers({ ...list, operation: "rebase" }, null);

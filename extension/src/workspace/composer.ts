@@ -40,6 +40,57 @@ export function pickComposerValue(
   return values[0] ?? value;
 }
 
+const EFFORT_RANK: Readonly<Record<string, number>> = {
+  none: 0,
+  off: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+  ultra: 7,
+};
+
+function effortRank(value: string): number | undefined {
+  return EFFORT_RANK[value.trim().toLowerCase()];
+}
+
+/// Orca's weak-to-strong effort order for the keyboard shortcut: `default`
+/// leads, ranked levels sort by strength, and unranked levels keep their slot.
+export function orderedComposerEfforts(efforts: string[]): string[] {
+  const defaults = efforts.filter((value) => value.trim().toLowerCase() === "default");
+  const levels = efforts.filter((value) => value.trim().toLowerCase() !== "default");
+  const ranked = levels
+    .filter((value) => effortRank(value) !== undefined)
+    .sort((a, b) => (effortRank(a) ?? 0) - (effortRank(b) ?? 0));
+  let next = 0;
+  const ordered = levels.map((value) =>
+    effortRank(value) === undefined ? value : ranked[next++]!,
+  );
+  return [...defaults, ...ordered];
+}
+
+export type ComposerEffortStep = {
+  handled: boolean;
+  next: string | null;
+};
+
+/// Shift+Up and Shift+Down step reasoning effort from the prompt box. An
+/// unlisted current value returns `handled: false` so the prompt box keeps its
+/// normal text selection keys.
+export function stepComposerEffort(
+  efforts: string[],
+  current: string,
+  direction: 1 | -1,
+): ComposerEffortStep {
+  const stops = orderedComposerEfforts(efforts);
+  if (stops.length < 2) return { handled: false, next: null };
+  const index = stops.indexOf(current);
+  if (index === -1) return { handled: false, next: null };
+  return { handled: true, next: stops[index + direction] ?? null };
+}
+
 /// Resolves the model and effort lists after a harness, profile, thread, or
 /// catalog change. The configured current model stays selectable even when the
 /// host catalog omits it, and a remembered or thread-stored choice wins when

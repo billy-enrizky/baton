@@ -2783,6 +2783,60 @@ try {
       `composer profile cascade did not persist activeProfiles.codex: ${JSON.stringify(cascadeConfig)}`,
     );
   }
+  // Orca's Shift+Up and Shift+Down step reasoning effort from the prompt box.
+  // This model reports default, low, and medium; a step at the top consumes the
+  // key without moving the text selection, and default is the first stop.
+  const promptBox = workspace.locator('textarea[name="prompt"]');
+  await promptBox.focus();
+  await promptBox.fill("first\nsecond");
+  const promptEnd = "first\nsecond".length;
+  await promptBox.evaluate((element, end) => {
+    const area = element as HTMLTextAreaElement;
+    area.setSelectionRange(end, end);
+  }, promptEnd);
+  await workspace.keyboard.press("Shift+ArrowUp");
+  await workspace.waitForFunction(
+    (expected) =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-effort") === expected,
+    "medium",
+    { timeout: 15000 },
+  );
+  const boundarySelection = await promptBox.evaluate((element) => {
+    const area = element as HTMLTextAreaElement;
+    return { start: area.selectionStart, end: area.selectionEnd };
+  });
+  if (boundarySelection.start !== promptEnd || boundarySelection.end !== promptEnd) {
+    throw new Error(
+      `effort boundary moved the prompt selection: ${JSON.stringify(boundarySelection)}`,
+    );
+  }
+  for (const [key, expected] of [
+    ["Shift+ArrowDown", "low"],
+    ["Shift+ArrowDown", "default"],
+    ["Shift+ArrowUp", "low"],
+    ["Shift+ArrowUp", "medium"],
+  ] as const) {
+    await workspace.keyboard.press(key);
+    await workspace.waitForFunction(
+      (wanted) =>
+        document
+          .querySelector('[data-action="open-composer-picker"]')
+          ?.getAttribute("data-effort") === wanted,
+      expected,
+      { timeout: 15000 },
+    );
+    if (expected === "low" && process.env.BATON_E2E_EFFORT_SHORTCUT_SCREENSHOT) {
+      const previous = workspace.viewportSize();
+      await workspace.setViewportSize({ width: 1448, height: 1018 });
+      await workspace.screenshot({
+        path: process.env.BATON_E2E_EFFORT_SHORTCUT_SCREENSHOT,
+      });
+      if (previous) await workspace.setViewportSize(previous);
+    }
+  }
+  await promptBox.fill("");
   // Switch back to the default profile inside the picker so downstream tests start on default.
   await openComposerPicker(workspace);
   await workspace.locator('[data-picker-profile="default"]').click();

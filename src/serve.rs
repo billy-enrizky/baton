@@ -2117,14 +2117,36 @@ async fn serve_socket_client(
         if matches!(
             socket_line_command(&line).as_deref(),
             Some(
-                "auth-save"
+                "harness-install-plan"
+                    | "harness-install"
                     | "auth-test"
                     | "gateway-models-fetch"
+            )
+        ) {
+            // Installer planning probes the local binary and provider tests
+            // wait on the network, both up to 10 seconds. Verify the grant
+            // under the store lock, then drop it so pings and other socket
+            // requests stay responsive.
+            let store = store.clone();
+            let engine = engine.clone();
+            let home = home.clone();
+            let responses = responses.clone();
+            tokio::task::spawn_blocking(move || {
+                let response =
+                    handle_unlocked_onboarding_shared(&store, &home, engine.as_ref(), &line);
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    let _ = responses.send(text);
+                }
+            });
+            continue;
+        }
+        if matches!(
+            socket_line_command(&line).as_deref(),
+            Some(
+                "auth-save"
                     | "auth-login"
                     | "auth-login-status"
                     | "auth-login-cancel"
-                    | "harness-install-plan"
-                    | "harness-install"
                     | "harness-install-status"
             )
         ) {
@@ -2429,6 +2451,62 @@ fn finish_local_import(
         }
         Err(error) => error_response(id, "internal", error.to_string()),
     }
+}
+
+/// Runs install planning and provider connection probes off the socket loop
+/// without holding the store lock during executable discovery, version
+/// probes, or network waits. The grant is checked under a short lock; a
+/// terminal install job is finalized under another short lock before the
+/// response goes out.
+fn handle_unlocked_onboarding_shared(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &std::path::Path,
+    engine: Option<&EnginePool>,
+    line: &str,
+) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return error_response(Value::Null, "malformed_line", "line is not JSON");
+    };
+    if value["v"].as_u64() != Some(PROTOCOL_VERSION) {
+        return error_response(Value::Null, "bad_version", "unsupported protocol version");
+    }
+    let id = value["id"].clone();
+    let command = value["command"].as_str().unwrap_or_default();
+    let grant = {
+        let store = store.lock().unwrap();
+        match verify_socket_grant(&store, &value, command, &id) {
+            Ok(Some(grant)) => grant,
+            Ok(None) => {
+                return error_response(id, "not_permitted", format!("{command} needs a grant"))
+            }
+            Err(response) => return response,
+        }
+    };
+    if command == "harness-install-plan" {
+        return crate::host_commands::harness_install_plan(id, &value);
+    }
+    if command == "auth-test" {
+        return crate::host_commands::auth_test(home, id, &value);
+    }
+    if command == "gateway-models-fetch" {
+        return crate::host_commands::gateway_models_fetch(home, id, &value);
+    }
+    let response = crate::host_commands::harness_install_inner(
+        engine,
+        &grant.grant_id,
+        id,
+        &value,
+        crate::host_commands::onboarding_backend(),
+    );
+    if let Some(job_id) = response
+        .get("result")
+        .and_then(|result| result.get("job_id"))
+        .and_then(Value::as_str)
+    {
+        let store = store.lock().unwrap();
+        crate::host_commands::finalize_onboarding_job_by_id(&store, job_id);
+    }
+    response
 }
 
 /// Runs one `local-import` line off the socket loop: verify the grant under

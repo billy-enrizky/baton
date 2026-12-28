@@ -2114,6 +2114,28 @@ async fn serve_socket_client(
             });
             continue;
         }
+        if matches!(
+            socket_line_command(&line).as_deref(),
+            Some("auth-save" | "auth-test" | "gateway-models-fetch")
+        ) {
+            // Credential probes and OS keychain calls can wait on the network
+            // or an unlock prompt, so keep the socket reader responsive.
+            let store = store.clone();
+            let engine = engine.clone();
+            let home = home.clone();
+            let pty = pty.clone();
+            let responses = responses.clone();
+            tokio::task::spawn_blocking(move || {
+                let response = {
+                    let store = store.lock().unwrap();
+                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
+                };
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    let _ = responses.send(text);
+                }
+            });
+            continue;
+        }
         let response = {
             let store = store.lock().unwrap();
             handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
@@ -2299,7 +2321,13 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "schedule-remove" => "operate",
         "respond" | "answer" => "approve",
         "trust" => "trust",
-        "auth-api-key" | "tab-grant-create" | "tab-grant-revoke" | "git-settings-set"
+        "auth-api-key"
+        | "auth-save"
+        | "auth-test"
+        | "gateway-models-fetch"
+        | "tab-grant-create"
+        | "tab-grant-revoke"
+        | "git-settings-set"
         | "profile-use" => "settings",
         "tab-action" | "tab-action-complete" | "tab-action-undo" | "tab-action-undo-complete" => {
             "operate"
@@ -2470,6 +2498,9 @@ fn handle_socket_line_with_pty(
         Ok(grant) => grant,
         Err(response) => return response,
     };
+    if command == "auth-options" {
+        return response(id, crate::host_commands::auth_options(home));
+    }
     if command == "harnesses" {
         let cwd = value
             .get("args")
@@ -3987,6 +4018,16 @@ fn handle_socket_line_with_pty(
     if command == "auth-api-key" {
         let grant = grant.expect("auth-api-key requires a verified grant");
         return crate::host_commands::set_api_key(home, store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "auth-save" {
+        let grant = grant.expect("auth-save requires a verified grant");
+        return crate::host_commands::auth_save(home, store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "auth-test" {
+        return crate::host_commands::auth_test(home, id, &value);
+    }
+    if command == "gateway-models-fetch" {
+        return crate::host_commands::gateway_models_fetch(home, id, &value);
     }
     if command == "git-settings" {
         return crate::host_commands::git_settings(id, &value);
@@ -13883,6 +13924,77 @@ exit 1
         let allowed =
             handle_socket_line_with_pty(&store, home.path(), &request(&settings, 2), None, &pty);
         assert_eq!(allowed["ok"], true, "{allowed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_rpcs_require_settings_scope_and_options_need_read() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let settings = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+        let options = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&read, "auth-options", 1, json!({})),
+            None,
+            &pty,
+        );
+        assert_eq!(options["ok"], true, "{options}");
+        for (id, command) in [
+            (2, "auth-save"),
+            (3, "auth-test"),
+            (4, "gateway-models-fetch"),
+        ] {
+            let denied = handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(&read, command, id, json!({})),
+                None,
+                &pty,
+            );
+            assert_eq!(
+                denied["error"]["code"], "not_permitted",
+                "{command}: {denied}"
+            );
+        }
+        for (id, command) in [
+            (5, "auth-save"),
+            (6, "auth-test"),
+            (7, "gateway-models-fetch"),
+        ] {
+            let allowed = handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(&settings, command, id, json!({})),
+                None,
+                &pty,
+            );
+            assert_eq!(
+                allowed["error"]["code"], "malformed_line",
+                "{command}: {allowed}"
+            );
+        }
     }
 
     #[cfg(unix)]

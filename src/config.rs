@@ -15,6 +15,7 @@ pub use crate::types::AuthMode;
 pub enum ApiSource {
     Direct,
     Bedrock,
+    Vertex,
     Vercel,
     Azure,
     ThirdParty,
@@ -25,6 +26,7 @@ impl ApiSource {
         match self {
             Self::Direct => "direct",
             Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
             Self::Vercel => "vercel",
             Self::Azure => "azure",
             Self::ThirdParty => "third-party",
@@ -35,6 +37,7 @@ impl ApiSource {
         match self {
             Self::Direct => "direct API key",
             Self::Bedrock => "Amazon Bedrock",
+            Self::Vertex => "Google Vertex AI",
             Self::Vercel => "Vercel AI Gateway",
             Self::Azure => "Azure OpenAI",
             Self::ThirdParty => "third-party endpoint",
@@ -45,6 +48,7 @@ impl ApiSource {
         match value.trim().to_ascii_lowercase().as_str() {
             "direct" => Some(Self::Direct),
             "bedrock" => Some(Self::Bedrock),
+            "vertex" | "vertex-ai" | "vertexai" => Some(Self::Vertex),
             "vercel" => Some(Self::Vercel),
             "azure" => Some(Self::Azure),
             "third-party" | "third_party" | "thirdparty" => Some(Self::ThirdParty),
@@ -2742,13 +2746,35 @@ pub fn redaction_keys(home: &Path, resolved: &EffectiveConfig) -> Vec<String> {
 }
 
 /// The sources the API picker offers, in display order.
-pub const API_SOURCES: [ApiSource; 5] = [
+pub const API_SOURCES: [ApiSource; 6] = [
     ApiSource::Direct,
     ApiSource::Bedrock,
+    ApiSource::Vertex,
     ApiSource::Vercel,
     ApiSource::Azure,
     ApiSource::ThirdParty,
 ];
+
+/// Variables a recipe owns. Rotating a recipe removes only these, so unrelated
+/// gateway settings such as custom headers survive.
+pub fn recipe_env_names(provider: ProviderId) -> Vec<&'static str> {
+    let mut names = vec![
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "CLOUD_ML_REGION",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AWS_REGION",
+        "AWS_PROFILE",
+        "AZURE_OPENAI_ENDPOINT",
+    ];
+    names.extend(api_endpoint_env(provider));
+    names.extend(crate::models::base_url_envs(provider));
+    names
+}
 
 /// Whether a source applies to a harness. An error names the reason so the
 /// picker can explain a disabled row instead of hiding it.
@@ -2757,6 +2783,8 @@ pub fn api_source_available(provider: ProviderId, source: ApiSource) -> Result<(
         (ApiSource::Direct, _) => Ok(()),
         (ApiSource::Bedrock, ProviderId::Claude) => Ok(()),
         (ApiSource::Bedrock, _) => Err("Bedrock is a Claude deployment only"),
+        (ApiSource::Vertex, ProviderId::Claude | ProviderId::Antigravity) => Ok(()),
+        (ApiSource::Vertex, _) => Err("Vertex AI needs Claude Code or Antigravity"),
         (ApiSource::Vercel, ProviderId::Claude | ProviderId::Codex) => Ok(()),
         (ApiSource::Vercel, _) => Err("Vercel needs Claude Code or Codex"),
         (ApiSource::Azure, ProviderId::Codex) => Ok(()),
@@ -2800,17 +2828,45 @@ fn api_env_key_present(provider: ProviderId, env: &BTreeMap<String, String>) -> 
         || (provider == ProviderId::Codex && api_env_value_present(env, "AZURE_OPENAI_API_KEY"))
 }
 
+fn vertex_recipe_present(auth: &EffectiveProviderConfig) -> bool {
+    if auth.api_source != Some(ApiSource::Vertex)
+        || api_source_available(auth.provider, ApiSource::Vertex).is_err()
+    {
+        return false;
+    }
+    let (use_flag, project, region) = match auth.provider {
+        ProviderId::Claude => (
+            "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "CLOUD_ML_REGION",
+        ),
+        ProviderId::Antigravity => (
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ),
+        _ => return false,
+    };
+    auth.api_env
+        .get(use_flag)
+        .is_some_and(|value| value.trim() == "1")
+        && api_env_value_present(&auth.api_env, project)
+        && api_env_value_present(&auth.api_env, region)
+}
+
 /// True when the API mode has something to run with: an inline key, a key in
-/// the resolved variable, a recipe key, or the Bedrock selector on Claude.
+/// the resolved variable, a recipe key, or the Bedrock or Vertex selector.
 pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
     if auth.api_source == Some(ApiSource::Bedrock)
         && api_source_available(auth.provider, ApiSource::Bedrock).is_ok()
-        && api_env_value_present(&auth.api_env, "CLAUDE_CODE_USE_BEDROCK")
         && auth
             .api_env
             .get("CLAUDE_CODE_USE_BEDROCK")
             .is_some_and(|value| value.trim() == "1")
     {
+        return true;
+    }
+    if vertex_recipe_present(auth) {
         return true;
     }
     if auth.api_key.is_some()
@@ -2913,6 +2969,122 @@ pub fn describe_auth(auth: &EffectiveProviderConfig) -> String {
             }
         }
     }
+}
+
+/// Reads a small config file for cloud CLI detection. Missing, unreadable,
+/// or oversized files are ignored because this only informs picker defaults.
+fn read_cloud_config(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn aws_profile_names(config: Option<&str>, credentials: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) || name.len() > 128 {
+            return;
+        }
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_string());
+        }
+    };
+    if let Some(config) = config {
+        for line in config.lines() {
+            let line = line.trim();
+            let Some(inner) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            else {
+                continue;
+            };
+            let inner = inner.trim();
+            if inner == "default" {
+                add("default");
+            } else if let Some(profile) = inner.strip_prefix("profile") {
+                if profile.starts_with(char::is_whitespace) {
+                    add(profile);
+                }
+            }
+        }
+    }
+    if let Some(credentials) = credentials {
+        for line in credentials.lines() {
+            let line = line.trim();
+            let Some(inner) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            else {
+                continue;
+            };
+            add(inner);
+        }
+    }
+    names
+}
+
+/// AWS profile names found in the local AWS config and credentials files,
+/// read-only and without running the AWS CLI.
+pub fn detect_aws_profiles() -> Vec<String> {
+    let home = crate::paths::user_home();
+    let config = std::env::var_os("AWS_CONFIG_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".aws").join("config"));
+    let credentials = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".aws").join("credentials"));
+    aws_profile_names(
+        read_cloud_config(&config).as_deref(),
+        read_cloud_config(&credentials).as_deref(),
+    )
+}
+
+fn first_nonempty_env(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+fn gcloud_adc_paths() -> Vec<PathBuf> {
+    let mut paths = vec![crate::paths::user_home()
+        .join(".config")
+        .join("gcloud")
+        .join("application_default_credentials.json")];
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(appdata)
+            .join("gcloud")
+            .join("application_default_credentials.json");
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn gcloud_defaults_from(project: Option<String>, adc_paths: &[PathBuf]) -> (Option<String>, bool) {
+    (
+        project.filter(|value| !value.trim().is_empty()),
+        adc_paths.iter().any(|path| path.is_file()),
+    )
+}
+
+/// The detected Google Cloud project and whether default application
+/// credentials exist, using environment variables and file presence only.
+pub fn detect_gcloud_defaults() -> (Option<String>, bool) {
+    let project = first_nonempty_env(&[
+        "GOOGLE_CLOUD_PROJECT",
+        "GCLOUD_PROJECT",
+        "CLOUDSDK_CORE_PROJECT",
+    ]);
+    gcloud_defaults_from(project, &gcloud_adc_paths())
 }
 
 #[cfg(test)]
@@ -4525,6 +4697,13 @@ mod tests {
         assert!(api_source_available(ProviderId::Grok, ApiSource::ThirdParty).is_ok());
         assert!(api_source_available(ProviderId::Codex, ApiSource::Vercel).is_ok());
         assert!(api_source_available(ProviderId::Antigravity, ApiSource::Vercel).is_err());
+        assert!(api_source_available(ProviderId::Claude, ApiSource::Vertex).is_ok());
+        assert!(api_source_available(ProviderId::Antigravity, ApiSource::Vertex).is_ok());
+        assert!(api_source_available(ProviderId::Codex, ApiSource::Vertex).is_err());
+        assert_eq!(ApiSource::parse("vertex-ai"), Some(ApiSource::Vertex));
+        assert_eq!(ApiSource::parse("vertexai"), Some(ApiSource::Vertex));
+        assert_eq!(ApiSource::Vertex.label(), "Google Vertex AI");
+        assert_eq!(API_SOURCES.len(), 6);
         assert_eq!(api_endpoint_env(ProviderId::Codex), Some("OPENAI_BASE_URL"));
         assert_eq!(
             api_source_default_endpoint(ProviderId::Claude, ApiSource::Vercel),
@@ -6274,5 +6453,100 @@ multi_agent_v2 = true
         assert_eq!(display_codex_profile(Some("bad\nname")), None);
         assert_eq!(display_codex_profile(Some("")), None);
         assert_eq!(display_codex_profile(None), None);
+    }
+
+    #[test]
+    fn vertex_recipe_credentials_need_the_source_fields() {
+        let mut auth = EffectiveProviderConfig {
+            provider: ProviderId::Claude,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: None,
+            api_key_env_name: "BATON_TEST_ABSENT_VERTEX_KEY".into(),
+            api_key_command: Vec::new(),
+            api_base_url: None,
+            api_source: Some(ApiSource::Vertex),
+            api_env: BTreeMap::from([
+                ("CLAUDE_CODE_USE_VERTEX".into(), "1".into()),
+                ("ANTHROPIC_VERTEX_PROJECT_ID".into(), "proj".into()),
+                ("CLOUD_ML_REGION".into(), "us-east5".into()),
+            ]),
+            model: "claude".into(),
+            model_source: ModelSource::Fallback,
+            permission_mode: PermissionMode::Default,
+            codex_profile: None,
+            codex_profile_digest: None,
+        };
+        assert!(api_credentials_present(&auth));
+        auth.api_env.remove("CLOUD_ML_REGION");
+        assert!(!api_credentials_present(&auth));
+        let mut antigravity = auth.clone();
+        antigravity.provider = ProviderId::Antigravity;
+        antigravity.api_env = BTreeMap::from([
+            ("GOOGLE_GENAI_USE_VERTEXAI".into(), "1".into()),
+            ("GOOGLE_CLOUD_PROJECT".into(), "proj".into()),
+            ("GOOGLE_CLOUD_LOCATION".into(), "us-central1".into()),
+        ]);
+        assert!(api_credentials_present(&antigravity));
+        antigravity.api_env.remove("GOOGLE_CLOUD_PROJECT");
+        assert!(!api_credentials_present(&antigravity));
+    }
+
+    #[test]
+    fn aws_profile_detection_reads_config_and_credentials_without_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let credentials = dir.path().join("credentials");
+        std::fs::write(
+            &config,
+            "[default]\nregion=us-east-1\n[profile work]\nregion=us-west-2\n[sso-session demo]\n[profile prod]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &credentials,
+            "[default]\naws_access_key_id=x\n[personal]\naws_access_key_id=y\n[work]\n",
+        )
+        .unwrap();
+        let names = aws_profile_names(
+            Some(&std::fs::read_to_string(&config).unwrap()),
+            Some(&std::fs::read_to_string(&credentials).unwrap()),
+        );
+        assert_eq!(names, vec!["default", "work", "prod", "personal"]);
+        let empty = dir.path().join("missing");
+        assert!(aws_profile_names(None, Some("")).is_empty());
+        assert!(read_cloud_config(&empty).is_none());
+    }
+
+    #[test]
+    fn gcloud_defaults_use_a_project_and_an_existing_adc_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let adc = dir.path().join("application_default_credentials.json");
+        let (project, present) =
+            gcloud_defaults_from(Some("demo-project".into()), std::slice::from_ref(&adc));
+        assert_eq!(project.as_deref(), Some("demo-project"));
+        assert!(!present);
+        std::fs::write(&adc, "{}").unwrap();
+        let (project, present) = gcloud_defaults_from(Some("  ".into()), &[adc]);
+        assert_eq!(project, None);
+        assert!(present);
+    }
+
+    #[test]
+    fn recipe_env_names_cover_vertex_and_bedrock_and_respect_provider() {
+        let claude = recipe_env_names(ProviderId::Claude);
+        for name in [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "CLOUD_ML_REGION",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "ANTHROPIC_BASE_URL",
+        ] {
+            assert!(claude.contains(&name), "missing {name}");
+        }
+        assert!(recipe_env_names(ProviderId::Grok).contains(&"GROK_XAI_API_BASE_URL"));
     }
 }

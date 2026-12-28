@@ -1659,6 +1659,7 @@ enum AuthField {
     Region,
     Profile,
     Endpoint,
+    Project,
 }
 
 impl AuthField {
@@ -1668,6 +1669,7 @@ impl AuthField {
             Self::Region => "aws region",
             Self::Profile => "aws profile (optional)",
             Self::Endpoint => "endpoint",
+            Self::Project => "google cloud project",
         }
     }
 
@@ -1681,6 +1683,7 @@ impl AuthField {
             Self::Region => 64,
             Self::Profile => 128,
             Self::Endpoint => 2048,
+            Self::Project => 128,
         }
     }
 }
@@ -1717,21 +1720,38 @@ fn validate_auth_field(field: AuthField, value: &str) -> Result<(), String> {
             }
             Ok(())
         }
+        AuthField::Project => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err("google cloud project is required".into());
+            }
+            if value
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err(
+                    "the google cloud project must not contain spaces or control characters".into(),
+                );
+            }
+            Ok(())
+        }
     }
 }
 
-/// Variables a recipe owns. Rotating a key removes only these, so unrelated
-/// gateway settings such as custom headers survive.
-fn recipe_env_names(provider: ProviderId) -> Vec<&'static str> {
-    let mut names = vec![
-        "CLAUDE_CODE_USE_BEDROCK",
-        "AWS_REGION",
-        "AWS_PROFILE",
-        "AZURE_OPENAI_ENDPOINT",
-    ];
-    names.extend(crate::config::api_endpoint_env(provider));
-    names.extend(crate::models::base_url_envs(provider));
-    names
+fn vertex_env_names(provider: ProviderId) -> Option<[&'static str; 3]> {
+    match provider {
+        ProviderId::Claude => Some([
+            "CLAUDE_CODE_USE_VERTEX",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "CLOUD_ML_REGION",
+        ]),
+        ProviderId::Antigravity => Some([
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ]),
+        _ => None,
+    }
 }
 
 fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
@@ -1739,6 +1759,7 @@ fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
     match source {
         ApiSource::Direct => vec![AuthField::Key],
         ApiSource::Bedrock => vec![AuthField::Region, AuthField::Profile],
+        ApiSource::Vertex => vec![AuthField::Project, AuthField::Region],
         ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
             vec![AuthField::Key, AuthField::Endpoint]
         }
@@ -39415,15 +39436,37 @@ fn auth_field_prefill(
         == Some(source);
     match field {
         AuthField::Key => String::new(),
-        AuthField::Region if same_source => entry
-            .as_ref()
-            .and_then(|entry| entry.api_env.get("AWS_REGION"))
-            .cloned()
-            .unwrap_or_default(),
+        AuthField::Region if same_source => {
+            let name = if source == crate::config::ApiSource::Vertex {
+                vertex_env_names(provider)
+                    .map(|names| names[2])
+                    .unwrap_or("CLOUD_ML_REGION")
+            } else {
+                "AWS_REGION"
+            };
+            entry
+                .as_ref()
+                .and_then(|entry| entry.api_env.get(name))
+                .cloned()
+                .unwrap_or_default()
+        }
         AuthField::Profile if same_source => entry
             .as_ref()
             .and_then(|entry| entry.api_env.get("AWS_PROFILE"))
             .cloned()
+            .unwrap_or_default(),
+        AuthField::Project if same_source => {
+            let name = vertex_env_names(provider)
+                .map(|names| names[1])
+                .unwrap_or("ANTHROPIC_VERTEX_PROJECT_ID");
+            entry
+                .as_ref()
+                .and_then(|entry| entry.api_env.get(name))
+                .cloned()
+                .unwrap_or_default()
+        }
+        AuthField::Project => crate::config::detect_gcloud_defaults()
+            .0
             .unwrap_or_default(),
         AuthField::Endpoint if same_source => entry
             .as_ref()
@@ -39524,6 +39567,7 @@ fn apply_api_source(
         .map_err(|error| error.to_string())?;
     let region = field_value(AuthField::Region);
     let aws_profile = field_value(AuthField::Profile);
+    let project = field_value(AuthField::Project);
     match source {
         ApiSource::Direct => {
             if key.is_none() {
@@ -39533,6 +39577,14 @@ fn apply_api_source(
         ApiSource::Bedrock => {
             if region.is_empty() {
                 return Err("enter the aws region".into());
+            }
+        }
+        ApiSource::Vertex => {
+            if project.is_empty() {
+                return Err("enter the google cloud project".into());
+            }
+            if region.is_empty() {
+                return Err("enter the region".into());
             }
         }
         _ => {
@@ -39559,7 +39611,7 @@ fn apply_api_source(
         entry.api_key = inline_key;
         entry.api_key_keychain = keychain_account;
         entry.api_base_url = None;
-        for name in recipe_env_names(provider) {
+        for name in crate::config::recipe_env_names(provider) {
             entry.api_env.remove(name);
         }
         entry.api_source = Some(source.as_str().to_string());
@@ -39573,6 +39625,13 @@ fn apply_api_source(
                 if !aws_profile.is_empty() {
                     entry.api_env.insert("AWS_PROFILE".into(), aws_profile);
                 }
+            }
+            ApiSource::Vertex => {
+                let names = vertex_env_names(provider)
+                    .ok_or_else(|| anyhow::anyhow!("Vertex AI needs Claude Code or Antigravity"))?;
+                entry.api_env.insert(names[0].into(), "1".into());
+                entry.api_env.insert(names[1].into(), project);
+                entry.api_env.insert(names[2].into(), region);
             }
             ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
                 let endpoint = endpoint.ok_or_else(|| anyhow::anyhow!("enter the endpoint"))?;
@@ -40948,6 +41007,9 @@ fn api_source_detail(provider: ProviderId, source: crate::config::ApiSource) -> 
     match source {
         ApiSource::Direct => format!("key {} or inline", crate::models::api_key_env(provider)),
         ApiSource::Bedrock => "AWS credential chain, region required".to_string(),
+        ApiSource::Vertex => {
+            "google cloud project + region, uses application default credentials".to_string()
+        }
         ApiSource::Vercel => format!(
             "key + endpoint ({}), enter key first",
             crate::config::api_source_default_endpoint(provider, source)
@@ -86995,6 +87057,34 @@ exit 1
         }
     }
 
+    fn select_auth_source(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        source: crate::config::ApiSource,
+    ) {
+        let (provider, target, selected) = match &state.overlay {
+            Overlay::AuthSourcePicker {
+                provider,
+                target,
+                selected,
+            } => (*provider, target.clone(), *selected),
+            _ => panic!("expected the source picker"),
+        };
+        let rows = auth_source_rows(state, provider, &target);
+        let wanted = rows
+            .iter()
+            .position(|row| *row == AuthSourceRow::Source(source))
+            .expect("the source is listed");
+        for _ in selected..wanted {
+            handle_key(state, store, sender, key(KeyCode::Down));
+        }
+        for _ in wanted..selected {
+            handle_key(state, store, sender, key(KeyCode::Up));
+        }
+        handle_key(state, store, sender, key(KeyCode::Enter));
+    }
+
     #[test]
     fn auth_api_direct_form_saves_the_key_and_mode() {
         let home = tempfile::tempdir().unwrap();
@@ -87017,7 +87107,7 @@ exit 1
             }
         ));
         let picker = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(picker.contains("Credentials: codex, 1/5"), "{picker}");
+        assert!(picker.contains("Credentials: codex, 1/6"), "{picker}");
         assert!(
             picker.contains("↑↓ select, enter choose, esc close"),
             "{picker}"
@@ -87235,9 +87325,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth codex api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Vercel,
+        );
         type_text(&mut state, &store, &sender, "gateway-key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
@@ -87292,8 +87385,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth claude api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Bedrock,
+        );
         match &state.overlay {
             Overlay::AuthValue {
                 field: AuthField::Region,
@@ -87347,6 +87444,77 @@ exit 1
     }
 
     #[test]
+    fn auth_api_vertex_writes_the_project_and_region_without_a_key() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"claude":{"apiKeyEnv":"BATON_TEST_ABSENT_CLAUDE_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth claude api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Vertex,
+        );
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Project,
+                ..
+            } => {}
+            _ => panic!("expected the project field"),
+        }
+        type_text(&mut state, &store, &sender, "demo-project");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Region,
+                ..
+            } => {}
+            _ => panic!("expected the region field"),
+        }
+        type_text(&mut state, &store, &sender, "us-east5");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["claude"];
+        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.api_source.as_deref(), Some("vertex"));
+        assert!(entry.api_key.is_none());
+        for (name, value) in [
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("ANTHROPIC_VERTEX_PROJECT_ID", "demo-project"),
+            ("CLOUD_ML_REGION", "us-east5"),
+        ] {
+            assert_eq!(
+                entry.api_env.get(name).map(String::as_str),
+                Some(value),
+                "{name}"
+            );
+        }
+        let effective = crate::config::resolve_provider_config_pinned(
+            ProviderId::Claude,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(crate::config::api_credentials_present(&effective));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("api credentials saved (Google Vertex AI)"),
+            "{notice}"
+        );
+    }
+
+    #[test]
     fn auth_api_form_rejects_a_profile_with_spaces() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -87359,8 +87527,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth claude api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Bedrock,
+        );
         type_text(&mut state, &store, &sender, "us-east-1");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         type_text(&mut state, &store, &sender, "bad profile");
@@ -87450,9 +87622,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth codex api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Vercel,
+        );
         type_text(&mut state, &store, &sender, "bad key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
@@ -87495,9 +87670,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth codex api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Vercel,
+        );
         type_text(&mut state, &store, &sender, "gateway-key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
@@ -87852,8 +88030,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth claude api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Bedrock,
+        );
         type_text(&mut state, &store, &sender, "us east 1");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
@@ -87912,9 +88094,12 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/auth codex api".to_string();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
-        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        select_auth_source(
+            &mut state,
+            &store,
+            &sender,
+            crate::config::ApiSource::Vercel,
+        );
         type_text(&mut state, &store, &sender, "new-key");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));

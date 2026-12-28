@@ -52,6 +52,7 @@ pub mod openbrowser;
 pub mod native_host;
 pub mod notify;
 pub mod opencode_usage;
+pub mod onboarding;
 pub mod orchestrate;
 pub mod paths;
 pub mod policy;

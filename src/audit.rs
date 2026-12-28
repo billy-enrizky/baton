@@ -107,6 +107,8 @@ pub enum AuditAction {
     McpSync,
     McpRestore,
     OpenBrowserInstall,
+    HarnessLogin,
+    HarnessInstall,
 }
 
 impl AuditAction {
@@ -187,6 +189,8 @@ impl AuditAction {
             AuditAction::McpSync => "mcp.sync",
             AuditAction::McpRestore => "mcp.restore",
             AuditAction::OpenBrowserInstall => "openbrowser.install",
+            AuditAction::HarnessLogin => "harness.login",
+            AuditAction::HarnessInstall => "harness.install",
         }
     }
 
@@ -225,7 +229,7 @@ impl AuditAction {
             | AuditAction::GitPr
             | AuditAction::GitReview
             | AuditAction::GitMerge => GIT_SCOPE,
-            AuditAction::SettingsWrite => SETTINGS_SCOPE,
+            AuditAction::SettingsWrite | AuditAction::HarnessLogin => SETTINGS_SCOPE,
             AuditAction::OrchestrationStart | AuditAction::OrchestrationStartRequest => {
                 ORCHESTRATE_SCOPE
             }
@@ -266,7 +270,8 @@ impl AuditAction {
             | AuditAction::McpSync
             | AuditAction::McpRestore
             | AuditAction::SkillPublish
-            | AuditAction::OpenBrowserInstall => OPERATE_SCOPE,
+            | AuditAction::OpenBrowserInstall
+            | AuditAction::HarnessInstall => OPERATE_SCOPE,
         }
     }
 }
@@ -336,6 +341,30 @@ pub fn grant_event(
     payload: &Value,
 ) -> Result<NewAuditEvent> {
     let mut event = event(actor, environment, target, thread_id, action, payload)?;
+    event.confirmation = SOCKET_GRANT_CONFIRMATION.to_string();
+    Ok(event)
+}
+
+/// A grant event whose readable result is the operation outcome rather than
+/// a flat `ok`.
+pub fn grant_event_with_result(
+    actor: &str,
+    environment: &str,
+    target: Option<&str>,
+    thread_id: Option<&str>,
+    action: AuditAction,
+    payload: &Value,
+    result: &str,
+) -> Result<NewAuditEvent> {
+    let mut event = event_with_result(
+        actor,
+        environment,
+        target,
+        thread_id,
+        action,
+        payload,
+        result,
+    )?;
     event.confirmation = SOCKET_GRANT_CONFIRMATION.to_string();
     Ok(event)
 }

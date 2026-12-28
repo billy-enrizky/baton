@@ -4258,8 +4258,9 @@ impl BatonStore {
     /// Merges a sparse snapshot with the latest row for one binding, stores the
     /// merged result in that binding's row, and returns it. The optional live
     /// copy covers an open snapshot whose first write did not land; when both
-    /// exist the later report wins, and a tie prefers the live copy because it
-    /// already holds the open thread's latest merge.
+    /// exist the later report wins and the other supplies any field it
+    /// omitted, and a tie prefers the live copy because it already holds the
+    /// open thread's latest merge.
     pub fn merge_rate_limits_for(
         &self,
         provider: ProviderId,
@@ -4280,15 +4281,19 @@ impl BatonStore {
             .optional()?
             .and_then(|json| serde_json::from_str::<crate::types::RateLimitInfo>(&json).ok());
         let previous = match (stored_previous.as_ref(), live_previous) {
-            (Some(stored), Some(live))
-                if Self::reported_no_earlier(&live.reported_at, &stored.reported_at) =>
-            {
-                Some(live)
+            (Some(stored), Some(live)) => {
+                if Self::reported_no_earlier(&live.reported_at, &stored.reported_at) {
+                    Some(live.merge_sparse_update(stored))
+                } else {
+                    Some(stored.merge_sparse_update(live))
+                }
             }
-            (Some(stored), _) => Some(stored),
-            (None, live) => live,
+            (Some(stored), None) => Some(stored.clone()),
+            (None, Some(live)) => Some(live.clone()),
+            (None, None) => None,
         };
         let merged = previous
+            .as_ref()
             .map(|previous| info.merge_sparse_update(previous))
             .unwrap_or_else(|| info.clone());
         write.execute(
@@ -6044,6 +6049,10 @@ impl BatonStore {
             "DELETE FROM profile_sign_outs WHERE provider = ? AND profile = ?",
             params![provider.as_str(), profile],
         )?;
+        write.execute(
+            "DELETE FROM provider_rate_limits WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), profile],
+        )?;
         write.commit()?;
         Ok((pins, sessions))
     }
@@ -6082,7 +6091,17 @@ impl BatonStore {
             params![provider.as_str(), to],
             |row| row.get(0),
         )?;
-        if pins_at_new > 0 || sessions_at_new > 0 || cooldown_at_new > 0 || sign_out_at_new > 0 {
+        let rate_limits_at_new: i64 = write.query_row(
+            "SELECT COUNT(*) FROM provider_rate_limits WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), to],
+            |row| row.get(0),
+        )?;
+        if pins_at_new > 0
+            || sessions_at_new > 0
+            || cooldown_at_new > 0
+            || sign_out_at_new > 0
+            || rate_limits_at_new > 0
+        {
             anyhow::bail!("profile {to} already has thread references");
         }
         let pins = write.execute(
@@ -6099,6 +6118,10 @@ impl BatonStore {
         )?;
         write.execute(
             "UPDATE profile_sign_outs SET profile = ? WHERE provider = ? AND profile = ?",
+            params![to, provider.as_str(), from],
+        )?;
+        write.execute(
+            "UPDATE provider_rate_limits SET profile = ? WHERE provider = ? AND profile = ?",
             params![to, provider.as_str(), from],
         )?;
         write.commit()?;
@@ -14438,6 +14461,179 @@ CREATE TABLE audit_events (
                 .available_count,
             1,
             "another binding's row is untouched"
+        );
+    }
+
+    #[test]
+    fn a_newer_live_snapshot_supplies_omitted_credits_from_the_saved_row() {
+        let store = BatonStore::memory().unwrap();
+        let mut saved = sample_rate_limits();
+        saved.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &saved)
+            .unwrap();
+        let mut live = sample_rate_limits();
+        live.reported_at = "2026-11-26T04:00:00Z".into();
+        live.reset_credits = None;
+        let mut incoming = sample_rate_limits();
+        incoming.reported_at = "2026-11-26T05:00:00Z".into();
+        let merged = store
+            .merge_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                None,
+                &incoming,
+                Some(&live),
+            )
+            .unwrap();
+        assert_eq!(
+            merged
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(2),
+            "a newer live copy without credits must not discard the saved count"
+        );
+        assert_eq!(merged.reported_at, "2026-11-26T05:00:00Z");
+        let restored = store
+            .load_rate_limits_matching(|_| Some(RateLimitBinding::new(Some("work"), None)))
+            .unwrap();
+        assert_eq!(
+            restored[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(2)
+        );
+
+        let mut newer_live = sample_rate_limits();
+        newer_live.reported_at = "2026-11-26T06:00:00Z".into();
+        newer_live.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 0,
+            next_expires_at: None,
+        });
+        let mut later = sample_rate_limits();
+        later.reported_at = "2026-11-26T07:00:00Z".into();
+        let merged = store
+            .merge_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                None,
+                &later,
+                Some(&newer_live),
+            )
+            .unwrap();
+        assert_eq!(
+            merged
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(0),
+            "a newer live copy's explicit count replaces the saved count"
+        );
+    }
+
+    #[test]
+    fn profile_delete_and_rename_move_rate_limit_rows() {
+        let store = BatonStore::memory().unwrap();
+        let mut work = sample_rate_limits();
+        work.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        let mut work_other = work.clone();
+        work_other.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: None,
+        });
+        let mut personal = sample_rate_limits();
+        personal.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 5,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), Some("digest-a"), &work)
+            .unwrap();
+        store
+            .save_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                Some("digest-b"),
+                &work_other,
+            )
+            .unwrap();
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("personal"), None, &personal)
+            .unwrap();
+        store
+            .rename_profile_references(ProviderId::Codex, "work", "office")
+            .unwrap();
+        let load = |profile: &str, digest: Option<&str>| {
+            store
+                .load_rate_limits_matching(|_| Some(RateLimitBinding::new(Some(profile), digest)))
+                .unwrap()
+        };
+        assert!(load("work", Some("digest-a")).is_empty());
+        assert_eq!(
+            load("office", Some("digest-a"))[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            2
+        );
+        assert_eq!(
+            load("office", Some("digest-b"))[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            1
+        );
+        assert_eq!(
+            load("personal", None)[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            5
+        );
+        assert!(
+            store
+                .rename_profile_references(ProviderId::Codex, "personal", "office")
+                .is_err(),
+            "renaming onto a profile with a saved rate-limit row must fail"
+        );
+
+        store
+            .clear_profile_references(ProviderId::Codex, "office")
+            .unwrap();
+        assert!(load("office", Some("digest-a")).is_empty());
+        assert!(load("office", Some("digest-b")).is_empty());
+        assert_eq!(
+            load("personal", None)[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            5,
+            "deleting another profile leaves this row alone"
+        );
+
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), Some("digest-a"), &work)
+            .unwrap();
+        assert_eq!(
+            load("work", Some("digest-a"))[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            2,
+            "a recreated profile starts from its new save, not a deleted row"
         );
     }
 

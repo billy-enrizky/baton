@@ -12141,14 +12141,18 @@ fn earliest_rate_limit_reset(
 /// binding, persists the result in that binding's own store row, and updates
 /// the caller's snapshot. A credit-only reply keeps prior quota evidence, and
 /// an omitted credit summary uses the saved row even when the binding is not
-/// currently open.
+/// currently open. A credit-only reply also syncs a matching live entry even
+/// when another profile is current, so a later reply cannot restore the stale
+/// credit count; a quota reply leaves that entry alone because it belongs to
+/// the binding the open thread is not on.
 fn merge_rate_limit_for_binding(
-    state: &TuiState,
+    state: &mut TuiState,
     provider: ProviderId,
     profile: Option<&str>,
     codex_profile_digest: Option<&str>,
     info: &mut crate::types::RateLimitInfo,
 ) {
+    let credit_only_reply = info.is_reset_credits_only();
     let live_previous = state
         .live_rate_limits
         .get(&crate::types::ProviderKey::from(provider))
@@ -12174,6 +12178,19 @@ fn merge_rate_limit_for_binding(
             if let Some(previous) = live_previous {
                 *info = info.merge_sparse_update(&previous);
             }
+        }
+    }
+    if !credit_only_reply {
+        return;
+    }
+    if let Some(entry) = state
+        .live_rate_limits
+        .get_mut(&crate::types::ProviderKey::from(provider))
+    {
+        if entry.profile.as_deref() == profile
+            && entry.codex_profile_digest.as_deref() == codex_profile_digest
+        {
+            entry.info = info.clone();
         }
     }
 }
@@ -78598,6 +78615,117 @@ exit 1
                 .map(|credits| credits.available_count),
             Some(1),
             "the open thread keeps its own credits"
+        );
+    }
+
+    #[test]
+    fn an_off_current_credit_only_reply_syncs_the_matching_live_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"personal"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let mut work = codex_rate_limits();
+        work.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        state.rate_limits.insert(ProviderId::Codex, work.clone());
+        state.live_rate_limits.insert(
+            ProviderId::Codex.into(),
+            LiveRateLimit {
+                info: work.clone(),
+                profile: Some("work".to_string()),
+                codex_profile_digest: None,
+            },
+        );
+        store
+            .lock()
+            .unwrap()
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &work)
+            .unwrap();
+
+        // The active profile moved to personal externally, but the live entry
+        // still belongs to work. A credit-only reply for work updates work's
+        // row and its matching live entry.
+        state.limits_request_id = 9;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let credit_only = crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reset_credits: Some(crate::types::RateLimitResetCredits {
+                available_count: 1,
+                next_expires_at: None,
+            }),
+            reported_at: "2026-11-26T04:00:00Z".into(),
+        };
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: 9,
+                profile: Some("work".to_string()),
+                codex_profile_digest: None,
+                info: Some(Box::new(credit_only)),
+                error: None,
+            },
+            &sender,
+        );
+
+        let live = &state.live_rate_limits[&ProviderId::Codex.into()];
+        assert_eq!(live.profile.as_deref(), Some("work"));
+        assert_eq!(
+            live.info
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1),
+            "the matching live entry must carry the merged count"
+        );
+
+        // Selecting work again and receiving a quota reply without credits
+        // keeps the merged count instead of restoring the stale live value.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        state.invalidate_config();
+        state.limits_request_id = 10;
+        let mut quota = codex_rate_limits();
+        quota.reported_at = "2026-11-26T05:00:00Z".into();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: 10,
+                profile: Some("work".to_string()),
+                codex_profile_digest: None,
+                info: Some(Box::new(quota)),
+                error: None,
+            },
+            &sender,
+        );
+        assert_eq!(
+            state.live_rate_limits[&ProviderId::Codex.into()]
+                .info
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1),
+            "a later quota reply must not restore the stale two-credit count"
         );
     }
 

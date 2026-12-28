@@ -179,18 +179,18 @@ def expect_screen(
     return text
 
 
-def stored_binding_rows(home: Path) -> dict[str, dict]:
+def stored_binding_rows(home: Path) -> list[dict]:
     connection = sqlite3.connect(home / "baton.sqlite")
     try:
         rows = connection.execute(
-            "SELECT profile, codex_profile_digest, info FROM provider_rate_limits WHERE provider = 'codex'"
+            "SELECT profile, codex_profile_digest, info FROM provider_rate_limits WHERE provider = 'codex' ORDER BY profile, codex_profile_digest"
         ).fetchall()
     finally:
         connection.close()
-    return {
-        profile: {"digest": digest, "info": json.loads(info)}
+    return [
+        {"profile": profile, "digest": digest, "info": json.loads(info)}
         for profile, digest, info in rows
-    }
+    ]
 
 
 def main() -> int:
@@ -425,10 +425,20 @@ def main() -> int:
         reaped = True
         rows = stored_binding_rows(home)
         (evidence / "binding-rows.json").write_text(json.dumps(rows, indent=2) + "\n")
-        if set(rows) != {"work", "personal"}:
-            raise RuntimeError(f"expected one stored row per profile binding, saw {sorted(rows)}")
-        work = rows["work"]["info"]
-        personal = rows["personal"]["info"]
+        if len(rows) != 2:
+            raise RuntimeError(f"expected two stored binding rows, saw {len(rows)}: {rows!r}")
+        by_profile = {}
+        for row in rows:
+            profile = row["profile"]
+            if profile in by_profile:
+                raise RuntimeError(f"duplicate stored rows for profile {profile!r}: {rows!r}")
+            by_profile[profile] = row
+        if set(by_profile) != {"work", "personal"}:
+            raise RuntimeError(
+                f"expected one stored row per profile binding, saw {sorted(by_profile)}"
+            )
+        work = by_profile["work"]["info"]
+        personal = by_profile["personal"]["info"]
         if work["primary"]["used_percent"] != 51:
             raise RuntimeError(f"the work row did not take its final snapshot: {work!r}")
         if work.get("reset_credits", {}).get("available_count") != 0:

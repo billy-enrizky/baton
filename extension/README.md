@@ -9,6 +9,7 @@ MV3 browser surface for the local Baton runtime. This package is the extension o
 - TypeScript
 - oxlint
 - React
+- `zip` and `unzip` on PATH for `bun run pack` and the packaging tests
 
 Do not add npm, yarn, or pnpm.
 

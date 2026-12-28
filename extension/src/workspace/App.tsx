@@ -655,6 +655,7 @@ export function App() {
   const [reconnecting, setReconnecting] = useState(false);
   const [helperChecking, setHelperChecking] = useState(false);
   const [bootNonce, setBootNonce] = useState(0);
+  const helperRecoveredRef = useRef(false);
   const [harnesses, setHarnesses] = useState<Harness[]>([]);
   const [selected, setSelected] = useState("");
   const [models, setModels] = useState<string[]>([]);
@@ -2055,6 +2056,17 @@ export function App() {
     }
   }
 
+  /// One recovery per helper screen: a manual retry and the background poll
+  /// can both answer, and only the first may reload the workspace.
+  function finishHelperRecovery() {
+    if (helperRecoveredRef.current) return;
+    helperRecoveredRef.current = true;
+    setError(null);
+    setBridge({ kind: "connected" });
+    setHelperChecking(true);
+    setBootNonce((value) => value + 1);
+  }
+
   function retryHelperHost() {
     if (helperChecking) return;
     setHelperChecking(true);
@@ -2064,8 +2076,7 @@ export function App() {
         setHelperChecking(false);
         return;
       }
-      setBridge({ kind: "connected" });
-      setBootNonce((value) => value + 1);
+      finishHelperRecovery();
     });
   }
 
@@ -2074,6 +2085,7 @@ export function App() {
   // without a reload or click.
   useEffect(() => {
     if (!helperVisible) return;
+    helperRecoveredRef.current = false;
     let cancelled = false;
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2082,10 +2094,7 @@ export function App() {
       const ok = await probeHelper();
       if (cancelled) return;
       if (ok) {
-        setError(null);
-        setBridge({ kind: "connected" });
-        setHelperChecking(true);
-        setBootNonce((value) => value + 1);
+        finishHelperRecovery();
         return;
       }
       timer = setTimeout(() => {

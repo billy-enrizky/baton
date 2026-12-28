@@ -281,8 +281,13 @@ try {
     throw new Error("helper setup must have exactly one Download Baton Helper action");
   }
   const href = await download.getAttribute("href");
-  if (href !== `https://github.com/billy-enrizky/baton/releases/latest/download/${asset}`) {
+  const direct = `https://github.com/billy-enrizky/baton/releases/latest/download/${asset}`;
+  const releases = "https://github.com/billy-enrizky/baton/releases/latest";
+  if (href !== releases && href !== direct) {
     throw new Error(`unexpected helper download link: ${href}`);
+  }
+  if ((await download.getAttribute("target")) !== "_blank") {
+    throw new Error("helper download must open in a new tab so this page keeps polling");
   }
   const lead = (await helper.locator(".helper-setup__lead").textContent()) ?? "";
   if (!lead.includes("Download the installer for") || !lead.includes("connects on its own")) {

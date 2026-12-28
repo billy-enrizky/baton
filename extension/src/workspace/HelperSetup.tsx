@@ -58,9 +58,13 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
     typeof chrome !== "undefined" && chrome.runtime?.id
       ? chrome.runtime.id
       : "<extension-id>";
-  const cliCommand =
-    "curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh";
-  const hostCommand = `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/extension/native/install.sh | sh -s -- --extension-id ${extensionId} --baton-bin "$(command -v baton)"`;
+  const windows = platform.os === "windows";
+  const cliCommand = windows
+    ? "irm https://raw.githubusercontent.com/billy-enrizky/baton/main/install.ps1 | iex"
+    : "curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh";
+  const hostCommand = windows
+    ? `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/billy-enrizky/baton/main/extension/native/install.ps1))) -ExtensionId ${extensionId} -BatonBin (Get-Command baton).Source`
+    : `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/extension/native/install.sh | sh -s -- --extension-id ${extensionId} --baton-bin "$(command -v baton)"`;
 
   return (
     <section
@@ -81,6 +85,8 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
           className="helper-setup__download"
           data-action="download-helper"
           href={platform.downloadUrl}
+          target="_blank"
+          rel="noopener noreferrer"
         >
           Download Baton Helper
         </a>
@@ -97,7 +103,7 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
       <details className="helper-setup__disclosure" data-helper-terminal>
         <summary>Terminal setup</summary>
         <div className="helper-setup__commands">
-          <code>brew install billy-enrizky/baton/baton</code>
+          {windows ? null : <code>brew install billy-enrizky/baton/baton</code>}
           <code>{cliCommand}</code>
           <code>{hostCommand}</code>
         </div>

@@ -6,6 +6,11 @@ export const HELPER_RELEASES_URL =
   "https://github.com/billy-enrizky/baton/releases/latest";
 export const HELPER_DOWNLOAD_BASE = `${HELPER_RELEASES_URL}/download`;
 
+/// The release workflow publishes the CLI archives and SHA256SUMS only until
+/// it also uploads the helper installers. Until then the setup screen links
+/// to the releases page rather than a direct asset URL that would 404.
+export const HELPER_INSTALLERS_PUBLISHED = false;
+
 export type HelperOs = "macos" | "windows" | "linux" | "unknown";
 export type HelperArch = "arm64" | "x64" | "unknown";
 
@@ -49,7 +54,10 @@ function platformResult(
     arch,
     label,
     asset,
-    downloadUrl: asset ? `${HELPER_DOWNLOAD_BASE}/${asset}` : HELPER_RELEASES_URL,
+    downloadUrl:
+      asset && HELPER_INSTALLERS_PUBLISHED
+        ? `${HELPER_DOWNLOAD_BASE}/${asset}`
+        : HELPER_RELEASES_URL,
   };
 }
 

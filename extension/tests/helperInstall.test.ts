@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   HELPER_DOWNLOAD_BASE,
+  HELPER_INSTALLERS_PUBLISHED,
   HELPER_POLL_DELAYS_MS,
   HELPER_RELEASES_URL,
   helperPlatform,
@@ -14,6 +15,13 @@ const windowsUserAgent =
 const linuxUserAgent =
   "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36";
 
+/// Direct asset links are only valid after release.yml uploads the installers.
+function releasesOrAsset(asset: string): string {
+  return HELPER_INSTALLERS_PUBLISHED
+    ? `${HELPER_DOWNLOAD_BASE}/${asset}`
+    : HELPER_RELEASES_URL;
+}
+
 describe("helper install model", () => {
   test("detects macOS Apple Silicon and Intel from the client-hint architecture", () => {
     const arm = helperPlatform({
@@ -25,7 +33,7 @@ describe("helper install model", () => {
     expect(arm.arch).toBe("arm64");
     expect(arm.label).toBe("macOS Apple Silicon");
     expect(arm.asset).toBe("Baton-macOS-arm64.pkg");
-    expect(arm.downloadUrl).toBe(`${HELPER_DOWNLOAD_BASE}/Baton-macOS-arm64.pkg`);
+    expect(arm.downloadUrl).toBe(releasesOrAsset(arm.asset!));
 
     const intel = helperPlatform({
       userAgent: macUserAgent,
@@ -34,7 +42,7 @@ describe("helper install model", () => {
     });
     expect(intel.label).toBe("macOS Intel");
     expect(intel.asset).toBe("Baton-macOS-x64.pkg");
-    expect(intel.downloadUrl).toBe(`${HELPER_DOWNLOAD_BASE}/Baton-macOS-x64.pkg`);
+    expect(intel.downloadUrl).toBe(releasesOrAsset(intel.asset!));
   });
 
   test("falls back to the releases page when the macOS architecture is unknown", () => {
@@ -50,7 +58,7 @@ describe("helper install model", () => {
     expect(windows.arch).toBe("x64");
     expect(windows.label).toBe("Windows x64");
     expect(windows.asset).toBe("Baton-Windows-x64.msi");
-    expect(windows.downloadUrl).toBe(`${HELPER_DOWNLOAD_BASE}/Baton-Windows-x64.msi`);
+    expect(windows.downloadUrl).toBe(releasesOrAsset(windows.asset!));
   });
 
   test("does not offer an unpublished Windows on ARM installer", () => {
@@ -75,7 +83,7 @@ describe("helper install model", () => {
     });
     expect(arm.label).toBe("Linux arm64");
     expect(arm.asset).toBe("Baton-Linux-arm64.deb");
-    expect(arm.downloadUrl).toBe(`${HELPER_DOWNLOAD_BASE}/Baton-Linux-arm64.deb`);
+    expect(arm.downloadUrl).toBe(releasesOrAsset(arm.asset!));
   });
 
   test("names an unknown platform without guessing an installer", () => {

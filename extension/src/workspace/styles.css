@@ -5065,7 +5065,7 @@ button:active:not(:disabled) {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding-right: 56px;
+  padding-right: 84px;
   color: var(--muted);
   font-size: 11px;
 }
@@ -5200,6 +5200,83 @@ button:active:not(:disabled) {
 .thread-archive:hover {
   background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
   color: var(--canvas-text);
+}
+
+.thread-actions {
+  position: absolute;
+  top: 6px;
+  right: 53px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+}
+
+.thread-actions__trigger {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 0;
+  opacity: 0.5;
+  cursor: pointer;
+}
+
+.thread-row-wrap:hover .thread-actions__trigger,
+.thread-actions__trigger:focus-visible,
+.thread-actions__trigger[aria-expanded="true"],
+.thread-row-wrap:has(> .thread-row[aria-current="true"]) .thread-actions__trigger {
+  opacity: 1;
+}
+
+.thread-actions__trigger:hover,
+.thread-actions__trigger[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
+  color: var(--canvas-text);
+}
+
+.thread-actions-menu {
+  position: fixed;
+  z-index: 80;
+  display: grid;
+  gap: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 42%);
+  padding: 4px;
+}
+
+.thread-actions-menu__delete {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--diff-del);
+  padding: 0 8px;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.thread-actions-menu__delete:hover,
+.thread-actions-menu__delete:focus-visible {
+  background: color-mix(in srgb, var(--diff-del) 14%, transparent);
+}
+
+.thread-actions-menu__delete:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--diff-del) 55%, transparent);
+  outline-offset: -2px;
 }
 
 .workspace-list {
@@ -11426,4 +11503,139 @@ button:active:not(:disabled) {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+/* Thread delete confirmation. One native modal, one destructive action, no
+   nested borders, no colored edge, and a near-black label on the red fill. */
+dialog.thread-delete {
+  width: min(440px, calc(100vw - 32px));
+  max-width: 440px;
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--canvas-text);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 45%);
+  overflow: hidden;
+}
+
+dialog.thread-delete::backdrop {
+  background: color-mix(in srgb, #000 54%, transparent);
+}
+
+.thread-delete__panel {
+  display: grid;
+  gap: 10px;
+  padding: 18px;
+}
+
+.thread-delete__panel h2 {
+  margin: 0;
+  color: var(--canvas-text);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.thread-delete__identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.thread-delete__identity code {
+  flex: 0 0 auto;
+  color: var(--canvas-text);
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.thread-delete__identity span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.thread-delete__body {
+  margin: 0;
+  color: color-mix(in srgb, var(--canvas-text) 76%, transparent);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.thread-delete__warning {
+  margin: 0;
+  color: #e0a93c;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.thread-delete__error {
+  margin: 0;
+  color: var(--diff-del);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.thread-delete__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.thread-delete__cancel,
+.thread-delete__confirm {
+  height: 32px;
+  min-width: 72px;
+  border-radius: 8px;
+  padding: 0 12px;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+
+.thread-delete__cancel {
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+}
+
+.thread-delete__cancel:hover:not(:disabled),
+.thread-delete__cancel:focus-visible {
+  background: var(--surface-hover);
+}
+
+.thread-delete__confirm {
+  border: 0;
+  background: var(--diff-del);
+  color: #0a0a0b;
+  font-weight: 550;
+}
+
+.thread-delete__confirm:hover:not(:disabled),
+.thread-delete__confirm:focus-visible {
+  background: color-mix(in srgb, var(--diff-del) 86%, white);
+}
+
+.thread-delete__cancel:disabled,
+.thread-delete__confirm:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.thread-delete__cancel:focus-visible,
+.thread-delete__confirm:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+  outline-offset: 2px;
 }

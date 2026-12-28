@@ -12984,13 +12984,7 @@ fn shell_blocks_delete(state: &TuiState, store: &Arc<Mutex<BatonStore>>, target_
 }
 
 fn delete_open_work_detail(work: crate::store::ThreadOpenWork) -> &'static str {
-    use crate::store::ThreadOpenWork;
-    match work {
-        ThreadOpenWork::Turn => "a turn is running",
-        ThreadOpenWork::Queue => "queued messages are pending",
-        ThreadOpenWork::NativeRewind => "a native rewind is pending",
-        ThreadOpenWork::Orchestration => "an orchestration is running",
-    }
+    work.delete_detail()
 }
 
 /// Opens the explicit confirmation Codex requires before a session is

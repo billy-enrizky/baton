@@ -2470,6 +2470,7 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "thread-goal"
         | "thread-archive"
         | "thread-unarchive"
+        | "thread-delete"
         | "task-start"
         | "worker-keep-open"
         | "review-note-add"
@@ -4576,6 +4577,66 @@ fn handle_socket_line_with_pty(
                     }),
                 )
             }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
+    if command == "thread-delete" {
+        let grant = grant.expect("thread-delete requires a verified grant");
+        let args = value.get("args").and_then(Value::as_object);
+        let Some(thread_id) = args
+            .and_then(|args| args.get("thread"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return error_response(id, "malformed_line", "thread-delete args.thread is required");
+        };
+        let thread = match store.get_thread(thread_id) {
+            Ok(Some(thread)) => thread,
+            Ok(None) => {
+                return error_response(id, "not_found", format!("no thread matches {thread_id}"))
+            }
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+        if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+            return error_response(
+                id,
+                "not_permitted",
+                format!("the grant does not allow project {}", cwd.display()),
+            );
+        }
+        let environment = engine
+            .map(EnginePool::environment)
+            .unwrap_or_else(|| "unclaimed".into());
+        let event = match crate::audit::grant_event(
+            &grant.grant_id,
+            &environment,
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::ThreadDelete,
+            &json!({"title": thread.title}),
+        ) {
+            Ok(event) => event,
+            Err(error) => return error_response(id, "internal", error.to_string()),
+        };
+        return match store.delete_thread_with_audit(&thread.id, &event) {
+            Ok(crate::store::DeleteOutcome::Deleted { ids }) => response(
+                id,
+                json!({
+                    "thread_id": thread.id,
+                    "deleted": true,
+                    "deleted_threads": ids,
+                }),
+            ),
+            Ok(crate::store::DeleteOutcome::NotFound) => {
+                error_response(id, "not_found", format!("no thread matches {thread_id}"))
+            }
+            Ok(crate::store::DeleteOutcome::OpenWork(work)) => error_response(
+                id,
+                "conflict",
+                format!("cannot delete thread: {}", work.delete_detail()),
+            ),
             Err(error) => error_response(id, "internal", error.to_string()),
         };
     }
@@ -12340,6 +12401,134 @@ mod tests {
             && event.thread_id.as_deref() == Some(&thread.id)));
         assert!(audit.iter().any(|event| event.action == "thread.unarchive"
             && event.thread_id.as_deref() == Some(&thread.id)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_delete_requires_operate_and_audits() {
+        use crate::store::NewThread;
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        let side = scheduled_thread(&store, work.path());
+        store.mark_side_chat(&side.id, &thread.id).unwrap();
+        let outside_thread = store
+            .create_thread(NewThread {
+                title: "outside".into(),
+                cwd: outside.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let mut scoped_request = GrantRequest::new(vec![Scope::Read, Scope::Operate]);
+        scoped_request.project_allowlist = vec![work.path().to_string_lossy().to_string()];
+        let scoped = mint(&store, home.path(), &scoped_request).unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: Value| {
+            handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": command,
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": args,
+                })
+                .to_string(),
+                None,
+                &pty,
+            )
+        };
+
+        let denied = request(&read, 1, "thread-delete", json!({"thread": &thread.id}));
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        let missing = request(&operate, 2, "thread-delete", json!({}));
+        assert_eq!(missing["error"]["code"], "malformed_line", "{missing}");
+        let unknown = request(&operate, 3, "thread-delete", json!({"thread": "missing"}));
+        assert_eq!(unknown["error"]["code"], "not_found", "{unknown}");
+        let outside_reply = request(
+            &scoped,
+            4,
+            "thread-delete",
+            json!({"thread": &outside_thread.id}),
+        );
+        assert_eq!(
+            outside_reply["error"]["code"], "not_permitted",
+            "{outside_reply}"
+        );
+        assert!(store.get_thread(&outside_thread.id).unwrap().is_some());
+
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        let busy = request(&operate, 5, "thread-delete", json!({"thread": &thread.id}));
+        assert_eq!(busy["error"]["code"], "conflict", "{busy}");
+        assert_eq!(
+            busy["error"]["message"], "cannot delete thread: a turn is running",
+            "{busy}"
+        );
+        assert!(store.get_thread(&thread.id).unwrap().is_some());
+        assert_eq!(
+            store
+                .list_audit_events(20)
+                .unwrap()
+                .iter()
+                .filter(|event| event.action == "thread.delete")
+                .count(),
+            0,
+            "refused deletes record no audit row"
+        );
+        store
+            .finish_turn_record(
+                &thread.id,
+                1,
+                crate::types::TurnPhase::Completed,
+                None,
+            )
+            .unwrap();
+
+        let deleted = request(&operate, 6, "thread-delete", json!({"thread": &thread.id}));
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(deleted["result"]["thread_id"], thread.id);
+        assert_eq!(deleted["result"]["deleted"], true);
+        let deleted_ids: Vec<&str> = deleted["result"]["deleted_threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(deleted_ids.contains(&thread.id.as_str()), "{deleted}");
+        assert!(deleted_ids.contains(&side.id.as_str()), "{deleted}");
+        assert!(store.get_thread(&thread.id).unwrap().is_none());
+        assert!(store.get_thread(&side.id).unwrap().is_none());
+
+        let again = request(&operate, 7, "thread-delete", json!({"thread": &thread.id}));
+        assert_eq!(again["error"]["code"], "not_found", "{again}");
+        let events: Vec<_> = store
+            .list_audit_events(20)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.action == "thread.delete")
+            .collect();
+        assert_eq!(events.len(), 1, "a deleted thread writes one audit row");
+        assert_eq!(events[0].scope, "operate");
+        assert_eq!(events[0].confirmation, "socket_grant");
+        assert_eq!(events[0].thread_id.as_deref(), Some(thread.id.as_str()));
+        assert_eq!(events[0].result, "ok");
     }
 
     #[cfg(unix)]

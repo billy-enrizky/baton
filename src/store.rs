@@ -459,6 +459,18 @@ pub enum ThreadOpenWork {
     Orchestration,
 }
 
+impl ThreadOpenWork {
+    /// The plain-English reason a delete refusal quotes to the user.
+    pub fn delete_detail(self) -> &'static str {
+        match self {
+            ThreadOpenWork::Turn => "a turn is running",
+            ThreadOpenWork::Queue => "queued messages are pending",
+            ThreadOpenWork::NativeRewind => "a native rewind is pending",
+            ThreadOpenWork::Orchestration => "an orchestration is running",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubmitRefused(pub ThreadOpenWork);
 

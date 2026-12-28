@@ -42,6 +42,11 @@ export const PALETTE_COMMANDS = [
     shortcut: "Alt+Left",
   },
   {
+    id: "delete-thread",
+    label: "Delete active thread",
+    group: "Thread actions",
+  },
+  {
     id: "steer",
     label: "Steer running turn",
     group: "Turn",

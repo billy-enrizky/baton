@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "build": "vite build && vite build --config vite.sw.config.ts",
-    "pack": "rm -f baton-extension.zip && cd dist && zip -r ../baton-extension.zip . >/dev/null && echo packed",
+    "pack": "bun scripts/pack.ts",
     "test": "bun run build && bun test tests",
     "check": "bun run typecheck && bun run lint && bun run test",
     "e2e": "bun run build && bun run pack && bun run tests/e2e/extension.e2e.ts",
     "e2e:headful": "BATON_HEADFUL=1 bun run e2e",
+    "e2e:helper": "bun run build && bun run pack && bun run tests/e2e/helper-setup.e2e.ts",
     "lint": "oxlint --deny-warnings src scripts tests",
     "typecheck": "tsc --noEmit"
   },

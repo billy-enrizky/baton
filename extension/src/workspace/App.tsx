@@ -112,6 +112,8 @@ import {
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { BrandLogo } from "./BrandLogo";
 import { ProviderSetup } from "./ProviderSetup";
+import { HelperSetup } from "./HelperSetup";
+import { helperPollDelay } from "./helperInstall";
 import { Tour } from "./Tour";
 import { TOUR_DONE_KEY } from "./tourModel";
 import { parseRailHidden, toggleRailHidden } from "./rail";
@@ -651,6 +653,9 @@ export function App() {
   const version = chrome.runtime.getManifest().version;
   const [bridge, setBridge] = useState<BridgeState>({ kind: "connecting" });
   const [reconnecting, setReconnecting] = useState(false);
+  const [helperChecking, setHelperChecking] = useState(false);
+  const [bootNonce, setBootNonce] = useState(0);
+  const helperRecoveredRef = useRef(false);
   const [harnesses, setHarnesses] = useState<Harness[]>([]);
   const [selected, setSelected] = useState("");
   const [models, setModels] = useState<string[]>([]);
@@ -1028,6 +1033,7 @@ export function App() {
     ? projectLabelFor(projectScope)
     : "All projects";
   const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
+  const helperVisible = chooseProjectView && bridge.kind === "unavailable";
   const openBrowserState = !openBrowser
     ? "checking"
     : openBrowser.cli.installed &&
@@ -1477,6 +1483,7 @@ export function App() {
           await new Promise((resolve) => setTimeout(resolve, 250));
         }
         if (!active) return;
+        setHelperChecking(false);
         if (reply?.ok && reply.response?.ok) {
           setBridge({ kind: "connected" });
           const ceiling = reply.response.result?.permission_ceiling;
@@ -1606,7 +1613,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [bootNonce]);
 
   useEffect(() => {
     if (!chooseProjectView) return;
@@ -2033,6 +2040,76 @@ export function App() {
       setReconnecting(false);
     }
   }
+
+  /// Pings the native host without touching the shared transport state, so
+  /// the helper screen keeps polling quietly until the helper answers.
+  async function probeHelper(): Promise<boolean> {
+    type PingReply = { ok?: boolean; response?: { ok?: boolean } };
+    try {
+      const reply = (await chrome.runtime.sendMessage({
+        type: "baton-request",
+        request: { v: 1, kind: "request", id: 1, command: "ping" },
+      })) as PingReply;
+      return Boolean(reply?.ok && reply.response?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  /// One recovery per helper screen: a manual retry and the background poll
+  /// can both answer, and only the first may reload the workspace.
+  function finishHelperRecovery() {
+    if (helperRecoveredRef.current) return;
+    helperRecoveredRef.current = true;
+    setError(null);
+    setBridge({ kind: "connected" });
+    setHelperChecking(true);
+    setBootNonce((value) => value + 1);
+  }
+
+  function retryHelperHost() {
+    if (helperChecking) return;
+    setHelperChecking(true);
+    setError(null);
+    void probeHelper().then((ok) => {
+      if (!ok) {
+        setHelperChecking(false);
+        return;
+      }
+      finishHelperRecovery();
+    });
+  }
+
+  // While the helper setup screen is up, keep checking in the background with
+  // bounded backoff so installing the helper advances to Choose a project
+  // without a reload or click.
+  useEffect(() => {
+    if (!helperVisible) return;
+    helperRecoveredRef.current = false;
+    let cancelled = false;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      if (cancelled) return;
+      const ok = await probeHelper();
+      if (cancelled) return;
+      if (ok) {
+        finishHelperRecovery();
+        return;
+      }
+      timer = setTimeout(() => {
+        void tick();
+      }, helperPollDelay(attempt));
+      attempt += 1;
+    };
+    timer = setTimeout(() => {
+      void tick();
+    }, helperPollDelay(0));
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [helperVisible]);
 
   async function refreshHarnesses() {
     const catalog = await request<{ harnesses: Harness[] }>("harnesses");
@@ -7089,6 +7166,7 @@ export function App() {
     <div
       className="workspace-shell"
       data-choose-project={chooseProjectView ? "true" : "false"}
+      data-helper={helperVisible ? "true" : "false"}
       data-openbrowser-state={openBrowserState}
       data-rail-auto-hide={railAutoHide ? "true" : "false"}
       data-section={workspaceSection}
@@ -7740,7 +7818,13 @@ export function App() {
             </div>
           ) : null}
         </header>
-      {chooseProjectView ? (
+      {helperVisible ? (
+        <HelperSetup
+          detail={bridge.kind === "unavailable" ? bridge.detail : ""}
+          checking={helperChecking}
+          onRetry={retryHelperHost}
+        />
+      ) : chooseProjectView ? (
         <section className="project-chooser" aria-labelledby="choose-project-heading">
           <header className="project-chooser__intro">
             <h2 id="choose-project-heading">Choose a project</h2>
@@ -7829,7 +7913,7 @@ export function App() {
       ) : null}
       <section className="workspace__status" aria-live="polite" data-state={bridge.kind}>
         <p>{status}</p>
-        {bridge.kind === "unavailable" ? (
+        {bridge.kind === "unavailable" && !helperVisible ? (
           <div className="workspace__status-recovery">
             <p className="workspace__detail">{bridge.detail}</p>
             <button
@@ -7951,7 +8035,7 @@ export function App() {
           ) : null}
         </details>
       ) : null}
-      {error ? (
+      {error && !helperVisible ? (
         <p className="workspace__error" role="alert">
           {error}
         </p>

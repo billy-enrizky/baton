@@ -13,7 +13,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createHash } from "node:crypto";
+import { extensionIdForDir } from "./extensionId";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -651,12 +651,7 @@ if (host) {
   }
 }
 
-const extensionId = (() => {
-  const hex = createHash("sha256").update(realpathSync(unpacked)).digest("hex").slice(0, 32);
-  return hex.replace(/[0-9a-f]/g, (char) =>
-    String.fromCharCode(97 + Number.parseInt(char, 16)),
-  );
-})();
+const extensionId = extensionIdForDir(realpathSync(unpacked));
 
 const nativeDir = join(profile, "NativeMessagingHosts");
 mkdirSync(nativeDir, { recursive: true });

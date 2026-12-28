@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { extensionIdForDir } from "./extensionId";
+import { HELPER_INSTALLERS_PUBLISHED } from "../../src/workspace/helperInstall";
 
 // Cold-start helper install e2e: a clean Chrome profile with no native host
 // manifest must show the friendly setup screen, then transition to the project
@@ -277,27 +278,35 @@ try {
     throw new Error(`helper platform did not resolve to an installer asset: ${asset}`);
   }
   const download = helper.locator('[data-action="download-helper"]');
-  if ((await download.count()) !== 1) {
-    throw new Error("helper setup must have exactly one Download Baton Helper action");
+  if (HELPER_INSTALLERS_PUBLISHED) {
+    if ((await download.count()) !== 1) {
+      throw new Error("helper setup must offer the published installer");
+    }
+    const href = await download.getAttribute("href");
+    const direct = `https://github.com/billy-enrizky/baton/releases/latest/download/${asset}`;
+    if (href !== direct) {
+      throw new Error(`unexpected helper download link: ${href}`);
+    }
+    if ((await download.getAttribute("target")) !== "_blank") {
+      throw new Error("helper download must open in a new tab so this page keeps polling");
+    }
+  } else if ((await download.count()) !== 0) {
+    throw new Error("unpublished installers must not show a download action");
   }
-  const href = await download.getAttribute("href");
-  const direct = `https://github.com/billy-enrizky/baton/releases/latest/download/${asset}`;
-  const releases = "https://github.com/billy-enrizky/baton/releases/latest";
-  if (href !== releases && href !== direct) {
-    throw new Error(`unexpected helper download link: ${href}`);
-  }
-  if ((await download.getAttribute("target")) !== "_blank") {
-    throw new Error("helper download must open in a new tab so this page keeps polling");
+  if ((await helper.locator(".helper-setup__primary").count()) !== 1) {
+    throw new Error("helper setup must have exactly one filled primary action");
   }
   const lead = (await helper.locator(".helper-setup__lead").textContent()) ?? "";
   if (!lead.includes("Baton needs a helper app")) {
     throw new Error(`helper lead copy is wrong: ${lead}`);
   }
   const steps = await helper.locator("[data-helper-steps] li").allTextContents();
+  const windows = process.platform === "win32";
   if (
     steps.length !== 3 ||
-    !steps[0]?.includes("Download the installer for") ||
-    !steps[1]?.includes("paste the command into Terminal") ||
+    !steps[0]?.includes("Copy the command below") ||
+    !steps[1]?.includes(windows ? "Open PowerShell" : "Open Terminal") ||
+    !steps[1]?.includes(windows ? "press Enter" : "press Return") ||
     !steps[2]?.includes("connects on its own")
   ) {
     throw new Error(`helper steps copy is wrong: ${steps.join(" | ")}`);
@@ -305,6 +314,9 @@ try {
   const copyCommand = helper.locator('[data-action="copy-helper-command"]');
   if ((await copyCommand.count()) !== 1) {
     throw new Error("helper setup must offer one copyable install command");
+  }
+  if ((await copyCommand.getAttribute("class")) !== "helper-setup__primary") {
+    throw new Error("the copy command must be the filled primary action");
   }
   await copyCommand.click();
   await workspace.waitForFunction(

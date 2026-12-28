@@ -6,6 +6,7 @@ import {
   defaultEndpoint,
   EMPTY_SETUP_DRAFT,
   harnessReady,
+  isInstallPlan,
   jobTerminal,
   prerequisiteNotice,
   providerLabel,
@@ -79,6 +80,11 @@ describe("harness readiness", () => {
     ).toBe(false);
   });
 
+  test("a harness whose CLI is not installed is not ready", () => {
+    expect(harnessReady(harness({ installed: false }), null)).toBe(false);
+    expect(harnessReady(harness({ installed: true }), null)).toBe(true);
+  });
+
   test("a signed-out subscription harness is not ready", () => {
     const subscription = harness({ auth: { ...harness().auth, mode: "subscription" } });
     expect(harnessReady(subscription, profiles("ready"))).toBe(true);
@@ -90,6 +96,34 @@ describe("harness readiness", () => {
     const ready = harness({ id: "codex" });
     expect(readyHarness([missing, ready], null)?.id).toBe("codex");
     expect(readyHarness([missing], null)).toBeNull();
+  });
+});
+
+describe("install plan guard", () => {
+  test("accepts the complete host plan and rejects an empty reply", () => {
+    const plan: HarnessInstallPlan = {
+      provider: "claude",
+      name: "Claude Code",
+      package_name: "@anthropic-ai/claude-code",
+      description: "Claude Code is not installed.",
+      os: "macos",
+      arch: "arm64",
+      supported: true,
+      unsupported_reason: null,
+      installed: false,
+      path: null,
+      version: null,
+      binary: "claude",
+      install_dir: "/Users/example/.local/bin",
+      source_url: "https://example.test",
+      prerequisites: [{ name: "node", present: true, required: true }],
+      missing_prerequisites: [],
+      steps: ["Install Claude Code"],
+    };
+    expect(isInstallPlan(plan)).toBe(true);
+    expect(isInstallPlan({})).toBe(false);
+    expect(isInstallPlan(null)).toBe(false);
+    expect(isInstallPlan({ ...plan, name: undefined })).toBe(false);
   });
 });
 

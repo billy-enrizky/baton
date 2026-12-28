@@ -89,6 +89,11 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
       ? chrome.runtime.id
       : "<extension-id>";
   const windows = platform.os === "windows";
+  const openShellStep = windows
+    ? "Open PowerShell: press the Windows key, type PowerShell, then press Enter. Paste the command and press Enter."
+    : platform.os === "macos"
+      ? "Open Terminal: press Command and Space, type Terminal, then press Return. Paste the command and press Return."
+      : "Open Terminal, paste the command, and press Return.";
   const installCommand = windows
     ? `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.ps1))) -ExtensionId ${extensionId}`
     : `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.sh | sh -s -- --extension-id ${extensionId}`;
@@ -118,24 +123,34 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
         Baton needs a helper app on this computer.
       </p>
       <ol className="helper-setup__steps" data-helper-steps>
-        <li>Download the installer for {platform.label}, or copy the command below.</li>
-        <li>
-          {windows
-            ? "Open the installer, choose More info then Run anyway if asked. Or paste the command into PowerShell and press Enter."
-            : "Open the installer and choose Open anyway if asked. Or paste the command into Terminal and press Return."}
-        </li>
+        <li>Copy the command below.</li>
+        <li>{openShellStep}</li>
         <li>Come back here. This page connects on its own.</li>
       </ol>
+      <div className="helper-setup__command" data-helper-command>
+        <code>{installCommand}</code>
+      </div>
       <div className="helper-setup__actions">
-        <a
-          className="helper-setup__download"
-          data-action="download-helper"
-          href={platform.downloadUrl}
-          target="_blank"
-          rel="noopener noreferrer"
+        <button
+          type="button"
+          className="helper-setup__primary"
+          data-action="copy-helper-command"
+          onClick={() => void copyInstallCommand()}
+          aria-live="polite"
         >
-          Download Baton Helper
-        </a>
+          {copied ? "Copied" : "Copy install command"}
+        </button>
+        {platform.installerAvailable ? (
+          <a
+            className="helper-setup__download"
+            data-action="download-helper"
+            href={platform.downloadUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Download installer
+          </a>
+        ) : null}
         <button
           type="button"
           className="helper-setup__retry"
@@ -144,18 +159,6 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
           disabled={checking}
         >
           {checking ? "Checking..." : "Try again"}
-        </button>
-      </div>
-      <div className="helper-setup__command" data-helper-command>
-        <code>{installCommand}</code>
-        <button
-          type="button"
-          className="helper-setup__copy"
-          data-action="copy-helper-command"
-          onClick={() => void copyInstallCommand()}
-          aria-live="polite"
-        >
-          {copied ? "Copied" : "Copy install command"}
         </button>
       </div>
       <details className="helper-setup__disclosure" data-helper-terminal>

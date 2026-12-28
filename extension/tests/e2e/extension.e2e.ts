@@ -81,6 +81,17 @@ copyFileSync(
   join(fakeBin, "codex"),
 );
 chmodSync(join(fakeBin, "codex"), 0o755);
+writeFileSync(
+  join(fakeBin, "claude"),
+  `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.0.0 (Claude Code)"
+  exit 0
+fi
+echo "claude fixture"
+`,
+);
+chmodSync(join(fakeBin, "claude"), 0o755);
 const openBrowserCli = join(fakeBin, "openbrowser-ai");
 const openBrowserInstaller = join(fakeBin, "install-openbrowser.sh");
 writeFileSync(
@@ -1070,6 +1081,23 @@ try {
   const heading = await workspace.locator("h1").textContent();
   if (heading !== "Baton") throw new Error(`unexpected heading: ${heading}`);
   await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  const harnessCatalog = await workspace.evaluate(async () => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: { v: 1, kind: "request", id: 4201, command: "harnesses" },
+    });
+    return reply?.response?.result ?? reply;
+  });
+  const builtins = (harnessCatalog.harnesses ?? []) as Array<{
+    id: string;
+    installed?: boolean;
+  }>;
+  for (const id of ["claude", "codex"]) {
+    const row = builtins.find((entry) => entry.id === id);
+    if (row?.installed !== true) {
+      throw new Error(`harnesses did not report ${id} as installed: ${JSON.stringify(row)}`);
+    }
+  }
   const statusBox = await workspace.locator(".workspace__status").boundingBox();
   if (!statusBox || statusBox.width > 2 || statusBox.height > 2) {
     throw new Error(

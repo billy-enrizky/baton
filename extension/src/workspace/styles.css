@@ -11088,48 +11088,20 @@ button:active:not(:disabled) {
 }
 
 .helper-setup__command {
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-  padding: 4px 4px 4px 12px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface);
 }
 
 .helper-setup__command code {
+  display: block;
   min-width: 0;
-  flex: 1;
-  align-self: center;
   color: var(--canvas-text);
   font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
   font-size: 11px;
   line-height: 1.5;
   overflow-wrap: anywhere;
-}
-
-.helper-setup__copy {
-  flex: 0 0 auto;
-  align-self: center;
-  border: 0;
-  border-radius: 8px;
-  background: var(--surface-raised);
-  color: var(--canvas-text);
-  font: inherit;
-  font-size: 12px;
-  padding: 6px 10px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.helper-setup__copy:hover,
-.helper-setup__copy:focus-visible {
-  background: var(--surface-hover);
-}
-
-.helper-setup__copy:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
-  outline-offset: 2px;
 }
 
 .helper-setup__actions {
@@ -11139,29 +11111,51 @@ button:active:not(:disabled) {
   gap: 12px;
 }
 
-.helper-setup__download {
+.helper-setup__primary {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 168px;
   height: 40px;
   padding: 0 16px;
+  border: 0;
   border-radius: 10px;
   background: var(--accent);
   color: #0a0a0b;
+  font: inherit;
   font-size: 13px;
   font-weight: 550;
-  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
   transition:
     background-color var(--motion-fast) var(--ease-standard),
     transform var(--motion-fast) var(--ease-standard);
 }
 
-.helper-setup__download:hover,
-.helper-setup__download:focus-visible {
+.helper-setup__primary:hover,
+.helper-setup__primary:focus-visible {
   background: color-mix(in srgb, var(--accent) 88%, white);
 }
 
-.helper-setup__download:active {
+.helper-setup__primary:active {
   transform: scale(0.98);
+}
+
+.helper-setup__primary:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.helper-setup__download {
+  color: var(--muted);
+  font-size: 13px;
+  text-decoration: none;
+  padding: 8px 6px;
+}
+
+.helper-setup__download:hover,
+.helper-setup__download:focus-visible {
+  color: var(--canvas-text);
 }
 
 .helper-setup__retry {

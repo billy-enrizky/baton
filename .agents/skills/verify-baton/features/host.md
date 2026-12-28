@@ -6,6 +6,7 @@
 - `baton host stop [--json]` signals only the pid whose process start matches the claim, then waits up to 10 seconds for the claim and socket to clear. A stale claim is refused rather than guessed.
 - A detached host keeps the schedule loop running after the terminal closes. A due schedule advances in the store with no TUI and no host terminal.
 - `baton host takeover --pid <pid>` remains the confirmed replacement path for a live host.
+- `baton native-host` pings a live host on connect. A host from a different build, or one that predates the build handshake, is stopped by claim pid and replaced by the helper's own build when autostart is allowed; a current host, an unanswered ping, or a host that does not stop keeps the existing stream.
 
 ## How to get to it (user POV)
 ```sh

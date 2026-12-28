@@ -15,6 +15,24 @@ use serde_json::{json, Value};
 pub const MAX_CHROME_TO_HOST_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_HOST_TO_CHROME_BYTES: usize = 1024 * 1024;
 
+/// The fields a host reports in its `ping` reply. The commit and version were
+/// added with the helper update handshake, so a host that answers without them
+/// predates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostPingReply {
+    version: Option<String>,
+    commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostProbe {
+    Current,
+    Outdated,
+    NoAnswer,
+}
+
+const NATIVE_HOST_PING_LINE_LIMIT: usize = 8 * 1024;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct Credentials {
     grant_id: String,
@@ -83,6 +101,9 @@ trait BridgeStream: Read + Write + Send + 'static {
     /// Mints the first grant through the host's native-bootstrap command and
     /// stores it under the private Baton home.
     fn bootstrap(&mut self, home: &Path) -> Result<Credentials>;
+    /// Sends one ping and reads its reply line without consuming bytes past
+    /// the line, so the bridge can reuse the stream afterwards.
+    fn ping_host(&mut self) -> Option<HostPingReply>;
 }
 
 #[cfg(unix)]
@@ -104,6 +125,15 @@ impl BridgeStream for std::os::unix::net::UnixStream {
         reader.read_line(&mut line)?;
         self.set_read_timeout(None)?;
         finish_bootstrap(&line, home)
+    }
+
+    fn ping_host(&mut self) -> Option<HostPingReply> {
+        use std::time::Duration;
+        write_ping_request(self).ok()?;
+        self.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        let reply = read_ping_reply(self);
+        let _ = self.set_read_timeout(None);
+        reply
     }
 }
 
@@ -137,6 +167,21 @@ impl BridgeStream for std::fs::File {
             Err(_) => anyhow::bail!("native host bootstrap timed out"),
         }
     }
+
+    fn ping_host(&mut self) -> Option<HostPingReply> {
+        // A blocking named-pipe read has no timeout, so read on a helper
+        // thread and bound the wait. A lost reply leaves the bridge on the
+        // stream it already has.
+        use std::sync::mpsc;
+        use std::time::Duration;
+        write_ping_request(self).ok()?;
+        let mut reader = self.try_clone().ok()?;
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_ping_reply(&mut reader));
+        });
+        receiver.recv_timeout(Duration::from_secs(5)).ok().flatten()
+    }
 }
 
 fn write_bootstrap_request(stream: &mut impl Write) -> Result<()> {
@@ -145,6 +190,98 @@ fn write_bootstrap_request(stream: &mut impl Write) -> Result<()> {
     stream.write_all(b"\n")?;
     stream.flush()?;
     Ok(())
+}
+
+fn write_ping_request(writer: &mut impl Write) -> io::Result<()> {
+    writer.write_all(
+        b"{\"v\":1,\"kind\":\"request\",\"id\":\"native-host-ping\",\"command\":\"ping\"}\n",
+    )?;
+    writer.flush()
+}
+
+/// Reads one bounded newline-delimited ping reply. A malformed line, a
+/// non-pong response, or a read error returns `None`.
+fn read_ping_reply(reader: &mut impl Read) -> Option<HostPingReply> {
+    let mut line = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+                if line.len() > NATIVE_HOST_PING_LINE_LIMIT {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    let value: Value = serde_json::from_slice(&line).ok()?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let result = value.get("result")?;
+    if result.get("pong").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let field = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    Some(HostPingReply {
+        version: field("version"),
+        commit: field("commit"),
+    })
+}
+
+fn classify_host_ping(
+    reply: Option<&HostPingReply>,
+    local_commit: &str,
+    local_version: &str,
+) -> HostProbe {
+    match reply {
+        None => HostProbe::NoAnswer,
+        Some(reply)
+            if reply.commit.as_deref() == Some(local_commit)
+                && reply.version.as_deref() == Some(local_version) =>
+        {
+            HostProbe::Current
+        }
+        Some(_) => HostProbe::Outdated,
+    }
+}
+
+/// Replaces a live host that is serving a different build. A current host, an
+/// unanswered ping, or a host that does not stop keeps the connected stream,
+/// so a failed replacement never drops the user's connection.
+fn connect_current_host<S: BridgeStream, F>(home: &Path, mut stream: S, reconnect: F) -> Result<S>
+where
+    F: FnOnce() -> Result<S>,
+{
+    let probe = classify_host_ping(
+        stream.ping_host().as_ref(),
+        crate::version::COMMIT,
+        env!("CARGO_PKG_VERSION"),
+    );
+    if probe != HostProbe::Outdated {
+        return Ok(stream);
+    }
+    // The live host was started by an older helper. Stop only the process its
+    // claim names, then let the helper's own build take over the socket.
+    let _ = crate::host::stop(home);
+    let still_running = crate::host::status(home)
+        .map(|status| status.running)
+        .unwrap_or(true);
+    if still_running {
+        return Ok(stream);
+    }
+    reconnect()
 }
 
 fn finish_bootstrap(line: &str, home: &Path) -> Result<Credentials> {
@@ -329,14 +466,14 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
         Ok("1") | Ok("true")
     );
     #[cfg(unix)]
-    let stream = if no_autostart {
+    let mut stream = if no_autostart {
         std::os::unix::net::UnixStream::connect(&path)
             .with_context(|| format!("connect native host to {}", path.display()))?
     } else {
         connect_or_start(home, &path)?
     };
     #[cfg(windows)]
-    let stream = {
+    let mut stream = {
         let pipe = crate::serve::windows_pipe_path(&path.to_string_lossy());
         if no_autostart {
             connect_pipe(&pipe)
@@ -345,6 +482,17 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
             connect_or_start(home, &pipe)?
         }
     };
+    if !no_autostart {
+        #[cfg(unix)]
+        {
+            stream = connect_current_host(home, stream, || connect_or_start(home, &path))?;
+        }
+        #[cfg(windows)]
+        {
+            let pipe = crate::serve::windows_pipe_path(&path.to_string_lossy());
+            stream = connect_current_host(home, stream, || connect_or_start(home, &pipe))?;
+        }
+    }
     run_bridge(home, stream)
 }
 
@@ -488,6 +636,74 @@ mod tests {
     #[test]
     fn a_closed_stdin_ends_the_host() {
         assert!(read_frame(&mut &[][..]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_ping_reply_reads_the_build_and_leaves_the_rest_of_the_stream() {
+        let mut cursor = io::Cursor::new(
+            b"{\"ok\":true,\"result\":{\"pong\":true,\"version\":\"0.4.404\",\"commit\":\"abc\"}}\nNEXT"
+                .to_vec(),
+        );
+        let reply = read_ping_reply(&mut cursor).unwrap();
+        assert_eq!(reply.version.as_deref(), Some("0.4.404"));
+        assert_eq!(reply.commit.as_deref(), Some("abc"));
+        let mut rest = String::new();
+        cursor.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "NEXT");
+    }
+
+    #[test]
+    fn a_ping_without_the_build_handshake_marks_the_host_outdated() {
+        let mut old = io::Cursor::new(b"{\"ok\":true,\"result\":{\"pong\":true}}\n".to_vec());
+        let reply = read_ping_reply(&mut old).unwrap();
+        assert_eq!(reply.commit, None);
+        assert_eq!(
+            classify_host_ping(Some(&reply), "abc", "0.4.404"),
+            HostProbe::Outdated
+        );
+
+        let current = HostPingReply {
+            version: Some("0.4.404".to_string()),
+            commit: Some("abc".to_string()),
+        };
+        assert_eq!(
+            classify_host_ping(Some(&current), "abc", "0.4.404"),
+            HostProbe::Current
+        );
+        let other = HostPingReply {
+            version: Some("0.4.404".to_string()),
+            commit: Some("def".to_string()),
+        };
+        assert_eq!(
+            classify_host_ping(Some(&other), "abc", "0.4.404"),
+            HostProbe::Outdated
+        );
+        let other_version = HostPingReply {
+            version: Some("0.4.405".to_string()),
+            commit: Some("abc".to_string()),
+        };
+        assert_eq!(
+            classify_host_ping(Some(&other_version), "abc", "0.4.404"),
+            HostProbe::Outdated
+        );
+        assert_eq!(
+            classify_host_ping(None, "abc", "0.4.404"),
+            HostProbe::NoAnswer
+        );
+    }
+
+    #[test]
+    fn a_ping_reply_over_the_line_limit_or_of_another_shape_is_rejected() {
+        let mut long = io::Cursor::new(vec![b'x'; NATIVE_HOST_PING_LINE_LIMIT + 2]);
+        assert!(read_ping_reply(&mut long).is_none());
+
+        let mut error = io::Cursor::new(
+            b"{\"ok\":false,\"error\":{\"code\":\"internal\",\"message\":\"no\"}}\n".to_vec(),
+        );
+        assert!(read_ping_reply(&mut error).is_none());
+
+        let mut other = io::Cursor::new(b"{\"ok\":true,\"result\":{\"pong\":false}}\n".to_vec());
+        assert!(read_ping_reply(&mut other).is_none());
     }
 
     #[test]

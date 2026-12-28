@@ -354,7 +354,14 @@ writeFileSync(
 );
 writeFileSync(
   join(codexHome, "litellm-ergo.config.toml"),
-  'model_provider = "litellm"\nmodel = "gpt-fixture-native"\n',
+  [
+    'model_provider = "litellm"',
+    'model = "gpt-fixture-native"',
+    "",
+    `[projects.${JSON.stringify(projectDir)}]`,
+    'trust_level = "trusted"',
+    "",
+  ].join("\n"),
 );
 const ergoCatalogPath = join(codexHome, "ergo-catalog.json");
 writeFileSync(
@@ -9370,6 +9377,24 @@ try {
   // The mock gateway profile was saved for claude above, so switch to the
   // scripted codex harness (the one that emits subagent activity) first.
   await selectHarness(workspace, "codex");
+  // The litellm-ergo native profile carries a Codex `[projects."<path>"]`
+  // trust table. Switch the codex harness to that profile so this demo turn
+  // proves the host accepts the table instead of failing every turn with
+  // unsupported key projects.
+  await openComposerPicker(workspace);
+  await workspace.locator('[data-picker-profile="work"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="open-composer-picker"]')
+        ?.getAttribute("data-profile") === "work",
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
   await workspace.locator('[data-action="run-orchestration-demo"]').click();
   const demoGroup = workspace.locator("[data-subagent-run-group]");
   await demoGroup.waitFor({ timeout: 15000 });

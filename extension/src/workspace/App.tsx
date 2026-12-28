@@ -33,6 +33,7 @@ const TerminalPane = lazy(() =>
 import {
   ActivityLogIcon,
   ArchiveIcon,
+  ArrowDownIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
   ArrowUpIcon,
@@ -111,6 +112,17 @@ import {
   neighborThreadAfterDelete,
   type ThreadDeleteBusy,
 } from "./threadDeleteModel";
+import {
+  INITIAL_FOLLOW,
+  followScrollBehavior,
+  followSummary,
+  reduceFollow,
+  scrollEndTop,
+  showScrollToEnd,
+  type FollowEvent,
+  type FollowState,
+  type ScrollMetrics,
+} from "./transcriptFollow";
 import { GoalBanner } from "./GoalBanner";
 import { GoalChip } from "./GoalChip";
 import {
@@ -990,6 +1002,7 @@ export function App() {
   const [threadDeleteTarget, setThreadDeleteTarget] = useState<ThreadSummary | null>(null);
   const [threadDeleteBusy, setThreadDeleteBusy] = useState<ThreadDeleteBusy>(null);
   const [threadDeleteError, setThreadDeleteError] = useState<string | null>(null);
+  const [followState, setFollowState] = useState<FollowState>(INITIAL_FOLLOW);
   const [threadQuery, setThreadQuery] = useState("");
   const [settledOpen, setSettledOpen] = useState(false);
   const [threadStatus, setThreadStatus] = useState<"active" | "archived" | "all">(
@@ -1054,6 +1067,118 @@ export function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const paletteReturnFocus = useRef<HTMLElement | null>(null);
   const threadDeleteReturnFocus = useRef<HTMLElement | null>(null);
+  const followRef = useRef<FollowState>(INITIAL_FOLLOW);
+  const scrollGuardUntil = useRef(0);
+
+  function applyFollow(event: FollowEvent) {
+    const next = reduceFollow(followRef.current, event);
+    if (next === followRef.current) return next;
+    followRef.current = next;
+    setFollowState(next);
+    return next;
+  }
+
+  function documentScrollMetrics(): ScrollMetrics {
+    return {
+      scrollTop: window.scrollY,
+      viewportHeight: window.innerHeight,
+      scrollHeight: Math.max(
+        document.documentElement.scrollHeight,
+        document.body.scrollHeight,
+      ),
+    };
+  }
+
+  function scrollToTranscriptEnd(behavior: ScrollBehavior = "auto") {
+    const metrics = documentScrollMetrics();
+    const top = scrollEndTop(metrics);
+    if (Math.abs(metrics.scrollTop - top) <= 1) return;
+    if (behavior === "smooth") {
+      scrollGuardUntil.current = performance.now() + 700;
+    }
+    window.scrollTo({ top, behavior });
+  }
+
+  const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
+  // The transcript scrolls the window, and Settings, Files, and Usage share
+  // that document, so follow only while the transcript is on screen.
+  const transcriptVisible = !chooseProjectView && workspaceSection === "threads";
+  const transcriptVisibleRef = useRef(transcriptVisible);
+  useEffect(() => {
+    transcriptVisibleRef.current = transcriptVisible;
+  }, [transcriptVisible]);
+
+  // A thread switch follows the end again, and entering the transcript
+  // resumes the end when follow was on.
+  useEffect(() => {
+    const next = applyFollow({ type: "thread", threadId: thread?.id ?? null });
+    if (transcriptVisible && next.following) scrollToTranscriptEnd("auto");
+  }, [thread?.id, transcriptVisible]);
+
+  useEffect(() => {
+    if (!transcriptVisible) return;
+    const onScroll = () => {
+      if (performance.now() < scrollGuardUntil.current) return;
+      applyFollow({ type: "user-scroll", metrics: documentScrollMetrics() });
+    };
+    const releaseGuard = () => {
+      scrollGuardUntil.current = 0;
+    };
+    const releaseScrollbarGuard = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target === document.documentElement || target === document.body) {
+        scrollGuardUntil.current = 0;
+      }
+    };
+    const onResize = () => {
+      if (followRef.current.following) {
+        scrollToTranscriptEnd("auto");
+        return;
+      }
+      applyFollow({ type: "user-scroll", metrics: documentScrollMetrics() });
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("wheel", releaseGuard, { passive: true });
+    window.addEventListener("touchstart", releaseGuard, { passive: true });
+    window.addEventListener("pointerdown", releaseScrollbarGuard, { passive: true });
+    window.addEventListener("keydown", releaseGuard);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("wheel", releaseGuard);
+      window.removeEventListener("touchstart", releaseGuard);
+      window.removeEventListener("pointerdown", releaseScrollbarGuard);
+      window.removeEventListener("keydown", releaseGuard);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [transcriptVisible]);
+
+  useEffect(() => {
+    if (!transcriptVisible || typeof ResizeObserver === "undefined") return;
+    let initial = true;
+    const observer = new ResizeObserver(() => {
+      if (initial) {
+        initial = false;
+        return;
+      }
+      // A body resize is layout, not transcript output, so it only keeps a
+      // following reader at the end; content updates raise the pill.
+      if (followRef.current.following) scrollToTranscriptEnd("auto");
+    });
+    observer.observe(document.body);
+    return () => observer.disconnect();
+  }, [transcriptVisible]);
+
+  // New output keeps the end in view while following. Otherwise the pill
+  // remembers output that arrived off screen, even while another section is
+  // open, so returning to the transcript still offers the jump.
+  useEffect(() => {
+    if (!followRef.current.following) {
+      applyFollow({ type: "content" });
+      return;
+    }
+    if (transcriptVisibleRef.current) scrollToTranscriptEnd("auto");
+  }, [messages, live, liveReasoning]);
   const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const statusThreads = threads.filter((entry) => {
@@ -1073,7 +1198,6 @@ export function App() {
   const projectScopeLabel = projectScope
     ? projectLabelFor(projectScope)
     : "All projects";
-  const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
   const helperVisible = chooseProjectView && bridge.kind === "unavailable";
   const openBrowserState = !openBrowser
     ? "checking"
@@ -5240,6 +5364,7 @@ export function App() {
         text,
         idempotency_key: crypto.randomUUID(),
       });
+      applyFollow({ type: "send" });
       setPrompt("");
       setComposerExpanded(false);
       const entries = await refreshQueue(target.id);
@@ -5253,6 +5378,7 @@ export function App() {
         skip_handoff: skipHandoff,
         idempotency_key: crypto.randomUUID(),
       });
+      applyFollow({ type: "send" });
       pendingSubmit.current = { threadId: target.id, text };
       setPrompt("");
       setComposerExpanded(false);
@@ -10946,6 +11072,34 @@ export function App() {
         onDrop={handleComposerDrop}
       >
         <h2 id="composer-heading">New turn</h2>
+        <div
+          className="transcript__follow"
+          data-transcript-follow
+          data-following={followState.following ? "true" : "false"}
+        >
+          {showScrollToEnd(followState) ? (
+            <button
+              type="button"
+              className="transcript__follow-button"
+              data-action="scroll-to-end"
+              onClick={() => {
+                applyFollow({ type: "jump-to-latest" });
+                const reducedMotion =
+                  typeof window.matchMedia === "function" &&
+                  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+                scrollToTranscriptEnd(followScrollBehavior(reducedMotion));
+              }}
+            >
+              <ArrowDownIcon aria-hidden width={12} height={12} />
+              <span>Scroll to end</span>
+              {followSummary(turnRunning, queue.length) ? (
+                <span className="transcript__follow-summary">
+                  {followSummary(turnRunning, queue.length)}
+                </span>
+              ) : null}
+            </button>
+          ) : null}
+        </div>
         <div className="composer__inner">
           {authNotice ? (
             <div

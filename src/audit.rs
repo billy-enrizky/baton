@@ -459,6 +459,7 @@ mod tests {
                 allow_custom: false,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             },
             QuestionPrompt {
                 id: "note".into(),
@@ -468,6 +469,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: true,
+                single_line: false,
             },
         ];
         let answers = vec![
@@ -524,6 +526,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         };
         prompt.assign_option_ids();
         let answers = vec![QuestionAnswer {

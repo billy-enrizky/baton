@@ -479,6 +479,7 @@ pub struct RemoteQuestionPrompt {
     pub allow_custom: bool,
     pub multi_select: bool,
     pub secret: bool,
+    pub single_line: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,6 +579,10 @@ impl AttachQuestions {
                             .get("secret")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        single_line: prompt
+                            .get("single_line")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -608,6 +613,7 @@ impl AttachQuestions {
                     "allow_custom": prompt.allow_custom,
                     "multi_select": prompt.multi_select,
                     "secret": prompt.secret,
+                    "single_line": prompt.single_line,
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         })
@@ -1758,7 +1764,8 @@ mod tests {
                         ],
                         "allow_custom": true,
                         "multi_select": true,
-                        "secret": false
+                        "secret": false,
+                        "single_line": true
                     }]
                 }]
             }
@@ -1766,11 +1773,16 @@ mod tests {
         let questions = AttachQuestions::from_response(&response).unwrap();
         assert_eq!(questions.questions[0].questions[0].id, "features");
         assert_eq!(questions.questions[0].questions[0].options[0].label, "CI");
+        assert!(questions.questions[0].questions[0].single_line);
         let text = questions.text();
         assert!(text.contains("features"), "{text}");
         assert!(text.contains("multi-select"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
         assert_eq!(questions.json()["questions"][0]["request_id"], "question-1");
+        assert_eq!(
+            questions.json()["questions"][0]["questions"][0]["single_line"],
+            true
+        );
     }
 
     #[test]
@@ -1804,6 +1816,10 @@ mod tests {
         assert_eq!(options[0].id, "option-0");
         assert_eq!(options[0].label, "CI");
         assert_eq!(options[1].id, "Installer");
+        assert!(
+            !questions.questions[0].questions[0].single_line,
+            "an old host without the flag stays multiline"
+        );
     }
 
     #[test]

@@ -459,6 +459,7 @@ fn question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                     .get("isSecret")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                single_line: false,
             })
         })
         .collect()
@@ -2925,6 +2926,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         }];
         let answers = vec![QuestionAnswer {
             id: "pick".into(),
@@ -3019,6 +3021,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             },
             QuestionPrompt {
                 id: "second".into(),
@@ -3028,6 +3031,7 @@ mod tests {
                 allow_custom: true,
                 multi_select: false,
                 secret: false,
+                single_line: false,
             },
         ];
         let answers = vec![

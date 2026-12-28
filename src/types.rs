@@ -583,6 +583,9 @@ pub struct QuestionPrompt {
     pub allow_custom: bool,
     pub multi_select: bool,
     pub secret: bool,
+    /// The provider declared a one-line answer field. Line breaks fold to
+    /// spaces and Shift+Enter or Alt+Enter submit instead of adding a line.
+    pub single_line: bool,
 }
 
 impl QuestionPrompt {
@@ -796,6 +799,7 @@ mod tests {
             allow_custom: false,
             multi_select: false,
             secret: false,
+            single_line: false,
         };
         assert!(prompt.accepts(&[]));
         assert!(prompt.accepts(&["Rust".into()]));
@@ -830,6 +834,7 @@ mod tests {
             allow_custom: true,
             multi_select: false,
             secret: false,
+            single_line: false,
         };
         assert_eq!(
             prompt.answer_with_description("option-0"),

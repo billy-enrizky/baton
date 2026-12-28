@@ -2,6 +2,7 @@
 
 ## Sub-features
 - Global default session mode: `orchestrate` or `single`, persisted in `config.json` and applied to new sessions and `/new`.
+- Global send shortcut: `enter`, `ctrl-enter`, `shift-enter`, or `ctrl-enter-multiline`, persisted as `sendShortcut` and applied to the live composer; `send_shortcut.md` owns its journey.
 - Global terminal bell: `off` or `on`, persisted in `config.json` and applied to the current TUI immediately.
 - Global schedule missed-run policy: `coalesce` or `skip`, persisted as `schedule.missedRun` and read by the next host scan.
 - Available harness settings: permission, approval, sandbox, and key-name values shown read-only. The row does not claim to mirror every provider-owned current value.
@@ -48,7 +49,7 @@ Start `baton` and type `/settings`. Up and Down select a category. Left and Righ
   --evidence-dir local_docs/verification/evidence
 ```
 
-The slash probe opens `/settings`, requires the global and Claude rows, the selected category's marked option list, `enter apply`, and `esc`. It selects `single`, applies it, requires the new-session notice, checks the bell's option list, turns it on, requires the bell notice, opens a harness category to check its read-only option list, and checks the persisted `config.json`.
+The slash probe opens `/settings`, requires the global and Claude rows, the selected category's marked option list, `enter apply`, and `esc`; `send_shortcut_probe.py` drives the `send shortcut` row through a real apply. It selects `single`, applies it, requires the new-session notice, checks the bell's option list, turns it on, requires the bell notice, opens a harness category to check its read-only option list, and checks the persisted `config.json`.
 
 `policy_settings_probe.py` starts the real TUI with a policy that locks all three settings, checks the startup count, every `locked by Example Corp` row, the refusal notice, and `/status` reporting `session: single` on a new thread.
 

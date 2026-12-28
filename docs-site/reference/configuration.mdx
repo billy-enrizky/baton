@@ -25,6 +25,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 {
   "defaultProvider": "claude",
   "defaultMode": "single",
+  "sendShortcut": "ctrl-enter",
   "notifications": { "bell": false },
   "schedule": { "missedRun": "coalesce" },
   "mcp": { "maxStartsPerDay": 50 },
@@ -59,6 +60,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 |---|---|
 | `defaultProvider` | The harness a new thread starts on |
 | `defaultMode` | `orchestrate` or `single` |
+| `sendShortcut` | `enter` (default), `ctrl-enter`, `shift-enter`, or `ctrl-enter-multiline`; the `/settings` send shortcut row writes it. Ctrl+Enter always sends, Alt+Enter always adds a newline, and an unknown value falls back to `enter` |
 | `notifications.bell` | Ring on turn end, an approval, and a provider question |
 | `schedule.missedRun` | `coalesce` fires one late run; `skip` advances past a missed tick without a run. A tick is missed only when a later occurrence was also due. Unknown values fall back to `coalesce` |
 | `mcp.maxStartsPerDay` | Accepted MCP orchestration starts allowed per UTC day, 1 to 1000; omit or set 0 for no limit. A later start is refused, and a malformed config refuses starts; `baton mcp --max-starts-per-day` overrides it with the same 1 to 1000 range |
@@ -277,6 +279,8 @@ At startup Baton asks the terminal for its background color. On a light backgrou
 The `theme` row in `/settings` chooses `auto`, `light`, or `dark`, and `/theme` does the same directly. `auto` follows the reported background; the other values force a palette and are stored as `theme` in `config.json`. A change repaints immediately, and the choice applies to every thread. With `auto`, a focus gain or a return from an external editor asks the terminal again after a short idle pause, so switching the terminal to a light or dark theme is picked up without a restart; typing pauses the check until the next idle moment.
 
 Set `NO_COLOR` to any non-empty value, or run with `TERM=dumb`, to draw without palette colors. Both also skip the background query.
+
+The `send shortcut` row in `/settings` chooses when Enter sends a composer prompt. `enter`, the default, sends on Enter and adds a newline on Shift+Enter or Alt+Enter. `ctrl-enter` and `shift-enter` send on that chord and make plain Enter add a newline. `ctrl-enter-multiline` sends a one-line draft on Enter but requires Ctrl+Enter once the draft holds a line break. Ctrl+Enter (or Cmd+Enter) always sends, Alt+Enter always adds a newline, and a plain Enter while a completion list is open still accepts the highlighted row. The chord is stored as `sendShortcut` in `config.json`, and the composer hints name the chord in effect.
 
 ## Next
 

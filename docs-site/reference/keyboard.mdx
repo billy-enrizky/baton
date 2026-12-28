@@ -8,11 +8,12 @@ icon: "keyboard"
 
 | Key | Action |
 |---|---|
-| Enter | Send the prompt, or run the complete command |
-| Shift+Enter | Add a newline |
+| Enter | Send the prompt, or run the complete command (with the default `enter` shortcut) |
+| Ctrl+Enter | Send in every shortcut; Cmd+Enter also sends on macOS terminals that report it |
+| Shift+Enter | Add a newline, or send when `sendShortcut` is `shift-enter` |
 | Alt+Enter | Add a newline on terminals that cannot report Shift+Enter |
 
-A pasted multi-line prompt stays in the composer.
+A pasted multi-line prompt stays in the composer. The `/settings` send shortcut row, or `"sendShortcut"` in `config.json`, picks `enter` (default), `ctrl-enter`, `shift-enter`, or `ctrl-enter-multiline`. The first sends on Enter. `ctrl-enter` and `shift-enter` send on that chord and make plain Enter add a newline. `ctrl-enter-multiline` sends a one-line prompt on Enter and asks for Ctrl+Enter once the draft holds a line break. A plain Enter while a completion list is open still accepts the highlighted row in every mode, and the composer hints name the chord in effect.
 
 ## Question answers
 

@@ -25,6 +25,7 @@ use crate::checkpoints::{
 };
 use crate::config::{
     describe_auth, describe_auth_with_profile, load_config_file_strict, resolve_config,
+    SendShortcut,
 };
 use crate::handoff::git_branch_label;
 use crate::inbox::{self, InboxItem};
@@ -360,31 +361,76 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 
 const HELP_VIEW_ROWS: usize = 15;
 
-fn help_all_text() -> String {
+/// The compact `/help` notice, with the newline phrase replaced by the chord
+/// the configured send shortcut uses.
+fn help_summary(shortcut: SendShortcut) -> String {
+    let chord = match shortcut {
+        SendShortcut::Enter => "shift+enter newline",
+        SendShortcut::CtrlEnter => "ctrl+enter send, enter newline",
+        SendShortcut::ShiftEnter => "shift+enter send, enter newline",
+        SendShortcut::CtrlEnterMultiline => "enter send one line, ctrl+enter after a break",
+    };
+    HELP_SUMMARY.replace("shift+enter newline", chord)
+}
+
+/// The one help line that names the newline chord, which changes with the
+/// configured send shortcut.
+fn help_newline_line(shortcut: SendShortcut) -> &'static str {
+    match shortcut {
+        SendShortcut::Enter => "shift+enter or alt+enter inserts a newline",
+        SendShortcut::CtrlEnter => "enter inserts a newline; ctrl+enter sends",
+        SendShortcut::ShiftEnter => "enter inserts a newline; shift+enter sends",
+        SendShortcut::CtrlEnterMultiline => {
+            "enter sends a one-line prompt; ctrl+enter sends after a line break"
+        }
+    }
+}
+
+fn help_all_text(shortcut: SendShortcut) -> String {
     let mut help = SLASH_COMMANDS
         .iter()
         .map(|(name, description)| format!("{name:<14} {description}"))
         .collect::<Vec<_>>()
         .join("\n");
     help.push_str(
-        "\n\ntab or shift+tab cycles thread tabs\nalt+1 to alt+9 jumps to a tab\nalt+left or alt+h goes back, alt+right or alt+l goes forward\nshift+enter or alt+enter inserts a newline\nleft, right, home, and end edit\nup and down move through history or scroll\nesc clears\ndrag the transcript to copy",
+        "\n\ntab or shift+tab cycles thread tabs\nalt+1 to alt+9 jumps to a tab\nalt+left or alt+h goes back, alt+right or alt+l goes forward\n",
+    );
+    help.push_str(help_newline_line(shortcut));
+    help.push_str(
+        "\nleft, right, home, and end edit\nup and down move through history or scroll\nesc clears\ndrag the transcript to copy",
     );
     help.push_str(
         "\nctrl+tab or ctrl+shift+tab cycles tabs while a completion list is open\ntab also cycles from a draft",
     );
-    help.push_str(
-        "\na pasted multi-line prompt stays in the composer\ntyping during a turn steers it\nenter on an empty composer sends the next queued message",
-    );
+    help.push_str("\na pasted multi-line prompt stays in the composer\ntyping during a turn steers it\n");
+    help.push_str(&format!(
+        "{} on an empty composer sends the next queued message",
+        send_chord_label(shortcut)
+    ));
     help.push_str(
         "\nf7 selects transcript lines: up/down move, y copies the cursor line, v anchors a range, Y copies it, o opens the first http or https URL on the line, esc closes",
     );
     help
 }
 
-/// The full help is built once; every frame only slices it.
-fn help_lines() -> &'static [String] {
-    static LINES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LINES.get_or_init(|| help_all_text().lines().map(str::to_string).collect())
+/// The full help for the configured send shortcut, built once per shortcut.
+fn help_lines(shortcut: SendShortcut) -> &'static [String] {
+    static LINES: std::sync::OnceLock<[Vec<String>; 4]> = std::sync::OnceLock::new();
+    let table = LINES.get_or_init(|| {
+        [
+            SendShortcut::Enter,
+            SendShortcut::CtrlEnter,
+            SendShortcut::ShiftEnter,
+            SendShortcut::CtrlEnterMultiline,
+        ]
+        .map(|shortcut| help_all_text(shortcut).lines().map(str::to_string).collect())
+    });
+    match shortcut {
+        SendShortcut::Enter => &table[0],
+        SendShortcut::CtrlEnter => &table[1],
+        SendShortcut::ShiftEnter => &table[2],
+        SendShortcut::CtrlEnterMultiline => &table[3],
+    }
 }
 
 const PERMISSION_MODE_VALUES: [&str; 4] = ["default", "acceptEdits", "bypassPermissions", "plan"];
@@ -2383,6 +2429,7 @@ enum Overlay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsAction {
     DefaultMode,
+    SendShortcut,
     Bell,
     ScheduleMissedRun,
     Theme,
@@ -2394,6 +2441,7 @@ impl SettingsAction {
     fn key(self) -> &'static str {
         match self {
             SettingsAction::DefaultMode => "default_mode",
+            SettingsAction::SendShortcut => "send_shortcut",
             SettingsAction::Bell => "bell",
             SettingsAction::ScheduleMissedRun => "schedule_missed_run",
             SettingsAction::Theme => "theme",
@@ -2404,6 +2452,7 @@ impl SettingsAction {
     fn policy_key(self) -> &'static str {
         match self {
             SettingsAction::DefaultMode => crate::policy::SETTING_DEFAULT_MODE,
+            SettingsAction::SendShortcut => "",
             SettingsAction::Bell => crate::policy::SETTING_NOTIFICATIONS_BELL,
             SettingsAction::ScheduleMissedRun => crate::policy::SETTING_SCHEDULE_MISSED_RUN,
             SettingsAction::Theme => "",
@@ -2414,6 +2463,7 @@ impl SettingsAction {
     fn label(self) -> &'static str {
         match self {
             SettingsAction::DefaultMode => "default session mode",
+            SettingsAction::SendShortcut => "send shortcut",
             SettingsAction::Bell => "notifications bell",
             SettingsAction::ScheduleMissedRun => "schedule missed run",
             SettingsAction::Theme => "theme",
@@ -2942,6 +2992,8 @@ struct SwitchFlow {
 pub struct TuiState {
     /// Terminal bell on turn end, opt-in through config.json.
     bell_enabled: bool,
+    /// Which key sends a composer prompt, from `/settings` and `sendShortcut`.
+    send_shortcut: SendShortcut,
     /// Palette colors are stripped; selections use reverse video instead.
     monochrome: bool,
     /// Expands long diff cells in the transcript.
@@ -3510,6 +3562,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
     let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
+    let send_shortcut = crate::config::send_shortcut(&home);
     let (keymap, keymap_error) = crate::keymap::load(&home, policy.as_ref());
     let side_chat_of = store
         .lock()
@@ -3573,6 +3626,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
     let view_history = vec![thread.id.clone()];
     let mut state = TuiState {
         bell_enabled,
+        send_shortcut,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
         expand_diffs: false,
         expand_tools: false,
@@ -6154,7 +6208,10 @@ fn apply_engine_event(
                     let prefix = state.notice.take();
                     state.notice = Some(join_notices(
                         prefix,
-                        format!("{waiting} queued message(s) kept; press enter to send"),
+                        format!(
+                            "{waiting} queued message(s) kept; press {} to send",
+                            send_chord_label(state.send_shortcut)
+                        ),
                     ));
                 }
             } else if ok && !had_queued_work {
@@ -6163,7 +6220,10 @@ fn apply_engine_event(
                     let prefix = state.notice.take();
                     state.notice = Some(join_notices(
                         prefix,
-                        format!("{waiting} queued message(s) kept; press enter to send"),
+                        format!(
+                            "{waiting} queued message(s) kept; press {} to send",
+                            send_chord_label(state.send_shortcut)
+                        ),
                     ));
                 } else {
                     let next = store
@@ -6192,7 +6252,10 @@ fn apply_engine_event(
                 let prefix = state.notice.take();
                 state.notice = Some(join_notices(
                     prefix,
-                    format!("{waiting} queued message(s) kept; press enter to send"),
+                    format!(
+                        "{waiting} queued message(s) kept; press {} to send",
+                        send_chord_label(state.send_shortcut)
+                    ),
                 ));
             }
             if !logout_barrier && ok && !had_queued_work && state.queued_messages.is_empty() {
@@ -17462,9 +17525,15 @@ fn handle_key(
                     state.overlay = Overlay::None;
                     state.set_input(format!("{} ", parts.join(" ")));
                     state.notice = Some(if trimmed.is_empty() {
-                        "type the prompt, then enter runs it on each harness".to_string()
+                        format!(
+                            "type the prompt, then {} runs it on each harness",
+                            send_chord_label(state.send_shortcut)
+                        )
                     } else {
-                        "enter runs it on each harness".to_string()
+                        format!(
+                            "{} runs it on each harness",
+                            send_chord_label(state.send_shortcut)
+                        )
                     });
                 }
             }
@@ -18907,13 +18976,17 @@ fn handle_key(
                     state.overlay = Overlay::None;
                     state.set_input(format!("{name} "));
                     state.notice = Some(format!(
-                        "snippet {name} inserted; add arguments, then enter"
+                        "snippet {name} inserted; add arguments, then {}",
+                        send_chord_label(state.send_shortcut)
                     ));
                 }
                 KeyCode::Char('a') | KeyCode::Char('A') => {
                     state.overlay = Overlay::None;
                     state.set_input("/snippets add ".to_string());
-                    state.notice = Some("type <name> <template>, then enter".into());
+                    state.notice = Some(format!(
+                        "type <name> <template>, then {}",
+                        send_chord_label(state.send_shortcut)
+                    ));
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     let Some(command) = state.custom_commands.get(selected) else {
@@ -24679,9 +24752,10 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
     let thread = state.thread.clone();
     remember_open_thread(state, &thread);
     state.notice = Some(format!(
-        "{} ready in {} | review the prompt, then press enter",
+        "{} ready in {} | review the prompt, then press {}",
         seed.label,
-        worktree.path.display()
+        worktree.path.display(),
+        send_chord_label(state.send_shortcut)
     ));
     spawn_worktree_setup(
         state,
@@ -25756,7 +25830,8 @@ fn dispatch_message_with_drain(
             remember_prompt(state, store, &text);
             enqueue_message(state, store, text);
             state.notice = Some(format!(
-                "queued; press enter after the orchestration finishes ({} waiting)",
+                "queued; press {} after the orchestration finishes ({} waiting)",
+                send_chord_label(state.send_shortcut),
                 state.queued_messages.len()
             ));
             return true;
@@ -26524,6 +26599,69 @@ fn settle_run_from_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, 
     }
 }
 
+/// What an Enter press does in the composer under the configured send
+/// shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerEnter {
+    Send,
+    Newline,
+}
+
+/// Ctrl+Enter (or Cmd+Enter) is the explicit send chord in every mode and
+/// Alt+Enter always adds a newline, so a terminal that cannot report
+/// Shift+Enter still has one. A draft's line break only changes a plain Enter
+/// under `ctrl-enter-multiline`.
+fn composer_enter_action(
+    shortcut: SendShortcut,
+    modifiers: KeyModifiers,
+    multiline_draft: bool,
+) -> ComposerEnter {
+    use ComposerEnter::{Newline, Send};
+    let modified =
+        modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::SUPER);
+    let shift = modifiers.contains(KeyModifiers::SHIFT);
+    if modifiers.contains(KeyModifiers::ALT) {
+        return Newline;
+    }
+    if modified {
+        return if shift { Newline } else { Send };
+    }
+    if shift {
+        return match shortcut {
+            SendShortcut::ShiftEnter => Send,
+            _ => Newline,
+        };
+    }
+    match shortcut {
+        SendShortcut::Enter => Send,
+        SendShortcut::CtrlEnter | SendShortcut::ShiftEnter => Newline,
+        SendShortcut::CtrlEnterMultiline => {
+            if multiline_draft {
+                Newline
+            } else {
+                Send
+            }
+        }
+    }
+}
+
+/// The chord that sends a composer prompt, for the hints that name it.
+fn send_chord_label(shortcut: SendShortcut) -> &'static str {
+    match shortcut {
+        SendShortcut::Enter => "enter",
+        SendShortcut::CtrlEnter | SendShortcut::CtrlEnterMultiline => "ctrl+enter",
+        SendShortcut::ShiftEnter => "shift+enter",
+    }
+}
+
+/// The chord that adds a newline in the composer, for the hints that name it.
+fn newline_chord_label(shortcut: SendShortcut) -> &'static str {
+    match shortcut {
+        SendShortcut::ShiftEnter => "enter",
+        _ => "shift+enter",
+    }
+}
+
 fn handle_composer_key_inner(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -26569,10 +26707,25 @@ fn handle_composer_key_inner(
     let clamped = state
         .suggestion_index
         .min(suggestions.len().saturating_sub(1));
-    let force_newline = (key.code == KeyCode::Enter
-        && key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
+    let enter_action = (key.code == KeyCode::Enter).then(|| {
+        composer_enter_action(
+            state.send_shortcut,
+            key.modifiers,
+            state.input.contains('\n'),
+        )
+    });
+    let plain_enter = key.code == KeyCode::Enter
+        && !key.modifiers.intersects(
+            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER,
+        );
+    // A plain Enter while a completion list is open accepts the highlighted
+    // row in every send mode, the way the upstream menus do.
+    let enter_accepts_suggestion = plain_enter && !suggestions.is_empty();
+    let enter_sends = enter_action == Some(ComposerEnter::Send);
+    // A send chord (Ctrl+Enter, or Shift+Enter under its shortcut) sends even
+    // while a completion list is open.
+    let explicit_send = enter_sends && !plain_enter;
+    let force_newline = (enter_action == Some(ComposerEnter::Newline) && !enter_accepts_suggestion)
         || (key.code == KeyCode::Char('j')
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT));
@@ -26585,7 +26738,7 @@ fn handle_composer_key_inner(
     }
 
     let typed = state.input.trim().to_string();
-    if key.code == KeyCode::Enter && is_exact_retry_turn(&typed) {
+    if enter_sends && is_exact_retry_turn(&typed) {
         state.set_input(String::new());
         handle_command(state, store, engine_command_sender, &typed);
         return;
@@ -26619,7 +26772,7 @@ fn handle_composer_key_inner(
         return;
     }
 
-    if !suggestions.is_empty() {
+    if !suggestions.is_empty() && !explicit_send {
         match key.code {
             KeyCode::Up => {
                 state.suggestion_index = if clamped == 0 {
@@ -28156,6 +28309,20 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             hint: None,
         },
         SettingsCategory {
+            label: "send shortcut".to_string(),
+            values: crate::config::SendShortcut::VALUES
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
+            current: crate::config::SendShortcut::VALUES
+                .iter()
+                .position(|value| *value == state.send_shortcut.as_str())
+                .unwrap_or(0),
+            action: SettingsAction::SendShortcut,
+            locked: locked_setting_label(state, SettingsAction::SendShortcut),
+            hint: None,
+        },
+        SettingsCategory {
             label: "notifications bell".to_string(),
             values: vec!["off".to_string(), "on".to_string()],
             current: usize::from(bell),
@@ -28227,6 +28394,16 @@ fn write_global_setting(
                 .ok_or_else(|| "invalid session mode choice".to_string())?;
             format!("default session mode set to {mode}; applies to new sessions")
         }
+        SettingsAction::SendShortcut => {
+            let shortcut = SendShortcut::parse(value)
+                .ok_or_else(|| "invalid send shortcut choice".to_string())?;
+            format!(
+                "send shortcut set to {}; {} sends, {} adds a newline",
+                shortcut.as_str(),
+                send_chord_label(shortcut),
+                newline_chord_label(shortcut)
+            )
+        }
         SettingsAction::Bell => {
             let enabled = value == "on";
             format!("notifications bell {}", if enabled { "on" } else { "off" })
@@ -28261,6 +28438,10 @@ fn write_global_setting(
                 let mode = SessionMode::parse(value).expect("validated above");
                 file.default_mode = Some(mode.as_str().to_string());
             }
+            SettingsAction::SendShortcut => {
+                let shortcut = SendShortcut::parse(value).expect("validated above");
+                file.send_shortcut = Some(shortcut.as_str().to_string());
+            }
             SettingsAction::Bell => file.notifications.bell = Some(value == "on"),
             SettingsAction::ScheduleMissedRun => {
                 let policy = crate::config::MissedRunPolicy::parse(value).expect("validated above");
@@ -28276,6 +28457,9 @@ fn write_global_setting(
         Ok(())
     })
     .map_err(|error| format!("cannot save config: {error}"))?;
+    if action == SettingsAction::SendShortcut {
+        state.send_shortcut = SendShortcut::parse(value).expect("validated above");
+    }
     if action == SettingsAction::Bell {
         state.bell_enabled = value == "on";
     }
@@ -29083,7 +29267,7 @@ fn handle_command(
                 state.notice = None;
                 state.overlay = Overlay::Help { scroll: 0 };
             } else {
-                state.notice = Some(HELP_SUMMARY.to_string());
+                state.notice = Some(help_summary(state.send_shortcut));
             }
         }
         "/clear" => {
@@ -30992,7 +31176,8 @@ fn handle_command(
                     } else {
                         state.set_input(prompt);
                         state.notice = Some(format!(
-                            "side chat of {source_title}; review the prompt, then press enter{cleared}"
+                            "side chat of {source_title}; review the prompt, then press {}{cleared}",
+                            send_chord_label(state.send_shortcut)
                         ));
                     }
                 }
@@ -31082,10 +31267,10 @@ fn handle_command(
                         );
                     } else {
                         state.set_input(prompt);
-                        state.notice = Some(
-                            "merged the side chat into the source; review the prompt, then press enter"
-                                .into(),
-                        );
+                        state.notice = Some(format!(
+                            "merged the side chat into the source; review the prompt, then press {}",
+                            send_chord_label(state.send_shortcut)
+                        ));
                     }
                 }
                 Err(error) => state.notice = Some(format!("cannot merge back: {error}")),
@@ -34340,9 +34525,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 draw_orchestration_preview(frame, chunks[2], state, preview)
             }
             Overlay::HandoffPreview { pending } => draw_handoff_preview(frame, chunks[2], pending),
-            Overlay::Help { scroll } => {
-                draw_help(frame, chunks[2], *scroll, &state.help_max_scroll)
-            }
+            Overlay::Help { scroll } => draw_help(
+                frame,
+                chunks[2],
+                *scroll,
+                &state.help_max_scroll,
+                state.send_shortcut,
+            ),
             Overlay::UsagePicker { selected } => draw_usage_picker(frame, chunks[2], *selected),
             Overlay::UsageReport {
                 title,
@@ -44064,9 +44253,10 @@ fn draw_help(
     area: Rect,
     scroll: usize,
     max_scroll: &std::cell::Cell<usize>,
+    shortcut: SendShortcut,
 ) {
     let inner_width = area.width.saturating_sub(2) as usize;
-    let lines = wrap_help_lines(help_lines(), inner_width);
+    let lines = wrap_help_lines(help_lines(shortcut), inner_width);
     let visible = (area.height as usize)
         .saturating_sub(3)
         .clamp(1, HELP_VIEW_ROWS);
@@ -49021,9 +49211,10 @@ fn workspace_send_blocked(state: &mut TuiState) -> bool {
         missing: true,
     });
     state.notice = Some(format!(
-        "send paused: {}: {} | restore it and press enter, or /move <path> to use another folder",
+        "send paused: {}: {} | restore it and press {}, or /move <path> to use another folder",
         workspace_missing_label(folder),
-        state.thread.cwd
+        state.thread.cwd,
+        send_chord_label(state.send_shortcut)
     ));
     true
 }
@@ -49067,12 +49258,16 @@ fn workspace_warning_hint(state: &TuiState) -> Option<String> {
     let folder = crate::projects::workspace_folder(std::path::Path::new(&state.thread.cwd));
     if folder.is_missing() {
         Some(format!(
-            "{}: {} | restore it and press enter, or /move <path>",
+            "{}: {} | restore it and press {}, or /move <path>",
             workspace_missing_label(folder),
-            warning.path
+            warning.path,
+            send_chord_label(state.send_shortcut)
         ))
     } else {
-        Some("workspace folder is back | enter sends your prompt again".to_string())
+        Some(format!(
+            "workspace folder is back | {} sends your prompt again",
+            send_chord_label(state.send_shortcut)
+        ))
     }
 }
 
@@ -49108,15 +49303,21 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         return Some(if state.shell_running {
             "a command is already running in this thread".to_string()
         } else {
-            "enter runs one command in this thread | esc exits | shift+enter newline".to_string()
+            format!(
+                "{} runs one command in this thread | esc exits | {} newline",
+                send_chord_label(state.send_shortcut),
+                newline_chord_label(state.send_shortcut)
+            )
         });
     }
     if background_needs_input(&state.background_tasks) {
         Some("a background task needs you | /status for details".to_string())
     } else if state.running {
         Some(format!(
-            "enter steers the live turn; esc interrupts{}; shift+enter adds a newline",
-            tab_switch_hint(state)
+            "{} steers the live turn; esc interrupts{}; {} adds a newline",
+            send_chord_label(state.send_shortcut),
+            tab_switch_hint(state),
+            newline_chord_label(state.send_shortcut)
         ))
     } else if background_running(&state.background_tasks) > 0 {
         Some(format!(
@@ -49130,13 +49331,16 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         ))
     } else if state.orchestration_pending {
         Some(format!(
-            "orchestration running; enter queues your message for after the run{}",
+            "orchestration running; {} queues your message for after the run{}",
+            send_chord_label(state.send_shortcut),
             tab_switch_hint(state)
         ))
     } else if !state.queued_messages.is_empty() {
         Some(format!(
-            "enter sends the next queued message ({} waiting); shift+enter adds a newline",
-            state.queued_messages.len()
+            "{} sends the next queued message ({} waiting); {} adds a newline",
+            send_chord_label(state.send_shortcut),
+            state.queued_messages.len(),
+            newline_chord_label(state.send_shortcut)
         ))
     } else if state.shell_running {
         Some("terminal command running; output appears when it finishes".to_string())
@@ -49157,12 +49361,20 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             state.thread.provider_key
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
-        Some("enter runs it; /rewind [turn]; native rewind is Codex and OpenCode only".to_string())
+        Some(format!(
+            "{} runs it; /rewind [turn]; native rewind is Codex and OpenCode only",
+            send_chord_label(state.send_shortcut)
+        ))
     } else if let Some(usage) = command_usage(&state.input) {
         let available = suggestions_for(state);
-        let suffix = if available.is_empty() {
-            "enter runs it"
-        } else if state.suggestion_index != 0 || !is_complete_command(state.input.trim()) {
+        if available.is_empty() {
+            return Some(format!(
+                "{} runs it; /{}",
+                send_chord_label(state.send_shortcut),
+                usage_display(usage)
+            ));
+        }
+        let suffix = if state.suggestion_index != 0 || !is_complete_command(state.input.trim()) {
             "tab or enter completes the selected choice"
         } else {
             "tab completes, enter runs it"
@@ -52069,6 +52281,7 @@ mod tests {
         let view_history = vec![thread.id.clone()];
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
+            send_shortcut: crate::config::send_shortcut(home),
             monochrome: false,
             theme_choice: crate::config::ThemeChoice::Auto,
             detected_background: capability::Background::Dark,
@@ -54659,6 +54872,44 @@ mod tests {
         assert!(state.bell_enabled);
     }
 
+    fn settings_current(categories: &[SettingsCategory], action: SettingsAction) -> usize {
+        categories
+            .iter()
+            .find(|category| category.action == action)
+            .expect("settings action")
+            .current
+    }
+
+    /// Moves the open settings picker onto a row by its action instead of
+    /// counting Down presses, so a new global row cannot silently re-target
+    /// these tests.
+    fn settings_open_on(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        action: SettingsAction,
+    ) {
+        let (index, len, current) = match &state.overlay {
+            Overlay::SettingsPicker {
+                categories,
+                category_index,
+                ..
+            } => (
+                categories
+                    .iter()
+                    .position(|category| category.action == action)
+                    .expect("settings action"),
+                categories.len(),
+                *category_index,
+            ),
+            _ => panic!("expected the settings picker"),
+        };
+        let steps = (index + len - current) % len;
+        for _ in 0..steps {
+            handle_key(state, store, sender, key(KeyCode::Down));
+        }
+    }
+
     #[test]
     fn settings_picker_shows_global_and_read_only_harness_options() {
         let home = tempfile::tempdir().unwrap();
@@ -54682,6 +54933,7 @@ mod tests {
             "the picker names itself and its exit"
         );
         assert!(text.contains("default session mode: single"), "{text}");
+        assert!(text.contains("send shortcut: enter"), "{text}");
         assert!(text.contains("notifications bell: on"), "{text}");
         assert!(text.contains("schedule missed run: coalesce"), "{text}");
         assert!(
@@ -54689,10 +54941,24 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("options: orchestrate, [single]"), "{text}");
-        assert!(text.contains("permission mode  read-only"), "{text}");
         assert!(
-            !text.contains("api key | read-only"),
+            !text.contains("permission mode  read-only"),
             "the fifth row is the window; later rows scroll into view: {text}"
+        );
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::ReadOnly,
+        );
+        let scrolled = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(
+            scrolled.contains("permission mode  read-only"),
+            "later rows scroll into view: {scrolled}"
+        );
+        assert!(
+            scrolled.contains("options: [default], acceptEdits, bypassPermissions, plan"),
+            "{scrolled}"
         );
 
         let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
@@ -54741,11 +55007,11 @@ mod tests {
             .unwrap_or("")
             .contains("applies to new sessions"));
 
-        handle_key(
+        settings_open_on(
             &mut state,
             &store,
             &engine_command_sender,
-            key(KeyCode::Down),
+            SettingsAction::Bell,
         );
         handle_key(
             &mut state,
@@ -54878,14 +55144,12 @@ mod tests {
         state.detected_background = capability::Background::Dark;
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
-        for _ in 0..3 {
-            handle_key(
-                &mut state,
-                &store,
-                &engine_command_sender,
-                key(KeyCode::Down),
-            );
-        }
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::Theme,
+        );
         handle_key(
             &mut state,
             &store,
@@ -54922,14 +55186,12 @@ mod tests {
             crate::config::MissedRunPolicy::Coalesce
         );
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
-        for _ in 0..2 {
-            handle_key(
-                &mut state,
-                &store,
-                &engine_command_sender,
-                key(KeyCode::Down),
-            );
-        }
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::ScheduleMissedRun,
+        );
         handle_key(
             &mut state,
             &store,
@@ -55035,14 +55297,12 @@ mod tests {
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
 
-        for _ in 0..4 {
-            handle_key(
-                &mut state,
-                &store,
-                &engine_command_sender,
-                key(KeyCode::Down),
-            );
-        }
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::ReadOnly,
+        );
         handle_key(
             &mut state,
             &store,
@@ -68605,6 +68865,395 @@ JSON
     }
 
     #[test]
+    fn composer_enter_action_follows_the_configured_send_shortcut() {
+        use ComposerEnter::{Newline, Send};
+        let shift = KeyModifiers::SHIFT;
+        let ctrl = KeyModifiers::CONTROL;
+        let alt = KeyModifiers::ALT;
+        let super_key = KeyModifiers::SUPER;
+        for (shortcut, modifiers, multiline, expected) in [
+            (SendShortcut::Enter, KeyModifiers::empty(), false, Send),
+            (SendShortcut::Enter, KeyModifiers::empty(), true, Send),
+            (SendShortcut::Enter, shift, false, Newline),
+            (SendShortcut::Enter, alt, false, Newline),
+            (SendShortcut::Enter, ctrl, false, Send),
+            (SendShortcut::Enter, ctrl | shift, false, Newline),
+            (SendShortcut::Enter, super_key, false, Send),
+            (
+                SendShortcut::CtrlEnter,
+                KeyModifiers::empty(),
+                false,
+                Newline,
+            ),
+            (
+                SendShortcut::CtrlEnter,
+                KeyModifiers::empty(),
+                true,
+                Newline,
+            ),
+            (SendShortcut::CtrlEnter, ctrl, false, Send),
+            (SendShortcut::CtrlEnter, ctrl, true, Send),
+            (SendShortcut::CtrlEnter, shift, false, Newline),
+            (SendShortcut::CtrlEnter, alt, false, Newline),
+            (
+                SendShortcut::ShiftEnter,
+                KeyModifiers::empty(),
+                false,
+                Newline,
+            ),
+            (SendShortcut::ShiftEnter, shift, false, Send),
+            (SendShortcut::ShiftEnter, ctrl, false, Send),
+            (SendShortcut::ShiftEnter, ctrl | shift, false, Newline),
+            (SendShortcut::ShiftEnter, alt, false, Newline),
+            (
+                SendShortcut::CtrlEnterMultiline,
+                KeyModifiers::empty(),
+                false,
+                Send,
+            ),
+            (
+                SendShortcut::CtrlEnterMultiline,
+                KeyModifiers::empty(),
+                true,
+                Newline,
+            ),
+            (SendShortcut::CtrlEnterMultiline, ctrl, true, Send),
+            (SendShortcut::CtrlEnterMultiline, shift, false, Newline),
+        ] {
+            assert_eq!(
+                composer_enter_action(shortcut, modifiers, multiline),
+                expected,
+                "{} {modifiers:?} multiline {multiline}",
+                shortcut.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn send_shortcut_ctrl_enter_makes_enter_add_a_line_and_ctrl_enter_send() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"sendShortcut":"ctrl-enter"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        state.set_input("first".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "first\n");
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "plain enter must add a line, not send"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input, "");
+        match engine_command_receiver.try_recv().expect("submit command") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "first"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn send_shortcut_shift_enter_makes_shift_enter_send_and_enter_add_a_line() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"sendShortcut":"shift-enter"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        state.set_input("first".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "first\n");
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "plain enter must add a line under shift-enter"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::SHIFT),
+        );
+        assert_eq!(state.input, "");
+        match engine_command_receiver.try_recv().expect("submit command") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "first"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn send_shortcut_ctrl_enter_multiline_sends_one_line_and_needs_the_chord_after_a_break() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"sendShortcut":"ctrl-enter-multiline"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        state.set_input("one line".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "");
+        match engine_command_receiver.try_recv().expect("one-line submit") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "one line"),
+            _ => panic!("expected a submit command"),
+        }
+
+        state.running = false;
+        state.submit_pending = false;
+        state.set_input("line one".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::SHIFT),
+        );
+        state.set_input(format!("{}line two", state.input));
+        assert_eq!(state.input, "line one\nline two");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "line one\nline two\n");
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "plain enter adds a line once the draft holds a break"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input, "");
+        match engine_command_receiver
+            .try_recv()
+            .expect("multiline submit")
+        {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "line one\nline two"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn send_shortcut_ctrl_enter_sends_the_queue_from_an_empty_composer() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"sendShortcut":"ctrl-enter"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        enqueue_message(&mut state, &store, "queued follow-up".into());
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "\n", "plain enter adds a line");
+        assert!(engine_command_receiver.try_recv().is_err());
+
+        state.set_input(String::new());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::CONTROL),
+        );
+        match engine_command_receiver.try_recv().expect("queue drain") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "queued follow-up"),
+            _ => panic!("expected a submit command"),
+        }
+        assert!(state.queued_messages.is_empty());
+    }
+
+    #[test]
+    fn send_shortcut_enter_still_accepts_a_completion_and_the_chord_still_sends() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"sendShortcut":"ctrl-enter"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        state.set_input("/swi".into());
+        assert!(!suggestions_for(&state).is_empty());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(
+            state.input, "/switch ",
+            "plain enter accepts the highlighted completion in every send mode"
+        );
+        assert!(engine_command_receiver.try_recv().is_err());
+
+        state.set_input("/swi".into());
+        assert!(!suggestions_for(&state).is_empty());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Enter, KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input, "");
+        assert!(
+            matches!(state.overlay, Overlay::HarnessCommandConfirm { .. }),
+            "the chord sends the typed text instead of accepting the completion"
+        );
+    }
+
+    #[test]
+    fn settings_picker_sets_the_send_shortcut() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/settings");
+        settings_open_on(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            SettingsAction::SendShortcut,
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Right),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.send_shortcut, SendShortcut::CtrlEnter);
+        assert_eq!(
+            crate::config::send_shortcut(home.path()),
+            SendShortcut::CtrlEnter
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("send shortcut set to ctrl-enter; ctrl+enter sends, shift+enter adds a newline")
+        );
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].target.as_deref(), Some("send_shortcut"));
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("send shortcut: ctrl-enter"), "{text}");
+        assert!(
+            text.contains("options: enter, [ctrl-enter], shift-enter, ctrl-enter-multiline"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn help_summary_names_the_configured_send_chord() {
+        assert!(help_summary(SendShortcut::Enter).contains("shift+enter newline"));
+        assert!(help_summary(SendShortcut::CtrlEnter).contains("ctrl+enter send, enter newline"));
+        assert!(help_summary(SendShortcut::ShiftEnter).contains("shift+enter send, enter newline"));
+        assert!(help_summary(SendShortcut::CtrlEnterMultiline)
+            .contains("enter send one line, ctrl+enter after a break"));
+    }
+
+    #[test]
+    fn send_shortcut_rewrites_the_composer_hints() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"sendShortcut":"ctrl-enter"}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+
+        state.running = true;
+        assert!(composer_hint(&state).unwrap().contains(
+            "ctrl+enter steers the live turn; esc interrupts; shift+enter adds a newline"
+        ));
+        state.running = false;
+
+        state.orchestration_pending = true;
+        assert!(composer_hint(&state)
+            .unwrap()
+            .contains("orchestration running; ctrl+enter queues your message"));
+        state.orchestration_pending = false;
+
+        enqueue_message(&mut state, &store, "later".into());
+        assert!(composer_hint(&state)
+            .unwrap()
+            .contains("ctrl+enter sends the next queued message (1 waiting)"));
+        state.queued_messages.clear();
+
+        state.set_input("!ls".into());
+        assert!(composer_hint(&state).unwrap().contains(
+            "ctrl+enter runs one command in this thread | esc exits | shift+enter newline"
+        ));
+
+        state.set_input("/find ".into());
+        assert_eq!(
+            composer_hint(&state).as_deref(),
+            Some("ctrl+enter runs it; /find <text>")
+        );
+
+        state.set_input(String::new());
+        state.send_shortcut = SendShortcut::ShiftEnter;
+        state.running = true;
+        assert!(composer_hint(&state)
+            .unwrap()
+            .contains("shift+enter steers the live turn; esc interrupts; enter adds a newline"));
+    }
+
+    #[test]
     fn composer_cursor_moves_and_edits_mid_string() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -73536,8 +74185,11 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("locked by Example Corp"));
-        assert_eq!(categories[1].current, 1);
-        assert_eq!(categories[2].current, 1);
+        assert_eq!(settings_current(&categories, SettingsAction::Bell), 1);
+        assert_eq!(
+            settings_current(&categories, SettingsAction::ScheduleMissedRun),
+            1
+        );
 
         let error = write_global_setting(
             &mut state,
@@ -73584,9 +74236,15 @@ exit 1
         state.policy = Some(policy);
 
         let categories = settings_categories(&state);
-        assert_eq!(categories[0].current, 1);
-        assert_eq!(categories[1].current, 1);
-        assert_eq!(categories[2].current, 1);
+        assert_eq!(
+            settings_current(&categories, SettingsAction::DefaultMode),
+            1
+        );
+        assert_eq!(settings_current(&categories, SettingsAction::Bell), 1);
+        assert_eq!(
+            settings_current(&categories, SettingsAction::ScheduleMissedRun),
+            1
+        );
         assert!(categories.iter().all(|category| category.locked.is_none()));
 
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -73613,9 +74271,15 @@ exit 1
         assert_eq!(file.notifications.bell, Some(false));
         assert!(!state.bell_enabled);
         let categories = settings_categories(&state);
-        assert_eq!(categories[0].current, 0);
-        assert_eq!(categories[1].current, 0);
-        assert_eq!(categories[2].current, 0);
+        assert_eq!(
+            settings_current(&categories, SettingsAction::DefaultMode),
+            0
+        );
+        assert_eq!(settings_current(&categories, SettingsAction::Bell), 0);
+        assert_eq!(
+            settings_current(&categories, SettingsAction::ScheduleMissedRun),
+            0
+        );
         handle_command(&mut state, &store, &sender, "/new");
         assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
     }
@@ -91182,7 +91846,7 @@ exit 1
             "the full help is a scrollable overlay, not a notice"
         );
         assert!(state.notice.is_none());
-        let text = help_all_text();
+        let text = help_all_text(SendShortcut::Enter);
         for (name, _) in SLASH_COMMANDS {
             assert!(text.contains(name), "missing {name} from /help all");
         }
@@ -91196,17 +91860,41 @@ exit 1
             text.contains("enter on an empty composer sends the next queued message"),
             "{text}"
         );
+        for shortcut in [
+            SendShortcut::Enter,
+            SendShortcut::CtrlEnter,
+            SendShortcut::ShiftEnter,
+            SendShortcut::CtrlEnterMultiline,
+        ] {
+            let text = help_all_text(shortcut);
+            assert!(
+                text.contains(help_newline_line(shortcut)),
+                "missing the newline line for {}: {text}",
+                shortcut.as_str()
+            );
+        }
+        assert!(help_all_text(SendShortcut::CtrlEnter).contains("ctrl+enter sends"));
+        assert!(help_all_text(SendShortcut::ShiftEnter).contains("shift+enter sends"));
+        assert!(help_all_text(SendShortcut::CtrlEnterMultiline)
+            .contains("ctrl+enter sends after a line break"));
     }
 
     #[test]
     fn help_wraps_long_lines_at_word_boundaries() {
         for width in [40usize, 56, 72] {
-            for line in help_lines() {
-                for row in wrap_help_line(line, width) {
-                    assert!(
-                        row.chars().count() <= width || row.split_whitespace().count() == 1,
-                        "width {width} row overflows: {row:?}"
-                    );
+            for shortcut in [
+                SendShortcut::Enter,
+                SendShortcut::CtrlEnter,
+                SendShortcut::ShiftEnter,
+                SendShortcut::CtrlEnterMultiline,
+            ] {
+                for line in help_lines(shortcut) {
+                    for row in wrap_help_line(line, width) {
+                        assert!(
+                            row.chars().count() <= width || row.split_whitespace().count() == 1,
+                            "width {width} row overflows: {row:?}"
+                        );
+                    }
                 }
             }
         }

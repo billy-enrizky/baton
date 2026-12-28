@@ -315,6 +315,7 @@ fn resolve_config_precedence() {
         home.path(),
         &baton::config::BatonConfigFile {
             theme: None,
+            send_shortcut: None,
             notifications: Default::default(),
             terminal: Default::default(),
             schedule: Default::default(),

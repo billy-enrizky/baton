@@ -2246,6 +2246,7 @@ fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo>
         windows: Vec::new(),
         spend: rate_limit_spend(value),
         local_usage: None,
+        reset_credits: None,
         reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     (info.primary.is_some()
@@ -2301,15 +2302,73 @@ fn account_usage_response_info(response: &Value) -> Option<crate::types::Account
     .then_some(info)
 }
 
+/// Banked reset credits from an `account/rateLimits/read` response. The list
+/// can be capped by the backend, so `availableCount` is authoritative and the
+/// earliest expiry comes from the available rows that are present.
+fn rate_limit_reset_credits(value: &Value) -> Option<crate::types::RateLimitResetCredits> {
+    let summary = value.get("rateLimitResetCredits")?;
+    if summary.is_null() {
+        return None;
+    }
+    let available_count = summary
+        .get("availableCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let next_expires_at = summary
+        .get("credits")
+        .and_then(Value::as_array)
+        .and_then(|credits| {
+            credits
+                .iter()
+                .filter(|credit| {
+                    credit.get("status").and_then(Value::as_str) == Some("available")
+                })
+                .filter_map(|credit| credit.get("expiresAt").and_then(Value::as_i64))
+                .filter(|stamp| *stamp > 0)
+                .min()
+        });
+    Some(crate::types::RateLimitResetCredits {
+        available_count,
+        next_expires_at,
+    })
+}
+
 /// The read response carries both a default snapshot and per-limit snapshots.
 /// Prefer the `codex` limit when present, then fall back to the default.
 fn rate_limit_response_info(response: &Value) -> Option<crate::types::RateLimitInfo> {
-    rate_limit_info(
+    let reset_credits = rate_limit_reset_credits(response);
+    let mut info = rate_limit_info(
         response
             .get("rateLimitsByLimitId")
             .and_then(|limits| limits.get("codex")),
     )
-    .or_else(|| rate_limit_info(response.get("rateLimits")))
+    .or_else(|| rate_limit_info(response.get("rateLimits")));
+    if info.is_none() {
+        if !reset_credits
+            .as_ref()
+            .is_some_and(|credits| credits.available_count > 0)
+        {
+            return None;
+        }
+        info = Some(crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            reset_credits: None,
+            local_usage: None,
+            reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        });
+    }
+    let mut info = info?;
+    if info.reset_credits.is_none() {
+        info.reset_credits = reset_credits;
+    }
+    Some(info)
 }
 
 #[cfg(test)]
@@ -2515,6 +2574,50 @@ mod rate_limit_tests {
         assert!(rate_limit_info(Some(&serde_json::json!({}))).is_none());
         let unknown = serde_json::json!({"primary": {"windowDurationMins": 300}});
         assert!(rate_limit_info(Some(&unknown)).is_none());
+    }
+
+    #[test]
+    fn rate_limit_response_reads_banked_reset_credits() {
+        let response = serde_json::json!({
+            "rateLimits": { "planType": "plus" },
+            "rateLimitsByLimitId": { "codex": { "planType": "plus", "primary": { "usedPercent": 100 } } },
+            "rateLimitResetCredits": {
+                "availableCount": 2,
+                "credits": [
+                    {"id": "a", "status": "available", "expiresAt": 1_767_003_600},
+                    {"id": "b", "status": "redeemed", "expiresAt": 1_767_000_000},
+                    {"id": "c", "status": "available", "expiresAt": 1_767_007_200}
+                ]
+            }
+        });
+        let info = rate_limit_response_info(&response).expect("parsed");
+        let credits = info.reset_credits.expect("reset credits");
+        assert_eq!(credits.available_count, 2);
+        assert_eq!(credits.next_expires_at, Some(1_767_003_600));
+    }
+
+    #[test]
+    fn a_reset_credit_summary_without_an_available_expiry_keeps_no_expiry() {
+        let response = serde_json::json!({
+            "rateLimits": {},
+            "rateLimitResetCredits": {
+                "availableCount": 1,
+                "credits": [{"id": "a", "status": "redeemed", "expiresAt": 1_767_000_000}]
+            }
+        });
+        let info = rate_limit_response_info(&response).expect("reset credits count");
+        let credits = info.reset_credits.expect("reset credits");
+        assert_eq!(credits.available_count, 1);
+        assert_eq!(credits.next_expires_at, None);
+    }
+
+    #[test]
+    fn an_empty_reset_credit_summary_without_a_snapshot_is_ignored() {
+        let response = serde_json::json!({
+            "rateLimits": {},
+            "rateLimitResetCredits": { "availableCount": 0, "credits": [] }
+        });
+        assert!(rate_limit_response_info(&response).is_none());
     }
 
     #[test]

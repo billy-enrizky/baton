@@ -693,6 +693,7 @@ mod tests {
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: stamp(0),
         }
     }

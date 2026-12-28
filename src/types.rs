@@ -449,6 +449,15 @@ pub struct RateLimitSpend {
     pub reached: Option<bool>,
 }
 
+/// Banked reset credits a provider offers for early limit recovery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RateLimitResetCredits {
+    pub available_count: i64,
+    /// Unix seconds when the next available credit expires, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_expires_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RateLimitInfo {
     pub plan_type: Option<String>,
@@ -463,6 +472,9 @@ pub struct RateLimitInfo {
     /// Gateway or workspace spend control, when the provider reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<RateLimitSpend>,
+    /// Banked reset credits. An older stored snapshot reads as None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<RateLimitResetCredits>,
     /// Local token and cost totals for a harness that exposes no account
     /// quota. An older stored snapshot reads as None.
     #[serde(default, skip_serializing_if = "Option::is_none")]

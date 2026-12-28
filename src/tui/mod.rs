@@ -6405,6 +6405,14 @@ fn apply_engine_event(
             let current_profile = profile == current.profile;
             match (info, error) {
                 (Some(info), _) => {
+                    let mut info = *info;
+                    preserve_reset_credits_for_binding(
+                        state,
+                        provider,
+                        profile.as_deref(),
+                        codex_profile_digest.as_deref(),
+                        &mut info,
+                    );
                     if let Ok(guard) = state.store.lock() {
                         let _ = guard.save_rate_limits_for(
                             provider,
@@ -6430,12 +6438,12 @@ fn apply_engine_event(
                         state.live_rate_limits.insert(
                             crate::types::ProviderKey::from(provider),
                             LiveRateLimit {
-                                info: (*info).clone(),
+                                info: info.clone(),
                                 profile: profile.clone(),
                                 codex_profile_digest: codex_profile_digest.clone(),
                             },
                         );
-                        state.rate_limits.insert(provider, *info);
+                        state.rate_limits.insert(provider, info);
                         state.limits_error = None;
                     }
                 }
@@ -8852,7 +8860,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             profile,
             codex_profile_digest,
         } => {
-            let info = *info;
+            let mut info = *info;
             if key.builtin() == Some(provider) {
                 let profile = match profile {
                     TurnProfileSnapshot::Unspecified => {
@@ -8861,6 +8869,13 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                     TurnProfileSnapshot::ProviderEntry => None,
                     TurnProfileSnapshot::Named(name) => Some(name.clone()),
                 };
+                preserve_reset_credits_for_binding(
+                    state,
+                    provider,
+                    profile.as_deref(),
+                    codex_profile_digest.as_deref(),
+                    &mut info,
+                );
                 if let Ok(guard) = state.store.lock() {
                     let _ = guard.save_rate_limits_for(
                         provider,
@@ -9363,7 +9378,14 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                         TurnProfileSnapshot::ProviderEntry => None,
                         TurnProfileSnapshot::Named(name) => Some(name.clone()),
                     };
-                    let info = info.as_ref().clone();
+                    let mut info = info.as_ref().clone();
+                    preserve_reset_credits_for_binding(
+                        state,
+                        *provider,
+                        profile.as_deref(),
+                        codex_profile_digest.as_deref(),
+                        &mut info,
+                    );
                     // A background turn's snapshot is as durable as the open
                     // thread's: persist the row with its binding digest before
                     // recording the cooldown.
@@ -9374,14 +9396,19 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                             &info,
                         );
                     }
-                    state.live_rate_limits.insert(
-                        key.clone(),
-                        LiveRateLimit {
-                            info: info.clone(),
-                            profile: profile.clone(),
-                            codex_profile_digest: codex_profile_digest.clone(),
-                        },
-                    );
+                    let current = fresh_thread_provider_config(state, *provider);
+                    let matches_open_thread = profile == current.profile
+                        && codex_profile_digest.as_deref() == current.model_cache_tag();
+                    if matches_open_thread {
+                        state.live_rate_limits.insert(
+                            key.clone(),
+                            LiveRateLimit {
+                                info: info.clone(),
+                                profile: profile.clone(),
+                                codex_profile_digest: codex_profile_digest.clone(),
+                            },
+                        );
+                    }
                     record_profile_cooldown(
                         state,
                         *provider,
@@ -12036,6 +12063,15 @@ fn rate_limit_outline(state: &TuiState) -> String {
     } else if let Some(balance) = info.credits_balance.as_deref() {
         parts.push(format!("credits {balance}"));
     }
+    if let Some(credits) = info.reset_credits.as_ref() {
+        if credits.available_count > 0 {
+            parts.push(format!(
+                "{} {}",
+                credits.available_count,
+                reset_credits_label(credits.available_count)
+            ));
+        }
+    }
     if let Some(spend) = info.spend.as_ref() {
         parts.push(rate_limit_spend_outline(spend));
     }
@@ -12135,6 +12171,29 @@ fn earliest_rate_limit_reset(
     earliest
 }
 
+/// A sparse rate-limit update may omit the banked reset-credit summary. Keep
+/// the previous summary only when the update is for the same provider binding,
+/// so another profile or native Codex binding never inherits it.
+fn preserve_reset_credits_for_binding(
+    state: &TuiState,
+    provider: ProviderId,
+    profile: Option<&str>,
+    codex_profile_digest: Option<&str>,
+    info: &mut crate::types::RateLimitInfo,
+) {
+    if info.reset_credits.is_some() {
+        return;
+    }
+    info.reset_credits = state
+        .live_rate_limits
+        .get(&crate::types::ProviderKey::from(provider))
+        .filter(|entry| {
+            entry.profile.as_deref() == profile
+                && entry.codex_profile_digest.as_deref() == codex_profile_digest
+        })
+        .and_then(|entry| entry.info.reset_credits.clone());
+}
+
 fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let now = chrono::Utc::now();
     let mut ordered = vec![state.thread.current_provider];
@@ -12200,6 +12259,11 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
             lines.push("  credits: unlimited".into());
         } else if let Some(balance) = info.credits_balance.as_deref() {
             lines.push(format!("  credits: {balance}"));
+        }
+        if let Some(credits) = info.reset_credits.as_ref() {
+            if credits.available_count > 0 {
+                lines.push(format!("  {}", rate_limit_reset_credits_line(credits, now)));
+            }
         }
         if let Some(spend) = info.spend.as_ref() {
             lines.push(format!("  {}", rate_limit_spend_line(spend, now)));
@@ -12299,6 +12363,35 @@ fn note_spend_warning(
             spend.remaining_percent.clamp(0, 100)
         )
     });
+}
+
+fn reset_credits_label(available_count: i64) -> &'static str {
+    if available_count == 1 {
+        "reset credit banked"
+    } else {
+        "reset credits banked"
+    }
+}
+
+fn rate_limit_reset_credits_line(
+    credits: &crate::types::RateLimitResetCredits,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let mut line = format!(
+        "{} {}",
+        credits.available_count,
+        reset_credits_label(credits.available_count)
+    );
+    if let Some(stamp) = credits
+        .next_expires_at
+        .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
+    {
+        line.push_str(&format!(
+            ", next expires {}",
+            crate::snooze::wake_label(stamp, now)
+        ));
+    }
+    line
 }
 
 fn rate_limit_spend_unit(unit: &str) -> &str {
@@ -71908,6 +72001,7 @@ JSON
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: "2026-12-06T00:00:00.000Z".to_string(),
         }
     }
@@ -77061,6 +77155,7 @@ exit 1
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -77079,6 +77174,7 @@ exit 1
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -77100,6 +77196,7 @@ exit 1
                 reached: Some(false),
             }),
             local_usage: None,
+            reset_credits: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -77131,6 +77228,7 @@ exit 1
             ],
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -77154,6 +77252,7 @@ exit 1
                 cache_write_tokens: 0,
                 total_cost: "$0.00".into(),
             }),
+            reset_credits: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -77250,6 +77349,7 @@ exit 1
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: chrono::Utc::now().to_rfc3339(),
         }
     }
@@ -77708,6 +77808,7 @@ exit 1
                 windows: Vec::new(),
                 spend: None,
                 local_usage: None,
+                reset_credits: None,
                 reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             },
         );
@@ -78025,6 +78126,351 @@ exit 1
                 .iter()
                 .any(|line| line.contains("account auth required")),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn limits_report_names_banked_reset_credits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let reset = chrono::Utc::now().timestamp() + 3600;
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: Some(reset),
+        });
+        state.rate_limits.insert(ProviderId::Codex, info);
+        let lines = rate_limit_lines(&state);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("2 reset credits banked")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("next expires")),
+            "{lines:?}"
+        );
+        let outline = rate_limit_outline(&state);
+        assert!(outline.contains("2 reset credits banked"), "{outline}");
+    }
+
+    #[test]
+    fn a_rate_limit_update_without_reset_credits_keeps_the_banked_count() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let reset = chrono::Utc::now().timestamp() + 3600;
+        let mut first = codex_rate_limits();
+        first.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: Some(reset),
+        });
+        for info in [first, codex_rate_limits()] {
+            apply_turn_event(
+                &mut state,
+                TurnEvent::RateLimits {
+                    provider: ProviderId::Codex,
+                    key: ProviderId::Codex.into(),
+                    info: Box::new(info),
+                    profile: TurnProfileSnapshot::Unspecified,
+                    codex_profile_digest: None,
+                },
+            );
+        }
+        let credits = state.rate_limits[&ProviderId::Codex]
+            .reset_credits
+            .as_ref()
+            .expect("kept");
+        assert_eq!(credits.available_count, 1);
+        assert_eq!(credits.next_expires_at, Some(reset));
+        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        assert_eq!(
+            stored[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .expect("persisted")
+                .available_count,
+            1
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_update_for_another_profile_does_not_inherit_reset_credits() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let reset = chrono::Utc::now().timestamp() + 3600;
+        let mut work = codex_rate_limits();
+        work.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: Some(reset),
+        });
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(work),
+                profile: TurnProfileSnapshot::Named("work".to_string()),
+                codex_profile_digest: None,
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(codex_rate_limits()),
+                profile: TurnProfileSnapshot::Named("personal".to_string()),
+                codex_profile_digest: None,
+            },
+        );
+        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        assert!(
+            stored[&ProviderId::Codex].reset_credits.is_none(),
+            "another profile must not persist the open profile's banked credits"
+        );
+        assert_eq!(
+            state.rate_limits[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(2),
+            "the open profile keeps its own credits"
+        );
+        let live = &state.live_rate_limits[&ProviderId::Codex.into()];
+        assert_eq!(live.profile.as_deref(), Some("work"));
+        assert_eq!(
+            live.info
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_update_for_another_codex_profile_digest_does_not_inherit_reset_credits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let reset = chrono::Utc::now().timestamp() + 3600;
+        let mut open = codex_rate_limits();
+        open.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 3,
+            next_expires_at: Some(reset),
+        });
+        state.rate_limits.insert(ProviderId::Codex, open.clone());
+        state.live_rate_limits.insert(
+            ProviderId::Codex.into(),
+            LiveRateLimit {
+                info: open,
+                profile: None,
+                codex_profile_digest: Some("digest-a".to_string()),
+            },
+        );
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(codex_rate_limits()),
+                profile: TurnProfileSnapshot::Unspecified,
+                codex_profile_digest: Some("digest-a".to_string()),
+            },
+        );
+        let stored = store
+            .lock()
+            .unwrap()
+            .load_rate_limits_matching(|_| Some("digest-a".to_string()))
+            .unwrap();
+        assert_eq!(
+            stored[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(3),
+            "a sparse update for the same digest keeps its banked credits"
+        );
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(codex_rate_limits()),
+                profile: TurnProfileSnapshot::Unspecified,
+                codex_profile_digest: Some("digest-b".to_string()),
+            },
+        );
+        let stored = store
+            .lock()
+            .unwrap()
+            .load_rate_limits_matching(|_| Some("digest-b".to_string()))
+            .unwrap();
+        assert!(
+            stored[&ProviderId::Codex].reset_credits.is_none(),
+            "another digest must not persist the open binding's banked credits"
+        );
+        let live = &state.live_rate_limits[&ProviderId::Codex.into()];
+        assert_eq!(live.codex_profile_digest.as_deref(), Some("digest-a"));
+        assert_eq!(
+            live.info
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(3),
+            "another digest must not replace the open binding's credits"
+        );
+        assert_eq!(
+            state.rate_limits[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(3),
+            "the displayed binding keeps its credits"
+        );
+    }
+
+    #[test]
+    fn a_limits_read_for_another_profile_does_not_inherit_reset_credits() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.limits_request_id = 7;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let now = chrono::Utc::now().timestamp();
+        let mut open = codex_rate_limits();
+        open.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: Some(now + 1800),
+        });
+        state.rate_limits.insert(ProviderId::Codex, open.clone());
+        state.live_rate_limits.insert(
+            ProviderId::Codex.into(),
+            LiveRateLimit {
+                info: open,
+                profile: Some("work".to_string()),
+                codex_profile_digest: None,
+            },
+        );
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: 7,
+                profile: Some("personal".to_string()),
+                codex_profile_digest: None,
+                info: Some(Box::new(codex_rate_limits())),
+                error: None,
+            },
+            &sender,
+        );
+
+        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        assert!(
+            stored[&ProviderId::Codex].reset_credits.is_none(),
+            "another queried profile must not persist the open profile's banked credits"
+        );
+        assert_eq!(
+            state.rate_limits[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1),
+            "the open thread keeps its own credits"
+        );
+    }
+
+    #[test]
+    fn a_background_rate_limit_update_for_another_profile_keeps_the_open_binding() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&other.id, ProviderId::Codex, "personal")
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let mut open = codex_rate_limits();
+        open.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: Some(now + 3600),
+        });
+        state.live_rate_limits.insert(
+            ProviderId::Codex.into(),
+            LiveRateLimit {
+                info: open.clone(),
+                profile: Some("work".to_string()),
+                codex_profile_digest: None,
+            },
+        );
+        state.rate_limits.insert(ProviderId::Codex, open);
+
+        apply_turn_event_for_thread(
+            &mut state,
+            other.id.clone(),
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
+                info: Box::new(codex_rate_limits()),
+                profile: TurnProfileSnapshot::Named("personal".to_string()),
+                codex_profile_digest: None,
+            },
+        );
+
+        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        assert!(
+            stored[&ProviderId::Codex].reset_credits.is_none(),
+            "a background profile must not persist the open profile's banked credits"
+        );
+        let live = &state.live_rate_limits[&ProviderId::Codex.into()];
+        assert_eq!(live.profile.as_deref(), Some("work"));
+        assert_eq!(
+            live.info
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1),
+            "a background profile must not replace the open binding's credits"
         );
     }
 
@@ -83665,6 +84111,7 @@ exit 1
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: chrono::Utc::now().to_rfc3339(),
         };
 
@@ -84115,6 +84562,7 @@ exit 1
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         }
     }
@@ -103116,6 +103564,7 @@ exit 1
                     reached: Some(false),
                 }),
                 local_usage: None,
+                reset_credits: None,
                 reported_at: "2026-12-10T00:00:00Z".into(),
             }
         }
@@ -108206,6 +108655,7 @@ exit 1
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: "2026-12-24T03:00:00Z".into(),
         };
         apply_engine_event(

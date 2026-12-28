@@ -98,6 +98,7 @@ impl GrokUsageProbe {
             windows: Vec::new(),
             spend: None,
             local_usage: None,
+            reset_credits: None,
             reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         }))
     }

@@ -28,6 +28,7 @@ FAKE_CODEX = '''#!/usr/bin/env python3
 import json
 import os
 import sys
+import time
 
 if "app-server" not in sys.argv:
     print("codex 0.0.0")
@@ -76,7 +77,25 @@ for line in sys.stdin:
             "result": {
                 "rateLimits": snapshot,
                 "rateLimitsByLimitId": {"codex": snapshot},
-                "rateLimitResetCredits": None,
+                "rateLimitResetCredits": {
+                    "availableCount": 2,
+                    "credits": [
+                        {
+                            "id": "credit-soon",
+                            "resetType": "codexRateLimits",
+                            "status": "available",
+                            "grantedAt": int(time.time()) - 3600,
+                            "expiresAt": int(time.time()) + 7200,
+                        },
+                        {
+                            "id": "credit-used",
+                            "resetType": "codexRateLimits",
+                            "status": "redeemed",
+                            "grantedAt": int(time.time()) - 7200,
+                            "expiresAt": int(time.time()) + 60,
+                        },
+                    ],
+                },
             },
         })
     elif request_id is not None:
@@ -188,6 +207,16 @@ def main() -> int:
         )
         if first is None:
             raise RuntimeError("the first live snapshot did not render")
+        first = wait_for_screen(
+            master,
+            "2 reset credits banked",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
+        if first is None:
+            raise RuntimeError("the banked reset credits did not render")
         pump(master, 0.3, transcript)
         first = screen_text(transcript, args.width, args.height)
         if "refreshing rate limits from codex" in first:
@@ -217,6 +246,16 @@ def main() -> int:
         )
         if second is None:
             raise RuntimeError("the second live snapshot did not render")
+        second = wait_for_screen(
+            master,
+            "2 reset credits banked",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
+        if second is None:
+            raise RuntimeError("the second banked reset credits did not render")
         pump(master, 0.3, transcript)
         second = screen_text(transcript, args.width, args.height)
         (evidence / "second-screen.txt").write_text(second + "\n")

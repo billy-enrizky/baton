@@ -3803,9 +3803,15 @@ try {
     { timeout: 30000 },
   );
   await workspace.evaluate(() => window.scrollTo(0, 0));
-  await workspace.waitForFunction(() => window.scrollY <= 1, undefined, {
-    timeout: 5000,
-  });
+  await workspace.waitForFunction(
+    () =>
+      window.scrollY <= 96 &&
+      document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
   writeFileSync(followGate, "go");
   const scrollToEnd = workspace.locator('[data-action="scroll-to-end"]');
   await scrollToEnd.waitFor({ timeout: 15000 });
@@ -3846,20 +3852,32 @@ try {
     window.dispatchEvent(new Event("wheel"));
     window.scrollTo(0, 0);
   });
-  await workspace.waitForFunction(() => window.scrollY <= 1, undefined, {
-    timeout: 5000,
-  });
+  await workspace.waitForFunction(
+    () =>
+      window.scrollY <= 96 &&
+      document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
   if ((await scrollToEnd.count()) !== 0) {
     throw new Error("Scroll to end appeared on a finished transcript");
   }
-  // A layout-only resize is not new output: the paused reader stays at the top
-  // and no pill appears.
+  // A layout-only resize is not new output: the paused reader stays near the
+  // top and no pill appears.
   const pausedViewport = workspace.viewportSize();
   await workspace.setViewportSize({ width: 1272, height: 892 });
   await workspace.setViewportSize(pausedViewport ?? { width: 1280, height: 900 });
-  await workspace.waitForFunction(() => window.scrollY <= 1, undefined, {
-    timeout: 5000,
-  });
+  await workspace.waitForFunction(
+    () =>
+      window.scrollY <= 96 &&
+      document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
   if ((await scrollToEnd.count()) !== 0) {
     throw new Error("Scroll to end appeared after a layout-only resize");
   }

@@ -11072,7 +11072,11 @@ export function App() {
         onDrop={handleComposerDrop}
       >
         <h2 id="composer-heading">New turn</h2>
-        <div className="transcript__follow" data-transcript-follow>
+        <div
+          className="transcript__follow"
+          data-transcript-follow
+          data-following={followState.following ? "true" : "false"}
+        >
           {showScrollToEnd(followState) ? (
             <button
               type="button"

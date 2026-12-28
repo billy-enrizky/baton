@@ -17,7 +17,7 @@ from pathlib import Path
 EXTENSION_ID = re.compile(r"^[a-p]{32}$")
 
 
-def resolve_extension_id(root: Path) -> str:
+def resolve_extension_id(root: Path, *, required: bool = True) -> str:
     value = os.environ.get("CWS_EXTENSION_ID", "").strip()
     source = "CWS_EXTENSION_ID"
     if not value:
@@ -30,6 +30,8 @@ def resolve_extension_id(root: Path) -> str:
             value = str(payload.get("extensionId") or "").strip()
             source = str(path)
     if not value:
+        if not required:
+            return ""
         raise SystemExit(
             "Chrome Web Store extension id is missing; upload the first draft "
             "to the Web Store, then set the CWS_EXTENSION_ID repository "
@@ -49,8 +51,15 @@ def main() -> int:
         type=Path,
         default=Path(__file__).resolve().parents[1],
     )
+    parser.add_argument(
+        "--optional",
+        action="store_true",
+        help="print nothing and exit 0 when no extension id is configured yet",
+    )
     args = parser.parse_args()
-    print(resolve_extension_id(args.root))
+    extension_id = resolve_extension_id(args.root, required=not args.optional)
+    if extension_id:
+        print(extension_id)
     return 0
 
 

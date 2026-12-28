@@ -123,7 +123,10 @@ jobs:
           CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
         run: |
           set -euo pipefail
-          id=$(python3 scripts/cws_extension_id.py)
+          id=$(python3 scripts/cws_extension_id.py --optional)
+          if [ -z "$id" ]; then
+            echo "Chrome Web Store id is not configured yet; building archives only."
+          fi
           echo "id=$id" >> "$GITHUB_OUTPUT"
       - name: Resolve Chrome Web Store extension id (Windows)
         if: matrix.family == 'windows'
@@ -132,8 +135,9 @@ jobs:
         env:
           CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
         run: |
-          $id = python scripts/cws_extension_id.py
+          $id = python scripts/cws_extension_id.py --optional
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($null -eq $id) { $id = "" }
           "id=$id" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Windows lib test compile
         if: matrix.archive == 'zip'
@@ -166,7 +170,7 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path target/${{ matrix.target }}/release/baton.exe -DestinationPath baton-${{ matrix.target }}.zip -CompressionLevel Optimal
       - name: Build macOS installer
-        if: matrix.family == 'macos'
+        if: matrix.family == 'macos' && steps.cws_unix.outputs.id != ''
         env:
           EXTENSION_ID: ${{ steps.cws_unix.outputs.id }}
           VERSION: ${{ inputs.tag || github.ref_name }}
@@ -178,7 +182,7 @@ jobs:
             --version "$VERSION" \
             --output "${{ matrix.installer }}"
       - name: Build Linux installer
-        if: matrix.family == 'linux'
+        if: matrix.family == 'linux' && steps.cws_unix.outputs.id != ''
         env:
           EXTENSION_ID: ${{ steps.cws_unix.outputs.id }}
           VERSION: ${{ inputs.tag || github.ref_name }}
@@ -190,7 +194,7 @@ jobs:
             --version "$VERSION" \
             --output "${{ matrix.installer }}"
       - name: Build Windows installer
-        if: matrix.family == 'windows'
+        if: matrix.family == 'windows' && steps.cws_windows.outputs.id != ''
         shell: pwsh
         env:
           EXTENSION_ID: ${{ steps.cws_windows.outputs.id }}
@@ -202,13 +206,28 @@ jobs:
             -ExtensionId $env:EXTENSION_ID `
             -Version $env:VERSION `
             -Output "${{ matrix.installer }}"
+      - name: Stage release assets
+        if: matrix.family != 'windows'
+        run: |
+          mkdir -p release-assets
+          cp "baton-${{ matrix.target }}.${{ matrix.archive }}" release-assets/
+          if [ -f "${{ matrix.installer }}" ]; then
+            cp "${{ matrix.installer }}" release-assets/
+          fi
+      - name: Stage release assets (Windows)
+        if: matrix.family == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "baton-${{ matrix.target }}.${{ matrix.archive }}" release-assets/
+          if (Test-Path "${{ matrix.installer }}") {
+            Copy-Item "${{ matrix.installer }}" release-assets/
+          }
       - name: Upload release asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: baton-${{ matrix.target }}
-          path: |
-            baton-${{ matrix.target }}.${{ matrix.archive }}
-            ${{ matrix.installer }}
+          path: release-assets/*
           if-no-files-found: error
 
   publish:
@@ -248,17 +267,44 @@ jobs:
             Baton-macOS-x64.pkg
             Baton-Windows-x64.msi
           )
-          assets=("${archives[@]}" "${installers[@]}" update-manifest.json SHA256SUMS)
+          present_installers=()
+          for asset in "${installers[@]}"; do
+            if [ -f "dist/$asset" ]; then
+              present_installers+=("$asset")
+            fi
+          done
+          if [ "${#present_installers[@]}" -eq 0 ]; then
+            echo "No Chrome Web Store id is configured; publishing archives without helper installers."
+            release_installers=()
+          elif [ "${#present_installers[@]}" -eq "${#installers[@]}" ]; then
+            release_installers=("${present_installers[@]}")
+          else
+            echo "partial helper installer set: ${present_installers[*]}" >&2
+            exit 1
+          fi
+          assets=("${archives[@]}" update-manifest.json SHA256SUMS)
+          if [ "${#release_installers[@]}" -gt 0 ]; then
+            assets=("${archives[@]}" "${release_installers[@]}" update-manifest.json SHA256SUMS)
+          fi
           expected=$(printf '%s\n' "${assets[@]}" | sort)
-          for asset in "${archives[@]}" "${installers[@]}"; do
+          for asset in "${archives[@]}"; do
             test -f "dist/$asset" || {
               echo "missing release asset: $asset" >&2
               exit 1
             }
           done
+          if [ "${#release_installers[@]}" -gt 0 ]; then
+            for asset in "${release_installers[@]}"; do
+              test -f "dist/$asset" || {
+                echo "missing release asset: $asset" >&2
+                exit 1
+              }
+            done
+          fi
+          before_manifest=$((${#archives[@]} + ${#release_installers[@]}))
           count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')
-          test "$count" -eq 10 || {
-            echo "expected 10 release assets before manifest and checksums, found $count" >&2
+          test "$count" -eq "$before_manifest" || {
+            echo "expected $before_manifest release assets before manifest and checksums, found $count" >&2
             exit 1
           }
           python3 scripts/write_update_manifest.py --dist dist --tag "$TAG" --repo "$GH_REPO"
@@ -268,7 +314,11 @@ jobs:
           }
           (
             cd dist
-            sha256sum "${archives[@]}" "${installers[@]}" update-manifest.json > SHA256SUMS
+            if [ "${#release_installers[@]}" -gt 0 ]; then
+              sha256sum "${archives[@]}" "${release_installers[@]}" update-manifest.json > SHA256SUMS
+            else
+              sha256sum "${archives[@]}" update-manifest.json > SHA256SUMS
+            fi
             sha256sum -c SHA256SUMS
             cat SHA256SUMS
           )
@@ -298,7 +348,7 @@ jobs:
           gh release upload "$TAG" dist/* --clobber
           actual=$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)
           test "$actual" = "$expected" || {
-            echo "release asset set does not match the expected twelve files" >&2
+            echo "release asset set does not match the expected ${#assets[@]} files" >&2
             printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
             exit 1
           }

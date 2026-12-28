@@ -4,8 +4,9 @@
 Checks, for one tag:
 - the tag exists, is annotated, and its commit is on origin/main;
 - Cargo.toml at the tag names the tag's version;
-- the GitHub release exists with every platform archive, installer, the update
-  manifest, and SHA256SUMS;
+- the GitHub release exists with every platform archive, the update manifest,
+  and SHA256SUMS, plus either the complete helper installer set or none
+  (archives-only releases are valid until a Chrome Web Store id is configured);
 - each asset's API digest matches the SHA256SUMS entry;
 - the update manifest names the tag and each archive's digest;
 - optionally, the Homebrew tap formula names the tag with the same digests;
@@ -44,7 +45,6 @@ UPDATE_TARGETS = {
     "x86_64-unknown-linux-gnu": "baton-x86_64-unknown-linux-gnu.tar.gz",
     "x86_64-pc-windows-msvc": "baton-x86_64-pc-windows-msvc.zip",
 }
-RELEASE_ASSETS = PLATFORMS + INSTALLERS + [UPDATE_MANIFEST]
 # Homebrew serves the macOS and Linux archives; the Windows zip and the
 # installers have no formula.
 TAP_PLATFORMS = [name for name in PLATFORMS if not name.endswith(".zip")]
@@ -133,7 +133,19 @@ def main() -> int:
         record("release_not_draft", payload.get("isDraft") is False)
         for asset in payload.get("assets", []):
             digests[asset["name"]] = (asset.get("digest") or "").removeprefix("sha256:")
-        missing = [name for name in RELEASE_ASSETS + ["SHA256SUMS"] if name not in digests]
+        present_installers = [name for name in INSTALLERS if name in digests]
+        installer_set_ok = len(present_installers) in (0, len(INSTALLERS))
+        record(
+            "installer_set_complete_or_absent",
+            installer_set_ok,
+            ", ".join(present_installers) if present_installers else "archives only",
+        )
+        required_assets = (
+            PLATFORMS
+            + (INSTALLERS if present_installers else [])
+            + [UPDATE_MANIFEST]
+        )
+        missing = [name for name in required_assets + ["SHA256SUMS"] if name not in digests]
         record("release_has_every_asset", not missing, ", ".join(missing))
         sums = release_file(args.tag, args.repo, "SHA256SUMS")
         entries: dict[str, str] = {}
@@ -143,8 +155,8 @@ def main() -> int:
                 entries[parts[1]] = parts[0]
         record(
             "sha256sums_covers_every_asset",
-            all(name in entries for name in RELEASE_ASSETS),
-            ", ".join(name for name in RELEASE_ASSETS if name not in entries),
+            all(name in entries for name in required_assets),
+            ", ".join(name for name in required_assets if name not in entries),
         )
         record(
             "sha256sums_matches_api_digests",

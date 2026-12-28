@@ -1745,6 +1745,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn find_executable_requires_the_execute_bit() {
         use std::os::unix::fs::PermissionsExt;

@@ -245,6 +245,11 @@ jobs:
       TAG: ${{ inputs.tag || github.ref_name }}
       GUARD_SHA: ${{ needs.guard.outputs.sha }}
     steps:
+      - name: Checkout guarded commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.guard.outputs.sha }}
+          persist-credentials: false
       - name: Download release assets
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:

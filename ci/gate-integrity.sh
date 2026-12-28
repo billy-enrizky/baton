@@ -46,4 +46,37 @@ if [[ -f ci/selftest.sh ]]; then
   done < <(grep -oE 'fixtures/check-ci/[A-Za-z0-9._-]+\.(yml|expected)' ci/selftest.sh | sort -u)
 fi
 
+# A workflow job that runs a repository script must check out the repository
+# first. The release publish job called scripts/write_update_manifest.py with
+# no checkout, so every build target passed and the publish failed after the
+# upload.
+if [[ -d .github/workflows ]] && command -v ruby >/dev/null 2>&1; then
+  if ! workflows=$(ruby -ryaml - <<'RUBY'
+    problems = []
+    Dir.glob(".github/workflows/*.yml").sort.each do |file|
+      document = YAML.load_file(file)
+      jobs = document.is_a?(Hash) ? document["jobs"] : nil
+      next unless jobs.is_a?(Hash)
+      jobs.each do |name, job|
+        next unless job.is_a?(Hash)
+        checked_out = false
+        Array(job["steps"]).each do |step|
+          next unless step.is_a?(Hash)
+          checked_out = true if step["uses"].to_s.start_with?("actions/checkout@")
+          next if checked_out
+          run = step["run"].to_s
+          next unless run.match?(/(?:^|[\s;&|])(?:\.\/)?(?:python3?|bash|sh|node)\s+(?:\.\/)?(?:scripts|ci)\//)
+          problems << "#{file} job #{name}"
+          break
+        end
+      end
+    end
+    puts problems
+    exit(problems.empty? ? 0 : 1)
+  RUBY
+  ); then
+    fail "GI008 a workflow job runs a repository script before any checkout: $workflows"
+  fi
+fi
+
 echo "gate integrity passed"

@@ -17,6 +17,7 @@ import {
   buildSaveArgs,
   buildSetupDraft,
   defaultEndpoint,
+  isInstallPlan,
   prerequisiteNotice,
   providerLabel,
   readyHarness,
@@ -87,11 +88,13 @@ export function ProviderSetup({
   const [storage, setStorage] = useState<string | null>(null);
   const [models, setModels] = useState<string[]>([]);
   const [job, setJob] = useState<OnboardingJob | null>(null);
+  const [savedForInstall, setSavedForInstall] = useState<string | null>(null);
   const [plan, setPlan] = useState<HarnessInstallPlan | null>(null);
   const [customRegion, setCustomRegion] = useState(false);
   const [customAwsProfile, setCustomAwsProfile] = useState(false);
   const mounted = useRef(true);
   const pollToken = useRef(0);
+  const planToken = useRef(0);
 
   const ready = readyHarness(harnesses, profiles);
   const busy = busyAction !== null;
@@ -131,13 +134,30 @@ export function ProviderSetup({
     setDraft((current) => ({ ...current, ...patch }));
   }
 
-  async function refreshPlan(provider: string) {
+  async function refreshPlan(provider: string): Promise<HarnessInstallPlan | null> {
+    const token = ++planToken.current;
     try {
       const next = await request<HarnessInstallPlan>("harness-install-plan", { provider });
-      if (mounted.current) setPlan(next);
+      const valid = isInstallPlan(next) ? next : null;
+      if (mounted.current && token === planToken.current) setPlan(valid);
+      return valid;
     } catch {
       // The sign-in button still works when the install plan cannot be read.
+      if (mounted.current && token === planToken.current) setPlan(null);
+      return null;
     }
+  }
+
+  function backToMethods() {
+    pollToken.current += 1;
+    planToken.current += 1;
+    setMethod(null);
+    setFeedback(null);
+    setStorage(null);
+    setModels([]);
+    setJob(null);
+    setPlan(null);
+    setSavedForInstall(null);
   }
 
   function chooseMethod(next: SetupMethodId) {
@@ -150,6 +170,7 @@ export function ProviderSetup({
     setModels([]);
     setJob(null);
     setPlan(null);
+    setSavedForInstall(null);
     setCustomRegion(false);
     setCustomAwsProfile(false);
     setDraft((current) => ({
@@ -159,7 +180,7 @@ export function ProviderSetup({
       projectId: options?.gcp_project ?? "",
       endpoint: next === "vercel" ? defaultEndpoint(options, "vercel", provider) : "",
     }));
-    if (next === "subscription") void refreshPlan(provider);
+    void refreshPlan(provider);
   }
 
   function selectProvider(next: string) {
@@ -168,19 +189,21 @@ export function ProviderSetup({
     setJob(null);
     setModels([]);
     setPlan(null);
+    setSavedForInstall(null);
     setDraft((current) => ({
       ...current,
       provider: next,
       endpoint:
         method === "vercel" ? defaultEndpoint(options, "vercel", next) : current.endpoint,
     }));
-    if (method === "subscription") void refreshPlan(next);
+    void refreshPlan(next);
   }
 
   async function pollJob(
     command: "auth-login-status" | "harness-install-status",
     jobId: string,
     provider: string,
+    finishAfterInstall = false,
   ) {
     const token = ++pollToken.current;
     const deadline = Date.now() + 10 * 60 * 1000;
@@ -205,6 +228,7 @@ export function ProviderSetup({
       setJob(snapshot);
       if (snapshot.state === "running") continue;
       setBusyAction(null);
+      const installing = snapshot.kind === "install";
       if (snapshot.state === "succeeded") {
         if (snapshot.kind === "login") {
           setFeedback({ tone: "ok", message: "Signed in." });
@@ -214,21 +238,40 @@ export function ProviderSetup({
             setMethod(null);
           }
         } else {
-          setFeedback({ tone: "ok", message: "Installed. Sign in next." });
           await refreshPlan(provider);
+          if (!mounted.current) return;
+          setFeedback({
+            tone: "ok",
+            message: method === "subscription" ? "Installed. Sign in next." : "Installed.",
+          });
+          if (finishAfterInstall) {
+            setSavedForInstall(null);
+            await onConnected(provider);
+            if (mounted.current && onStartChatting) {
+              setOpen(false);
+              setMethod(null);
+            }
+          }
         }
       } else if (snapshot.state === "cancelled") {
-        setFeedback({ tone: "error", message: "Sign-in cancelled." });
+        setFeedback({
+          tone: "error",
+          message: installing ? "Install cancelled." : "Sign-in cancelled.",
+        });
       } else if (snapshot.state === "timed_out") {
         setFeedback({
           tone: "error",
-          message: snapshot.message ?? "The sign-in timed out.",
+          message:
+            snapshot.message ??
+            (installing ? "The install timed out." : "The sign-in timed out."),
           hint: snapshot.hint ?? undefined,
         });
       } else {
         setFeedback({
           tone: "error",
-          message: snapshot.message ?? "The sign-in did not finish.",
+          message:
+            snapshot.message ??
+            (installing ? "The install did not finish." : "The sign-in did not finish."),
           hint: snapshot.hint ?? undefined,
         });
       }
@@ -259,6 +302,7 @@ export function ProviderSetup({
 
   async function startInstall() {
     if (!draft.provider || busy) return;
+    const finishAfterInstall = savedForInstall === draft.provider;
     setBusyAction("install");
     setFeedback(null);
     try {
@@ -267,7 +311,12 @@ export function ProviderSetup({
       });
       if (!mounted.current) return;
       setJob(snapshot);
-      await pollJob("harness-install-status", snapshot.job_id, draft.provider);
+      await pollJob(
+        "harness-install-status",
+        snapshot.job_id,
+        draft.provider,
+        finishAfterInstall,
+      );
     } catch (caught) {
       if (!mounted.current) return;
       setBusyAction(null);
@@ -313,6 +362,27 @@ export function ProviderSetup({
       );
       if (!mounted.current) return;
       setStorage(saved.storage);
+      // Re-read the plan after saving: a save can land before the first plan
+      // request returns, and connecting to a missing harness would fail on the
+      // first turn instead of installing it here.
+      const currentPlan = await refreshPlan(saved.provider);
+      if (!mounted.current) return;
+      if (currentPlan && !currentPlan.installed) {
+        const notice = prerequisiteNotice(currentPlan);
+        if (currentPlan.supported && !notice) {
+          setSavedForInstall(saved.provider);
+          setFeedback({
+            tone: "ok",
+            message: `Saved. Install ${providerLabel(saved.provider)} to finish.`,
+          });
+        } else {
+          setFeedback({
+            tone: "ok",
+            message: `Saved. ${notice ?? `${currentPlan.name} is not installed yet.`}`,
+          });
+        }
+        return;
+      }
       setFeedback({ tone: "ok", message: "Connected. It is ready to use." });
       await onConnected(saved.provider);
       if (mounted.current && onStartChatting) {
@@ -375,6 +445,7 @@ export function ProviderSetup({
             className="provider-setup__provider"
             data-setup-provider={id}
             aria-pressed={draft.provider === id}
+            disabled={busy}
             onClick={() => selectProvider(id)}
           >
             <BrandLogo id={id} size={16} />
@@ -386,19 +457,63 @@ export function ProviderSetup({
   }
 
   function renderSubscription() {
-    const installed = plan?.installed ?? false;
+    const installed = plan?.installed === true;
+    const canInstall = plan !== null && plan.supported && !installed && !missingNotice;
+    const canSignIn = plan === null || (plan.supported && installed);
     return (
       <>
         {renderProviderRow(methodInfo?.providers ?? [])}
         {plan ? (
-          <p className="provider-setup__note" data-install-plan={plan.installed ? "installed" : "missing"}>
-            {plan.installed
+          <p
+            className="provider-setup__note"
+            data-install-plan={installed ? "installed" : "missing"}
+          >
+            {installed
               ? `${plan.name} is installed${plan.version ? `, version ${plan.version}` : ""}.`
               : missingNotice ?? `${plan.name} is not installed yet.`}
           </p>
         ) : null}
         <div className="provider-setup__actions">
-          {plan && !installed && !missingNotice ? (
+          {canInstall ? (
+            <button
+              type="button"
+              className="provider-setup__primary"
+              data-action="harness-install-start"
+              disabled={busy}
+              onClick={() => void startInstall()}
+            >
+              {busyAction === "install"
+                ? "Installing..."
+                : `Install ${providerLabel(draft.provider)}`}
+            </button>
+          ) : null}
+          {canSignIn ? (
+            <button
+              type="button"
+              className="provider-setup__primary"
+              data-action="auth-login-start"
+              disabled={busy}
+              onClick={() => void startSignIn()}
+            >
+              {busyAction === "login" ? "Signing in..." : "Sign in"}
+            </button>
+          ) : null}
+        </div>
+      </>
+    );
+  }
+
+  function renderInstallNotice() {
+    if (method === "subscription" || !plan || plan.installed) return null;
+    const notice = prerequisiteNotice(plan);
+    const saved = savedForInstall === draft.provider;
+    return (
+      <>
+        <p className="provider-setup__note" data-install-plan="missing">
+          {notice ?? `${plan.name} is not installed yet.`}
+        </p>
+        {plan.supported && !notice && !saved ? (
+          <div className="provider-setup__actions">
             <button
               type="button"
               className="provider-setup__secondary"
@@ -406,54 +521,51 @@ export function ProviderSetup({
               disabled={busy}
               onClick={() => void startInstall()}
             >
-              {busyAction === "install" ? "Installing..." : `Install ${providerLabel(draft.provider)}`}
+              {busyAction === "install"
+                ? "Installing..."
+                : `Install ${providerLabel(draft.provider)}`}
             </button>
-          ) : null}
-          <button
-            type="button"
-            className="provider-setup__primary"
-            data-action="auth-login-start"
-            disabled={busy || (plan ? !plan.supported : false)}
-            onClick={() => void startSignIn()}
-          >
-            {busyAction === "login" ? "Signing in..." : "Sign in"}
-          </button>
-        </div>
-        {jobRunning ? (
-          <div className="provider-setup__job" data-auth-job={job?.kind}>
-            {deviceCode ? (
-              <p className="provider-setup__device">
-                <span>Enter this code in the browser</span>
-                <code data-device-code>{deviceCode}</code>
-              </p>
-            ) : null}
-            {oauthUrl ? (
-              <button
-                type="button"
-                className="provider-setup__secondary"
-                data-action="open-oauth-url"
-                onClick={() => window.open(oauthUrl, "_blank", "noopener,noreferrer")}
-              >
-                <ExternalLinkIcon aria-hidden width={12} height={12} />
-                Open sign-in page
-              </button>
-            ) : null}
-            <p className="provider-setup__note" role="status">
-              {job?.message || (job?.kind === "install" ? "Installing..." : "Waiting for sign-in...")}
-            </p>
-            {job?.kind === "login" ? (
-              <button
-                type="button"
-                className="provider-setup__secondary"
-                data-action="auth-login-cancel"
-                onClick={() => void cancelSignIn()}
-              >
-                Cancel
-              </button>
-            ) : null}
           </div>
         ) : null}
       </>
+    );
+  }
+
+  function renderJob() {
+    if (!jobRunning) return null;
+    return (
+      <div className="provider-setup__job" data-auth-job={job?.kind}>
+        {deviceCode ? (
+          <p className="provider-setup__device">
+            <span>Enter this code in the browser</span>
+            <code data-device-code>{deviceCode}</code>
+          </p>
+        ) : null}
+        {oauthUrl ? (
+          <button
+            type="button"
+            className="provider-setup__secondary"
+            data-action="open-oauth-url"
+            onClick={() => window.open(oauthUrl, "_blank", "noopener,noreferrer")}
+          >
+            <ExternalLinkIcon aria-hidden width={12} height={12} />
+            Open sign-in page
+          </button>
+        ) : null}
+        <p className="provider-setup__note" role="status">
+          {job?.message || (job?.kind === "install" ? "Installing..." : "Waiting for sign-in...")}
+        </p>
+        {job?.kind === "login" ? (
+          <button
+            type="button"
+            className="provider-setup__secondary"
+            data-action="auth-login-cancel"
+            onClick={() => void cancelSignIn()}
+          >
+            Cancel
+          </button>
+        ) : null}
+      </div>
     );
   }
 
@@ -887,13 +999,15 @@ export function ProviderSetup({
               type="button"
               className="provider-setup__back"
               data-action="provider-setup-back"
-              onClick={() => setMethod(null)}
+              disabled={busy}
+              onClick={backToMethods}
             >
               Back
             </button>
             <span className="provider-setup__sheet-label">{methodInfo?.label}</span>
           </div>
           {method === "subscription" ? renderSubscription() : renderDirectFields()}
+          {renderInstallNotice()}
           {feedback ? (
             <p
               className="provider-setup__feedback"
@@ -911,16 +1025,35 @@ export function ProviderSetup({
               </span>
             </p>
           ) : null}
+          {renderJob()}
           {method !== "subscription" ? (
             <div className="provider-setup__actions">
-              <button
-                type="submit"
-                className="provider-setup__primary"
-                data-action="provider-test-save"
-                disabled={busy}
-              >
-                {busyAction === "save" ? "Testing..." : "Test and save"}
-              </button>
+              {savedForInstall === draft.provider &&
+              plan &&
+              plan.supported &&
+              !plan.installed &&
+              !prerequisiteNotice(plan) ? (
+                <button
+                  type="button"
+                  className="provider-setup__primary"
+                  data-action="harness-install-start"
+                  disabled={busy}
+                  onClick={() => void startInstall()}
+                >
+                  {busyAction === "install"
+                    ? "Installing..."
+                    : `Install ${providerLabel(draft.provider)}`}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="provider-setup__primary"
+                  data-action="provider-test-save"
+                  disabled={busy}
+                >
+                  {busyAction === "save" ? "Testing..." : "Test and save"}
+                </button>
+              )}
             </div>
           ) : null}
         </form>

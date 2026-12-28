@@ -180,6 +180,7 @@ export function harnessReady(
   harness: Harness,
   profiles: ProfileCatalog | null | undefined,
 ): boolean {
+  if (harness.installed === false) return false;
   if (harness.kind === "configured") return true;
   const providerProfiles = profiles?.providers.find((entry) => entry.id === harness.id);
   const active = providerProfiles?.profiles.find((entry) => entry.active);
@@ -300,6 +301,21 @@ export function buildSaveArgs(
   if (model) args.model = model;
   args.activate = activate;
   return args;
+}
+
+/// The host returns the plan fields the sheet relies on; a partial object from
+/// an older host must not be mistaken for a missing harness.
+export function isInstallPlan(value: unknown): value is HarnessInstallPlan {
+  if (!value || typeof value !== "object") return false;
+  const plan = value as Partial<HarnessInstallPlan>;
+  return (
+    typeof plan.provider === "string" &&
+    typeof plan.name === "string" &&
+    typeof plan.installed === "boolean" &&
+    typeof plan.supported === "boolean" &&
+    Array.isArray(plan.prerequisites) &&
+    Array.isArray(plan.missing_prerequisites)
+  );
 }
 
 /// Plain-English description of a failed install prerequisite, never a shell

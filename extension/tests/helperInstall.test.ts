@@ -23,6 +23,34 @@ function releasesOrAsset(asset: string): string {
 }
 
 describe("helper install model", () => {
+  test("the helper installer stays hidden until release assets are published", () => {
+    const published = helperPlatform({
+      userAgent: macUserAgent,
+      platform: "MacIntel",
+      architecture: "arm",
+      installersPublished: true,
+    });
+    expect(published.installerAvailable).toBe(true);
+    expect(published.downloadUrl).toBe(`${HELPER_DOWNLOAD_BASE}/Baton-macOS-arm64.pkg`);
+
+    const unpublished = helperPlatform({
+      userAgent: macUserAgent,
+      platform: "MacIntel",
+      architecture: "arm",
+      installersPublished: false,
+    });
+    expect(unpublished.installerAvailable).toBe(false);
+    expect(unpublished.downloadUrl).toBe(HELPER_RELEASES_URL);
+
+    const unknown = helperPlatform({
+      userAgent: macUserAgent,
+      platform: "MacIntel",
+      installersPublished: true,
+    });
+    expect(unknown.installerAvailable).toBe(false);
+    expect(unknown.downloadUrl).toBe(HELPER_RELEASES_URL);
+  });
+
   test("detects macOS Apple Silicon and Intel from the client-hint architecture", () => {
     const arm = helperPlatform({
       userAgent: macUserAgent,
@@ -33,6 +61,7 @@ describe("helper install model", () => {
     expect(arm.arch).toBe("arm64");
     expect(arm.label).toBe("macOS Apple Silicon");
     expect(arm.asset).toBe("Baton-macOS-arm64.pkg");
+    expect(arm.installerAvailable).toBe(HELPER_INSTALLERS_PUBLISHED);
     expect(arm.downloadUrl).toBe(releasesOrAsset(arm.asset!));
 
     const intel = helperPlatform({

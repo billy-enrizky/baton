@@ -3,7 +3,10 @@ import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { HelperSetup } from "../src/workspace/HelperSetup";
-import { HELPER_RELEASES_URL } from "../src/workspace/helperInstall";
+import {
+  HELPER_INSTALLERS_PUBLISHED,
+  HELPER_RELEASES_URL,
+} from "../src/workspace/helperInstall";
 
 const dom = new JSDOM("<!doctype html><html><body></body></html>", {
   url: "https://example.test",
@@ -77,16 +80,24 @@ async function click(element: Element | null) {
 }
 
 describe("helper setup screen", () => {
-  test("names the helper, offers the installer, and keeps the copy jargon free", async () => {
+  test("puts the copyable command first and keeps the copy jargon free", async () => {
     await renderHelper();
     expect(document.querySelector("#helper-setup-heading")?.textContent).toBe(
       "Set up Baton Helper",
     );
+    const copy = document.querySelector<HTMLButtonElement>(
+      '[data-action="copy-helper-command"]',
+    );
+    expect(copy?.textContent).toBe("Copy install command");
+    expect(copy?.className).toBe("helper-setup__primary");
     const download = document.querySelector<HTMLAnchorElement>(
       '[data-action="download-helper"]',
     );
-    expect(download?.textContent).toBe("Download Baton Helper");
-    expect(download?.getAttribute("href")?.startsWith(HELPER_RELEASES_URL)).toBe(true);
+    if (HELPER_INSTALLERS_PUBLISHED) {
+      expect(download?.getAttribute("href")?.startsWith(HELPER_RELEASES_URL)).toBe(true);
+    } else {
+      expect(download).toBeNull();
+    }
     const lead = document.querySelector(".helper-setup__lead")?.textContent ?? "";
     expect(lead).toBe("Baton needs a helper app on this computer.");
     const steps = Array.from(
@@ -94,9 +105,9 @@ describe("helper setup screen", () => {
       (item) => item.textContent ?? "",
     );
     expect(steps).toHaveLength(3);
-    expect(steps[0]).toContain("Download the installer for");
-    expect(steps[1]).toContain("choose Open anyway");
-    expect(steps[1]).toContain("paste the command into Terminal");
+    expect(steps[0]).toContain("Copy the command below.");
+    expect(steps[1]).toContain("Open Terminal");
+    expect(steps[1]).toContain("press Return");
     expect(steps[2]).toContain("This page connects on its own.");
     for (const jargon of [
       "native messaging host",
@@ -109,7 +120,7 @@ describe("helper setup screen", () => {
     }
   });
 
-  test("names PowerShell and the Windows installer on Windows", async () => {
+  test("names PowerShell on Windows", async () => {
     const original = Object.getOwnPropertyDescriptor(dom.window.navigator, "userAgent");
     Object.defineProperty(dom.window.navigator, "userAgent", {
       configurable: true,
@@ -122,8 +133,8 @@ describe("helper setup screen", () => {
         document.querySelectorAll("[data-helper-steps] li"),
         (item) => item.textContent ?? "",
       );
-      expect(steps[1]).toContain("Run anyway");
-      expect(steps[1]).toContain("PowerShell");
+      expect(steps[1]).toContain("Open PowerShell");
+      expect(steps[1]).toContain("Paste the command and press Enter.");
       const command = document.querySelector("[data-helper-command] code")?.textContent ?? "";
       expect(command).toContain("install-helper.ps1");
       expect(command).toContain("-ExtensionId");

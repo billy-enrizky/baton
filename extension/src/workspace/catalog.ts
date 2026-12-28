@@ -3,6 +3,7 @@ export type Harness = {
   name: string;
   kind: "builtin" | "configured";
   binary: string;
+  installed?: boolean;
   profile?: string;
   model: string | null;
   auth: {

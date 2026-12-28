@@ -316,6 +316,303 @@ describe("provider setup sheet", () => {
     expect(connected).toEqual(["claude"]);
   });
 
+  test("a missing subscription harness installs before sign-in", async () => {
+    let installed = false;
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "harness-install-plan") {
+        return {
+          ok: true,
+          result: {
+            provider: "claude",
+            name: "Claude Code",
+            package_name: "@anthropic-ai/claude-code",
+            description: installed
+              ? "Claude Code is installed."
+              : "Claude Code is not installed yet.",
+            os: "macos",
+            arch: "arm64",
+            supported: true,
+            unsupported_reason: null,
+            installed,
+            path: installed ? "/usr/local/bin/claude" : null,
+            version: installed ? "1.0.0" : null,
+            binary: "claude",
+            install_dir: "/usr/local/bin",
+            source_url: "https://example.test",
+            prerequisites: [],
+            missing_prerequisites: [],
+            steps: [],
+          },
+        };
+      }
+      if (command === "harness-install") {
+        return {
+          ok: true,
+          result: {
+            job_id: "install-1",
+            kind: "install",
+            provider: "claude",
+            profile: null,
+            state: "running",
+            oauth_url: null,
+            device_code: null,
+            message: "Installing Claude Code...",
+            hint: null,
+            exit_code: null,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: null,
+            path: null,
+            version: null,
+            started_at: 0,
+            finished_at: null,
+          },
+        };
+      }
+      if (command === "harness-install-status") {
+        installed = true;
+        return {
+          ok: true,
+          result: {
+            job_id: "install-1",
+            kind: "install",
+            provider: "claude",
+            profile: null,
+            state: "succeeded",
+            oauth_url: null,
+            device_code: null,
+            message: "Installed Claude Code.",
+            hint: null,
+            exit_code: 0,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: true,
+            path: "/usr/local/bin/claude",
+            version: "1.0.0",
+            started_at: 0,
+            finished_at: 1,
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    await renderSetup();
+    await click(document.querySelector("[data-setup-method='subscription']"));
+    await waitFor(() => document.querySelector("[data-install-plan='missing']"));
+    expect(document.querySelector("[data-action='harness-install-start']")).not.toBeNull();
+    expect(document.querySelector("[data-action='auth-login-start']")).toBeNull();
+    await click(document.querySelector("[data-action='harness-install-start']"));
+    await waitFor(() =>
+      document.querySelector("[data-provider-feedback='ok']")?.textContent?.includes(
+        "Installed. Sign in next.",
+      ),
+    );
+    expect(document.querySelector("[data-action='auth-login-start']")).not.toBeNull();
+    expect(document.querySelector("[data-action='harness-install-start']")).toBeNull();
+  });
+
+  test("an API key save installs a missing harness before connecting", async () => {
+    let installed = false;
+    handler = (command, args) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "auth-test") {
+        return {
+          ok: true,
+          result: { ok: true, status_code: 200, message: "OK", hint: "", models: [] },
+        };
+      }
+      if (command === "auth-save") {
+        return {
+          ok: true,
+          result: {
+            provider: args.provider,
+            profile: "default",
+            mode: "api",
+            source: "direct",
+            storage: "env-file",
+            activated: true,
+            description: "API key",
+          },
+        };
+      }
+      if (command === "harness-install-plan") {
+        return {
+          ok: true,
+          result: {
+            provider: "claude",
+            name: "Claude Code",
+            package_name: "@anthropic-ai/claude-code",
+            description: "Claude Code is not installed yet.",
+            os: "macos",
+            arch: "arm64",
+            supported: true,
+            unsupported_reason: null,
+            installed,
+            path: installed ? "/usr/local/bin/claude" : null,
+            version: installed ? "1.0.0" : null,
+            binary: "claude",
+            install_dir: "/usr/local/bin",
+            source_url: "https://example.test",
+            prerequisites: [],
+            missing_prerequisites: [],
+            steps: [],
+          },
+        };
+      }
+      if (command === "harness-install") {
+        return {
+          ok: true,
+          result: {
+            job_id: "install-2",
+            kind: "install",
+            provider: "claude",
+            profile: null,
+            state: "running",
+            oauth_url: null,
+            device_code: null,
+            message: "Installing Claude Code...",
+            hint: null,
+            exit_code: null,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: null,
+            path: null,
+            version: null,
+            started_at: 0,
+            finished_at: null,
+          },
+        };
+      }
+      if (command === "harness-install-status") {
+        installed = true;
+        return {
+          ok: true,
+          result: {
+            job_id: "install-2",
+            kind: "install",
+            provider: "claude",
+            profile: null,
+            state: "succeeded",
+            oauth_url: null,
+            device_code: null,
+            message: "Installed Claude Code.",
+            hint: null,
+            exit_code: 0,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: true,
+            path: "/usr/local/bin/claude",
+            version: "1.0.0",
+            started_at: 0,
+            finished_at: 1,
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    await click(document.querySelector("[data-setup-method='api-key']"));
+    await flush();
+    await waitFor(() => document.querySelector("[data-install-plan='missing']"));
+    await setValue(document.querySelector<HTMLInputElement>("input[name='providerApiKey']"), "sk-test");
+    await submitForm(document.querySelector("[data-provider-sheet='api-key']"));
+    await waitFor(() =>
+      document.querySelector("[data-provider-feedback='ok']")?.textContent?.includes(
+        "Saved. Install Claude Code to finish.",
+      ),
+    );
+    expect(connected).toEqual([]);
+    const install = document.querySelector<HTMLButtonElement>(
+      "[data-action='harness-install-start']",
+    );
+    expect(install?.className).toBe("provider-setup__primary");
+    expect(install?.textContent).toBe("Install Claude Code");
+    await click(install);
+    await waitFor(() => connected.length === 1);
+    expect(connected).toEqual(["claude"]);
+  });
+
+  test("a save rechecks a missing harness before connecting", async () => {
+    let planCalls = 0;
+    handler = (command, args) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "harness-install-plan") {
+        planCalls += 1;
+        if (planCalls === 1) return { ok: true, result: {} };
+        return {
+          ok: true,
+          result: {
+            provider: "claude",
+            name: "Claude Code",
+            package_name: "Claude Code",
+            description: "Claude Code is not installed yet.",
+            os: "macos",
+            arch: "arm64",
+            supported: true,
+            unsupported_reason: null,
+            installed: false,
+            path: null,
+            version: null,
+            binary: "claude",
+            install_dir: "/usr/local/bin",
+            source_url: "https://example.test",
+            prerequisites: [],
+            missing_prerequisites: [],
+            steps: [],
+          },
+        };
+      }
+      if (command === "auth-test") {
+        return {
+          ok: true,
+          result: { ok: true, status_code: 200, message: "OK", hint: "", models: [] },
+        };
+      }
+      if (command === "auth-save") {
+        return {
+          ok: true,
+          result: {
+            provider: args.provider,
+            profile: "default",
+            mode: "api",
+            source: "direct",
+            storage: "env-file",
+            activated: true,
+            description: "API key",
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    await click(document.querySelector("[data-setup-method='api-key']"));
+    await flush();
+    await setValue(
+      document.querySelector<HTMLInputElement>("input[name='providerApiKey']"),
+      "sk-test",
+    );
+    await submitForm(document.querySelector("[data-provider-sheet='api-key']"));
+    await waitFor(() =>
+      document.querySelector("[data-provider-feedback='ok']")?.textContent?.includes(
+        "Saved. Install Claude Code to finish.",
+      ),
+    );
+    expect(planCalls).toBe(2);
+    expect(connected).toEqual([]);
+    const install = document.querySelector<HTMLButtonElement>(
+      "[data-action='harness-install-start']",
+    );
+    expect(install?.className).toBe("provider-setup__primary");
+    expect(install?.textContent).toBe("Install Claude Code");
+  });
+
   test("subscription sign-in shows the device code and completes after polling", async () => {
     let statusCalls = 0;
     handler = (command) => {

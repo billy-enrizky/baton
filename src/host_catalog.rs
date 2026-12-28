@@ -53,6 +53,7 @@ pub fn harnesses(home: &Path, cwd: &Path) -> Value {
                 "name": provider_label(*provider),
                 "kind": "builtin",
                 "binary": provider.binary_name(),
+                "installed": crate::doctor::find_executable(provider.binary_name()).is_some(),
                 "profile": auth.profile.as_deref().unwrap_or("default"),
                 "model": auth.model,
                 "auth": auth_json(auth),
@@ -67,6 +68,7 @@ pub fn harnesses(home: &Path, cwd: &Path) -> Value {
                 "name": key.as_str(),
                 "kind": "configured",
                 "binary": agent.command,
+                "installed": crate::doctor::find_executable(&agent.command).is_some(),
                 "model": agent.model,
                 "auth": {
                     "mode": "agent",
@@ -286,6 +288,7 @@ mod tests {
                 .iter()
                 .find(|row| row["id"] == provider.as_str())
                 .unwrap();
+            assert!(row["installed"].is_boolean());
             assert!(row["auth"]["description"].is_string());
             assert!(row["effort"]["values"].is_array());
         }

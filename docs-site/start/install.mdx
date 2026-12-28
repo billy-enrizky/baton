@@ -64,7 +64,7 @@ cargo install --path . --locked
 
 ## Baton Helper for the Chrome extension
 
-The Baton Chrome extension talks to this binary through a local helper. Web Store rules do not let an extension install or launch a local program, so the first tab shows one setup screen with a download button and a copyable one-line command:
+The Baton Chrome extension talks to this binary through a local helper. Web Store rules do not let an extension install or launch a local program, so the first tab shows one setup screen with a copyable one-line command and the Terminal or PowerShell steps:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.sh | sh -s -- --extension-id <id>

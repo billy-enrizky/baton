@@ -598,6 +598,19 @@ fn codex_profile_values_from_value(
             ));
             continue;
         }
+        if key == "projects" {
+            // Codex CLI writes `[projects."<path>"] trust_level = ...` for
+            // trusted folders. A `-c` override splits its key on `.`, so a
+            // filesystem path cannot round-trip through it; accept and skip
+            // the table instead of failing every turn that carries one.
+            if entry.as_table().is_none() {
+                anyhow::bail!(
+                    "codex profile {profile} at {} key projects must be a table of project entries",
+                    path.display()
+                );
+            }
+            continue;
+        }
         if key == "features" {
             let Some(features) = entry.as_table() else {
                 anyhow::bail!(
@@ -629,7 +642,7 @@ fn codex_profile_values_from_value(
             continue;
         }
         anyhow::bail!(
-            "codex profile {profile} at {} has unsupported key {sanitized}; expected a string, integer, string array, or boolean features table",
+            "codex profile {profile} at {} has unsupported key {sanitized}; expected a string, integer, string array, boolean features table, or projects table",
             path.display()
         );
     }
@@ -5460,6 +5473,10 @@ multi_agent_v2 = true
                 "[features]\nmulti_agent_v2 = \"super-secret-sentinel\"\n",
                 "must be a boolean",
             ),
+            (
+                "projects = \"super-secret-sentinel\"\n",
+                "must be a table of project entries",
+            ),
         ];
         for (index, (body, expected)) in cases.iter().enumerate() {
             let name = format!("case-{index}");
@@ -5513,6 +5530,23 @@ multi_agent_v2 = true
         assert!(text.contains("is not valid TOML"), "{text}");
         assert!(!text.contains("super-secret-sentinel"), "{text}");
         assert!(!text.contains("broken"), "{text}");
+    }
+
+    #[test]
+    fn codex_profile_args_skip_the_projects_trust_table() {
+        let codex_home = codex_home_fixture();
+        write_codex_profile(
+            codex_home.path(),
+            "with-projects",
+            r#"model = "gpt-6.4"
+
+[projects."/Users/example/empty-three"]
+trust_level = "trusted"
+"#,
+        );
+        let values = codex_profile_values(codex_home.path(), "with-projects").unwrap();
+        assert_eq!(values.model.as_deref(), Some("gpt-6.4"));
+        assert_eq!(values.args, vec!["model=\"gpt-6.4\"".to_string()]);
     }
 
     #[test]

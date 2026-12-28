@@ -265,18 +265,16 @@ body {
   background: var(--accent);
   color: #0b1220;
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 22%);
-  transition:
-    background-color var(--motion-fast) var(--ease-standard),
-    transform var(--motion-fast) var(--ease-standard);
+  transition: background-color var(--motion-fast) var(--ease-standard);
 }
 
 .composer button[data-action="send"]:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 88%, white);
-  transform: scale(1.06);
 }
 
 .composer button[data-action="send"]:active:not(:disabled) {
-  transform: scale(0.94);
+  background: color-mix(in srgb, var(--accent) 82%, black);
+  transform: none;
 }
 
 .composer button[data-action="send"]:disabled {
@@ -296,12 +294,15 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .composer button[data-action="send"]:hover:not(:disabled),
-  .composer button[data-action="send"]:active:not(:disabled) {
-    transform: none;
-  }
-
   .composer__send-spinner {
+    width: 3px;
+    height: 3px;
+    border: 0;
+    border-radius: 999px;
+    background: currentColor;
+    box-shadow:
+      -5px 0 0 currentColor,
+      5px 0 0 currentColor;
     animation: none;
   }
 }
@@ -2574,8 +2575,31 @@ textarea:focus-visible {
 .right-panel__resize {
   position: absolute;
   inset: 0 auto 0 0;
-  width: 6px;
+  width: 8px;
   cursor: col-resize;
+  touch-action: none;
+}
+
+.right-panel__resize::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background: transparent;
+  pointer-events: none;
+  transform: translateX(-50%) scaleX(0.5);
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+.right-panel__resize:hover::before,
+.right-panel__resize:focus-visible::before,
+.right-panel__resize:active::before {
+  background: var(--border-strong);
+  transform: translateX(-50%) scaleX(1);
 }
 
 .workspace__toggle {
@@ -2869,14 +2893,65 @@ textarea:focus-visible {
   top: 0;
   right: 0;
   bottom: 0;
-  width: 6px;
+  width: 8px;
   cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar__resize::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  background: transparent;
+  pointer-events: none;
+  transform: translateX(-50%) scaleX(0.5);
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    transform var(--motion-fast) var(--ease-standard);
+}
+
+.sidebar__resize:hover::before,
+.sidebar__resize:focus-visible::before,
+.sidebar__resize:active::before {
+  background: var(--border-strong);
+  transform: translateX(-50%) scaleX(1);
 }
 
 .sidebar__skeleton {
-  height: 32px;
-  border-radius: 6px;
+  display: grid;
+  gap: 2px;
+}
+
+.sidebar__skeleton-row {
+  display: grid;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 8px 9px 9px;
+}
+
+.sidebar__skeleton-line {
+  display: block;
+  border-radius: 3px;
   background: color-mix(in srgb, var(--canvas-text) 8%, transparent);
+}
+
+.sidebar__skeleton-line--meta {
+  width: 42%;
+  height: 13px;
+}
+
+.sidebar__skeleton-line--title {
+  width: 86%;
+  height: 18px;
+}
+
+.sidebar__skeleton-line--provider {
+  width: 32%;
+  height: 13px;
 }
 
 .sidebar__empty,
@@ -2892,9 +2967,14 @@ textarea:focus-visible {
 .sidebar__header button:focus-visible,
 .sidebar__search input:focus-visible,
 .thread-row:focus-visible,
-.sidebar__resize:focus-visible {
+.sidebar__resize:focus-visible,
+.right-panel__resize:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--canvas-text) 70%, transparent);
   outline-offset: 2px;
+}
+
+.right-panel__resize:focus-visible {
+  outline-offset: -2px;
 }
 
 @media (max-width: 1100px) {
@@ -4448,16 +4528,6 @@ button:active:not(:disabled) {
   }
 }
 
-@keyframes baton-dot {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.3;
-  }
-}
-
 @keyframes baton-message-in {
   from {
     opacity: 0;
@@ -4466,15 +4536,6 @@ button:active:not(:disabled) {
   to {
     opacity: 1;
     transform: translateY(0);
-  }
-}
-
-@keyframes baton-skeleton {
-  0% {
-    background-position: 100% 0;
-  }
-  100% {
-    background-position: 0 0;
   }
 }
 
@@ -5385,17 +5446,6 @@ button:active:not(:disabled) {
 .sidebar__footer button[aria-current="page"] {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--canvas-text);
-}
-
-.sidebar__skeleton {
-  background: linear-gradient(
-    100deg,
-    var(--surface) 25%,
-    var(--surface-hover) 50%,
-    var(--surface) 75%
-  );
-  background-size: 200% 100%;
-  animation: baton-skeleton 1.45s ease-in-out infinite;
 }
 
 .sidebar__empty {
@@ -6965,8 +7015,7 @@ details[open] > summary > .disclosure-chevron {
   height: 2px;
   border-radius: 1px;
   background: var(--accent);
-  opacity: 0.3;
-  animation: baton-worker-glyph-wave 2s steps(6, end) infinite both;
+  opacity: 0.65;
 }
 
 .worker-glyph__dot {
@@ -7001,17 +7050,6 @@ details[open] > summary > .disclosure-chevron {
   border-radius: 999px;
 }
 
-@keyframes baton-worker-glyph-wave {
-  0%,
-  50%,
-  100% {
-    opacity: 0.3;
-  }
-  25% {
-    opacity: 0.9;
-  }
-}
-
 .worker-dock__row-body {
   display: grid;
   flex: 1 1 auto;
@@ -7044,8 +7082,7 @@ details[open] > summary > .disclosure-chevron {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .worker-dock__panel[data-motion="enter"],
-  .worker-glyph__dot-grid > span {
+  .worker-dock__panel[data-motion="enter"] {
     animation: none;
   }
 
@@ -7282,7 +7319,6 @@ details[open] > summary > .disclosure-chevron {
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  gap: 6px;
   width: 28px;
   height: 28px;
   border: 0;
@@ -7296,7 +7332,10 @@ details[open] > summary > .disclosure-chevron {
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: transform 120ms var(--ease-out-expo);
+  transition:
+    background-color var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    transform 120ms var(--ease-out-expo);
 }
 
 .right-panel__tabs button.right-panel__tab svg {
@@ -7318,23 +7357,13 @@ details[open] > summary > .disclosure-chevron {
 }
 
 .right-panel__tabs button.right-panel__tab[aria-selected="true"] {
-  width: auto;
-  padding: 0 9px 0 8px;
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent);
-  font-weight: 550;
 }
 
 .right-panel__tabs button.right-panel__tab[aria-selected="true"]:hover {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
-}
-
-.right-panel__tab-label {
-  max-width: 112px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .right-panel__tab-dot {
@@ -7480,11 +7509,6 @@ button:active:not(:disabled) {
   animation: baton-spin 1s linear infinite;
 }
 
-.live-dot,
-.transcript__message--live .live-dot {
-  animation: baton-dot 1.2s ease-in-out infinite;
-}
-
 @media (max-width: 1199px) {
   .workspace-shell[data-choose-project="false"][data-panel="closed"][data-section="threads"] .workspace {
     padding-right: 0;
@@ -7523,16 +7547,21 @@ button:active:not(:disabled) {
     scroll-behavior: auto !important;
   }
 
-  .disclosure-chevron {
+  .disclosure-chevron,
+  .tour__spot,
+  .workspace-shell[data-choose-project="false"][data-section="threads"] .composer__card,
+  .sidebar__resize::before,
+  .right-panel__resize::before {
     transition: none !important;
   }
 
   .transcript__message,
-  .change-summary,
-  .sidebar__skeleton,
-  .live-dot,
-  .live-spinner {
+  .change-summary {
     animation: none !important;
+  }
+
+  .live-spinner {
+    display: none;
   }
 
   button,
@@ -8052,7 +8081,6 @@ button:active:not(:disabled) {
 .automations__tabs button[aria-selected="true"] {
   border-bottom-color: var(--accent);
   color: var(--canvas-text);
-  font-weight: 600;
 }
 
 .automations__summary {
@@ -8582,7 +8610,6 @@ button:active:not(:disabled) {
 .tasks__tabs button[aria-selected="true"] {
   border-bottom-color: var(--accent);
   color: var(--canvas-text);
-  font-weight: 600;
 }
 
 .tasks__panel--table {
@@ -9283,17 +9310,6 @@ button:active:not(:disabled) {
   height: 6px;
   border-radius: 999px;
   background: var(--accent);
-  animation: baton-worker-pane-live 1.2s ease-in-out infinite;
-}
-
-@keyframes baton-worker-pane-live {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
-  }
 }
 
 .worker-pane__activity {
@@ -9466,10 +9482,6 @@ button:active:not(:disabled) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .worker-pane__live-dot {
-    animation: none;
-  }
-
   .worker-pane__send:active:not(:disabled) {
     transform: none;
   }

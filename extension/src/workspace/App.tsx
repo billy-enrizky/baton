@@ -136,6 +136,7 @@ import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
 import { BrandLogo } from "./BrandLogo";
 import { ProviderSetup } from "./ProviderSetup";
 import { HelperSetup } from "./HelperSetup";
+import { SidebarSkeleton } from "./SidebarSkeleton";
 import { helperPollDelay } from "./helperInstall";
 import {
   hostUpdateState,
@@ -8107,7 +8108,7 @@ export function App() {
           </section>
         ) : null}
         {threadsError ? <p className="sidebar__error">{threadsError}</p> : null}
-        {!threadsLoaded ? <div className="sidebar__skeleton" aria-hidden="true" /> : null}
+        {!threadsLoaded ? <SidebarSkeleton /> : null}
         {threadsLoaded && visibleThreads.length === 0 ? (
           <p className="sidebar__empty">
             {threadStatus === "archived"
@@ -11646,9 +11647,6 @@ export function App() {
                     onKeyDown={(event) => rightTabKey(event, index)}
                   >
                     <SurfaceIcon id={tab.id} size={14} />
-                    {active ? (
-                      <span className="right-panel__tab-label">{tab.label}</span>
-                    ) : null}
                     {dotTone ? (
                       <span
                         className={`right-panel__tab-dot right-panel__tab-dot--${dotTone}`}

@@ -8065,6 +8065,84 @@ try {
   if (!prMergeResultText?.includes("Merged #34 (squash)")) {
     throw new Error(`PR merge result is wrong: ${prMergeResultText}`);
   }
+  // Branch picker: the composer chip reads the real branch, creates a branch
+  // from the search field, switches back, and records git.switch audits.
+  await workspace.locator('[data-rail="threads"]').click();
+  const branchChip = workspace.locator("[data-branch-chip]");
+  await branchChip.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    (expected) =>
+      document
+        .querySelector("[data-branch-chip] .branch-chip__label")
+        ?.textContent?.trim() === expected,
+    projectBranch,
+    { timeout: 15000 },
+  );
+  await branchChip.locator('[data-action="open-branch-menu"]').click();
+  const branchMenu = workspace.locator("[data-branch-menu]");
+  await branchMenu.waitFor({ timeout: 10000 });
+  const branchFocused = await workspace.evaluate(
+    () => document.activeElement === document.querySelector("[data-branch-search]"),
+  );
+  if (!branchFocused) throw new Error("the branch search did not take focus");
+  await branchMenu.locator("[data-branch-search]").fill("feature/e2e-branch");
+  const createBranch = branchMenu.locator('[data-action="create-branch"]');
+  await createBranch.waitFor({ timeout: 10000 });
+  const createBranchText = (await createBranch.textContent()) ?? "";
+  if (
+    !createBranchText.includes("Create branch feature/e2e-branch") ||
+    !createBranchText.includes(`from ${projectBranch}`)
+  ) {
+    throw new Error(`branch create row copy is wrong: ${createBranchText}`);
+  }
+  await createBranch.click();
+  await workspace
+    .locator("[data-turn-notice]", { hasText: "Created branch feature/e2e-branch." })
+    .waitFor({ timeout: 15000 });
+  const createdBranch = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "branch",
+    "--show-current",
+  ]).stdout.toString().trim();
+  if (createdBranch !== "feature/e2e-branch") {
+    throw new Error(`branch create did not land: ${createdBranch}`);
+  }
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector("[data-branch-chip] .branch-chip__label")
+        ?.textContent?.trim() === "feature/e2e-branch",
+    undefined,
+    { timeout: 15000 },
+  );
+  await branchChip.locator('[data-action="open-branch-menu"]').click();
+  await branchMenu.waitFor({ timeout: 10000 });
+  const switchBack = branchMenu.locator(`[data-branch-option="${projectBranch}"]`);
+  await switchBack.waitFor({ timeout: 10000 });
+  if (process.env.BATON_E2E_BRANCH_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_BRANCH_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await switchBack.click();
+  await workspace
+    .locator("[data-turn-notice]", { hasText: `Switched to branch ${projectBranch}.` })
+    .waitFor({ timeout: 15000 });
+  const switchedBack = Bun.spawnSync([
+    "git",
+    "-C",
+    projectDir,
+    "branch",
+    "--show-current",
+  ]).stdout.toString().trim();
+  if (switchedBack !== projectBranch) {
+    throw new Error(`branch switch did not land: ${switchedBack}`);
+  }
+
   const gitAuditActions = await workspace.evaluate(async () => {
     const reply = await chrome.runtime.sendMessage({
       type: "baton-request",
@@ -8080,7 +8158,7 @@ try {
       (event) => event.action,
     );
   });
-  for (const requiredAction of ["git.commit", "git.push", "git.review", "git.merge"]) {
+  for (const requiredAction of ["git.commit", "git.push", "git.review", "git.merge", "git.switch"]) {
     if (!gitAuditActions.includes(requiredAction)) {
       throw new Error(`missing ${requiredAction} audit row in [${gitAuditActions.join(", ")}]`);
     }

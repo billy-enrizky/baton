@@ -44,6 +44,7 @@ pub enum AuditAction {
     GitPr,
     GitReview,
     GitMerge,
+    GitSwitch,
     SettingsWrite,
     OrchestrationStart,
     OrchestrationStartRequest,
@@ -126,6 +127,7 @@ impl AuditAction {
             AuditAction::GitPr => "git.pr",
             AuditAction::GitReview => "git.review",
             AuditAction::GitMerge => "git.merge",
+            AuditAction::GitSwitch => "git.switch",
             AuditAction::SettingsWrite => "settings.write",
             AuditAction::OrchestrationStart => "orchestration.start",
             AuditAction::OrchestrationStartRequest => "orchestration.start_request",
@@ -228,7 +230,8 @@ impl AuditAction {
             | AuditAction::GitPush
             | AuditAction::GitPr
             | AuditAction::GitReview
-            | AuditAction::GitMerge => GIT_SCOPE,
+            | AuditAction::GitMerge
+            | AuditAction::GitSwitch => GIT_SCOPE,
             AuditAction::SettingsWrite | AuditAction::HarnessLogin => SETTINGS_SCOPE,
             AuditAction::OrchestrationStart | AuditAction::OrchestrationStartRequest => {
                 ORCHESTRATE_SCOPE
@@ -554,6 +557,7 @@ mod tests {
         assert_eq!(AuditAction::GitPr.scope(), GIT_SCOPE);
         assert_eq!(AuditAction::GitReview.scope(), GIT_SCOPE);
         assert_eq!(AuditAction::GitMerge.scope(), GIT_SCOPE);
+        assert_eq!(AuditAction::GitSwitch.scope(), GIT_SCOPE);
         assert_eq!(AuditAction::SettingsWrite.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::OrchestrationStart.scope(), ORCHESTRATE_SCOPE);
         assert_eq!(
@@ -640,6 +644,7 @@ mod tests {
         assert_eq!(AuditAction::QuestionAnswer.as_str(), "question.answer");
         assert_eq!(AuditAction::GitCommit.as_str(), "git.commit");
         assert_eq!(AuditAction::GitMerge.as_str(), "git.merge");
+        assert_eq!(AuditAction::GitSwitch.as_str(), "git.switch");
         assert_eq!(AuditAction::SettingsWrite.as_str(), "settings.write");
         assert_eq!(
             AuditAction::OrchestrationStart.as_str(),

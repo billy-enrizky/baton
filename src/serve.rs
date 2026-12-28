@@ -2455,6 +2455,7 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "queue-edit"
         | "queue-drain"
         | "git-commit"
+        | "git-switch-branch"
         | "git-push"
         | "git-pr-create"
         | "git-pr-review"
@@ -4368,6 +4369,14 @@ fn handle_socket_line_with_pty(
     if command == "git-workflow-status" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         return crate::host_commands::git_workflow_status(store, grant, id, &value);
+    }
+    if command == "git-branches" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return crate::host_commands::git_branches(store, grant, id, &value);
+    }
+    if command == "git-switch-branch" {
+        let grant = grant.expect("git-switch-branch requires a verified grant");
+        return crate::host_commands::git_switch_branch(store, engine, &grant, id, &value);
     }
     if command == "git-checks" {
         let grant = grant.as_ref().expect("a read command verified its grant");
@@ -18852,7 +18861,17 @@ exit 1
         assert_eq!(status["ok"], true, "{status}");
         assert_eq!(status["result"]["is_repo"], false);
 
-        for command in ["git-push", "git-pr-create", "git-pr-review", "git-pr-merge"] {
+        let branches = request("git-branches", json!({"cwd": home.path()}));
+        assert_eq!(branches["ok"], true, "{branches}");
+        assert_eq!(branches["result"]["is_repo"], false);
+
+        for command in [
+            "git-push",
+            "git-pr-create",
+            "git-pr-review",
+            "git-pr-merge",
+            "git-switch-branch",
+        ] {
             let denied = request(command, json!({"cwd": home.path()}));
             assert_eq!(denied["ok"], false, "{command}: {denied}");
             assert_eq!(

@@ -1103,10 +1103,13 @@ export function App() {
   // The transcript scrolls the window, and Settings, Files, and Usage share
   // that document, so follow only while the transcript is on screen.
   const transcriptVisible = !chooseProjectView && workspaceSection === "threads";
-  const transcriptWasVisible = useRef(false);
+  const transcriptVisibleRef = useRef(transcriptVisible);
+  useEffect(() => {
+    transcriptVisibleRef.current = transcriptVisible;
+  }, [transcriptVisible]);
 
-  // A thread switch follows the end again, and new output keeps the end of the
-  // transcript in view until the user scrolls away.
+  // A thread switch follows the end again, and entering the transcript
+  // resumes the end when follow was on.
   useEffect(() => {
     const next = applyFollow({ type: "thread", threadId: thread?.id ?? null });
     if (transcriptVisible && next.following) scrollToTranscriptEnd("auto");
@@ -1121,6 +1124,12 @@ export function App() {
     const releaseGuard = () => {
       scrollGuardUntil.current = 0;
     };
+    const releaseScrollbarGuard = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target === document.documentElement || target === document.body) {
+        scrollGuardUntil.current = 0;
+      }
+    };
     const onResize = () => {
       if (followRef.current.following) {
         scrollToTranscriptEnd("auto");
@@ -1131,12 +1140,14 @@ export function App() {
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("wheel", releaseGuard, { passive: true });
     window.addEventListener("touchstart", releaseGuard, { passive: true });
+    window.addEventListener("pointerdown", releaseScrollbarGuard, { passive: true });
     window.addEventListener("keydown", releaseGuard);
     window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("wheel", releaseGuard);
       window.removeEventListener("touchstart", releaseGuard);
+      window.removeEventListener("pointerdown", releaseScrollbarGuard);
       window.removeEventListener("keydown", releaseGuard);
       window.removeEventListener("resize", onResize);
     };
@@ -1150,26 +1161,24 @@ export function App() {
         initial = false;
         return;
       }
+      // A body resize is layout, not transcript output, so it only keeps a
+      // following reader at the end; content updates raise the pill.
       if (followRef.current.following) scrollToTranscriptEnd("auto");
-      else applyFollow({ type: "content" });
     });
     observer.observe(document.body);
     return () => observer.disconnect();
   }, [transcriptVisible]);
 
+  // New output keeps the end in view while following. Otherwise the pill
+  // remembers output that arrived off screen, even while another section is
+  // open, so returning to the transcript still offers the jump.
   useEffect(() => {
-    const wasVisible = transcriptWasVisible.current;
-    transcriptWasVisible.current = transcriptVisible;
-    if (!transcriptVisible) return;
-    // Re-entering the transcript follows the end again only when the user was
-    // following; new output while visible also raises the pill when paused.
-    if (!wasVisible) {
-      if (followRef.current.following) scrollToTranscriptEnd("auto");
+    if (!followRef.current.following) {
+      applyFollow({ type: "content" });
       return;
     }
-    if (followRef.current.following) scrollToTranscriptEnd("auto");
-    else applyFollow({ type: "content" });
-  }, [messages, live, liveReasoning, transcriptVisible]);
+    if (transcriptVisibleRef.current) scrollToTranscriptEnd("auto");
+  }, [messages, live, liveReasoning]);
   const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const statusThreads = threads.filter((entry) => {
@@ -5343,7 +5352,6 @@ export function App() {
     setAttachments([]);
     setTurnNotice(null);
     setRetryable([]);
-    applyFollow({ type: "send" });
     if (
       shouldQueueSubmit({
         turnRunning,
@@ -5356,6 +5364,7 @@ export function App() {
         text,
         idempotency_key: crypto.randomUUID(),
       });
+      applyFollow({ type: "send" });
       setPrompt("");
       setComposerExpanded(false);
       const entries = await refreshQueue(target.id);
@@ -5369,6 +5378,7 @@ export function App() {
         skip_handoff: skipHandoff,
         idempotency_key: crypto.randomUUID(),
       });
+      applyFollow({ type: "send" });
       pendingSubmit.current = { threadId: target.id, text };
       setPrompt("");
       setComposerExpanded(false);

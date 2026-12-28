@@ -266,7 +266,13 @@ for line in sys.stdin:
                 "method": "item/agentMessage/delta",
                 "params": {"threadId": "demo-thread", "delta": "rewrote "},
             })
-            time.sleep(float(os.environ.get("BATON_DEMO_STREAM_HOLD_SECONDS", "0.5")))
+            follow_gate = os.environ.get("BATON_DEMO_FOLLOW_GATE")
+            if follow_gate and "follow sample" in prompt_text:
+                deadline = time.time() + 30
+                while not os.path.exists(follow_gate) and time.time() < deadline:
+                    time.sleep(0.05)
+            else:
+                time.sleep(float(os.environ.get("BATON_DEMO_STREAM_HOLD_SECONDS", "0.5")))
             send({
                 "jsonrpc": "2.0",
                 "method": "item/agentMessage/delta",

@@ -26,6 +26,7 @@ const fakeBin = mkdtempSync(join(tmpdir(), "baton-fake-bin-"));
 const projectDir = mkdtempSync(join(tmpdir(), "baton-extension-project-"));
 const bareRemote = mkdtempSync(join(tmpdir(), "baton-extension-remote-"));
 const demoFile = join(projectDir, "demo.txt");
+const followGate = join(mkdtempSync(join(tmpdir(), "baton-follow-gate-")), "go");
 const errors: string[] = [];
 const budgetLimits = {
   startupMs: 1500,
@@ -630,6 +631,7 @@ const forwardedEnv = {
   BATON_KEYCHAIN_KIND: "security",
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
+  BATON_DEMO_FOLLOW_GATE: followGate,
   BATON_DEMO_REASONING_HOLD_SECONDS: "1.2",
   BATON_DEMO_SLOW_SECONDS: "14",
   BATON_DEMO_STEER_WINDOW_SECONDS: "20",
@@ -3790,7 +3792,9 @@ try {
   const assistantCountBeforeFollow = await workspace
     .locator('.transcript article[data-role="assistant"]')
     .count();
-  await promptInput.fill("rich sample");
+  // `follow sample` streams its first delta, then holds until this test writes
+  // the gate file, so scrolling away always lands before the next output.
+  await promptInput.fill("follow sample");
   await workspace.locator('[data-action="send"]').click();
   await workspace.waitForFunction(
     (count) =>
@@ -3799,6 +3803,10 @@ try {
     { timeout: 30000 },
   );
   await workspace.evaluate(() => window.scrollTo(0, 0));
+  await workspace.waitForFunction(() => window.scrollY <= 1, undefined, {
+    timeout: 5000,
+  });
+  writeFileSync(followGate, "go");
   const scrollToEnd = workspace.locator('[data-action="scroll-to-end"]');
   await scrollToEnd.waitFor({ timeout: 15000 });
   if (process.env.BATON_E2E_FOLLOW_SCREENSHOT) {
@@ -3832,12 +3840,28 @@ try {
   if ((await workspace.locator('[data-action="scroll-to-end"]').count()) !== 0) {
     throw new Error("Scroll to end stayed visible while following the end");
   }
-  await workspace.evaluate(() => window.scrollTo(0, 0));
+  // A wheel gesture clears the smooth-scroll guard so the scroll to the top is
+  // handled as a user scroll and pauses follow.
+  await workspace.evaluate(() => {
+    window.dispatchEvent(new Event("wheel"));
+    window.scrollTo(0, 0);
+  });
   await workspace.waitForFunction(() => window.scrollY <= 1, undefined, {
     timeout: 5000,
   });
   if ((await scrollToEnd.count()) !== 0) {
     throw new Error("Scroll to end appeared on a finished transcript");
+  }
+  // A layout-only resize is not new output: the paused reader stays at the top
+  // and no pill appears.
+  const pausedViewport = workspace.viewportSize();
+  await workspace.setViewportSize({ width: 1272, height: 892 });
+  await workspace.setViewportSize(pausedViewport ?? { width: 1280, height: 900 });
+  await workspace.waitForFunction(() => window.scrollY <= 1, undefined, {
+    timeout: 5000,
+  });
+  if ((await scrollToEnd.count()) !== 0) {
+    throw new Error("Scroll to end appeared after a layout-only resize");
   }
 
   // A line chart draws straight segments with square marks and keeps an

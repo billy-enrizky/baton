@@ -1523,10 +1523,12 @@ CREATE TABLE IF NOT EXISTS plans (
   PRIMARY KEY (thread_id, provider)
 );
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
-  provider TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
   info TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  profile TEXT
+  codex_profile_digest TEXT NOT NULL DEFAULT '',
+  profile TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (provider, profile, codex_profile_digest)
 );
 CREATE TABLE IF NOT EXISTS idempotent_requests (
   key TEXT PRIMARY KEY CHECK (length(key) > 0),
@@ -1834,9 +1836,60 @@ fn schema_gaps(db: &Connection) -> Vec<String> {
     gaps
 }
 
+/// Rebuilds `provider_rate_limits` with one row per provider binding. A
+/// schema-40 row has no recorded Baton profile, so it cannot be attributed
+/// safely and is dropped until the next live refresh repopulates it.
+fn migrate_rate_limits_by_binding(db: &Connection) -> Result<()> {
+    let mut statement = db.prepare("PRAGMA table_info(provider_rate_limits)")?;
+    let columns = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut primary_key = columns
+        .iter()
+        .filter(|(_, pk)| *pk > 0)
+        .map(|(name, pk)| (*pk, name.as_str()))
+        .collect::<Vec<_>>();
+    primary_key.sort_by_key(|(pk, _)| *pk);
+    let primary_names = primary_key
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect::<Vec<_>>();
+    if primary_names == ["provider", "profile", "codex_profile_digest"] {
+        return Ok(());
+    }
+    let has_profile = columns.iter().any(|(name, _)| name == "profile");
+    let copy = if has_profile {
+        "INSERT INTO provider_rate_limits_migrated (provider, info, updated_at, codex_profile_digest, profile)
+         SELECT provider, info, updated_at, COALESCE(codex_profile_digest, ''), profile
+         FROM provider_rate_limits
+         WHERE profile IS NOT NULL;"
+    } else {
+        ""
+    };
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "CREATE TABLE provider_rate_limits_migrated (
+           provider TEXT NOT NULL,
+           info TEXT NOT NULL,
+           updated_at TEXT NOT NULL,
+           codex_profile_digest TEXT NOT NULL DEFAULT '',
+           profile TEXT NOT NULL DEFAULT '',
+           PRIMARY KEY (provider, profile, codex_profile_digest)
+         );
+         {copy}
+         DROP TABLE provider_rate_limits;
+         ALTER TABLE provider_rate_limits_migrated RENAME TO provider_rate_limits;"
+    ))?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn apply_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == SCHEMA_VERSION && schema_is_complete(db) {
+        migrate_rate_limits_by_binding(db)?;
         backfill_pin_order_keys(db)?;
         ensure_audit_index(db)?;
         return Ok(());
@@ -1860,6 +1913,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "profile_sign_outs", "codex_profile_digest", "TEXT")?;
     ensure_column(db, "provider_rate_limits", "codex_profile_digest", "TEXT")?;
     ensure_column(db, "provider_rate_limits", "profile", "TEXT")?;
+    migrate_rate_limits_by_binding(db)?;
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
     ensure_column(db, "threads", "role", "TEXT")?;
     ensure_column(
@@ -4151,8 +4205,9 @@ impl BatonStore {
         Ok(())
     }
 
-    /// One snapshot per provider. A restart keeps the last windows the harness
-    /// reported until a newer snapshot replaces them.
+    /// Records a snapshot for the provider's default binding. A restart keeps
+    /// the last windows the harness reported until a newer snapshot replaces
+    /// them.
     pub fn save_rate_limits(
         &self,
         provider: ProviderId,
@@ -4162,8 +4217,8 @@ impl BatonStore {
     }
 
     /// Records the snapshot with the profile and native Codex profile digest
-    /// that produced it, so a later binding change does not surface another
-    /// profile's windows or banked reset credits.
+    /// that produced it, in its own binding row, so another binding never
+    /// overwrites or inherits it.
     pub fn save_rate_limits_for(
         &self,
         provider: ProviderId,
@@ -4171,31 +4226,97 @@ impl BatonStore {
         codex_profile_digest: Option<&str>,
         info: &crate::types::RateLimitInfo,
     ) -> Result<()> {
+        let profile = profile.unwrap_or("");
+        let digest = codex_profile_digest.unwrap_or("");
         self.write_execute(
-            "INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest, profile) VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(provider) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at, codex_profile_digest = excluded.codex_profile_digest, profile = excluded.profile",
+            "INSERT INTO provider_rate_limits (provider, profile, codex_profile_digest, info, updated_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(provider, profile, codex_profile_digest) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at",
             params![
                 provider.as_str(),
+                profile,
+                digest,
                 serde_json::to_string(info)?,
-                now_iso(),
-                codex_profile_digest,
-                profile.unwrap_or("")
+                now_iso()
             ],
         )?;
         Ok(())
+    }
+
+    /// Compares two snapshot report times as instants so mixed offsets or
+    /// fractional seconds order correctly, falling back to string order when
+    /// either value is not RFC 3339.
+    fn reported_no_earlier(candidate: &str, reference: &str) -> bool {
+        match (
+            crate::snooze::parse_timestamp(candidate),
+            crate::snooze::parse_timestamp(reference),
+        ) {
+            (Some(candidate), Some(reference)) => candidate >= reference,
+            _ => candidate >= reference,
+        }
+    }
+
+    /// Merges a sparse snapshot with the latest row for one binding, stores the
+    /// merged result in that binding's row, and returns it. The optional live
+    /// copy covers an open snapshot whose first write did not land; when both
+    /// exist the later report wins, and a tie prefers the live copy because it
+    /// already holds the open thread's latest merge.
+    pub fn merge_rate_limits_for(
+        &self,
+        provider: ProviderId,
+        profile: Option<&str>,
+        codex_profile_digest: Option<&str>,
+        info: &crate::types::RateLimitInfo,
+        live_previous: Option<&crate::types::RateLimitInfo>,
+    ) -> Result<crate::types::RateLimitInfo> {
+        let profile = profile.unwrap_or("");
+        let digest = codex_profile_digest.unwrap_or("");
+        let write = self.write()?;
+        let stored_previous = write
+            .query_row(
+                "SELECT info FROM provider_rate_limits WHERE provider = ? AND profile = ? AND codex_profile_digest = ?",
+                params![provider.as_str(), profile, digest],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|json| serde_json::from_str::<crate::types::RateLimitInfo>(&json).ok());
+        let previous = match (stored_previous.as_ref(), live_previous) {
+            (Some(stored), Some(live))
+                if Self::reported_no_earlier(&live.reported_at, &stored.reported_at) =>
+            {
+                Some(live)
+            }
+            (Some(stored), _) => Some(stored),
+            (None, live) => live,
+        };
+        let merged = previous
+            .map(|previous| info.merge_sparse_update(previous))
+            .unwrap_or_else(|| info.clone());
+        write.execute(
+            "INSERT INTO provider_rate_limits (provider, profile, codex_profile_digest, info, updated_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(provider, profile, codex_profile_digest) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at",
+            params![
+                provider.as_str(),
+                profile,
+                digest,
+                serde_json::to_string(&merged)?,
+                now_iso()
+            ],
+        )?;
+        write.commit()?;
+        Ok(merged)
     }
 
     pub fn load_rate_limits(&self) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
         self.load_rate_limits_matching(|_| Some(RateLimitBinding::default()))
     }
 
-    /// Loads only the snapshots whose stored profile and native Codex digest
-    /// match the binding the caller expects for that provider. A row saved
-    /// before profiles were recorded has no profile and matches no binding.
-    pub fn load_rate_limits_matching(
+    /// Loads matching snapshots together with the stored binding that matched.
+    /// A caller that labels a restored copy must use this binding instead of
+    /// resolving it again after the read.
+    pub fn load_rate_limits_with_bindings(
         &self,
-        expected: impl Fn(ProviderId) -> Option<RateLimitBinding>,
-    ) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
+        mut expected: impl FnMut(ProviderId) -> Option<RateLimitBinding>,
+    ) -> Result<HashMap<ProviderId, (RateLimitBinding, crate::types::RateLimitInfo)>> {
         let mut statement = self.db.prepare(
             "SELECT provider, info, codex_profile_digest, profile FROM provider_rate_limits",
         )?;
@@ -4203,8 +4324,8 @@ impl BatonStore {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         let mut limits = HashMap::new();
@@ -4213,21 +4334,31 @@ impl BatonStore {
             let Some(provider) = ProviderId::parse(&provider) else {
                 continue;
             };
-            let Some(profile) = profile else {
-                continue;
-            };
             let stored = RateLimitBinding {
                 profile,
-                codex_profile_digest: digest,
+                codex_profile_digest: (!digest.is_empty()).then_some(digest),
             };
             if expected(provider).as_ref() != Some(&stored) {
                 continue;
             }
             if let Ok(info) = serde_json::from_str(&info) {
-                limits.insert(provider, info);
+                limits.insert(provider, (stored, info));
             }
         }
         Ok(limits)
+    }
+
+    /// Loads only the snapshots whose stored profile and native Codex digest
+    /// match the binding the caller expects for that provider.
+    pub fn load_rate_limits_matching(
+        &self,
+        expected: impl Fn(ProviderId) -> Option<RateLimitBinding>,
+    ) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
+        Ok(self
+            .load_rate_limits_with_bindings(expected)?
+            .into_iter()
+            .map(|(provider, (_, info))| (provider, info))
+            .collect())
     }
 
     /// Hides a thread from the default lists and the inbox. A thread with a
@@ -14238,6 +14369,374 @@ CREATE TABLE audit_events (
                 .used_percent,
             40,
             "a newer snapshot replaces the row"
+        );
+    }
+
+    #[test]
+    fn rate_limits_are_stored_per_profile_binding() {
+        let store = BatonStore::memory().unwrap();
+        let mut work = sample_rate_limits();
+        work.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        let mut personal = sample_rate_limits();
+        personal.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &work)
+            .unwrap();
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("personal"), None, &personal)
+            .unwrap();
+        let load = |profile: &str| {
+            store
+                .load_rate_limits_matching(|_| Some(RateLimitBinding::new(Some(profile), None)))
+                .unwrap()
+        };
+        assert_eq!(
+            load("work")[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            2
+        );
+        assert_eq!(
+            load("personal")[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            1
+        );
+
+        let sparse = sample_rate_limits();
+        let merged = store
+            .merge_rate_limits_for(ProviderId::Codex, Some("work"), None, &sparse, None)
+            .unwrap();
+        assert_eq!(
+            merged.reset_credits.as_ref().unwrap().available_count,
+            2,
+            "a sparse update keeps the receiving binding's saved count"
+        );
+        assert_eq!(
+            load("work")[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            2
+        );
+        assert_eq!(
+            load("personal")[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            1,
+            "another binding's row is untouched"
+        );
+    }
+
+    #[test]
+    fn a_credit_only_snapshot_keeps_saved_quota_evidence() {
+        let store = BatonStore::memory().unwrap();
+        let mut full = sample_rate_limits();
+        full.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), Some("digest-a"), &full)
+            .unwrap();
+        let credit_only = crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            reset_credits: Some(crate::types::RateLimitResetCredits {
+                available_count: 0,
+                next_expires_at: None,
+            }),
+            local_usage: None,
+            reported_at: "2026-11-26T04:00:00Z".into(),
+        };
+        let merged = store
+            .merge_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                Some("digest-a"),
+                &credit_only,
+                None,
+            )
+            .unwrap();
+        assert_eq!(merged.primary.as_ref().unwrap().used_percent, 12);
+        assert_eq!(merged.credits_balance.as_deref(), Some("12.50"));
+        assert_eq!(merged.reset_credits.as_ref().unwrap().available_count, 0);
+        assert_eq!(
+            merged.reported_at, "2026-11-26T03:00:00Z",
+            "a credit-only reply keeps the quota report time so stale quota never reads as fresh"
+        );
+        let stored = store
+            .load_rate_limits_matching(|_| {
+                Some(RateLimitBinding::new(Some("work"), Some("digest-a")))
+            })
+            .unwrap();
+        assert_eq!(
+            stored[&ProviderId::Codex]
+                .primary
+                .as_ref()
+                .unwrap()
+                .used_percent,
+            12
+        );
+        assert_eq!(
+            stored[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            0
+        );
+
+        let mut later = credit_only.clone();
+        later.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: None,
+        });
+        later.reported_at = "2026-11-26T05:00:00Z".into();
+        let merged = store
+            .merge_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                Some("digest-a"),
+                &later,
+                None,
+            )
+            .unwrap();
+        assert_eq!(merged.reset_credits.as_ref().unwrap().available_count, 1);
+        assert_eq!(
+            merged.reported_at, "2026-11-26T03:00:00Z",
+            "quota evidence still carries the time it was last reported"
+        );
+    }
+
+    #[test]
+    fn a_quota_reply_reports_its_time_and_keeps_saved_reset_credits() {
+        let store = BatonStore::memory().unwrap();
+        let mut full = sample_rate_limits();
+        full.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &full)
+            .unwrap();
+        let mut reply = sample_rate_limits();
+        reply.reported_at = "2026-11-26T05:00:00Z".into();
+        reply.primary.as_mut().unwrap().used_percent = 40;
+        let merged = store
+            .merge_rate_limits_for(ProviderId::Codex, Some("work"), None, &reply, None)
+            .unwrap();
+        assert_eq!(merged.primary.as_ref().unwrap().used_percent, 40);
+        assert_eq!(merged.reset_credits.as_ref().unwrap().available_count, 2);
+        assert_eq!(
+            merged.reported_at, "2026-11-26T05:00:00Z",
+            "a quota reply stamps its own report time"
+        );
+    }
+
+    #[test]
+    fn a_tied_report_time_prefers_the_live_snapshot_for_missing_fields() {
+        let store = BatonStore::memory().unwrap();
+        let mut saved = sample_rate_limits();
+        saved.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &saved)
+            .unwrap();
+        let mut live = saved.clone();
+        live.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 0,
+            next_expires_at: None,
+        });
+        let incoming = sample_rate_limits();
+        let merged = store
+            .merge_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                None,
+                &incoming,
+                Some(&live),
+            )
+            .unwrap();
+        assert_eq!(
+            merged.reset_credits.as_ref().unwrap().available_count,
+            0,
+            "a tie uses the open thread's latest merged snapshot"
+        );
+    }
+
+    #[test]
+    fn a_stale_live_snapshot_does_not_override_a_newer_saved_row() {
+        let store = BatonStore::memory().unwrap();
+        let mut newer = sample_rate_limits();
+        newer.reported_at = "2026-11-26T04:00:00Z".into();
+        newer.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 5,
+            next_expires_at: None,
+        });
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &newer)
+            .unwrap();
+        let mut older_live = sample_rate_limits();
+        older_live.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: None,
+        });
+        let incoming = sample_rate_limits();
+        let merged = store
+            .merge_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                None,
+                &incoming,
+                Some(&older_live),
+            )
+            .unwrap();
+        assert_eq!(
+            merged.reset_credits.as_ref().unwrap().available_count,
+            5,
+            "the newer saved row supplies the omitted fields"
+        );
+        assert_eq!(
+            merged.reported_at, "2026-11-26T03:00:00Z",
+            "a quota reply always stamps its own report time"
+        );
+    }
+
+    #[test]
+    fn a_version_40_store_migrates_rate_limits_to_binding_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE provider_rate_limits;
+             CREATE TABLE provider_rate_limits (
+               provider TEXT PRIMARY KEY,
+               info TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               codex_profile_digest TEXT
+             );
+             INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest)
+               VALUES ('codex', '{\"plan_type\":\"plus\"}', 'now', 'digest-a');
+             PRAGMA user_version = 40;",
+        )
+        .unwrap();
+        drop(db);
+
+        let store = BatonStore::open(&path).unwrap();
+        let primary_key: Vec<String> = {
+            let mut statement = store
+                .db
+                .prepare(
+                    "SELECT name FROM pragma_table_info('provider_rate_limits') WHERE pk > 0 ORDER BY pk",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            primary_key,
+            vec!["provider", "profile", "codex_profile_digest"]
+        );
+        let legacy: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM provider_rate_limits", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(legacy, 0, "unattributed schema-40 rows are dropped");
+        let info = sample_rate_limits();
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), Some("digest-a"), &info)
+            .unwrap();
+        store
+            .save_rate_limits_for(ProviderId::Codex, Some("personal"), Some("digest-b"), &info)
+            .unwrap();
+        let rows: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM provider_rate_limits", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn a_provider_only_rate_limit_table_keeps_rows_with_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let mut kept = sample_rate_limits();
+        kept.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 3,
+            next_expires_at: None,
+        });
+        let kept = serde_json::to_string(&kept).unwrap();
+        let other = serde_json::to_string(&sample_rate_limits()).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&format!(
+            "DROP TABLE provider_rate_limits;
+             CREATE TABLE provider_rate_limits (
+               provider TEXT PRIMARY KEY,
+               info TEXT NOT NULL,
+               updated_at TEXT NOT NULL,
+               codex_profile_digest TEXT,
+               profile TEXT
+             );
+             INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest, profile)
+               VALUES ('codex', '{kept}', 'now', 'digest-a', 'work');
+             INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest, profile)
+               VALUES ('claude', '{other}', 'now', NULL, NULL);"
+        ))
+        .unwrap();
+        drop(db);
+
+        let store = BatonStore::open(&path).unwrap();
+        let rows: i64 = store
+            .db
+            .query_row("SELECT COUNT(*) FROM provider_rate_limits", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "only the row with a recorded profile survives");
+        let loaded = store
+            .load_rate_limits_matching(|_| {
+                Some(RateLimitBinding::new(Some("work"), Some("digest-a")))
+            })
+            .unwrap();
+        assert_eq!(
+            loaded[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .unwrap()
+                .available_count,
+            3
         );
     }
 

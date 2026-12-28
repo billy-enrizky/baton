@@ -483,6 +483,49 @@ pub struct RateLimitInfo {
     pub reported_at: String,
 }
 
+impl RateLimitInfo {
+    /// True when the snapshot carries quota evidence, so a credit-only reply
+    /// must not erase it.
+    pub fn has_quota_evidence(&self) -> bool {
+        self.plan_type.is_some()
+            || self.primary.is_some()
+            || self.secondary.is_some()
+            || self.credits_balance.is_some()
+            || self.credits_unlimited
+            || !self.windows.is_empty()
+            || self.spend.is_some()
+            || self.local_usage.is_some()
+    }
+
+    /// True when the snapshot carries only an explicit banked-reset-credit
+    /// summary. A quota-bearing reply keeps its own fields and still merges
+    /// an omitted credit summary.
+    pub fn is_reset_credits_only(&self) -> bool {
+        self.reset_credits.is_some() && !self.has_quota_evidence()
+    }
+
+    /// Merges a sparse provider update with the latest snapshot for the same
+    /// binding. A credit-only reply replaces the reset-credit summary and
+    /// keeps prior quota evidence, including its report time so a reply that
+    /// did not report the quota never makes it look fresh. A quota reply
+    /// that omits reset credits keeps the prior count.
+    pub fn merge_sparse_update(&self, previous: &RateLimitInfo) -> RateLimitInfo {
+        if self.is_reset_credits_only() {
+            if previous.has_quota_evidence() {
+                let mut merged = previous.clone();
+                merged.reset_credits = self.reset_credits.clone();
+                return merged;
+            }
+            return self.clone();
+        }
+        let mut merged = self.clone();
+        if merged.reset_credits.is_none() {
+            merged.reset_credits = previous.reset_credits.clone();
+        }
+        merged
+    }
+}
+
 /// Account-level usage a harness reports for its signed-in member. Codex
 /// answers `account/usage/read`; other harnesses keep the explicit unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

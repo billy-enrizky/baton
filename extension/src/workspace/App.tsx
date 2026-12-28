@@ -1209,7 +1209,14 @@ export function App() {
         type: "user-scroll",
         metrics: documentScrollMetrics(),
       });
-      scrollAnchorRef.current = next.following ? null : readTranscriptAnchor();
+      if (next.following) {
+        scrollAnchorRef.current = null;
+        return;
+      }
+      // Reflow moves rows before this event fires, so keep the anchor saved
+      // before the resize and restore it instead of recording the new offset.
+      scrollAnchorRef.current ??= readTranscriptAnchor();
+      restoreScrollAnchor();
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("wheel", releaseGuard, { passive: true });
@@ -1281,6 +1288,14 @@ export function App() {
   const needsYou = firstNeedsYou(approvals, questions);
   const needsYouKey = needsYou ? `${needsYou.kind}:${needsYou.id}` : "";
 
+  // A new pending ask is new off-screen content too, but key it on the ask
+  // identity so a poll that re-reads the same list cannot snap a fresh scroll
+  // back to the end.
+  useEffect(() => {
+    if (needsYouKey === "" || followRef.current.following) return;
+    applyFollow({ type: "content" });
+  }, [needsYouKey]);
+
   // The pill is only for an offscreen interaction card. Wide layouts keep the
   // cards fixed in view, while inline layouts raise it when the reader has
   // scrolled away from an approval or question.
@@ -1331,15 +1346,17 @@ export function App() {
     const reducedMotion =
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    card.scrollIntoView({
-      block: "center",
-      behavior: followScrollBehavior(reducedMotion),
-    });
     const control = card.querySelector<HTMLElement>(
       ask.kind === "approval"
         ? '[data-action="approval-choice"]'
         : '[data-action="question-option"], [data-action="question-custom"]',
     );
+    // A tall question section can leave its first choice above the viewport
+    // when the whole section is centered.
+    (control ?? card).scrollIntoView({
+      block: "center",
+      behavior: followScrollBehavior(reducedMotion),
+    });
     control?.focus({ preventScroll: true });
     setNeedsYouOffscreen(false);
   }

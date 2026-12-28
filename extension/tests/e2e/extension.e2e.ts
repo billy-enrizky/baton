@@ -638,6 +638,7 @@ const forwardedEnv = {
   BATON_KEYCHAIN_KIND: "security",
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
+  BATON_DEMO_APPROVAL_DELAY_SECONDS: "2",
   BATON_DEMO_FOLLOW_GATE: followGate,
   BATON_DEMO_REASONING_HOLD_SECONDS: "1.2",
   BATON_DEMO_SLOW_SECONDS: "14",
@@ -1135,9 +1136,11 @@ async function sendPromptAndWaitForReply(
     ({ count, text }) => {
       const transcript = document.querySelector(".transcript");
       if (!transcript) return false;
+      const added = Array.from(
+        transcript.querySelectorAll('article[data-role="assistant"]'),
+      ).slice(count);
       return (
-        transcript.querySelectorAll('article[data-role="assistant"]').length > count &&
-        (transcript.textContent ?? "").includes(text) &&
+        added.some((article) => (article.textContent ?? "").includes(text)) &&
         document
           .querySelector('[data-action="send"]')
           ?.getAttribute("data-send-state") === "ready"
@@ -5705,8 +5708,53 @@ try {
     "chart sample",
     "Everything else stays the same.",
   );
+  // Expand the rich reply so the document has room to pause above the bottom
+  // while the approval card above the transcript stays off screen.
+  await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last()
+    .locator(".message-body__toggle")
+    .click();
+  await workspace.waitForFunction(
+    () => {
+      const articles = document.querySelectorAll(
+        '.transcript article[data-role="assistant"]',
+      );
+      const last = articles[articles.length - 1];
+      return (
+        last?.querySelector(".message-body__content")?.getAttribute("data-collapsed") !==
+        "true"
+      );
+    },
+    undefined,
+    { timeout: 5000 },
+  );
   await workspace.locator('textarea[name="prompt"]').fill("approval turn");
   await workspace.locator('[data-action="send"]').click();
+  // Wait for the sent message, then pause away from the end before the
+  // delayed approval request arrives, so the pending ask raises Needs you
+  // while new output keeps Scroll to end up.
+  await workspace.waitForFunction(
+    () =>
+      Array.from(document.querySelectorAll('.transcript [data-role="user"]')).some(
+        (row) => (row.textContent ?? "").includes("approval turn"),
+      ),
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.evaluate(() => {
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    window.scrollTo(0, Math.max(0, max - 300));
+  });
+  await workspace.waitForFunction(
+    () =>
+      window.scrollY > 0 &&
+      document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
   const approval = workspace.locator("[data-approval-id]").first();
   await approval.waitFor({ timeout: 30000 });
   await workspace
@@ -5719,15 +5767,6 @@ try {
   }
   // Below 1200px the interaction cards are inline, so scrolling away leaves
   // the pending approval offscreen and raises the Needs you pill.
-  await workspace.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
-  await workspace.waitForFunction(
-    () => {
-      const rect = document.querySelector("[data-approvals]")?.getBoundingClientRect();
-      return rect !== undefined && rect.bottom <= 0;
-    },
-    undefined,
-    { timeout: 5000 },
-  );
   const needsYou = workspace.locator('[data-action="needs-you"]');
   await needsYou.waitFor({ timeout: 10000 });
   const needsYouText = (await needsYou.textContent()) ?? "";
@@ -5738,6 +5777,13 @@ try {
   ) {
     throw new Error(`approval Needs you pill is wrong: ${needsYouText}`);
   }
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="needs-you"]') !== null &&
+      document.querySelector('[data-action="scroll-to-end"]') !== null,
+    undefined,
+    { timeout: 10000 },
+  );
   const overlappingPills = await workspace.evaluate(() => {
     const first = document
       .querySelector<HTMLElement>('[data-action="needs-you"]')
@@ -5745,7 +5791,9 @@ try {
     const second = document
       .querySelector<HTMLElement>('[data-action="scroll-to-end"]')
       ?.getBoundingClientRect();
-    if (!first || !second) return false;
+    if (!first || !second) {
+      throw new Error("both Needs you and Scroll to end pills must be visible");
+    }
     return !(
       first.right <= second.left ||
       second.right <= first.left ||
@@ -5759,6 +5807,20 @@ try {
   if (process.env.BATON_E2E_NEEDS_YOU_SCREENSHOT) {
     await workspace.screenshot({ path: process.env.BATON_E2E_NEEDS_YOU_SCREENSHOT });
   }
+  await workspace.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await workspace.waitForFunction(
+    () => {
+      const rect = document.querySelector("[data-approvals]")?.getBoundingClientRect();
+      return rect !== undefined && rect.bottom <= 0;
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  await workspace.waitForFunction(
+    () => document.querySelector('[data-action="scroll-to-end"]') === null,
+    undefined,
+    { timeout: 5000 },
+  );
   await needsYou.click();
   await workspace.waitForFunction(
     () => {

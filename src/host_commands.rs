@@ -1,11 +1,17 @@
 //! Mutating commands used by the browser surface.
 
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::audit::{self, AuditAction};
-use crate::config::{self, AuthMode};
+use crate::config::{self, ApiSource, AuthMode};
+use crate::env_file;
+use crate::keychain::{self, Keychain};
+use crate::models;
 use crate::serve::EnginePool;
 use crate::store::{BatonStore, GrantSummary, NewThread, ThreadRow};
 use crate::types::{ProviderId, ProviderKey};
@@ -53,7 +59,708 @@ pub(crate) fn requested_effort(
     }
 }
 
-pub fn set_api_key(
+const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const AUTH_PROBE_MAX_BYTES: usize = 1024 * 1024;
+const AUTH_PROBE_MAX_MODELS: usize = 200;
+
+#[derive(Debug)]
+enum AuthRpcError {
+    Invalid(String),
+    Internal(String),
+}
+
+impl AuthRpcError {
+    fn into_response(self, id: Value) -> Value {
+        match self {
+            Self::Invalid(message) => crate::serve::error_response(id, "malformed_line", message),
+            Self::Internal(message) => crate::serve::error_response(id, "internal", message),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SaveAuthInput {
+    provider: ProviderId,
+    profile: String,
+    source: ApiSource,
+    key: Option<String>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    aws_profile: Option<String>,
+    project_id: Option<String>,
+    credentials_file: Option<String>,
+    model: Option<String>,
+    activate: bool,
+    keep_existing_key: bool,
+}
+
+#[derive(Debug)]
+struct SavedAuth {
+    provider: ProviderId,
+    profile: String,
+    source: ApiSource,
+    storage: String,
+    activated: bool,
+    description: String,
+}
+
+#[derive(Debug, Clone)]
+struct AuthProbeTarget {
+    provider: ProviderId,
+    source: ApiSource,
+    key: Option<String>,
+    endpoint: Option<String>,
+    region: Option<String>,
+    aws_profile: Option<String>,
+    project_id: Option<String>,
+    credentials_file: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthProbeOutcome {
+    ok: bool,
+    status_code: Option<u16>,
+    message: String,
+    hint: String,
+    models: Vec<String>,
+}
+
+impl AuthProbeOutcome {
+    fn failure(message: impl Into<String>, hint: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            status_code: None,
+            message: message.into(),
+            hint: hint.into(),
+            models: Vec::new(),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "ok": self.ok,
+            "status_code": self.status_code,
+            "message": self.message,
+            "hint": self.hint,
+            "models": self.models,
+        })
+    }
+}
+
+fn command_args<'a>(
+    id: &Value,
+    value: &'a Value,
+) -> Result<&'a serde_json::Map<String, Value>, Value> {
+    match value.get("args").and_then(Value::as_object) {
+        Some(args) => Ok(args),
+        None => {
+            let mut error = crate::serve::error_response(
+                Value::Null,
+                "malformed_line",
+                "args must be an object",
+            );
+            error["id"] = id.clone();
+            Err(error)
+        }
+    }
+}
+
+fn required_provider(
+    args: &serde_json::Map<String, Value>,
+    command: &str,
+) -> Result<ProviderId, AuthRpcError> {
+    args.get("provider")
+        .and_then(Value::as_str)
+        .and_then(ProviderId::parse)
+        .ok_or_else(|| {
+            AuthRpcError::Invalid(format!(
+                "{command} args.provider must be a built-in harness"
+            ))
+        })
+}
+
+fn optional_bool(
+    args: &serde_json::Map<String, Value>,
+    name: &str,
+    default: bool,
+) -> Result<bool, AuthRpcError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(AuthRpcError::Invalid(format!(
+            "args.{name} must be true or false"
+        ))),
+    }
+}
+
+fn optional_string(
+    args: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Option<String>, AuthRpcError> {
+    match args.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.trim().to_string())),
+        Some(_) => Err(AuthRpcError::Invalid(format!(
+            "args.{name} must be a string"
+        ))),
+    }
+}
+
+fn normalized_profile(args: &serde_json::Map<String, Value>) -> Result<String, AuthRpcError> {
+    let profile = args
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("default");
+    if profile == "default" || config::is_safe_profile_name(profile) {
+        Ok(profile.to_string())
+    } else {
+        Err(AuthRpcError::Invalid(
+            "profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit"
+                .to_string(),
+        ))
+    }
+}
+
+fn normalized_parameter(
+    name: &str,
+    value: Option<String>,
+    max: usize,
+) -> Result<Option<String>, AuthRpcError> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.len() > max {
+        return Err(AuthRpcError::Invalid(format!(
+            "{name} is longer than {max} characters"
+        )));
+    }
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(AuthRpcError::Invalid(format!(
+            "{name} must not contain spaces or control characters"
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn normalize_credentials_file(value: Option<String>) -> Result<Option<String>, AuthRpcError> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = if let Some(rest) = value.strip_prefix("~/") {
+        crate::paths::user_home().join(rest)
+    } else {
+        PathBuf::from(&value)
+    };
+    if !path.is_absolute() {
+        return Err(AuthRpcError::Invalid(
+            "the credentials file must use a full path or start with ~/".to_string(),
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|_| AuthRpcError::Invalid("the credentials file was not found".to_string()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(AuthRpcError::Invalid(
+            "the credentials file must be a real file, not a link".to_string(),
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(AuthRpcError::Invalid(
+            "the credentials file must be a regular file".to_string(),
+        ));
+    }
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+fn normalize_model_slug(value: Option<String>) -> Result<Option<String>, AuthRpcError> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(AuthRpcError::Invalid(
+            "the default model name is not usable".to_string(),
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn parse_source_required(args: &serde_json::Map<String, Value>) -> Result<ApiSource, AuthRpcError> {
+    let raw = args
+        .get("source")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AuthRpcError::Invalid("auth-save args.source is required".to_string()))?;
+    ApiSource::parse(raw)
+        .ok_or_else(|| AuthRpcError::Invalid("auth-save args.source is not recognized".to_string()))
+}
+
+fn parse_save_auth_input(
+    args: &serde_json::Map<String, Value>,
+) -> Result<SaveAuthInput, AuthRpcError> {
+    let provider = required_provider(args, "auth-save")?;
+    let profile = normalized_profile(args)?;
+    let source = parse_source_required(args)?;
+    if let Err(reason) = config::api_source_available(provider, source) {
+        return Err(AuthRpcError::Invalid(reason.to_string()));
+    }
+    let key = match optional_string(args, "key")? {
+        Some(value) => config::normalize_inline_api_key(&value)
+            .map_err(|error| AuthRpcError::Invalid(error.to_string()))?,
+        None => None,
+    };
+    let endpoint = match optional_string(args, "endpoint")? {
+        Some(value) if !value.is_empty() => config::normalize_custom_endpoint(&value)
+            .map_err(|error| AuthRpcError::Invalid(error.to_string()))?,
+        _ => None,
+    };
+    let region = normalized_parameter("region", optional_string(args, "region")?, 64)?;
+    let aws_profile = normalized_parameter(
+        "the AWS profile",
+        optional_string(args, "aws_profile")?,
+        128,
+    )?;
+    let project_id = normalized_parameter(
+        "the Google Cloud project",
+        optional_string(args, "project_id")?,
+        128,
+    )?;
+    let credentials_file = normalize_credentials_file(optional_string(args, "credentials_file")?)?;
+    let model = normalize_model_slug(optional_string(args, "model")?)?;
+    let activate = optional_bool(args, "activate", true)?;
+    let keep_existing_key = optional_bool(args, "keep_existing_key", false)?;
+    let input = SaveAuthInput {
+        provider,
+        profile,
+        source,
+        key,
+        endpoint,
+        region,
+        aws_profile,
+        project_id,
+        credentials_file,
+        model,
+        activate,
+        keep_existing_key,
+    };
+    validate_save_input(&input)?;
+    Ok(input)
+}
+
+fn validate_save_input(input: &SaveAuthInput) -> Result<(), AuthRpcError> {
+    match input.source {
+        ApiSource::Direct => {
+            if input.key.is_none() && !input.keep_existing_key {
+                return Err(AuthRpcError::Invalid(
+                    "Enter an API key to connect this harness.".to_string(),
+                ));
+            }
+        }
+        ApiSource::Bedrock => {
+            if input.region.is_none() {
+                return Err(AuthRpcError::Invalid(
+                    "Choose an AWS region for Amazon Bedrock.".to_string(),
+                ));
+            }
+        }
+        ApiSource::Vertex => {
+            if input.project_id.is_none() {
+                return Err(AuthRpcError::Invalid(
+                    "Enter the Google Cloud project for Vertex AI.".to_string(),
+                ));
+            }
+            if input.region.is_none() {
+                return Err(AuthRpcError::Invalid(
+                    "Choose a region for Vertex AI.".to_string(),
+                ));
+            }
+        }
+        ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
+            if input.key.is_none() && !input.keep_existing_key {
+                return Err(AuthRpcError::Invalid(
+                    "Enter an API key for this endpoint.".to_string(),
+                ));
+            }
+            if input.endpoint.is_none()
+                && config::api_source_default_endpoint(input.provider, input.source).is_empty()
+            {
+                return Err(AuthRpcError::Invalid("Enter the endpoint URL.".to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn secret_env_name(provider: ProviderId, profile: &str) -> String {
+    if profile == "default" {
+        return models::native_api_key_env(provider).to_string();
+    }
+    let provider_tag = provider.as_str().to_ascii_uppercase();
+    let profile_tag: String = profile
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("BATON_KEY_{provider_tag}_{profile_tag}")
+}
+
+fn env_value_nonempty(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn aws_ambient_credentials() -> bool {
+    [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SESSION_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+    ]
+    .iter()
+    .any(|name| env_value_nonempty(name))
+}
+
+fn google_application_credentials_env() -> Option<PathBuf> {
+    std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+fn rollback_env_key(path: &Path, key: &str, previous: Option<&str>) {
+    match previous {
+        Some(value) => {
+            let _ = env_file::write_key(path, key, value);
+        }
+        None => {
+            let _ = env_file::remove_key(path, key);
+        }
+    }
+}
+
+fn save_auth_input(
+    home: &Path,
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    input: SaveAuthInput,
+    keychain: Option<&Keychain>,
+) -> Result<SavedAuth, AuthRpcError> {
+    let mut transaction = config::ConfigTransaction::begin(home, true)
+        .map_err(|error| AuthRpcError::Internal(error.to_string()))?;
+    let existing_entry =
+        config::scoped_auth_entry(transaction.file(), input.provider, &input.profile).cloned();
+    let old_account = existing_entry
+        .as_ref()
+        .and_then(|entry| entry.api_key_keychain.clone());
+    let existing_inline_key = if input.key.is_none() && input.keep_existing_key {
+        existing_entry
+            .as_ref()
+            .filter(|entry| entry.api_key_keychain.is_none())
+            .and_then(|entry| entry.api_key.clone())
+            .filter(|key| !key.trim().is_empty())
+    } else {
+        None
+    };
+    let secret_to_store = input.key.clone().or(existing_inline_key);
+    let configured_env_file = transaction.file().env_file.clone();
+    let env_file_setting = configured_env_file
+        .clone()
+        .unwrap_or_else(|| env_file::DEFAULT_ENV_FILE.to_string());
+    let env_name = secret_env_name(input.provider, &input.profile);
+
+    let mut env_file_path: Option<PathBuf> = None;
+    let mut new_account: Option<String> = None;
+    let mut stored_in_env = false;
+    let mut env_previous: Option<String> = None;
+    let mut storage = "ambient-chain".to_string();
+
+    if let Some(key) = secret_to_store.as_deref() {
+        let strict = keychain
+            .map(|keychain| keychain::store_api_key_strict(Some(keychain), input.provider, key))
+            .unwrap_or_else(|| Err("no system keychain available".into()));
+        match strict {
+            Ok(account) => {
+                new_account = Some(account);
+                storage = "keychain".to_string();
+            }
+            Err(_) => {
+                let path = env_file::expand(home, &env_file_setting)
+                    .map_err(|error| AuthRpcError::Internal(error.to_string()))?;
+                env_previous = env_file::read_key(&path, &env_name)
+                    .map_err(|error| AuthRpcError::Internal(error.to_string()))?;
+                env_file::write_key(&path, &env_name, key)
+                    .map_err(|error| AuthRpcError::Internal(error.to_string()))?;
+                env_file_path = Some(path);
+                stored_in_env = true;
+                storage = "env-file".to_string();
+            }
+        }
+    }
+
+    let activated = (|| -> Result<bool, AuthRpcError> {
+        let file = transaction.file_mut();
+        if input.profile != "default" {
+            file.profiles
+                .entry(input.provider.as_str().to_string())
+                .or_default()
+                .entry(input.profile.clone())
+                .or_default();
+        }
+        let entry = config::scoped_auth_entry_mut(file, input.provider, &input.profile)
+            .ok_or_else(|| {
+                AuthRpcError::Internal("the profile could not be created".to_string())
+            })?;
+        entry.api_base_url = None;
+        for name in config::recipe_env_names(input.provider) {
+            entry.api_env.remove(name);
+        }
+        entry.mode = Some(AuthMode::Api);
+        entry.api_source = Some(input.source.as_str().to_string());
+        if secret_to_store.is_some() {
+            entry.api_key = None;
+            entry.api_key_keychain = new_account.clone();
+            entry.api_key_env = if stored_in_env {
+                Some(env_name.clone())
+            } else {
+                None
+            };
+        } else if !input.keep_existing_key {
+            entry.api_key = None;
+            entry.api_key_keychain = None;
+            entry.api_key_env = None;
+        }
+        match input.source {
+            ApiSource::Direct => {}
+            ApiSource::Bedrock => {
+                let region = input.region.clone().ok_or_else(|| {
+                    AuthRpcError::Invalid("Choose an AWS region for Amazon Bedrock.".to_string())
+                })?;
+                entry
+                    .api_env
+                    .insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
+                entry.api_env.insert("AWS_REGION".to_string(), region);
+                if let Some(aws_profile) = input.aws_profile.clone() {
+                    entry.api_env.insert("AWS_PROFILE".to_string(), aws_profile);
+                }
+            }
+            ApiSource::Vertex => {
+                let region = input.region.clone().ok_or_else(|| {
+                    AuthRpcError::Invalid("Choose a region for Vertex AI.".to_string())
+                })?;
+                let project = input.project_id.clone().ok_or_else(|| {
+                    AuthRpcError::Invalid(
+                        "Enter the Google Cloud project for Vertex AI.".to_string(),
+                    )
+                })?;
+                match input.provider {
+                    ProviderId::Claude => {
+                        entry
+                            .api_env
+                            .insert("CLAUDE_CODE_USE_VERTEX".to_string(), "1".to_string());
+                        entry
+                            .api_env
+                            .insert("ANTHROPIC_VERTEX_PROJECT_ID".to_string(), project);
+                        entry.api_env.insert("CLOUD_ML_REGION".to_string(), region);
+                    }
+                    ProviderId::Antigravity => {
+                        entry
+                            .api_env
+                            .insert("GOOGLE_GENAI_USE_VERTEXAI".to_string(), "1".to_string());
+                        entry
+                            .api_env
+                            .insert("GOOGLE_CLOUD_PROJECT".to_string(), project);
+                        entry
+                            .api_env
+                            .insert("GOOGLE_CLOUD_LOCATION".to_string(), region);
+                    }
+                    _ => {
+                        return Err(AuthRpcError::Invalid(
+                            "Vertex AI needs Claude Code or Antigravity".to_string(),
+                        ))
+                    }
+                }
+                if let Some(credentials_file) = input.credentials_file.clone() {
+                    entry.api_env.insert(
+                        "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
+                        credentials_file,
+                    );
+                }
+            }
+            ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
+                let endpoint = input.endpoint.clone().or_else(|| {
+                    let default = config::api_source_default_endpoint(input.provider, input.source);
+                    (!default.is_empty()).then(|| default.to_string())
+                });
+                let endpoint = endpoint
+                    .ok_or_else(|| AuthRpcError::Invalid("Enter the endpoint URL.".to_string()))?;
+                if let Some(env_name) = config::api_endpoint_env(input.provider) {
+                    entry.api_env.insert(env_name.to_string(), endpoint.clone());
+                } else {
+                    entry.api_base_url = Some(endpoint.clone());
+                }
+                if input.source == ApiSource::Azure {
+                    entry
+                        .api_env
+                        .insert("AZURE_OPENAI_ENDPOINT".to_string(), endpoint);
+                }
+            }
+        }
+        if stored_in_env && configured_env_file.is_none() {
+            file.env_file = Some(env_file::DEFAULT_ENV_FILE.to_string());
+        }
+        if let Some(model) = input.model.clone() {
+            let key = if input.profile == "default" {
+                input.provider.as_str().to_string()
+            } else {
+                format!("{}/{}", input.provider.as_str(), input.profile)
+            };
+            file.default_models
+                .get_or_insert_with(BTreeMap::new)
+                .insert(key, model);
+        }
+        if input.activate {
+            if input.profile == "default" {
+                config::set_active_profile(file, input.provider, None)
+                    .map_err(|error| AuthRpcError::Invalid(error.to_string()))?;
+            } else {
+                config::set_active_profile(file, input.provider, Some(&input.profile))
+                    .map_err(|error| AuthRpcError::Invalid(error.to_string()))?;
+            }
+        }
+        Ok(input.activate)
+    })();
+
+    let activated = match activated {
+        Ok(activated) => activated,
+        Err(error) => {
+            if let Some(account) = new_account.as_deref() {
+                let _ = keychain::delete_account(keychain, account);
+            }
+            if let Some(path) = env_file_path.as_deref() {
+                rollback_env_key(path, &env_name, env_previous.as_deref());
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = transaction.commit() {
+        if let Some(account) = new_account.as_deref() {
+            let _ = keychain::delete_account(keychain, account);
+        }
+        if let Some(path) = env_file_path.as_deref() {
+            rollback_env_key(path, &env_name, env_previous.as_deref());
+        }
+        return Err(AuthRpcError::Internal(error.to_string()));
+    }
+    if let Some(old) = old_account.as_deref() {
+        if new_account.as_deref() != Some(old)
+            && (secret_to_store.is_some() || !input.keep_existing_key)
+        {
+            let _ = keychain::delete_account(keychain, old);
+        }
+    }
+    if secret_to_store.is_none() {
+        storage = if input.keep_existing_key
+            && existing_entry
+                .as_ref()
+                .and_then(|entry| entry.api_key_keychain.as_ref())
+                .is_some()
+        {
+            "keychain".to_string()
+        } else if input.keep_existing_key
+            && existing_entry
+                .as_ref()
+                .and_then(|entry| entry.api_key_env.as_deref())
+                .is_some_and(|name| {
+                    env_file::expand(home, &env_file_setting)
+                        .ok()
+                        .and_then(|path| env_file::read_key(&path, name).ok().flatten())
+                        .is_some()
+                })
+        {
+            "env-file".to_string()
+        } else {
+            "ambient-chain".to_string()
+        };
+    }
+    let pin = if input.profile == "default" {
+        Some("")
+    } else {
+        Some(input.profile.as_str())
+    };
+    let resolved =
+        config::resolve_provider_config_pinned(input.provider, home, home, None, None, None, pin);
+    let description = config::describe_auth_with_profile(&resolved);
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = audit::grant_event(
+        grant_id,
+        &environment,
+        Some(input.provider.as_str()),
+        None,
+        AuditAction::SettingsWrite,
+        &json!({
+            "provider": input.provider.as_str(),
+            "profile": input.profile,
+            "source": input.source.as_str(),
+            "storage": storage,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    Ok(SavedAuth {
+        provider: input.provider,
+        profile: input.profile,
+        source: input.source,
+        storage,
+        activated,
+        description,
+    })
+}
+
+fn auth_save_with_keychain(
+    home: &Path,
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+    keychain: Option<&Keychain>,
+) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    let input = match parse_save_auth_input(args) {
+        Ok(input) => input,
+        Err(error) => return error.into_response(id),
+    };
+    match save_auth_input(home, store, engine, grant_id, input, keychain) {
+        Ok(saved) => crate::serve::response(
+            id,
+            json!({
+                "provider": saved.provider.as_str(),
+                "profile": saved.profile,
+                "mode": "api",
+                "source": saved.source.as_str(),
+                "storage": saved.storage,
+                "activated": saved.activated,
+                "description": saved.description,
+            }),
+        ),
+        Err(error) => error.into_response(id),
+    }
+}
+
+pub fn auth_save(
     home: &Path,
     store: &BatonStore,
     engine: Option<&EnginePool>,
@@ -61,12 +768,22 @@ pub fn set_api_key(
     id: Value,
     value: &Value,
 ) -> Value {
-    let args = match args(value) {
+    let keychain = crate::keychain::Keychain::system();
+    auth_save_with_keychain(home, store, engine, grant_id, id, value, keychain.as_ref())
+}
+
+fn set_api_key_with_keychain(
+    home: &Path,
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+    keychain: Option<&Keychain>,
+) -> Value {
+    let args = match command_args(&id, value) {
         Ok(args) => args,
-        Err(mut error) => {
-            error["id"] = id;
-            return error;
-        }
+        Err(error) => return error,
     };
     let provider = match args
         .get("provider")
@@ -104,30 +821,722 @@ pub fn set_api_key(
             )
         }
     };
-    let write = config::update_config_file(home, true, |file| {
-        let entry = config::provider_auth_entry_mut(file, provider);
-        entry.api_key = Some(key.clone());
-        entry.mode = Some(AuthMode::Api);
-        Ok(())
-    });
-    if let Err(error) = write {
-        return crate::serve::error_response(id, "internal", error.to_string());
+    let active_profile = config::load_config_file(home)
+        .and_then(|file| config::active_profile_name(&file, provider))
+        .unwrap_or_else(|| "default".to_string());
+    let input = SaveAuthInput {
+        provider,
+        profile: active_profile,
+        source: ApiSource::Direct,
+        key: Some(key),
+        endpoint: None,
+        region: None,
+        aws_profile: None,
+        project_id: None,
+        credentials_file: None,
+        model: None,
+        activate: false,
+        keep_existing_key: false,
+    };
+    match save_auth_input(home, store, engine, grant_id, input, keychain) {
+        Ok(saved) => crate::serve::response(
+            id,
+            json!({
+                "provider": saved.provider.as_str(),
+                "mode": "api",
+                "profile": saved.profile,
+                "storage": saved.storage,
+            }),
+        ),
+        Err(error) => error.into_response(id),
     }
-    let environment = engine
-        .map(EnginePool::environment)
-        .unwrap_or_else(|| "unclaimed".into());
-    let event = audit::grant_event(
-        grant_id,
-        &environment,
-        Some(provider.as_str()),
-        None,
-        AuditAction::SettingsWrite,
-        &json!({"provider": provider.as_str(), "mode": "api"}),
-    );
-    if let Ok(event) = event {
-        let _ = store.append_audit_event(&event);
+}
+
+fn source_auth_fields(source: ApiSource) -> Vec<&'static str> {
+    match source {
+        ApiSource::Direct => vec!["key"],
+        ApiSource::Bedrock => vec!["region", "aws_profile"],
+        ApiSource::Vertex => vec!["project_id", "region", "credentials_file"],
+        ApiSource::Vercel => vec!["key", "endpoint"],
+        ApiSource::Azure | ApiSource::ThirdParty => vec!["key", "endpoint", "model"],
     }
-    crate::serve::response(id, json!({"provider": provider.as_str(), "mode": "api"}))
+}
+
+fn aws_default_region() -> Option<String> {
+    ["AWS_REGION", "AWS_DEFAULT_REGION"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+pub fn auth_options(home: &Path) -> Value {
+    let sources: Vec<Value> = config::API_SOURCES
+        .iter()
+        .map(|source| {
+            let providers: Vec<&str> = ProviderId::all()
+                .iter()
+                .filter(|provider| config::api_source_available(**provider, *source).is_ok())
+                .map(|provider| provider.as_str())
+                .collect();
+            let default_endpoints: serde_json::Map<String, Value> = ProviderId::all()
+                .iter()
+                .filter_map(|provider| {
+                    let endpoint = config::api_source_default_endpoint(*provider, *source);
+                    (!endpoint.is_empty()).then(|| {
+                        (
+                            provider.as_str().to_string(),
+                            Value::String(endpoint.to_string()),
+                        )
+                    })
+                })
+                .collect();
+            json!({
+                "id": source.as_str(),
+                "label": source.label(),
+                "providers": providers,
+                "fields": source_auth_fields(*source),
+                "default_endpoints": default_endpoints,
+            })
+        })
+        .collect();
+    let (gcp_project, gcp_adc_present) = config::detect_gcloud_defaults();
+    let env_file_setting = config::load_config_file(home)
+        .and_then(|file| file.env_file)
+        .unwrap_or_else(|| env_file::DEFAULT_ENV_FILE.to_string());
+    let env_file_path = env_file::expand(home, &env_file_setting)
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or(env_file_setting);
+    json!({
+        "sources": sources,
+        "aws_profiles": config::detect_aws_profiles(),
+        "aws_default_region": aws_default_region(),
+        "gcp_project": gcp_project,
+        "gcp_adc_present": gcp_adc_present,
+        "keychain_available": crate::keychain::Keychain::system().is_some(),
+        "env_file_path": env_file_path,
+    })
+}
+
+fn saved_endpoint(provider: ProviderId, auth: &config::EffectiveProviderConfig) -> Option<String> {
+    auth.api_base_url
+        .clone()
+        .or_else(|| {
+            config::api_endpoint_env(provider).and_then(|name| auth.api_env.get(name).cloned())
+        })
+        .or_else(|| {
+            (provider == ProviderId::Codex)
+                .then(|| auth.api_env.get("AZURE_OPENAI_ENDPOINT").cloned())
+                .flatten()
+        })
+}
+
+fn resolve_auth_probe_target(
+    home: &Path,
+    args: &serde_json::Map<String, Value>,
+) -> Result<AuthProbeTarget, AuthRpcError> {
+    let provider = required_provider(args, "auth-test")?;
+    let profile = match args
+        .get("profile")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(name) if name == "default" || config::is_safe_profile_name(name) => {
+            Some(name.to_string())
+        }
+        Some(_) => {
+            return Err(AuthRpcError::Invalid(
+                "profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit"
+                    .to_string(),
+            ))
+        }
+        None => None,
+    };
+    let use_saved_key = optional_bool(args, "use_saved_key", false)?;
+    let draft_source = match optional_string(args, "source")? {
+        Some(value) if !value.is_empty() => {
+            Some(ApiSource::parse(&value).ok_or_else(|| {
+                AuthRpcError::Invalid("args.source is not recognized".to_string())
+            })?)
+        }
+        _ => None,
+    };
+    let draft_key = match optional_string(args, "key")? {
+        Some(value) if !value.is_empty() => config::normalize_inline_api_key(&value)
+            .map_err(|error| AuthRpcError::Invalid(error.to_string()))?,
+        _ => None,
+    };
+    let draft_endpoint = match optional_string(args, "endpoint")? {
+        Some(value) if !value.is_empty() => config::normalize_custom_endpoint(&value)
+            .map_err(|error| AuthRpcError::Invalid(error.to_string()))?,
+        _ => None,
+    };
+    let draft_region = normalized_parameter("region", optional_string(args, "region")?, 64)?;
+    let draft_aws_profile = normalized_parameter(
+        "the AWS profile",
+        optional_string(args, "aws_profile")?,
+        128,
+    )?;
+    let draft_project_id = normalized_parameter(
+        "the Google Cloud project",
+        optional_string(args, "project_id")?,
+        128,
+    )?;
+    let draft_credentials_file =
+        normalize_credentials_file(optional_string(args, "credentials_file")?)?;
+
+    let use_saved = use_saved_key || (draft_source.is_none() && draft_key.is_none());
+    let (
+        mut source,
+        mut key,
+        mut endpoint,
+        mut region,
+        mut aws_profile,
+        mut project_id,
+        mut credentials_file,
+    ) = (ApiSource::Direct, None, None, None, None, None, None);
+
+    if use_saved {
+        let pin = match profile.as_deref() {
+            Some("default") => Some(""),
+            Some(name) => Some(name),
+            None => None,
+        };
+        let resolved =
+            config::resolve_provider_config_pinned(provider, home, home, None, None, None, pin);
+        source = resolved.api_source.unwrap_or(ApiSource::Direct);
+        key = resolved.api_key.clone();
+        endpoint = saved_endpoint(provider, &resolved);
+        region = resolved
+            .api_env
+            .get("AWS_REGION")
+            .or_else(|| resolved.api_env.get("CLOUD_ML_REGION"))
+            .or_else(|| resolved.api_env.get("GOOGLE_CLOUD_LOCATION"))
+            .cloned();
+        aws_profile = resolved.api_env.get("AWS_PROFILE").cloned();
+        project_id = resolved
+            .api_env
+            .get("ANTHROPIC_VERTEX_PROJECT_ID")
+            .or_else(|| resolved.api_env.get("GOOGLE_CLOUD_PROJECT"))
+            .cloned();
+        credentials_file = resolved
+            .api_env
+            .get("GOOGLE_APPLICATION_CREDENTIALS")
+            .cloned();
+    }
+
+    if let Some(draft_source) = draft_source {
+        source = draft_source;
+    }
+    if let Some(draft_key) = draft_key {
+        key = Some(draft_key);
+    }
+    if let Some(draft_endpoint) = draft_endpoint {
+        endpoint = Some(draft_endpoint);
+    }
+    if let Some(draft_region) = draft_region {
+        region = Some(draft_region);
+    }
+    if let Some(draft_aws_profile) = draft_aws_profile {
+        aws_profile = Some(draft_aws_profile);
+    }
+    if let Some(draft_project_id) = draft_project_id {
+        project_id = Some(draft_project_id);
+    }
+    if let Some(draft_credentials_file) = draft_credentials_file {
+        credentials_file = Some(draft_credentials_file);
+    }
+    if let Some(credentials_file) = credentials_file.as_deref() {
+        if !Path::new(credentials_file).is_file() {
+            return Err(AuthRpcError::Invalid(
+                "the credentials file was not found".to_string(),
+            ));
+        }
+    }
+    Ok(AuthProbeTarget {
+        provider,
+        source,
+        key,
+        endpoint,
+        region,
+        aws_profile,
+        project_id,
+        credentials_file,
+    })
+}
+
+fn redact_probe_text(text: &str, secret: Option<&str>) -> String {
+    let mut cleaned = text.to_string();
+    if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+        cleaned = cleaned.replace(secret, "[redacted]");
+    }
+    let cleaned: String = cleaned
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > 180 {
+        let mut shortened: String = trimmed.chars().take(177).collect();
+        shortened.push_str("...");
+        shortened
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn probe_error_summary(body: &str, secret: Option<&str>) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        if let Some(message) = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("message").and_then(Value::as_str))
+            .or_else(|| value.pointer("/error").and_then(Value::as_str))
+        {
+            return redact_probe_text(message, secret);
+        }
+    }
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    redact_probe_text(line, secret)
+}
+
+fn http_status_failure(code: u16, body: &str, secret: Option<&str>) -> (String, String) {
+    match code {
+        401 | 403 => (
+            "The API key was rejected.".to_string(),
+            "Check that the key is active and has access to this API.".to_string(),
+        ),
+        404 => (
+            "The endpoint returned 404.".to_string(),
+            "Check the Base URL path. Many gateways need a /v1 suffix.".to_string(),
+        ),
+        429 => (
+            "The provider is rate limiting requests.".to_string(),
+            "Wait a moment and try again.".to_string(),
+        ),
+        300..=399 => (
+            "The endpoint tried to redirect the request.".to_string(),
+            "Use the final URL instead of a redirecting address.".to_string(),
+        ),
+        500..=599 => (
+            "The provider had a server error.".to_string(),
+            "Try again in a moment.".to_string(),
+        ),
+        _ => {
+            let summary = probe_error_summary(body, secret);
+            if summary.is_empty() {
+                (
+                    format!("The provider returned status {code}."),
+                    "Check the endpoint and API key.".to_string(),
+                )
+            } else {
+                (
+                    format!("The provider refused the request ({code}): {summary}"),
+                    "Check the endpoint and API key.".to_string(),
+                )
+            }
+        }
+    }
+}
+
+fn extract_model_ids(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |raw: &str| {
+        let raw = raw.trim();
+        if raw.is_empty()
+            || raw.len() > 256
+            || raw.chars().any(char::is_control)
+            || models.len() >= AUTH_PROBE_MAX_MODELS
+            || !seen.insert(raw.to_string())
+        {
+            return;
+        }
+        models.push(raw.to_string());
+    };
+    let mut from_array = |items: &[Value]| {
+        for item in items {
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                push(id);
+            } else if let Some(name) = item.get("name").and_then(Value::as_str) {
+                push(name);
+            } else if let Some(id) = item.as_str() {
+                push(id);
+            }
+        }
+    };
+    if let Some(items) = value.get("data").and_then(Value::as_array) {
+        from_array(items);
+    }
+    if let Some(items) = value.get("models").and_then(Value::as_array) {
+        from_array(items);
+    }
+    if let Some(items) = value.as_array() {
+        from_array(items);
+    }
+    models
+}
+
+fn auth_probe_headers(target: &AuthProbeTarget, key: &str) -> Vec<(&'static str, String)> {
+    let bearer = || ("Authorization", format!("Bearer {key}"));
+    match target.source {
+        ApiSource::Azure => vec![("api-key", key.to_string())],
+        ApiSource::Vercel => vec![bearer()],
+        ApiSource::ThirdParty => match target.provider {
+            ProviderId::Claude => vec![
+                ("x-api-key", key.to_string()),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ],
+            ProviderId::Antigravity => vec![("x-goog-api-key", key.to_string())],
+            _ => vec![bearer()],
+        },
+        ApiSource::Direct => match target.provider {
+            ProviderId::Claude => vec![
+                ("x-api-key", key.to_string()),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ],
+            ProviderId::Antigravity => vec![("x-goog-api-key", key.to_string())],
+            _ => vec![bearer()],
+        },
+        ApiSource::Bedrock | ApiSource::Vertex => Vec::new(),
+    }
+}
+
+fn direct_models_url(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Claude => "https://api.anthropic.com/v1/models",
+        ProviderId::Codex => "https://api.openai.com/v1/models",
+        ProviderId::Antigravity => "https://generativelanguage.googleapis.com/v1beta/models",
+        ProviderId::Grok => "https://api.x.ai/v1/models",
+        ProviderId::Cursor | ProviderId::OpenCode => "",
+    }
+}
+
+fn endpoint_models_url(endpoint: &str) -> Result<String, String> {
+    let normalized = config::normalize_custom_endpoint(endpoint)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Enter the endpoint URL.".to_string())?;
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.ends_with("/models") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}/models"))
+    }
+}
+
+fn fetch_models_over_http(
+    url: &str,
+    headers: &[(&'static str, String)],
+    secret: Option<&str>,
+) -> AuthProbeOutcome {
+    let url = url.to_string();
+    let headers = headers.to_vec();
+    let secret = secret.map(str::to_string);
+    std::thread::spawn(move || fetch_models_over_http_on_thread(&url, &headers, secret.as_deref()))
+        .join()
+        .unwrap_or_else(|_| {
+            AuthProbeOutcome::failure("The connection test stopped unexpectedly.", "Try again.")
+        })
+}
+
+fn fetch_models_over_http_on_thread(
+    url: &str,
+    headers: &[(&'static str, String)],
+    secret: Option<&str>,
+) -> AuthProbeOutcome {
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(AUTH_PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Baton")
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            let _ = error;
+            return AuthProbeOutcome::failure("Could not start the connection test.", "Try again.");
+        }
+    };
+    let mut request = client.get(url);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let response = match request.send() {
+        Ok(response) => response,
+        Err(error) if error.is_timeout() => {
+            return AuthProbeOutcome::failure(
+                "The request timed out.",
+                "Check that the server is reachable and try again.",
+            )
+        }
+        Err(_) => {
+            return AuthProbeOutcome::failure(
+                "Could not reach the endpoint.",
+                "Check the URL and your network connection.",
+            )
+        }
+    };
+    let status = response.status();
+    let code = status.as_u16();
+    let mut body = Vec::new();
+    if response
+        .take((AUTH_PROBE_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return AuthProbeOutcome::failure("The response could not be read.", "Try again.");
+    }
+    if body.len() > AUTH_PROBE_MAX_BYTES {
+        return AuthProbeOutcome {
+            ok: false,
+            status_code: Some(code),
+            message: "The response was larger than 1 MB.".to_string(),
+            hint: "Use an endpoint that returns a normal model list.".to_string(),
+            models: Vec::new(),
+        };
+    }
+    let text = String::from_utf8_lossy(&body).to_string();
+    if !status.is_success() {
+        let (message, hint) = http_status_failure(code, &text, secret);
+        return AuthProbeOutcome {
+            ok: false,
+            status_code: Some(code),
+            message,
+            hint,
+            models: Vec::new(),
+        };
+    }
+    let models = extract_model_ids(&text);
+    let hint = if models.is_empty() {
+        "The endpoint answered but did not list models.".to_string()
+    } else {
+        format!("Found {} models.", models.len())
+    };
+    AuthProbeOutcome {
+        ok: true,
+        status_code: Some(code),
+        message: "Connected successfully.".to_string(),
+        hint,
+        models,
+    }
+}
+
+fn probe_bedrock(target: &AuthProbeTarget) -> AuthProbeOutcome {
+    let Some(region) = target.region.as_deref().filter(|region| !region.is_empty()) else {
+        return AuthProbeOutcome::failure(
+            "Choose an AWS region.",
+            "Amazon Bedrock requests need a region such as us-east-1.",
+        );
+    };
+    let profiles = config::detect_aws_profiles();
+    let ambient = aws_ambient_credentials();
+    if let Some(profile) = target.aws_profile.as_deref() {
+        if !profiles.iter().any(|known| known == profile)
+            && !(ambient && std::env::var("AWS_PROFILE").ok().as_deref() == Some(profile))
+        {
+            return AuthProbeOutcome::failure(
+                format!("The AWS profile {profile} was not found."),
+                "Run aws configure list-profiles or choose another profile.",
+            );
+        }
+    } else if profiles.is_empty() && !ambient {
+        return AuthProbeOutcome::failure(
+            "No AWS credentials were found on this computer.",
+            "Run aws configure or set AWS_PROFILE, then try again.",
+        );
+    }
+    AuthProbeOutcome {
+        ok: true,
+        status_code: None,
+        message: format!("AWS credentials are ready for {region}."),
+        hint: target
+            .aws_profile
+            .as_deref()
+            .map(|profile| format!("Using profile {profile}."))
+            .unwrap_or_default(),
+        models: Vec::new(),
+    }
+}
+
+fn probe_vertex_with_adc(
+    target: &AuthProbeTarget,
+    adc_present: bool,
+    env_credentials_present: bool,
+) -> AuthProbeOutcome {
+    let Some(project) = target
+        .project_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return AuthProbeOutcome::failure(
+            "Enter the Google Cloud project.",
+            "Find the project ID in the Google Cloud console.",
+        );
+    };
+    let Some(region) = target.region.as_deref().filter(|value| !value.is_empty()) else {
+        return AuthProbeOutcome::failure(
+            "Choose a Vertex AI region.",
+            "Use the region where your models are enabled.",
+        );
+    };
+    let credentials_file_present = target
+        .credentials_file
+        .as_deref()
+        .map(|path| Path::new(path).is_file())
+        .unwrap_or(false)
+        || env_credentials_present;
+    if !adc_present && !credentials_file_present {
+        return AuthProbeOutcome::failure(
+            "Google Cloud sign-in was not found.",
+            "Run gcloud auth application-default login, or choose a credentials file.",
+        );
+    }
+    AuthProbeOutcome {
+        ok: true,
+        status_code: None,
+        message: format!("Google Cloud project {project} is ready."),
+        hint: format!("Region {region}."),
+        models: Vec::new(),
+    }
+}
+
+fn probe_vertex(target: &AuthProbeTarget) -> AuthProbeOutcome {
+    probe_vertex_with_adc(
+        target,
+        config::detect_gcloud_defaults().1,
+        google_application_credentials_env().is_some(),
+    )
+}
+
+fn probe_auth_target(target: &AuthProbeTarget) -> AuthProbeOutcome {
+    if let Err(reason) = config::api_source_available(target.provider, target.source) {
+        return AuthProbeOutcome::failure(reason, "Choose a compatible harness.");
+    }
+    match target.source {
+        ApiSource::Bedrock => probe_bedrock(target),
+        ApiSource::Vertex => probe_vertex(target),
+        ApiSource::Direct => {
+            if matches!(target.provider, ProviderId::Cursor | ProviderId::OpenCode) {
+                let Some(key) = target.key.as_deref().filter(|key| !key.is_empty()) else {
+                    return AuthProbeOutcome::failure(
+                        "Enter an API key.",
+                        "Paste the key from the provider dashboard.",
+                    );
+                };
+                let _ = key;
+                return AuthProbeOutcome {
+                    ok: true,
+                    status_code: None,
+                    message: "The key format looks valid.".to_string(),
+                    hint: format!(
+                        "{} checks the key on the first turn.",
+                        if target.provider == ProviderId::Cursor {
+                            "Cursor"
+                        } else {
+                            "OpenCode"
+                        }
+                    ),
+                    models: Vec::new(),
+                };
+            }
+            let Some(key) = target.key.as_deref().filter(|key| !key.is_empty()) else {
+                return AuthProbeOutcome::failure(
+                    "Enter an API key.",
+                    "Paste the key from the provider dashboard.",
+                );
+            };
+            let url = direct_models_url(target.provider);
+            if url.is_empty() {
+                return AuthProbeOutcome::failure(
+                    "This harness does not have a model list.",
+                    "The key is checked on the first turn.",
+                );
+            }
+            let headers = auth_probe_headers(target, key);
+            fetch_models_over_http(url, &headers, Some(key))
+        }
+        ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
+            let Some(key) = target.key.as_deref().filter(|key| !key.is_empty()) else {
+                return AuthProbeOutcome::failure(
+                    "Enter an API key.",
+                    "Paste the key from the gateway dashboard.",
+                );
+            };
+            let endpoint = target.endpoint.as_deref().or_else(|| {
+                let default = config::api_source_default_endpoint(target.provider, target.source);
+                (!default.is_empty()).then_some(default)
+            });
+            let Some(endpoint) = endpoint else {
+                return AuthProbeOutcome::failure(
+                    "Enter the endpoint URL.",
+                    "Use the Base URL from the gateway settings.",
+                );
+            };
+            let url = match endpoint_models_url(endpoint) {
+                Ok(url) => url,
+                Err(message) => {
+                    return AuthProbeOutcome::failure(message, "Use an http or https URL.")
+                }
+            };
+            let headers = auth_probe_headers(target, key);
+            fetch_models_over_http(&url, &headers, Some(key))
+        }
+    }
+}
+
+pub fn auth_test(home: &Path, id: Value, value: &Value) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    match resolve_auth_probe_target(home, args) {
+        Ok(target) => crate::serve::response(id, probe_auth_target(&target).to_json()),
+        Err(error) => error.into_response(id),
+    }
+}
+
+pub fn gateway_models_fetch(home: &Path, id: Value, value: &Value) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    match resolve_auth_probe_target(home, args) {
+        Ok(target) => {
+            let mut outcome = probe_auth_target(&target);
+            if outcome.ok {
+                outcome.models.truncate(AUTH_PROBE_MAX_MODELS);
+            }
+            crate::serve::response(id, outcome.to_json())
+        }
+        Err(error) => error.into_response(id),
+    }
+}
+
+pub fn set_api_key(
+    home: &Path,
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let keychain = Keychain::system();
+    set_api_key_with_keychain(home, store, engine, grant_id, id, value, keychain.as_ref())
 }
 
 fn git_config_value(cwd: &Path, key: &str) -> Option<String> {
@@ -1577,5 +2986,634 @@ mod tests {
             .any(|event| event.action == "git.push"));
         let remote_head = git(&remote, &["rev-parse", "refs/heads/main"]);
         assert_eq!(remote_head, git(&repo, &["rev-parse", "HEAD"]));
+    }
+
+    fn mock_http(
+        status: u16,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (String, std::thread::JoinHandle<(String, usize)>) {
+        use std::io::{Read, Write};
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let body = body.to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut buffer = [0u8; 1024];
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        request.extend_from_slice(&buffer[..count]);
+                        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (name, value) in &headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            response.push_str("\r\n");
+            response.push_str(&body);
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+            std::thread::sleep(Duration::from_millis(100));
+            listener.set_nonblocking(true).unwrap();
+            let mut extra = 0;
+            while listener.accept().is_ok() {
+                extra += 1;
+            }
+            (String::from_utf8_lossy(&request).to_string(), extra)
+        });
+        (format!("http://{address}/v1"), handle)
+    }
+
+    #[test]
+    fn auth_options_describes_sources_without_returning_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKey":"sk-hidden-auth-options"}}"#,
+        )
+        .unwrap();
+        let options = auth_options(home.path());
+        let text = options.to_string();
+        assert!(!text.contains("sk-hidden-auth-options"), "{text}");
+        let sources = options["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 6);
+        let vertex = sources
+            .iter()
+            .find(|source| source["id"] == "vertex")
+            .expect("vertex source");
+        assert_eq!(vertex["label"], "Google Vertex AI");
+        let providers = vertex["providers"].as_array().unwrap();
+        assert!(providers.iter().any(|provider| provider == "claude"));
+        assert!(providers.iter().any(|provider| provider == "antigravity"));
+        assert!(!providers.iter().any(|provider| provider == "codex"));
+        assert!(vertex["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "project_id"));
+        let vercel = sources
+            .iter()
+            .find(|source| source["id"] == "vercel")
+            .unwrap();
+        assert_eq!(
+            vercel["default_endpoints"]["claude"],
+            "https://ai-gateway.vercel.sh"
+        );
+        assert!(options["aws_profiles"].is_array());
+        assert!(options["keychain_available"].is_boolean());
+        assert!(options["env_file_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("secrets.env"));
+    }
+
+    #[test]
+    fn auth_save_falls_back_to_secrets_env_and_never_writes_inline_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let response = auth_save_with_keychain(
+            home.path(),
+            &store,
+            None,
+            "grant-auth",
+            json!(1),
+            &json!({"args": {
+                "provider": "codex",
+                "profile": "work",
+                "source": "third-party",
+                "key": "sk-save-secret",
+                "endpoint": "https://gateway.example/v1",
+                "model": "gateway-model",
+            }}),
+            None,
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["provider"], "codex");
+        assert_eq!(response["result"]["profile"], "work");
+        assert_eq!(response["result"]["source"], "third-party");
+        assert_eq!(response["result"]["storage"], "env-file");
+        assert_eq!(response["result"]["activated"], true);
+        assert_eq!(response["result"]["mode"], "api");
+
+        let raw = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        assert!(!raw.contains("sk-save-secret"), "{raw}");
+        let file = config::load_config_file(home.path()).unwrap();
+        assert_eq!(file.env_file.as_deref(), Some("~/secrets.env"));
+        let entry = &file.profiles["codex"]["work"];
+        assert_eq!(entry.mode, Some(AuthMode::Api));
+        assert!(entry.api_key.is_none());
+        assert!(entry.api_key_keychain.is_none());
+        assert_eq!(entry.api_key_env.as_deref(), Some("BATON_KEY_CODEX_WORK"));
+        assert_eq!(entry.api_source.as_deref(), Some("third-party"));
+        assert_eq!(
+            entry.api_env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://gateway.example/v1")
+        );
+        assert_eq!(file.active_profiles["codex"], "work");
+        assert_eq!(
+            file.default_models
+                .as_ref()
+                .unwrap()
+                .get("codex/work")
+                .map(String::as_str),
+            Some("gateway-model")
+        );
+
+        let env_path = env_file::expand(home.path(), "~/secrets.env").unwrap();
+        assert_eq!(
+            env_file::read_key(&env_path, "BATON_KEY_CODEX_WORK")
+                .unwrap()
+                .as_deref(),
+            Some("sk-save-secret")
+        );
+        let resolved = config::resolve_provider_config_pinned(
+            ProviderId::Codex,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            Some("work"),
+        );
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-save-secret"));
+        assert_eq!(resolved.mode, AuthMode::Api);
+        assert_eq!(resolved.api_source, Some(ApiSource::ThirdParty));
+        assert_eq!(resolved.model, "gateway-model");
+
+        let events = store.list_audit_events(10).unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.action == "settings.write")
+            .expect("auth-save audit row");
+        assert!(!format!("{event:?}").contains("sk-save-secret"));
+        assert_eq!(event.target.as_deref(), Some("codex"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_save_prefers_keychain_replaces_accounts_and_rolls_back_on_commit_error() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let keychain_root = tempfile::tempdir().unwrap();
+        let keychain = Keychain::with_command(
+            keychain::Kind::Security,
+            keychain::fake_security(keychain_root.path()),
+        );
+        let first = auth_save_with_keychain(
+            home.path(),
+            &store,
+            None,
+            "grant-keychain",
+            json!(1),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "direct",
+                "key": "sk-keychain-one",
+            }}),
+            Some(&keychain),
+        );
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["result"]["storage"], "keychain");
+        assert_eq!(first["result"]["profile"], "default");
+        let raw = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        assert!(!raw.contains("sk-keychain-one"), "{raw}");
+        let file = config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert!(entry.api_key.is_none());
+        assert!(entry.api_key_env.is_none());
+        let first_account = entry
+            .api_key_keychain
+            .clone()
+            .expect("keychain account recorded");
+        assert!(first_account.starts_with("codex-"));
+        let store_dir = keychain_root.path().join("store");
+        assert_eq!(
+            std::fs::read_to_string(store_dir.join(&first_account)).unwrap(),
+            "sk-keychain-one"
+        );
+
+        let second = auth_save_with_keychain(
+            home.path(),
+            &store,
+            None,
+            "grant-keychain",
+            json!(2),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "direct",
+                "key": "sk-keychain-two",
+            }}),
+            Some(&keychain),
+        );
+        assert_eq!(second["ok"], true, "{second}");
+        let file = config::load_config_file(home.path()).unwrap();
+        let second_account = file.providers["codex"]
+            .api_key_keychain
+            .clone()
+            .expect("replacement account");
+        assert_ne!(first_account, second_account);
+        assert!(!store_dir.join(&first_account).exists());
+        assert_eq!(
+            std::fs::read_to_string(store_dir.join(&second_account)).unwrap(),
+            "sk-keychain-two"
+        );
+
+        let failing_home = tempfile::tempdir().unwrap();
+        std::fs::write(failing_home.path().join("config.json"), "{}").unwrap();
+        let blocker = failing_home
+            .path()
+            .join(format!(".config.json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+        let failed = auth_save_with_keychain(
+            failing_home.path(),
+            &store,
+            None,
+            "grant-keychain",
+            json!(3),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "direct",
+                "key": "sk-keychain-rollback",
+            }}),
+            Some(&keychain),
+        );
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert_eq!(failed["error"]["code"], "internal", "{failed}");
+        let leftovers: Vec<PathBuf> = std::fs::read_dir(&store_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![store_dir.join(&second_account)],
+            "the failed save left a new keychain item behind"
+        );
+    }
+
+    #[test]
+    fn auth_api_key_uses_secrets_env_and_keeps_the_active_profile() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{}}}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let response = set_api_key_with_keychain(
+            home.path(),
+            &store,
+            None,
+            "grant-legacy",
+            json!(1),
+            &json!({"args": {"provider": "codex", "key": "sk-legacy-key"}}),
+            None,
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["provider"], "codex");
+        assert_eq!(response["result"]["mode"], "api");
+        assert_eq!(response["result"]["profile"], "work");
+        assert_eq!(response["result"]["storage"], "env-file");
+        let raw = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        assert!(!raw.contains("sk-legacy-key"), "{raw}");
+        let file = config::load_config_file(home.path()).unwrap();
+        let entry = &file.profiles["codex"]["work"];
+        assert!(entry.api_key.is_none());
+        assert_eq!(entry.api_key_env.as_deref(), Some("BATON_KEY_CODEX_WORK"));
+        let env_path = env_file::expand(home.path(), "~/secrets.env").unwrap();
+        assert_eq!(
+            env_file::read_key(&env_path, "BATON_KEY_CODEX_WORK")
+                .unwrap()
+                .as_deref(),
+            Some("sk-legacy-key")
+        );
+    }
+
+    #[test]
+    fn auth_test_probes_a_loopback_gateway_and_dedupes_models() {
+        let home = tempfile::tempdir().unwrap();
+        let (endpoint, handle) = mock_http(
+            200,
+            &[],
+            r#"{"data":[{"id":"model-a"},{"id":"model-a"},{"id":"model-b"}]}"#,
+        );
+        let response = auth_test(
+            home.path(),
+            json!(1),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "third-party",
+                "key": "sk-probe-secret",
+                "endpoint": endpoint,
+            }}),
+        );
+        let (request, extra) = handle.join().unwrap();
+        assert_eq!(extra, 0);
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-probe-secret"),
+            "{request}"
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["ok"], true, "{response}");
+        assert_eq!(response["result"]["status_code"], 200);
+        assert_eq!(response["result"]["models"], json!(["model-a", "model-b"]));
+        assert!(!response.to_string().contains("sk-probe-secret"));
+    }
+
+    #[test]
+    fn auth_test_reports_a_rejected_key_without_echoing_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (endpoint, handle) = mock_http(
+            401,
+            &[],
+            r#"{"error":{"message":"invalid key sk-probe-secret"}}"#,
+        );
+        let response = auth_test(
+            home.path(),
+            json!(1),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "third-party",
+                "key": "sk-probe-secret",
+                "endpoint": endpoint,
+            }}),
+        );
+        let _ = handle.join().unwrap();
+        assert_eq!(response["result"]["ok"], false, "{response}");
+        assert_eq!(response["result"]["status_code"], 401);
+        assert_eq!(response["result"]["message"], "The API key was rejected.");
+        assert!(!response["result"]["hint"].as_str().unwrap().is_empty());
+        assert!(!response.to_string().contains("sk-probe-secret"));
+    }
+
+    #[test]
+    fn auth_test_refuses_redirects_and_reports_unreachable_endpoints() {
+        let home = tempfile::tempdir().unwrap();
+        let (endpoint, handle) = mock_http(
+            302,
+            &[("Location", "https://example.com/elsewhere")],
+            "redirect",
+        );
+        let redirect = auth_test(
+            home.path(),
+            json!(1),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "third-party",
+                "key": "sk-redirect",
+                "endpoint": endpoint,
+            }}),
+        );
+        let (_request, extra) = handle.join().unwrap();
+        assert_eq!(extra, 0, "the probe followed a redirect");
+        assert_eq!(redirect["result"]["ok"], false, "{redirect}");
+        assert_eq!(redirect["result"]["status_code"], 302);
+        assert!(redirect["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("redirect"));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let unreachable = auth_test(
+            home.path(),
+            json!(2),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "third-party",
+                "key": "sk-unreachable",
+                "endpoint": format!("http://{address}/v1"),
+            }}),
+        );
+        assert_eq!(unreachable["result"]["ok"], false, "{unreachable}");
+        assert!(unreachable["result"]["status_code"].is_null());
+        assert!(
+            unreachable["result"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reach")
+                || unreachable["result"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("timed out")
+        );
+    }
+
+    #[test]
+    fn gateway_models_fetch_reads_gemini_and_saved_gateway_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let (endpoint, handle) = mock_http(
+            200,
+            &[],
+            r#"{"models":[{"name":"models/gemini-4"},{"name":"models/gemini-4"},{"name":"models/gemini-5"}]}"#,
+        );
+        let response = gateway_models_fetch(
+            home.path(),
+            json!(1),
+            &json!({"args": {
+                "provider": "antigravity",
+                "source": "third-party",
+                "key": "sk-gemini",
+                "endpoint": endpoint,
+            }}),
+        );
+        let (request, _) = handle.join().unwrap();
+        assert!(request.starts_with("GET /v1/models "), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: sk-gemini"),
+            "{request}"
+        );
+        assert_eq!(response["result"]["ok"], true, "{response}");
+        assert_eq!(
+            response["result"]["models"],
+            json!(["models/gemini-4", "models/gemini-5"])
+        );
+
+        let store = BatonStore::memory().unwrap();
+        let (endpoint, handle) = mock_http(200, &[], r#"{"data":[{"id":"saved-model"}]}"#);
+        let saved = auth_save_with_keychain(
+            home.path(),
+            &store,
+            None,
+            "grant-saved",
+            json!(2),
+            &json!({"args": {
+                "provider": "codex",
+                "profile": "work",
+                "source": "third-party",
+                "key": "sk-saved-probe",
+                "endpoint": endpoint,
+            }}),
+            None,
+        );
+        assert_eq!(saved["ok"], true, "{saved}");
+        let tested = auth_test(
+            home.path(),
+            json!(3),
+            &json!({"args": {
+                "provider": "codex",
+                "profile": "work",
+                "use_saved_key": true,
+            }}),
+        );
+        let (request, _) = handle.join().unwrap();
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("bearer sk-saved-probe"),
+            "{request}"
+        );
+        assert_eq!(tested["result"]["ok"], true, "{tested}");
+        assert_eq!(tested["result"]["models"], json!(["saved-model"]));
+    }
+
+    #[test]
+    fn auth_test_validates_cloud_recipes_and_local_only_harnesses() {
+        let home = tempfile::tempdir().unwrap();
+        let cursor = auth_test(
+            home.path(),
+            json!(1),
+            &json!({"args": {
+                "provider": "cursor",
+                "source": "direct",
+                "key": "cursor-key",
+            }}),
+        );
+        assert_eq!(cursor["result"]["ok"], true, "{cursor}");
+        assert!(cursor["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("format"));
+
+        let vertex = auth_test(
+            home.path(),
+            json!(2),
+            &json!({"args": {
+                "provider": "claude",
+                "source": "vertex",
+                "project_id": "demo-project",
+            }}),
+        );
+        assert_eq!(vertex["result"]["ok"], false, "{vertex}");
+        let missing_adc = probe_vertex_with_adc(
+            &AuthProbeTarget {
+                provider: ProviderId::Claude,
+                source: ApiSource::Vertex,
+                key: None,
+                endpoint: None,
+                region: Some("us-east5".into()),
+                aws_profile: None,
+                project_id: Some("demo-project".into()),
+                credentials_file: None,
+            },
+            false,
+            false,
+        );
+        assert!(!missing_adc.ok);
+        assert!(missing_adc.message.contains("sign-in was not found"));
+        let credentials = home.path().join("service-account.json");
+        std::fs::write(&credentials, "{}").unwrap();
+        let vertex_with_file = auth_test(
+            home.path(),
+            json!(3),
+            &json!({"args": {
+                "provider": "claude",
+                "source": "vertex",
+                "project_id": "demo-project",
+                "region": "us-east5",
+                "credentials_file": credentials,
+            }}),
+        );
+        assert_eq!(vertex_with_file["result"]["ok"], true, "{vertex_with_file}");
+
+        let bedrock = auth_test(
+            home.path(),
+            json!(4),
+            &json!({"args": {
+                "provider": "claude",
+                "source": "bedrock",
+            }}),
+        );
+        assert_eq!(bedrock["result"]["ok"], false, "{bedrock}");
+        assert!(bedrock["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("region"));
+    }
+
+    #[test]
+    fn auth_save_migrates_an_inline_key_when_keeping_it() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"api","api_key":"inline-old-key","apiKeyEnv":"BATON_TEST_OLD_CODEX"}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        let response = auth_save_with_keychain(
+            home.path(),
+            &store,
+            None,
+            "grant-migrate",
+            json!(1),
+            &json!({"args": {
+                "provider": "codex",
+                "source": "vercel",
+                "endpoint": "https://ai-gateway.vercel.sh/v1",
+                "keep_existing_key": true,
+            }}),
+            None,
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["storage"], "env-file");
+        let raw = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        assert!(!raw.contains("inline-old-key"), "{raw}");
+        let file = config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert!(entry.api_key.is_none());
+        assert_eq!(entry.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+        let env_path = env_file::expand(home.path(), "~/secrets.env").unwrap();
+        assert_eq!(
+            env_file::read_key(&env_path, "OPENAI_API_KEY")
+                .unwrap()
+                .as_deref(),
+            Some("inline-old-key")
+        );
+        let resolved = config::resolve_provider_config_pinned(
+            ProviderId::Codex,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(resolved.api_key.as_deref(), Some("inline-old-key"));
+        assert_eq!(resolved.api_source, Some(ApiSource::Vercel));
     }
 }

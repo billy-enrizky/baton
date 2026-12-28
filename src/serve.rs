@@ -2347,6 +2347,7 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "openbrowser-ensure"
         | "harness-install"
         | "project-create"
+        | "project-scratch"
         | "project-pick-folder"
         | "schedule-add"
         | "schedule-trigger"
@@ -2546,6 +2547,69 @@ fn handle_local_import_shared(
     let result = crate::local_import::import_local_shared(store, home, &cwd, &sources, limit);
     let store = store.lock().unwrap();
     finish_local_import(id, &store, &grant, engine, result)
+}
+
+/// A host-managed workspace for people who start without a folder. It lives
+/// under Baton's private home and is reused across starts.
+fn scratch_workspace_dir(baton_home: &std::path::Path) -> std::path::PathBuf {
+    baton_home.join("scratch")
+}
+
+fn scratch_project_response(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    baton_home: &std::path::Path,
+) -> Value {
+    let scratch = scratch_workspace_dir(baton_home);
+    let created = !scratch.is_dir();
+    if let Err(error) = crate::claim::create_private_dir(&scratch) {
+        return error_response(
+            id,
+            "invalid_project",
+            format!("cannot create the scratch folder: {error}"),
+        );
+    }
+    let root = match crate::projects::add_root(&scratch) {
+        Ok(root) => root,
+        Err(error) => return error_response(id, "invalid_project", error.to_string()),
+    };
+    let root_text = root.to_string_lossy().to_string();
+    let name = crate::projects::project_name(&root_text);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let registered = match store.upsert_project(&root_text, &name, &now) {
+        Ok(registered) => registered,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let environment = engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into());
+    if let Ok(event) = crate::audit::grant_event(
+        &grant.grant_id,
+        &environment,
+        Some(&root_text),
+        None,
+        crate::audit::AuditAction::ProjectCreate,
+        &json!({
+            "path": root_text,
+            "name": name,
+            "created": created,
+            "registered": registered,
+            "scratch": true,
+        }),
+    ) {
+        let _ = store.append_audit_event(&event);
+    }
+    response(
+        id,
+        json!({
+            "path": root_text,
+            "name": name,
+            "created": created,
+            "registered": registered,
+        }),
+    )
 }
 
 fn handle_socket_line_with_pty(
@@ -2798,6 +2862,10 @@ fn handle_socket_line_with_pty(
             }
             None => error_response(id, "not_found", "folder pick is unknown or expired"),
         };
+    }
+    if command == "project-scratch" {
+        let grant = grant.expect("project-scratch requires a verified grant");
+        return scratch_project_response(store, engine, &grant, id, home);
     }
     if command == "project-create" {
         let grant = grant.expect("project-create requires a verified grant");
@@ -11830,6 +11898,40 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| event.action == "project.create"));
+    }
+
+    #[test]
+    fn project_scratch_creates_a_private_reused_workspace() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let first = scratch_project_response(&store, None, &grant.summary, json!(1), home.path());
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["result"]["created"], true, "{first}");
+        assert_eq!(first["result"]["registered"], true, "{first}");
+        let scratch = std::fs::canonicalize(home.path().join("scratch")).unwrap();
+        assert_eq!(first["result"]["path"], scratch.to_string_lossy().as_ref());
+        assert!(scratch.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let again = scratch_project_response(&store, None, &grant.summary, json!(2), home.path());
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["result"]["created"], false, "{again}");
+        let events = store.list_audit_events(20).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.action == "project.create" && event.result == "ok"));
     }
 
     #[cfg(unix)]

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use crate::store::{BatonStore, ProviderProcess, ProviderProcessRow};
@@ -472,22 +473,83 @@ pub fn process_start(pid: u32) -> Option<String> {
     identity(pid)?.start
 }
 
-#[cfg(not(unix))]
-pub fn identities(_pids: &[u32]) -> HashMap<u32, ProcessIdentity> {
-    HashMap::new()
+#[cfg(windows)]
+fn windows_process_info(pid: u32) -> Option<(u64, bool)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = creation;
+    let mut kernel = creation;
+    let mut user = creation;
+    let got_times =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+    let mut exit_code = 0_u32;
+    let got_exit = unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0;
+    unsafe { CloseHandle(handle) };
+    if !got_times || !got_exit {
+        return None;
+    }
+    let start = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    Some((start, exit_code == STILL_ACTIVE as u32))
 }
 
-#[cfg(not(unix))]
-pub fn identity(_pid: u32) -> Option<ProcessIdentity> {
-    None
+#[cfg(windows)]
+pub fn identities(pids: &[u32]) -> HashMap<u32, ProcessIdentity> {
+    let mut map = HashMap::new();
+    for &pid in pids {
+        if let Some(identity) = identity(pid) {
+            map.insert(pid, identity);
+        }
+    }
+    map
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn identity(pid: u32) -> Option<ProcessIdentity> {
+    windows_process_info(pid).map(|(start, _)| ProcessIdentity {
+        command: None,
+        start: Some(format!("win:{start}")),
+    })
+}
+
+#[cfg(windows)]
 pub fn command_line(_pid: u32) -> Option<String> {
     None
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn process_start(pid: u32) -> Option<String> {
+    windows_process_info(pid).map(|(start, _)| format!("win:{start}"))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn identities(_pids: &[u32]) -> HashMap<u32, ProcessIdentity> {
+    HashMap::new()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn identity(_pid: u32) -> Option<ProcessIdentity> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn command_line(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn process_start(_pid: u32) -> Option<String> {
     None
 }
@@ -551,9 +613,23 @@ fn process_state_and_start(pid: u32) -> Option<(String, Option<String>)> {
     Some((state, start))
 }
 
+#[cfg(windows)]
+pub fn process_identity_alive(pid: u32, expected_start: Option<&str>) -> bool {
+    let Some((start, alive)) = windows_process_info(pid) else {
+        return false;
+    };
+    if !alive {
+        return false;
+    }
+    match expected_start {
+        Some(expected) => format!("win:{start}") == expected,
+        None => true,
+    }
+}
+
 /// Without a process identity API, assume the owner is live so a running run
 /// is never clobbered by a different Baton process.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn process_identity_alive(pid: u32, _expected_start: Option<&str>) -> bool {
     pid != 0
 }
@@ -584,7 +660,12 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    windows_process_info(pid).is_some_and(|(_, alive)| alive)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_pid: u32) -> bool {
     false
 }
@@ -666,6 +747,7 @@ pub fn terminate_group(_pgid: u32) -> bool {
     false
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminateOutcome {
     Gone,

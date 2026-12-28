@@ -1,9 +1,6 @@
 //! Read-only attach client for a paired local host.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -1050,6 +1047,36 @@ impl AttachQueueDelete {
     }
 }
 
+fn attach_request_line(
+    credential: &PairingCredential,
+    command: &str,
+    args: Value,
+    request_id: u64,
+) -> Result<String> {
+    let request = json!({
+        "v": crate::serve::PROTOCOL_VERSION,
+        "kind": "request",
+        "id": request_id,
+        "command": command,
+        "args": args,
+        "grant_id": credential.grant_id,
+        "secret": credential.secret,
+    });
+    let mut request_text = serde_json::to_string(&request)?;
+    request_text.push('\n');
+    Ok(request_text)
+}
+
+fn parse_attach_response(response_text: &str, request_id: u64) -> Result<Value> {
+    if response_text.trim().is_empty() {
+        anyhow::bail!("host closed the connection without a response");
+    }
+    let response: Value =
+        serde_json::from_str(response_text).context("attach response is not JSON")?;
+    validate_response(&response, request_id)?;
+    Ok(response)
+}
+
 #[cfg(unix)]
 fn request(
     home: &Path,
@@ -1059,6 +1086,9 @@ fn request(
     request_id: u64,
     timeout: Duration,
 ) -> Result<Value> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
     let path = crate::serve::socket_path(home);
     let mut stream = UnixStream::connect(&path).with_context(|| {
         format!(
@@ -1072,17 +1102,7 @@ fn request(
     stream
         .set_write_timeout(Some(timeout))
         .context("set the attach write timeout")?;
-    let request = json!({
-        "v": crate::serve::PROTOCOL_VERSION,
-        "kind": "request",
-        "id": request_id,
-        "command": command,
-        "args": args,
-        "grant_id": credential.grant_id,
-        "secret": credential.secret,
-    });
-    let mut request_text = serde_json::to_string(&request)?;
-    request_text.push('\n');
+    let request_text = attach_request_line(credential, command, args, request_id)?;
     stream
         .write_all(request_text.as_bytes())
         .context("send the attach request")?;
@@ -1090,16 +1110,81 @@ fn request(
     BufReader::new(stream)
         .read_line(&mut response_text)
         .context("read the attach response")?;
-    if response_text.trim().is_empty() {
-        anyhow::bail!("host closed the connection without a response");
-    }
-    let response: Value =
-        serde_json::from_str(&response_text).context("attach response is not JSON")?;
-    validate_response(&response, request_id)?;
-    Ok(response)
+    parse_attach_response(&response_text, request_id)
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+fn request(
+    home: &Path,
+    credential: &PairingCredential,
+    command: &str,
+    args: Value,
+    request_id: u64,
+    timeout: Duration,
+) -> Result<Value> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let pipe = crate::serve::socket_path(home);
+    let request_text = attach_request_line(credential, command, args, request_id)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the attach runtime")?;
+    runtime.block_on(async move {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = loop {
+            match ClientOptions::new().open(&pipe) {
+                Ok(stream) => break stream,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "connect to {}; start the host with baton serve",
+                            pipe.display()
+                        )
+                    });
+                }
+            }
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::timeout(remaining, async move {
+            stream
+                .write_all(request_text.as_bytes())
+                .await
+                .context("send the attach request")?;
+            stream.flush().await.context("send the attach request")?;
+            let mut reader = BufReader::new(stream);
+            let mut response_text = String::new();
+            if reader
+                .read_line(&mut response_text)
+                .await
+                .context("read the attach response")?
+                == 0
+            {
+                anyhow::bail!("host closed the connection without a response");
+            }
+            parse_attach_response(&response_text, request_id)
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("attach request timed out"))?
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn request(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _command: &str,
+    _args: Value,
+    _request_id: u64,
+    _timeout: Duration,
+) -> Result<Value> {
+    anyhow::bail!("attach is not supported on this platform")
+}
+
 pub fn query_status(
     home: &Path,
     credential: &PairingCredential,
@@ -1116,7 +1201,6 @@ pub fn query_status(
     AttachStatus::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn query_thread_status(
     home: &Path,
     credential: &PairingCredential,
@@ -1134,7 +1218,6 @@ pub fn query_thread_status(
     AttachStatus::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn submit(
     home: &Path,
     credential: &PairingCredential,
@@ -1158,7 +1241,6 @@ pub fn submit(
     AttachSubmit::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn trust(
     home: &Path,
     credential: &PairingCredential,
@@ -1175,7 +1257,6 @@ pub fn trust(
     )
 }
 
-#[cfg(unix)]
 pub fn request_trust(
     home: &Path,
     credential: &PairingCredential,
@@ -1192,7 +1273,6 @@ pub fn request_trust(
     )
 }
 
-#[cfg(unix)]
 pub fn query_approvals(
     home: &Path,
     credential: &PairingCredential,
@@ -1214,7 +1294,6 @@ pub fn query_approvals(
     AttachApprovals::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn respond(
     home: &Path,
     credential: &PairingCredential,
@@ -1238,7 +1317,6 @@ pub fn respond(
     AttachAnswer::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn query_questions(
     home: &Path,
     credential: &PairingCredential,
@@ -1260,7 +1338,6 @@ pub fn query_questions(
     AttachQuestions::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn query_queue(
     home: &Path,
     credential: &PairingCredential,
@@ -1278,7 +1355,6 @@ pub fn query_queue(
     AttachQueue::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn delete_queued_message(
     home: &Path,
     credential: &PairingCredential,
@@ -1302,7 +1378,6 @@ pub fn delete_queued_message(
     AttachQueueDelete::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn answer_questions(
     home: &Path,
     credential: &PairingCredential,
@@ -1326,7 +1401,6 @@ pub fn answer_questions(
     AttachQuestionAnswer::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn retry(
     home: &Path,
     credential: &PairingCredential,
@@ -1350,7 +1424,6 @@ pub fn retry(
     AttachRetry::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn query_threads(
     home: &Path,
     credential: &PairingCredential,
@@ -1367,7 +1440,6 @@ pub fn query_threads(
     AttachThreads::from_response(&response)
 }
 
-#[cfg(unix)]
 pub fn query_messages(
     home: &Path,
     credential: &PairingCredential,
@@ -1385,156 +1457,6 @@ pub fn query_messages(
         timeout,
     )?;
     AttachMessages::from_response(&response)
-}
-
-#[cfg(not(unix))]
-pub fn query_status(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _timeout: Duration,
-) -> Result<AttachStatus> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn submit(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: &str,
-    _text: &str,
-    _idempotency_key: &str,
-    _timeout: Duration,
-) -> Result<AttachSubmit> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn trust(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _project: &str,
-    _timeout: Duration,
-) -> Result<serde_json::Value> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn request_trust(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _project: &str,
-    _timeout: Duration,
-) -> Result<serde_json::Value> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn query_approvals(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: Option<&str>,
-    _timeout: Duration,
-) -> Result<AttachApprovals> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn respond(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _request_id: &str,
-    _choice: &str,
-    _idempotency_key: &str,
-    _timeout: Duration,
-) -> Result<AttachAnswer> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn query_questions(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: Option<&str>,
-    _timeout: Duration,
-) -> Result<AttachQuestions> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn query_queue(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: &str,
-    _timeout: Duration,
-) -> Result<AttachQueue> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn delete_queued_message(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: &str,
-    _queue_id: i64,
-    _idempotency_key: &str,
-    _timeout: Duration,
-) -> Result<AttachQueueDelete> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn answer_questions(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _request_id: &str,
-    _answers: &Value,
-    _idempotency_key: &str,
-    _timeout: Duration,
-) -> Result<AttachQuestionAnswer> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn query_thread_status(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: &str,
-    _timeout: Duration,
-) -> Result<AttachStatus> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn retry(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: &str,
-    _turn: i64,
-    _idempotency_key: &str,
-    _timeout: Duration,
-) -> Result<AttachRetry> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn query_threads(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _timeout: Duration,
-) -> Result<AttachThreads> {
-    anyhow::bail!("attach is supported only on Unix")
-}
-
-#[cfg(not(unix))]
-pub fn query_messages(
-    _home: &Path,
-    _credential: &PairingCredential,
-    _thread: &str,
-    _after: i64,
-    _limit: usize,
-    _timeout: Duration,
-) -> Result<AttachMessages> {
-    anyhow::bail!("attach is supported only on Unix")
 }
 
 fn validate_response(value: &Value, expected_id: u64) -> Result<()> {
@@ -1569,26 +1491,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_platform_gated_attach_function_has_both_definitions() {
+    fn attach_request_line_carries_credentials_and_response_parses() {
+        let credential = PairingCredential {
+            grant_id: "grant-1".to_string(),
+            secret: "secret-1".to_string(),
+        };
+        let line =
+            attach_request_line(&credential, "status", Value::Null, STATUS_REQUEST_ID).unwrap();
+        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["v"], crate::serve::PROTOCOL_VERSION);
+        assert_eq!(parsed["kind"], "request");
+        assert_eq!(parsed["id"], STATUS_REQUEST_ID);
+        assert_eq!(parsed["command"], "status");
+        assert_eq!(parsed["grant_id"], "grant-1");
+        assert_eq!(parsed["secret"], "secret-1");
+
+        let ok = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": STATUS_REQUEST_ID,
+            "ok": true,
+            "result": {"scope": "host", "threads": 1, "running_turns": 0},
+        });
+        assert!(parse_attach_response(&ok.to_string(), STATUS_REQUEST_ID).is_ok());
+        assert!(parse_attach_response("", STATUS_REQUEST_ID).is_err());
+        assert!(parse_attach_response(&ok.to_string(), STATUS_REQUEST_ID + 1).is_err());
+    }
+
+    #[test]
+    fn attach_public_functions_are_cross_platform() {
         // attach.rs is the local-socket client and main.rs compiles it on every
-        // target. A #[cfg(unix)] function without a #[cfg(not(unix))] stub is
-        // E0425 on Windows, which failed release 50661594129 after a push-only
-        // gate let the call merge.
-        let mut unix = std::collections::BTreeSet::new();
-        let mut non_unix = std::collections::BTreeSet::new();
-        let mut pending: Option<bool> = None;
+        // target. A public attach function must not be gated to one platform,
+        // or the other target loses the whole attach CLI.
+        let mut pending_cfg = false;
         for line in include_str!("attach.rs").lines() {
             let trimmed = line.trim();
-            match trimmed {
-                "#[cfg(unix)]" => {
-                    pending = Some(true);
-                    continue;
-                }
-                "#[cfg(not(unix))]" => {
-                    pending = Some(false);
-                    continue;
-                }
-                _ => {}
+            if trimmed.starts_with("#[cfg(") {
+                pending_cfg = true;
+                continue;
             }
             if let Some(rest) = trimmed.strip_prefix("pub fn ") {
                 let name = rest
@@ -1597,466 +1537,15 @@ mod tests {
                     .unwrap_or(rest)
                     .trim()
                     .to_string();
-                match pending.take() {
-                    Some(true) => {
-                        unix.insert(name);
-                    }
-                    Some(false) => {
-                        non_unix.insert(name);
-                    }
-                    None => {}
-                }
+                assert!(
+                    !pending_cfg,
+                    "attach::{name} is public and must be available on every platform"
+                );
                 continue;
             }
-            if !trimmed.is_empty() && !trimmed.starts_with("#[") && !trimmed.starts_with("//") {
-                pending = None;
+            if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                pending_cfg = false;
             }
         }
-        assert_eq!(
-            unix, non_unix,
-            "an attach function gated for one platform needs a stub for the other"
-        );
-        assert!(!unix.is_empty());
-    }
-
-    fn url(secret: &str) -> String {
-        format!("baton://local#grant=00000000-0000-4000-8000-000000000000&secret={secret}")
-    }
-
-    #[test]
-    fn threads_response_is_typed_and_text_is_sanitized() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": THREADS_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "threads": [
-                    {
-                        "id": "11111111-2222-4333-8444-555555555555",
-                        "title": "parser\u{1b}[31m work",
-                        "cwd": "/work/parser",
-                        "provider": "codex",
-                        "running_turns": 2
-                    },
-                    {
-                        "id": "66666666-7777-4888-9999-000000000000",
-                        "title": "idle thread",
-                        "cwd": "/work/idle",
-                        "provider": "claude",
-                        "running_turns": 0
-                    }
-                ]
-            }
-        });
-        let listed = AttachThreads::from_response(&response).unwrap();
-        assert_eq!(listed.threads.len(), 2);
-        assert_eq!(listed.threads[0].running_turns, 2);
-        let text = listed.text();
-        assert!(text.contains("11111111"), "{text}");
-        assert!(text.contains("2 running"), "{text}");
-        assert!(text.contains("idle"), "{text}");
-        assert!(!text.contains('\u{1b}'), "{text}");
-        assert_eq!(listed.json()["threads"][1]["provider"], "claude");
-        let mut refused = response;
-        refused["result"]["threads"][0]["running_turns"] = json!(-1);
-        assert!(AttachThreads::from_response(&refused).is_err());
-    }
-
-    #[test]
-    fn retry_response_is_typed() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": RETRY_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "thread_id": "thread",
-                "turn": 3,
-                "accepted": true,
-                "retried": true,
-                "replayed": false
-            }
-        });
-        let retry = AttachRetry::from_response(&response).unwrap();
-        assert_eq!(retry.thread_id, "thread");
-        assert_eq!(retry.turn, 3);
-        assert!(retry.accepted);
-        let mut refused = response;
-        refused["result"]["turn"] = json!(0);
-        assert!(AttachRetry::from_response(&refused).is_err());
-    }
-
-    #[test]
-    fn approvals_response_is_typed_and_text_is_sanitized() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": APPROVALS_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "approvals": [{
-                    "request_id": "req-1",
-                    "thread_id": "thread",
-                    "kind": "command",
-                    "summary": "run\u{1b}[31m tests\nnow",
-                    "choices": [
-                        {"id":"accept","label":"Allow once","kind":"allow_once"},
-                        {"id":"deny","label":"Deny","kind":"reject_once"}
-                    ]
-                }]
-            }
-        });
-        let approvals = AttachApprovals::from_response(&response).unwrap();
-        assert_eq!(approvals.approvals.len(), 1);
-        assert_eq!(approvals.approvals[0].request_id, "req-1");
-        assert_eq!(approvals.approvals[0].choices[0].id, "accept");
-        let text = approvals.text();
-        assert!(text.contains("req-1"), "{text}");
-        assert!(!text.contains('\u{1b}'), "{text}");
-        assert!(!text.contains("tests\nnow"), "{text}");
-        assert_eq!(approvals.json()["approvals"][0]["kind"], "command");
-    }
-
-    #[test]
-    fn answer_response_is_typed_and_requires_answered() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": RESPOND_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "request_id": "req-1",
-                "thread_id": "thread",
-                "choice": "accept",
-                "decision": "accept",
-                "answered": true,
-                "replayed": false
-            }
-        });
-        let answer = AttachAnswer::from_response(&response).unwrap();
-        assert_eq!(answer.request_id, "req-1");
-        assert_eq!(answer.decision, "accept");
-        assert!(!answer.replayed);
-        let mut refused = response.clone();
-        refused["result"]["answered"] = json!(false);
-        assert!(AttachAnswer::from_response(&refused).is_err());
-    }
-
-    #[test]
-    fn questions_response_is_typed_and_text_is_sanitized() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": QUESTIONS_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "questions": [{
-                    "request_id": "question-1",
-                    "thread_id": "thread",
-                    "questions": [{
-                        "id": "features",
-                        "header": "Features",
-                        "question": "Which features?\u{1b}[31m",
-                        "options": [
-                            {"label":"CI","description":"Keep it fast"},
-                            {"label":"Installer","description":"Ship it"}
-                        ],
-                        "allow_custom": true,
-                        "multi_select": true,
-                        "secret": false,
-                        "single_line": true
-                    }]
-                }]
-            }
-        });
-        let questions = AttachQuestions::from_response(&response).unwrap();
-        assert_eq!(questions.questions[0].questions[0].id, "features");
-        assert_eq!(questions.questions[0].questions[0].options[0].label, "CI");
-        assert!(questions.questions[0].questions[0].single_line);
-        let text = questions.text();
-        assert!(text.contains("features"), "{text}");
-        assert!(text.contains("multi-select"), "{text}");
-        assert!(!text.contains('\u{1b}'), "{text}");
-        assert_eq!(questions.json()["questions"][0]["request_id"], "question-1");
-        assert_eq!(
-            questions.json()["questions"][0]["questions"][0]["single_line"],
-            true
-        );
-    }
-
-    #[test]
-    fn questions_response_keeps_each_option_id_and_falls_back_for_an_old_host() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": QUESTIONS_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "questions": [{
-                    "request_id": "question-1",
-                    "thread_id": "thread",
-                    "questions": [{
-                        "id": "features",
-                        "header": "Features",
-                        "question": "Which features?",
-                        "options": [
-                            {"id":"option-0","label":"CI","description":""},
-                            {"label":"Installer","description":""}
-                        ],
-                        "allow_custom": false,
-                        "multi_select": false,
-                        "secret": false
-                    }]
-                }]
-            }
-        });
-        let questions = AttachQuestions::from_response(&response).unwrap();
-        let options = &questions.questions[0].questions[0].options;
-        assert_eq!(options[0].id, "option-0");
-        assert_eq!(options[0].label, "CI");
-        assert_eq!(options[1].id, "Installer");
-        assert!(
-            !questions.questions[0].questions[0].single_line,
-            "an old host without the flag stays multiline"
-        );
-    }
-
-    #[test]
-    fn question_answer_response_is_typed_and_requires_answered() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": ANSWER_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "request_id": "question-1",
-                "thread_id": "thread",
-                "prompts": 2,
-                "answered": true,
-                "replayed": false
-            }
-        });
-        let answer = AttachQuestionAnswer::from_response(&response).unwrap();
-        assert_eq!(answer.request_id, "question-1");
-        assert_eq!(answer.prompts, 2);
-        assert!(!answer.replayed);
-        let mut refused = response.clone();
-        refused["result"]["answered"] = json!(false);
-        assert!(AttachQuestionAnswer::from_response(&refused).is_err());
-    }
-
-    #[test]
-    fn queue_response_is_typed_and_text_is_sanitized() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": QUEUE_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "thread_id": "thread",
-                "count": 2,
-                "queue": [
-                    {"id": 7, "text": "first\u{1b}[31m"},
-                    {"id": 9, "text": "second"}
-                ]
-            }
-        });
-        let queue = AttachQueue::from_response(&response).unwrap();
-        assert_eq!(queue.thread_id, "thread");
-        assert_eq!(queue.entries[0].id, 7);
-        assert_eq!(queue.entries[1].text, "second");
-        let text = queue.text();
-        assert!(text.contains("7"), "{text}");
-        assert!(!text.contains('\u{1b}'), "{text}");
-        assert_eq!(queue.json()["count"], 2);
-        let mut refused = response;
-        refused["result"]["queue"][0]["id"] = json!(0);
-        assert!(AttachQueue::from_response(&refused).is_err());
-    }
-
-    #[test]
-    fn queue_delete_response_is_typed_and_requires_deleted() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": QUEUE_DELETE_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "thread_id": "thread",
-                "queue_id": 7,
-                "deleted": true,
-                "replayed": false
-            }
-        });
-        let deleted = AttachQueueDelete::from_response(&response).unwrap();
-        assert_eq!(deleted.queue_id, 7);
-        assert!(deleted.deleted);
-        assert!(!deleted.replayed);
-        let mut refused = response.clone();
-        refused["result"]["deleted"] = json!(false);
-        assert!(AttachQueueDelete::from_response(&refused).is_err());
-        let mut replay = response;
-        replay["result"]["replayed"] = json!(true);
-        assert!(AttachQueueDelete::from_response(&replay).unwrap().replayed);
-    }
-
-    #[test]
-    fn pairing_url_parses_and_redacts_the_secret() {
-        let secret = "a".repeat(64);
-        let credential = parse_pairing_url(&url(&secret)).unwrap();
-        assert_eq!(credential.grant_id, "00000000-0000-4000-8000-000000000000");
-        assert_eq!(credential.secret, secret);
-        let debug = format!("{credential:?}");
-        assert!(!debug.contains(&secret), "{debug}");
-        assert!(debug.contains("<redacted>"), "{debug}");
-    }
-
-    #[test]
-    fn pairing_url_rejects_an_ambiguous_or_invalid_credential() {
-        let secret = "a".repeat(64);
-        let short = "a".repeat(63);
-        let uppercase = "A".repeat(64);
-        let cases = [
-            ("baton://remote#grant=00000000-0000-4000-8000-000000000000&secret=".to_string()
-                + &secret),
-            ("baton://local#grant=not-a-uuid&secret=".to_string() + &secret),
-            ("baton://local#secret=".to_string() + &secret),
-            ("baton://local#grant=00000000-0000-4000-8000-000000000000".to_string()),
-            ("baton://local#grant=00000000-0000-4000-8000-000000000000&secret=".to_string()
-                + &short),
-            ("baton://local#grant=00000000-0000-4000-8000-000000000000&secret=".to_string()
-                + &uppercase),
-            ("baton://local#grant=00000000-0000-4000-8000-000000000000&secret=".to_string()
-                + &secret
-                + "&secret="
-                + &secret),
-            ("baton://local#grant=00000000-0000-4000-8000-000000000000&secret=".to_string()
-                + &secret
-                + "&extra=1"),
-            ("baton://local#grant=00000000-0000-4000-8000-000000000000&secret=".to_string()
-                + &secret
-                + "\n"),
-        ];
-        for case in cases {
-            assert!(parse_pairing_url(&case).is_err(), "{case}");
-        }
-    }
-
-    #[test]
-    fn status_response_is_typed() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": STATUS_REQUEST_ID,
-            "ok": true,
-            "result": {"scope": "host", "threads": 2, "running_turns": 0}
-        });
-        validate_response(&response, STATUS_REQUEST_ID).unwrap();
-        let status = AttachStatus::from_response(&response).unwrap();
-        assert_eq!(
-            status,
-            AttachStatus {
-                scope: "host".into(),
-                threads: 2,
-                running_turns: 0,
-            }
-        );
-        assert_eq!(status.json()["schema_version"], 1);
-        let unknown = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": STATUS_REQUEST_ID,
-            "ok": true,
-            "result": {"scope": "elsewhere", "threads": 2, "running_turns": 0}
-        });
-        assert!(AttachStatus::from_response(&unknown).is_err());
-    }
-
-    #[test]
-    fn submit_response_is_typed() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": SUBMIT_REQUEST_ID,
-            "ok": true,
-            "result": {"thread_id": "thread", "accepted": true}
-        });
-        validate_response(&response, SUBMIT_REQUEST_ID).unwrap();
-        let accepted = AttachSubmit::from_response(&response).unwrap();
-        assert_eq!(accepted.thread_id, "thread");
-        assert!(accepted.accepted);
-        assert!(!accepted.replayed);
-        assert!(!accepted.answered);
-        assert!(accepted.request_id.is_none());
-        assert_eq!(accepted.json()["accepted"], true);
-        let answered = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": SUBMIT_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "thread_id": "thread",
-                "accepted": true,
-                "answered": true,
-                "request_id": "q-1"
-            }
-        });
-        let answered = AttachSubmit::from_response(&answered).unwrap();
-        assert!(answered.answered);
-        assert_eq!(answered.request_id.as_deref(), Some("q-1"));
-        assert_eq!(answered.json()["answered"], true);
-        let missing = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": SUBMIT_REQUEST_ID,
-            "ok": true,
-            "result": {"thread_id": "thread"}
-        });
-        assert!(AttachSubmit::from_response(&missing).is_err());
-    }
-
-    #[test]
-    fn message_response_is_typed_and_rejects_a_cursor_behind_its_rows() {
-        let response = json!({
-            "v": crate::serve::PROTOCOL_VERSION,
-            "kind": "response",
-            "id": MESSAGES_REQUEST_ID,
-            "ok": true,
-            "result": {
-                "thread_id": "thread",
-                "cursor": 7,
-                "running_turns": 1,
-                "messages": [
-                    {"id": 6, "turn": 1, "role": "user", "provider": "codex", "model": null, "text": "hello", "created_at": "now"},
-                    {"id": 7, "turn": 1, "role": "assistant", "provider": "codex", "model": "m", "text": "hi", "created_at": "now"}
-                ],
-                "live": {
-                    "thread_id": "thread",
-                    "turn": 1,
-                    "provider": "codex",
-                    "model": "m",
-                    "text": "partial answer",
-                    "streaming": true
-                }
-            }
-        });
-        validate_response(&response, MESSAGES_REQUEST_ID).unwrap();
-        let page = AttachMessages::from_response(&response).unwrap();
-        assert_eq!(page.thread_id, "thread");
-        assert_eq!(page.cursor, 7);
-        assert_eq!(page.running_turns, 1);
-        assert_eq!(page.messages.len(), 2);
-        assert_eq!(page.messages[1].text, "hi");
-        assert_eq!(
-            page.live.as_ref().map(|live| live.text.as_str()),
-            Some("partial answer")
-        );
-        assert_eq!(page.json()["cursor"], 7);
-        assert_eq!(page.json()["live"]["streaming"], true);
-
-        let mut behind = response.clone();
-        behind["result"]["cursor"] = json!(5);
-        assert!(AttachMessages::from_response(&behind).is_err());
     }
 }

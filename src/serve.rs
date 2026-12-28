@@ -143,14 +143,67 @@ pub fn bind_socket(path: &Path) -> Result<StdUnixListener> {
     Ok(listener)
 }
 
-#[cfg(not(unix))]
+/// Stable 64-bit FNV-1a hash for a Windows pipe name. The user name and home
+/// path are lowercased so a pipe and the same home always resolve to one name.
+#[cfg(any(windows, test))]
+fn pipe_name_hash(user: &str, label: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in user
+        .bytes()
+        .chain([0_u8])
+        .chain(label.to_ascii_lowercase().bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// A Windows host socket is a per-user named pipe. The pipe name hashes the
+/// user and the home path, so two users on one machine never share a pipe and
+/// the same home always resolves to the same pipe.
+#[cfg(windows)]
+pub fn socket_path(home: &Path) -> PathBuf {
+    windows_pipe_path(&home.to_string_lossy())
+}
+
+/// Names the per-user host pipe for one Windows user and home label.
+#[cfg(any(windows, test))]
+fn windows_pipe_name(user: &str, label: &str) -> String {
+    format!(
+        r"\\.\pipe\baton-serve-{:016x}",
+        pipe_name_hash(user, label)
+    )
+}
+
+/// Resolves a host socket argument to a Windows pipe name. A value that is
+/// already a pipe name is kept; any other path or label hashes to a stable
+/// per-user pipe so `--socket <path>` keeps its meaning on Windows.
+#[cfg(windows)]
+pub fn windows_pipe_path(label: &str) -> PathBuf {
+    if label.starts_with(r"\\.\pipe\") {
+        return PathBuf::from(label);
+    }
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    PathBuf::from(windows_pipe_name(&user, label))
+}
+
+/// On Windows the pipe instance is created on the runtime inside
+/// `socket_loop`; binding resolves the pipe name so `main` and the loop agree
+/// on the path it logs and removes.
+#[cfg(windows)]
+pub fn bind_socket(path: &Path) -> Result<PathBuf> {
+    Ok(windows_pipe_path(&path.to_string_lossy()))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn socket_path(home: &Path) -> PathBuf {
     home.join("serve.sock")
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn bind_socket(_path: &Path) -> Result<()> {
-    anyhow::bail!("the host socket is Unix-only")
+    anyhow::bail!("the host socket is not supported on this platform")
 }
 
 struct PendingApproval {
@@ -1492,7 +1545,65 @@ pub async fn socket_loop(
     result
 }
 
-#[cfg(not(unix))]
+/// Accepts same-user clients on the per-user host pipe until Ctrl-C. The
+/// default named-pipe ACL grants the creating user, SYSTEM, and administrators,
+/// and remote clients are rejected, so every client runs as the host user like
+/// the Unix socket's uid check. Each connected instance is replaced with a
+/// fresh listening instance before the client is served.
+#[cfg(windows)]
+pub async fn socket_loop(
+    pipe: PathBuf,
+    store: Arc<Mutex<BatonStore>>,
+    home: &Path,
+    _path: &Path,
+    engine: Option<EnginePool>,
+) -> Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let pipe_name = pipe.to_string_lossy().to_string();
+    let mut listener = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)
+        .with_context(|| format!("create host pipe {pipe_name}"))?;
+    let pty = crate::pty_host::PtyRegistry::default();
+    let mut clients = Vec::new();
+    let result = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break Ok(()),
+            accepted = listener.connect() => {
+                if let Err(error) = accepted {
+                    break Err(error).context("accept on the host pipe");
+                }
+                let next = match ServerOptions::new().create(&pipe_name) {
+                    Ok(next) => next,
+                    Err(error) => break Err(error).context("create the next host pipe instance"),
+                };
+                let connected = std::mem::replace(&mut listener, next);
+                let store = store.clone();
+                let engine = engine.clone();
+                let home = home.to_path_buf();
+                let pty = pty.clone();
+                clients.push(tokio::spawn(async move {
+                    if let Err(error) =
+                        serve_socket_client(store, connected, engine, home, pty).await
+                    {
+                        eprintln!("baton: pipe client ended: {error}");
+                    }
+                }));
+            }
+        }
+    };
+    for client in &clients {
+        client.abort();
+    }
+    for client in clients {
+        let _ = client.await;
+    }
+    drop(listener);
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
 pub async fn socket_loop(
     _listener: (),
     _store: Arc<Mutex<BatonStore>>,
@@ -1500,7 +1611,7 @@ pub async fn socket_loop(
     _path: &Path,
     _engine: Option<EnginePool>,
 ) -> Result<()> {
-    anyhow::bail!("the host socket is Unix-only")
+    anyhow::bail!("the host socket is not supported on this platform")
 }
 
 #[cfg(unix)]
@@ -2048,36 +2159,63 @@ fn pair_url(minted: &crate::grants::MintedGrant) -> String {
     )
 }
 
-#[cfg(unix)]
 fn socket_line_command(line: &str) -> Option<String> {
     serde_json::from_str::<Value>(line)
         .ok()
         .and_then(|value| value["command"].as_str().map(str::to_string))
 }
 
+/// One client connection to the host. Unix streams verify the peer uid;
+/// Windows named pipes rely on the default per-user pipe ACL.
+trait HostClientStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+    fn check_peer(&self) -> std::result::Result<(), &'static str>;
+}
+
 #[cfg(unix)]
-async fn serve_socket_client(
+impl HostClientStream for tokio::net::UnixStream {
+    fn check_peer(&self) -> std::result::Result<(), &'static str> {
+        let peer = socket_peer_uid(self).map_err(|_| "cannot identify the client")?;
+        let host = unsafe { libc::getuid() };
+        if same_user(peer, host) {
+            Ok(())
+        } else {
+            Err("the client does not run as the host user")
+        }
+    }
+}
+
+#[cfg(windows)]
+impl HostClientStream for tokio::net::windows::named_pipe::NamedPipeServer {
+    fn check_peer(&self) -> std::result::Result<(), &'static str> {
+        // The named pipe's default ACL grants only this user, SYSTEM, and
+        // administrators, and remote clients are rejected by Tokio.
+        Ok(())
+    }
+}
+
+/// Serves one client connection. Unix passes a Unix stream and checks the
+/// peer uid; Windows passes a connected named-pipe server whose default ACL
+/// already restricts the pipe to this user.
+async fn serve_socket_client<S>(
     store: Arc<Mutex<BatonStore>>,
-    stream: UnixStream,
+    mut stream: S,
     engine: Option<EnginePool>,
     home: std::path::PathBuf,
     pty: crate::pty_host::PtyRegistry,
-) -> Result<()> {
-    let peer = socket_peer_uid(&stream)?;
-    let host = unsafe { libc::getuid() };
-    if !same_user(peer, host) {
-        let response = error_response(
-            Value::Null,
-            "peer_uid",
-            "the client does not run as the host user",
-        );
-        let mut stream = stream;
+) -> Result<()>
+where
+    S: HostClientStream,
+{
+    if let Err(message) = stream.check_peer() {
+        let response = error_response(Value::Null, "peer_uid", message);
         let mut text = serde_json::to_string(&response)?;
         text.push('\n');
         let _ = stream.write_all(text.as_bytes()).await;
         return Ok(());
     }
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = tokio::io::split(stream);
     let (responses, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let writer = tokio::spawn(async move {
         while let Some(mut text) = receiver.recv().await {
@@ -2122,12 +2260,14 @@ async fn serve_socket_client(
                     | "harness-install"
                     | "auth-test"
                     | "gateway-models-fetch"
+                    | "update-check"
+                    | "update-apply"
             )
         ) {
-            // Installer planning probes the local binary and provider tests
-            // wait on the network, both up to 10 seconds. Verify the grant
-            // under the store lock, then drop it so pings and other socket
-            // requests stay responsive.
+            // Installer planning probes the local binary, provider tests and
+            // update downloads wait on the network. Verify the grant under the
+            // store lock, then drop it so pings and other socket requests stay
+            // responsive.
             let store = store.clone();
             let engine = engine.clone();
             let home = home.clone();
@@ -2362,6 +2502,7 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "auth-login"
         | "auth-login-cancel"
         | "gateway-models-fetch"
+        | "update-apply"
         | "tab-grant-create"
         | "tab-grant-revoke"
         | "git-settings-set"
@@ -2455,11 +2596,11 @@ fn finish_local_import(
     }
 }
 
-/// Runs install planning and provider connection probes off the socket loop
-/// without holding the store lock during executable discovery, version
-/// probes, or network waits. The grant is checked under a short lock; a
-/// terminal install job is finalized under another short lock before the
-/// response goes out.
+/// Runs install planning, provider connection probes, and helper update
+/// checks off the socket loop without holding the store lock during executable
+/// discovery, version probes, or network waits. The grant is checked under a
+/// short lock; a terminal install job is finalized under another short lock
+/// before the response goes out.
 fn handle_unlocked_onboarding_shared(
     store: &Arc<Mutex<BatonStore>>,
     home: &std::path::Path,
@@ -2492,6 +2633,12 @@ fn handle_unlocked_onboarding_shared(
     }
     if command == "gateway-models-fetch" {
         return crate::host_commands::gateway_models_fetch(home, id, &value);
+    }
+    if command == "update-check" {
+        return crate::host_commands::update_check(id);
+    }
+    if command == "update-apply" {
+        return crate::host_commands::update_apply(id);
     }
     let response = crate::host_commands::harness_install_inner(
         engine,
@@ -4208,6 +4355,12 @@ fn handle_socket_line_with_pty(
     }
     if command == "harness-install-status" {
         return crate::host_commands::harness_install_status(store, id, &value);
+    }
+    if command == "update-check" {
+        return crate::host_commands::update_check(id);
+    }
+    if command == "update-apply" {
+        return crate::host_commands::update_apply(id);
     }
     if command == "git-settings" {
         return crate::host_commands::git_settings(id, &value);
@@ -9304,7 +9457,15 @@ pub fn handle_line(store: &BatonStore, line: &str) -> Option<Value> {
         ));
     };
     let result = match command {
-        "ping" => Some(response(id.clone(), json!({ "pong": true }))),
+        "ping" => Some(response(
+            id.clone(),
+            json!({
+                "pong": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": PROTOCOL_VERSION,
+                "commit": crate::version::COMMIT,
+            }),
+        )),
         "claim-info" => match store.get_host_claim() {
             Ok(claim) => Some(response(
                 id.clone(),
@@ -9772,6 +9933,17 @@ fn pause_orphaned_schedule(
 mod tests {
     use super::*;
     use crate::claim::{acquire, ClaimOutcome, SystemProbe};
+
+    #[test]
+    fn windows_pipe_names_are_stable_per_user_and_home() {
+        let one = windows_pipe_name("billy", r"C:\Users\Billy\.baton");
+        let two = windows_pipe_name("billy", r"c:\users\billy\.baton");
+        assert_eq!(one, two, "a Windows path is case-insensitive");
+        assert!(one.starts_with(r"\\.\pipe\baton-serve-"));
+        assert_eq!(one.len(), r"\\.\pipe\baton-serve-".len() + 16);
+        assert_ne!(one, windows_pipe_name("other", r"C:\Users\Billy\.baton"));
+        assert_ne!(one, windows_pipe_name("billy", r"C:\Users\Billy\.other"));
+    }
     use crate::grants::{mint, GrantRequest, Scope};
     use crate::store::{NewOrchestrationRun, NewOrchestrationTask, NewThread};
     use crate::types::ProviderId;
@@ -14209,6 +14381,60 @@ exit 1
                 "{command}: {allowed}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_rpcs_require_settings_to_apply_and_read_to_check() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let settings = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, command: &str, id: u64| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": {},
+            })
+            .to_string()
+        };
+        let check = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&read, "update-check", 1),
+            None,
+            &pty,
+        );
+        assert_eq!(check["ok"], true, "{check}");
+        let denied = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&read, "update-apply", 2),
+            None,
+            &pty,
+        );
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        let allowed = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&settings, "update-apply", 3),
+            None,
+            &pty,
+        );
+        assert_eq!(allowed["ok"], true, "{allowed}");
+        assert_eq!(allowed["result"]["updated"], false, "{allowed}");
     }
 
     #[cfg(unix)]

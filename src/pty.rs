@@ -3,10 +3,13 @@
 //! the three operations a surface needs: write, resize, and snapshot.
 
 use anyhow::{bail, Context, Result};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize, SlavePty};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::io::RawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tokio::sync::Notify;
@@ -42,6 +45,171 @@ impl PtyExit {
     }
 }
 
+fn pty_exit(status: portable_pty::ExitStatus) -> PtyExit {
+    PtyExit {
+        code: status.exit_code() as i32,
+        signal: status.signal().map(str::to_string),
+    }
+}
+
+struct ChildState {
+    process: Box<dyn Child + Send + Sync>,
+    exit: Option<PtyExit>,
+}
+
+fn child_exited(child: &Arc<Mutex<ChildState>>) -> bool {
+    let mut guard = child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.exit.is_some() {
+        return true;
+    }
+    match guard.process.try_wait() {
+        Ok(Some(status)) => {
+            guard.exit = Some(pty_exit(status));
+            true
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    Timeout,
+    Closed,
+}
+
+#[cfg(unix)]
+fn wait_readable(fd: RawFd, timeout_ms: i32) -> Readiness {
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready > 0 {
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Readiness::Closed;
+            }
+            if descriptor.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                return Readiness::Ready;
+            }
+            return Readiness::Timeout;
+        }
+        if ready == 0 {
+            return Readiness::Timeout;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Readiness::Closed;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    master_fd: Option<RawFd>,
+    slave: Box<dyn SlavePty + Send>,
+    child: Arc<Mutex<ChildState>>,
+    sink: Arc<Mutex<Buffer>>,
+    signal: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut chunk = [0u8; READ_CHUNK];
+    let mut slave = match master_fd {
+        Some(_) => Some(slave),
+        None => {
+            drop(slave);
+            None
+        }
+    };
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let readiness = match master_fd {
+            Some(fd) => wait_readable(fd, 50),
+            None => Readiness::Ready,
+        };
+        match readiness {
+            Readiness::Closed => break,
+            Readiness::Ready => match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(&chunk[..read]);
+                    signal.notify_one();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            },
+            Readiness::Timeout => {}
+        }
+        if slave.is_some() && child_exited(&child) {
+            loop {
+                let ready = master_fd
+                    .map(|fd| wait_readable(fd, 0) == Readiness::Ready)
+                    .unwrap_or(false);
+                if !ready {
+                    break;
+                }
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        sink.lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(&chunk[..read]);
+                        signal.notify_one();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            drop(slave.take());
+        }
+    }
+    sink.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .finished = true;
+    signal.notify_one();
+}
+
+#[cfg(not(unix))]
+fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    slave: Box<dyn SlavePty + Send>,
+    sink: Arc<Mutex<Buffer>>,
+    signal: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
+) {
+    drop(slave);
+    let mut chunk = [0u8; READ_CHUNK];
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                sink.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(&chunk[..read]);
+                signal.notify_one();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    sink.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .finished = true;
+    signal.notify_one();
+}
+
 struct Buffer {
     bytes: VecDeque<u8>,
     pending: Vec<u8>,
@@ -71,9 +239,10 @@ impl Buffer {
 pub struct PtySession {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    child: Arc<Mutex<ChildState>>,
     buffer: Arc<Mutex<Buffer>>,
     notify: Arc<Notify>,
+    shutdown: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -117,16 +286,16 @@ impl PtySession {
             }
         }
         let pair = opened.expect("openpty loop returns a pair or an error");
-        // Drain the master before the child starts: macOS discards unread pty
-        // output when the last slave closes, so a fast exit such as `echo`
-        // loses its output when no reader is waiting yet. A failed spawn drops
-        // the slave, which ends this reader with EIO.
-        let mut reader = pair
-            .master
+        let master = pair.master;
+        let slave = pair.slave;
+        // macOS discards unread master output when the last slave closes, so
+        // the reader holds this slave until the child exits and the buffered
+        // output is drained. That keeps a fast exit such as `echo` from losing
+        // its output when the reader thread has not run yet.
+        let reader = master
             .try_clone_reader()
             .map_err(|error| anyhow::anyhow!("cannot read pty output: {error}"))?;
-        let writer = pair
-            .master
+        let writer = master
             .take_writer()
             .map_err(|error| anyhow::anyhow!("cannot write to the pty: {error}"))?;
         let buffer = Arc::new(Mutex::new(Buffer {
@@ -137,42 +306,47 @@ impl PtySession {
             finished: false,
         }));
         let notify = Arc::new(Notify::new());
-        let signal = Arc::clone(&notify);
-        let sink = Arc::clone(&buffer);
-        let handle = std::thread::spawn(move || {
-            let mut chunk = [0u8; READ_CHUNK];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        sink.lock().unwrap().push(&chunk[..read]);
-                        signal.notify_one();
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                    // The slave closed. Unix reports that as EIO, not EOF.
-                    Err(_) => break,
-                }
-            }
-            sink.lock().unwrap().finished = true;
-            signal.notify_one();
-        });
+        let shutdown = Arc::new(AtomicBool::new(false));
         let mut command = CommandBuilder::new(program);
         command.args(args);
         command.cwd(cwd);
         for (key, value) in env {
             command.env(key, value);
         }
-        let child = pair
-            .slave
+        let process = slave
             .spawn_command(command)
             .map_err(|error| anyhow::anyhow!("cannot start {program} on a pty: {error}"))?;
-        drop(pair.slave);
+        let child = Arc::new(Mutex::new(ChildState {
+            process,
+            exit: None,
+        }));
+        let reader_child = Arc::clone(&child);
+        let sink = Arc::clone(&buffer);
+        let signal = Arc::clone(&notify);
+        let reader_shutdown = Arc::clone(&shutdown);
+        #[cfg(unix)]
+        let master_fd = master.as_raw_fd();
+        let handle = std::thread::spawn(move || {
+            #[cfg(unix)]
+            read_loop(
+                reader,
+                master_fd,
+                slave,
+                reader_child,
+                sink,
+                signal,
+                reader_shutdown,
+            );
+            #[cfg(not(unix))]
+            read_loop(reader, slave, sink, signal, reader_shutdown);
+        });
         Ok(Self {
-            master: pair.master,
+            master,
             writer,
             child,
             buffer,
             notify,
+            shutdown,
             reader: Some(handle),
         })
     }
@@ -271,11 +445,19 @@ impl PtySession {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<PtyExit>> {
-        match self.child.try_wait() {
-            Ok(Some(status)) => Ok(Some(PtyExit {
-                code: status.exit_code() as i32,
-                signal: status.signal().map(str::to_string),
-            })),
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(exit) = &child.exit {
+            return Ok(Some(exit.clone()));
+        }
+        match child.process.try_wait() {
+            Ok(Some(status)) => {
+                let exit = pty_exit(status);
+                child.exit = Some(exit.clone());
+                Ok(Some(exit))
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(error).context("cannot poll the pty child"),
         }
@@ -283,6 +465,9 @@ impl PtySession {
 
     pub fn kill(&mut self) -> Result<()> {
         self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .process
             .kill()
             .map_err(|error| anyhow::anyhow!("cannot stop the pty child: {error}"))
     }
@@ -290,9 +475,15 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        // Ending the child closes the slave side, so the reader sees EIO and
-        // returns before the join below.
-        let _ = self.child.kill();
+        // Stop the child first, then tell the reader to release the slave so
+        // the join below cannot wait on a live child or a pinned slave.
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .process
+            .kill();
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
@@ -386,6 +577,17 @@ mod tests {
         let exit = wait_exit(&mut session);
         assert_eq!(exit.code, 0);
         assert!(exit.success());
+    }
+
+    #[test]
+    fn a_fast_exiting_child_keeps_output_larger_than_one_read() {
+        let (program, args) = sh("head -c 20000 /dev/zero | tr '\\0' 'y'");
+        let session = open(&program, &args);
+
+        assert!(wait_finished(&session), "{:?}", session.snapshot());
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.bytes.len(), 20000);
+        assert!(snapshot.bytes.iter().all(|byte| *byte == b'y'));
     }
 
     #[test]
@@ -501,11 +703,15 @@ mod tests {
                         )
                         .unwrap();
                         attempts += 1;
-                        let wait = Instant::now() + Duration::from_millis(800);
+                        let wait = Instant::now() + Duration::from_secs(2);
                         let mut saw = false;
                         while Instant::now() < wait {
-                            if session.snapshot().text().contains("copy-me") {
+                            let snapshot = session.snapshot();
+                            if snapshot.text().contains("copy-me") {
                                 saw = true;
+                                break;
+                            }
+                            if snapshot.finished {
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(1));

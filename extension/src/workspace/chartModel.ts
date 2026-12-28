@@ -38,7 +38,13 @@ export type ChartBar = {
   seriesIndex: number;
   value: number;
 };
-export type ChartPoint = { x: number; y: number; value: number; categoryIndex: number };
+export type ChartPoint = {
+  x: number;
+  y: number;
+  value: number;
+  categoryIndex: number;
+  isolated: boolean;
+};
 export type ChartLine = { seriesIndex: number; d: string; points: ChartPoint[] };
 export type ChartSlice = { d: string; categoryIndex: number; value: number; percent: number };
 export type ChartPieBox = { cx: number; cy: number; outer: number; inner: number };
@@ -409,20 +415,42 @@ export function buildChartGeometry(
       for (let category = 0; category < count; category += 1) {
         const value = values[category] ?? null;
         if (value === null) continue;
-        points.push({ x: center(category), y: scaleY(value), value, categoryIndex: category });
+        const previous = category > 0 ? values[category - 1] ?? null : null;
+        const next = category + 1 < count ? values[category + 1] ?? null : null;
+        points.push({
+          x: center(category),
+          y: scaleY(value),
+          value,
+          categoryIndex: category,
+          isolated: previous === null && next === null,
+        });
       }
       if (points.length === 0) continue;
-      const d = points
-        .map((point, index) => `${index === 0 ? "M" : "L"} ${point.x} ${point.y}`)
-        .join(" ");
+      // A null value breaks the line: consecutive categories connect, gaps
+      // start a new subpath so a drawn line never bridges missing data.
+      const segments: ChartPoint[][] = [];
+      for (const point of points) {
+        const current = segments[segments.length - 1];
+        if (current && point.categoryIndex === current[current.length - 1]!.categoryIndex + 1) {
+          current.push(point);
+        } else {
+          segments.push([point]);
+        }
+      }
+      const segmentPath = (segment: ChartPoint[]) =>
+        segment
+          .map((point, index) => `${index === 0 ? "M" : "L"} ${point.x} ${point.y}`)
+          .join(" ");
+      const d = segments.map(segmentPath).join(" ");
       lines.push({ seriesIndex, d, points });
       if (spec.type === "area") {
-        const first = points[0];
-        const last = points[points.length - 1];
-        if (first && last) {
+        for (const segment of segments) {
+          const first = segment[0];
+          const last = segment[segment.length - 1];
+          if (!first || !last) continue;
           areas.push({
             seriesIndex,
-            d: `${d} L ${last.x} ${zeroY} L ${first.x} ${zeroY} Z`,
+            d: `${segmentPath(segment)} L ${last.x} ${zeroY} L ${first.x} ${zeroY} Z`,
           });
         }
       }

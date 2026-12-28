@@ -1,0 +1,431 @@
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { JSDOM } from "jsdom";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import type { Harness } from "../src/workspace/catalog";
+import { ProviderSetup } from "../src/workspace/ProviderSetup";
+
+const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+  url: "https://example.test",
+  pretendToBeVisual: true,
+});
+const previousDescriptors = new Map<string, PropertyDescriptor | undefined>();
+function setGlobal(key: string, value: unknown) {
+  if (!previousDescriptors.has(key)) {
+    previousDescriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
+  Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+}
+setGlobal("window", dom.window);
+setGlobal("document", dom.window.document);
+setGlobal("navigator", dom.window.navigator);
+setGlobal("ResizeObserver", class {
+  observe() {}
+  disconnect() {}
+});
+Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", {
+  configurable: true,
+  writable: true,
+  value: true,
+});
+
+afterAll(() => {
+  for (const [key, descriptor] of previousDescriptors) {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else delete (globalThis as Record<string, unknown>)[key];
+  }
+});
+
+type HostReply = { ok: boolean; result?: unknown; error?: string };
+type Call = { command: string; args: Record<string, unknown> };
+let handler: (command: string, args: Record<string, unknown>) => HostReply | Promise<HostReply>;
+let calls: Call[] = [];
+
+function installChrome() {
+  setGlobal("chrome", {
+      runtime: {
+        sendMessage: async (message: {
+          request: { command: string; args?: Record<string, unknown> };
+        }) => {
+          const { command, args = {} } = message.request;
+          calls.push({ command, args });
+          const reply = await handler(command, args);
+          return reply.ok
+            ? { ok: true, response: { ok: true, result: reply.result } }
+            : {
+                ok: true,
+                response: { ok: false, error: { message: reply.error ?? "host error" } },
+              };
+        },
+      },
+  });
+}
+
+const AUTH_OPTIONS = {
+  sources: [
+    { id: "direct", label: "API key", providers: ["claude", "codex"], fields: ["key"], default_endpoints: {} },
+    {
+      id: "vercel",
+      label: "Vercel AI Gateway",
+      providers: ["claude", "codex"],
+      fields: ["key", "endpoint"],
+      default_endpoints: { claude: "https://ai-gateway.vercel.sh", codex: "https://ai-gateway.vercel.sh/v1" },
+    },
+    { id: "third-party", label: "LiteLLM", providers: ["claude", "codex"], fields: ["key", "endpoint", "model"], default_endpoints: {} },
+  ],
+  aws_profiles: ["work"],
+  aws_default_region: "us-east-1",
+  gcp_project: "demo-project",
+  gcp_adc_present: true,
+  keychain_available: true,
+  env_file_path: "/tmp/home/secrets.env",
+};
+
+function harness(overrides: Partial<Harness> = {}): Harness {
+  return {
+    id: "claude",
+    name: "Claude Code",
+    kind: "builtin",
+    binary: "claude",
+    profile: "default",
+    model: null,
+    auth: {
+      mode: "api",
+      description: "API key",
+      api_key_present: false,
+      api_recipe_ready: true,
+      vendor_login: true,
+      api_key: true,
+      custom_base_url: true,
+    },
+    effort: { supported: true, kind: "level", values: ["low", "high"] },
+    ...overrides,
+  };
+}
+
+async function flush() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function click(element: Element | null) {
+  await act(async () => {
+    element?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
+  });
+}
+
+async function submitForm(form: Element | null) {
+  await act(async () => {
+    form?.dispatchEvent(new dom.window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+}
+
+async function waitFor<T>(
+  probe: () => T | null | undefined | false,
+  timeoutMs = 5000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    const value = probe();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error("Timed out waiting for the UI to update.");
+  }
+}
+
+async function setValue(input: HTMLInputElement | HTMLSelectElement | null, value: string) {
+  if (!input) return;
+  await act(async () => {
+    const proto =
+      input instanceof dom.window.HTMLSelectElement
+        ? dom.window.HTMLSelectElement.prototype
+        : dom.window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+    setter?.call(input, value);
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    input.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  });
+}
+
+let root: Root | null = null;
+let container: HTMLDivElement | null = null;
+
+beforeEach(() => {
+  calls = [];
+  handler = (command) => {
+    if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+    return { ok: true, result: {} };
+  };
+  installChrome();
+  dom.window.open = (() => null) as typeof dom.window.open;
+  container = dom.window.document.createElement("div");
+  dom.window.document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  if (root) {
+    await act(async () => {
+      root?.unmount();
+    });
+  }
+  container?.remove();
+  root = null;
+  container = null;
+});
+
+async function renderSetup(
+  props: Partial<Parameters<typeof ProviderSetup>[0]> = {},
+) {
+  await act(async () => {
+    root!.render(
+      createElement(ProviderSetup, {
+        harnesses: [harness()],
+        profiles: null,
+        onConnected: () => undefined,
+        ...props,
+      }),
+    );
+  });
+  await flush();
+}
+
+describe("provider setup sheet", () => {
+  test("an API key connection tests, saves, and reports the provider", async () => {
+    handler = (command, args) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "auth-test") {
+        return { ok: true, result: { ok: true, status_code: 200, message: "OK", hint: "", models: [] } };
+      }
+      if (command === "auth-save") {
+        return {
+          ok: true,
+          result: {
+            provider: args.provider,
+            profile: "default",
+            mode: "api",
+            source: "direct",
+            storage: "env-file",
+            activated: true,
+            description: "API key",
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    expect(document.querySelector("[data-provider-setup='choose']")).not.toBeNull();
+    await click(document.querySelector("[data-setup-method='api-key']"));
+    await flush();
+    expect(document.querySelector("[data-provider-sheet='api-key']")).not.toBeNull();
+    await setValue(document.querySelector<HTMLInputElement>("input[name='providerApiKey']"), "sk-test");
+    await submitForm(document.querySelector("[data-provider-sheet='api-key']"));
+    await flush();
+    const testCall = calls.find((call) => call.command === "auth-test");
+    expect(testCall?.args).toEqual({ provider: "claude", source: "direct", key: "sk-test" });
+    const saveCall = calls.find((call) => call.command === "auth-save");
+    expect(saveCall?.args).toMatchObject({ provider: "claude", source: "direct", key: "sk-test", activate: true });
+    expect(connected).toEqual(["claude"]);
+    expect(document.querySelector("[data-provider-feedback='ok']")?.textContent).toContain("Connected.");
+  });
+
+  test("a rejected key shows the plain-English message and hint", async () => {
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "auth-test") {
+        return {
+          ok: true,
+          result: {
+            ok: false,
+            status_code: 401,
+            message: "The API key was rejected.",
+            hint: "Check that the key is active and has access to this API.",
+            models: [],
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    await click(document.querySelector("[data-setup-method='api-key']"));
+    await flush();
+    await setValue(document.querySelector<HTMLInputElement>("input[name='providerApiKey']"), "bad-key");
+    await submitForm(document.querySelector("[data-provider-sheet='api-key']"));
+    await flush();
+    const feedback = document.querySelector("[data-provider-feedback='error']");
+    expect(feedback?.textContent).toContain("The API key was rejected.");
+    expect(feedback?.textContent).toContain("Check that the key is active");
+    expect(calls.some((call) => call.command === "auth-save")).toBe(false);
+    expect(connected).toEqual([]);
+  });
+
+  test("a custom gateway fetches models, keeps the profile name, and saves", async () => {
+    handler = (command, args) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "gateway-models-fetch") {
+        return { ok: true, result: { ok: true, status_code: 200, message: "OK", hint: "Found 2 models.", models: ["gpt-a", "gpt-b"] } };
+      }
+      if (command === "auth-test") {
+        return { ok: true, result: { ok: true, status_code: 200, message: "OK", hint: "", models: [] } };
+      }
+      if (command === "auth-save") {
+        return {
+          ok: true,
+          result: {
+            provider: args.provider,
+            profile: String(args.profile ?? "default"),
+            mode: "api",
+            source: "third-party",
+            storage: "keychain",
+            activated: true,
+            description: "Gateway",
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    await click(document.querySelector("[data-setup-method='gateway']"));
+    await flush();
+    await setValue(document.querySelector<HTMLInputElement>("input[name='gatewayProfile']"), "litellm");
+    await setValue(document.querySelector<HTMLInputElement>("input[name='gatewayEndpoint']"), "http://localhost:4000/v1");
+    await setValue(document.querySelector<HTMLInputElement>("input[name='providerApiKey']"), "gw-key");
+    await click(document.querySelector("[data-action='gateway-fetch-models']"));
+    await flush();
+    const select = document.querySelector<HTMLSelectElement>("select[name='gatewayModel']");
+    expect(select).not.toBeNull();
+    expect(Array.from(select!.options).map((option) => option.value)).toEqual(["", "gpt-a", "gpt-b"]);
+    await setValue(select, "gpt-b");
+    await submitForm(document.querySelector("[data-provider-sheet='gateway']"));
+    await flush();
+    const saveCall = calls.find((call) => call.command === "auth-save");
+    expect(saveCall?.args).toMatchObject({
+      provider: "claude",
+      source: "third-party",
+      profile: "litellm",
+      endpoint: "http://localhost:4000/v1",
+      key: "gw-key",
+      model: "gpt-b",
+    });
+    expect(connected).toEqual(["claude"]);
+  });
+
+  test("subscription sign-in shows the device code and completes after polling", async () => {
+    let statusCalls = 0;
+    handler = (command) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "harness-install-plan") {
+        return {
+          ok: true,
+          result: {
+            provider: "claude",
+            name: "Claude Code",
+            package_name: "@anthropic-ai/claude-code",
+            description: "Claude Code is installed.",
+            os: "macos",
+            arch: "arm64",
+            supported: true,
+            unsupported_reason: null,
+            installed: true,
+            path: "/usr/local/bin/claude",
+            version: "1.0.0",
+            binary: "claude",
+            install_dir: "/usr/local/bin",
+            source_url: "https://example.test",
+            prerequisites: [],
+            missing_prerequisites: [],
+            steps: [],
+          },
+        };
+      }
+      if (command === "auth-login") {
+        return {
+          ok: true,
+          result: {
+            job_id: "job-1",
+            kind: "login",
+            provider: "claude",
+            profile: "default",
+            state: "running",
+            oauth_url: "https://login.example.test/authorize",
+            device_code: "ABCD-1234",
+            message: null,
+            hint: null,
+            exit_code: null,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: null,
+            path: null,
+            version: null,
+            started_at: 0,
+            finished_at: null,
+          },
+        };
+      }
+      if (command === "auth-login-status") {
+        statusCalls += 1;
+        return {
+          ok: true,
+          result: {
+            job_id: "job-1",
+            kind: "login",
+            provider: "claude",
+            profile: "default",
+            state: statusCalls >= 2 ? "succeeded" : "running",
+            oauth_url: "https://login.example.test/authorize",
+            device_code: "ABCD-1234",
+            message: null,
+            hint: null,
+            exit_code: statusCalls >= 2 ? 0 : null,
+            lines: [],
+            steps: [],
+            step_index: 0,
+            installed: null,
+            path: null,
+            version: null,
+            started_at: 0,
+            finished_at: statusCalls >= 2 ? 1 : null,
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const opened: string[] = [];
+    dom.window.open = ((url: string) => {
+      opened.push(url);
+      return null;
+    }) as typeof dom.window.open;
+    const connected: string[] = [];
+    await renderSetup({ onConnected: (provider) => void connected.push(provider) });
+    await click(document.querySelector("[data-setup-method='subscription']"));
+    await flush();
+    await flush();
+    await click(document.querySelector("[data-action='auth-login-start']"));
+    const code = await waitFor(() => document.querySelector("[data-device-code]"));
+    expect(opened).toEqual(["https://login.example.test/authorize"]);
+    expect(code.textContent).toBe("ABCD-1234");
+    await waitFor(() => document.querySelector("[data-provider-feedback='ok']"));
+    expect(connected).toEqual(["claude"]);
+    expect(document.querySelector("[data-provider-feedback='ok']")?.textContent).toContain("Signed in.");
+  });
+
+  test("a ready harness shows the calm state with Add provider", async () => {
+    const ready = harness({
+      auth: { ...harness().auth, api_key_present: true },
+    });
+    await renderSetup({ harnesses: [ready], onStartChatting: () => undefined });
+    expect(document.querySelector("[data-provider-setup='ready']")).not.toBeNull();
+    expect(document.querySelector("[data-action='start-chatting']")).not.toBeNull();
+    await click(document.querySelector("[data-action='add-provider']"));
+    await flush();
+    expect(document.querySelector("[data-provider-setup='choose']")).not.toBeNull();
+    expect(document.querySelectorAll("[data-setup-method]").length).toBe(7);
+  });
+});

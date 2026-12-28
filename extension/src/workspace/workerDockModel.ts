@@ -103,7 +103,7 @@ export function subagentDockRow(subagent: Subagent): WorkerDockRow {
     subagent.effort ? `${subagent.effort} effort` : "",
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
   return {
     key: subagentKey(subagent),
     subagent,
@@ -168,13 +168,13 @@ export function workerDockSummary(rows: WorkerDockRow[]): WorkerDockSummary {
     settled ? `${settled} settled` : "",
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
   let label = "";
   if (total > 0) {
     if (failed === total) {
       label = `${failed} failed`;
     } else if (failed > 0) {
-      label = `${failed} failed · ${countLabel(total, "subagent")}`;
+      label = `${failed} failed, ${countLabel(total, "subagent")}`;
     } else if (running > 0) {
       label = `${running} running`;
     } else {
@@ -198,9 +198,9 @@ export function workerDockSummary(rows: WorkerDockRow[]): WorkerDockSummary {
 export function workerDockPillLabel(summary: WorkerDockSummary) {
   if (summary.total === 0) return "";
   const extra = summary.spoken
-    .split(" · ")
+    .split(", ")
     .filter((part) => part && !summary.label.includes(part))
-    .join(" · ");
+    .join(", ");
   const parts = [summary.label];
   if (extra) parts.push(extra);
   if (summary.latestTitle && summary.latestTitle !== summary.label) {
@@ -218,7 +218,7 @@ export function workerDockRowDetail(row: WorkerDockRow) {
     row.facts,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
 }
 
 /// Running rows count up from the host's start stamp; settled rows show the

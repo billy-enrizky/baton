@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { filterProjects, projectChoiceView } from "../src/workspace/projects";
+import { filterProjects, projectChoiceView, projectParentPath } from "../src/workspace/projects";
 
 const entries = [
   { cwd: "/work/baton", label: "baton", count: 3 },
@@ -66,5 +66,17 @@ describe("project choice view", () => {
     expect(view.state).toBe("error");
     expect(view.canSubmit).toBe(false);
     expect(view.message).toContain("..");
+  });
+});
+
+describe("project parent path", () => {
+  test("returns the containing folder for a root", () => {
+    expect(projectParentPath("/Users/billy/Documents/aecon")).toBe(
+      "/Users/billy/Documents",
+    );
+    expect(projectParentPath("/Users/billy/Documents/aecon/")).toBe(
+      "/Users/billy/Documents",
+    );
+    expect(projectParentPath("/")).toBe("/");
   });
 });

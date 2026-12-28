@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
@@ -52,6 +53,28 @@ const tabServer = Bun.serve({
   },
 });
 const tabUrl = `http://127.0.0.1:${tabServer.port}/fixture`;
+const gatewayServer = Bun.serve({
+  port: 0,
+  fetch(request) {
+    const url = new URL(request.url);
+    if (!url.pathname.endsWith("/models")) {
+      return new Response("not found", { status: 404 });
+    }
+    const bearer = request.headers.get("authorization") ?? "";
+    const apiKey = request.headers.get("x-api-key") ?? "";
+    if (bearer !== "Bearer gw-key-good" && apiKey !== "gw-key-good") {
+      return new Response(JSON.stringify({ error: { message: "invalid api key" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({ data: [{ id: "mock-gateway-a" }, { id: "mock-gateway-b" }] }),
+      { headers: { "content-type": "application/json" } },
+    );
+  },
+});
+const gatewayUrl = `http://127.0.0.1:${gatewayServer.port}/v1`;
 
 copyFileSync(
   join(extensionRoot, "..", "scripts", "demo_fake_codex.py"),
@@ -86,6 +109,43 @@ echo "npx $*"
 `,
 );
 chmodSync(join(fakeBin, "npx"), 0o755);
+
+// The e2e host must never touch the real macOS keychain. `security` is the
+// host's tested seam, so a scripted stand-in keeps secrets in a temp folder.
+const keychainStore = join(fakeBin, "keychain-store");
+mkdirSync(keychainStore, { recursive: true });
+const fakeSecurity = join(fakeBin, "security");
+writeFileSync(
+  fakeSecurity,
+  `#!/bin/sh
+root='${keychainStore}'
+command="$1"
+shift
+account=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -a) account="$2"; shift 2 ;;
+    -w) shift ;;
+    *) shift ;;
+  esac
+done
+case "$command" in
+  add-generic-password)
+    IFS= read -r first
+    IFS= read -r second
+    [ "$first" = "$second" ] || exit 1
+    printf '%s' "$first" > "$root/$account" ;;
+  find-generic-password)
+    [ -f "$root/$account" ] || exit 44
+    cat "$root/$account" ;;
+  delete-generic-password)
+    [ -f "$root/$account" ] || exit 44
+    rm -f "$root/$account" ;;
+  *) exit 2 ;;
+esac
+`,
+);
+chmodSync(fakeSecurity, 0o755);
 
 writeFileSync(
   join(fakeBin, "gh"),
@@ -555,6 +615,8 @@ const forwardedEnv = {
   BATON_OPENCODE_BIN: openCodeBin,
   BATON_OPENBROWSER_INSTALL_COMMAND: `sh ${openBrowserInstaller}`,
   BATON_FOLDER_PICKER_COMMAND: `sh ${pickFolderScript}`,
+  BATON_KEYCHAIN_COMMAND: fakeSecurity,
+  BATON_KEYCHAIN_KIND: "security",
   BATON_DEMO_STREAM: "1",
   BATON_DEMO_STREAM_HOLD_SECONDS: "1",
   BATON_DEMO_REASONING_HOLD_SECONDS: "1.2",
@@ -1046,7 +1108,13 @@ try {
   if ((await workspace.locator('[data-action="validate-project"]').count()) !== 0) {
     throw new Error("the chooser has a manual validate control");
   }
-  // Typing validates automatically after a debounce.
+  if (process.env.BATON_E2E_CHOOSER_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_CHOOSER_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   await chooserInput.fill(projectDir);
   await workspace.waitForFunction(
     () =>
@@ -1078,6 +1146,7 @@ try {
   await workspace.locator('[data-action="choose-project"]').click();
   await workspace.locator("[data-session-settings]").waitFor({ timeout: 15000 });
   await workspace.locator(".sidebar").waitFor({ timeout: 15000 });
+  await workspace.locator("[data-provider-setup]").waitFor({ timeout: 15000 });
   const sessionSettings = workspace.locator("[data-session-settings]");
   if ((await sessionSettings.getAttribute("open")) !== null) {
     throw new Error("session settings did not start collapsed");
@@ -3565,6 +3634,51 @@ try {
   await activity.locator('[data-action="clear-tab-activity"]').click();
   await activity.waitFor({ state: "detached", timeout: 5000 });
 
+  // A line chart draws straight segments with square marks and keeps an
+  // isolated point visible between gaps.
+  await waitForSendState(workspace, "ready");
+  const assistantCountBeforeLineChart = await workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await promptInput.fill("line chart sample");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    (count) =>
+      document.querySelectorAll('.transcript article[data-role="assistant"]').length > count,
+    assistantCountBeforeLineChart,
+    { timeout: 30000 },
+  );
+  const lineArticle = workspace
+    .locator('.transcript article[data-role="assistant"]')
+    .last();
+  const lineBlock = lineArticle.locator("[data-rich-block='chart']");
+  await lineBlock.locator("svg.chart__svg").waitFor({ timeout: 30000 });
+  await waitForSendState(workspace, "ready");
+  const lineChart = await lineBlock.evaluate((block) => {
+    const line = block.querySelector<SVGPathElement>("path.chart__line");
+    const marks = Array.from(block.querySelectorAll<SVGRectElement>(".chart__point"));
+    return {
+      lineCap: line?.getAttribute("stroke-linecap") ?? "",
+      lineJoin: line?.getAttribute("stroke-linejoin") ?? "",
+      d: line?.getAttribute("d") ?? "",
+      marks: marks.length,
+      square: marks.every(
+        (mark) => mark.getAttribute("width") === mark.getAttribute("height"),
+      ),
+      isolated: block.querySelectorAll('.chart__point[data-chart-isolated="true"]').length,
+    };
+  });
+  if (
+    lineChart.lineCap !== "butt" ||
+    lineChart.lineJoin !== "miter" ||
+    !lineChart.d.includes("L") ||
+    lineChart.marks !== 3 ||
+    !lineChart.square ||
+    lineChart.isolated !== 1
+  ) {
+    throw new Error(`line chart did not draw straight square marks: ${JSON.stringify(lineChart)}`);
+  }
+
   // Mermaid: a flowchart and a sequence diagram draw to SVG through the lazy
   // pele chunks, the toggle swaps a diagram for its source, and an unknown
   // diagram keeps its source with a readable error.
@@ -4009,6 +4123,46 @@ try {
     !proseMath.codeText.includes("$x$")
   ) {
     throw new Error(`prose math altered prices, shell text, or code: ${JSON.stringify(proseMath)}`);
+  }
+  // A display equation opens in the full-window zoomable viewer.
+  const mathExpand = proseMathArticle.locator("[data-action='expand-math']").first();
+  await mathExpand.waitFor({ timeout: 15000 });
+  await mathExpand.click();
+  const mathViewer = workspace.locator("[data-math-viewer]");
+  await mathViewer.waitFor({ timeout: 10000 });
+  if ((await mathViewer.getAttribute("role")) !== "dialog") {
+    throw new Error("the equation viewer is not a dialog");
+  }
+  if ((await mathViewer.locator("[data-math-content] .katex").count()) < 1) {
+    throw new Error("the equation viewer did not clone the typeset formula");
+  }
+  const firstZoom = (await mathViewer.locator("[data-math-zoom]").textContent()) ?? "";
+  await mathViewer.locator('[data-action="math-zoom-in"]').click();
+  await workspace.waitForFunction(
+    (before) =>
+      document.querySelector("[data-math-zoom]")?.textContent !== before,
+    firstZoom,
+    { timeout: 5000 },
+  );
+  await mathViewer.locator('[data-action="math-fit"]').click();
+  await workspace.waitForFunction(
+    (before) => document.querySelector("[data-math-zoom]")?.textContent === before,
+    firstZoom,
+    { timeout: 5000 },
+  );
+  if (process.env.BATON_E2E_MATH_VIEWER_SCREENSHOT) {
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_MATH_VIEWER_SCREENSHOT });
+    await workspace.setViewportSize({ width: 1280, height: 900 });
+  }
+  await workspace.keyboard.press("Escape");
+  await mathViewer.waitFor({ state: "detached", timeout: 10000 });
+  const focusBack = await workspace.evaluate(
+    () => document.activeElement?.getAttribute("data-action") ?? "",
+  );
+  if (focusBack !== "expand-math") {
+    throw new Error(`closing the equation viewer did not restore focus: ${focusBack}`);
   }
   if (process.env.BATON_E2E_MARKDOWN_MATH_SCREENSHOT) {
     const screenshotPath = process.env.BATON_E2E_MARKDOWN_MATH_SCREENSHOT;
@@ -6616,7 +6770,7 @@ try {
   const inlineDetailsText = await inlineDetails.textContent();
   if (
     !inlineDetailsText?.includes("gpt-6.2-sol@high") ||
-    !inlineDetailsText.includes("codex · high effort")
+    !inlineDetailsText.includes("codex, high effort")
   ) {
     throw new Error(
       `inline subagent details missing its facts: ${inlineDetailsText}`,
@@ -6800,7 +6954,7 @@ try {
   const groupDetailsText = await groupDetails.textContent();
   if (
     !groupDetailsText?.includes("gpt-6.2-sol@high") ||
-    !groupDetailsText.includes("codex · high effort")
+    !groupDetailsText.includes("codex, high effort")
   ) {
     throw new Error(`inline subagent child details are wrong: ${groupDetailsText}`);
   }
@@ -7107,7 +7261,7 @@ try {
     "Reading 1 file, editing 1 file, and running 1 command",
     "eu-promo-checkout",
     "fix/eu-promo-checkout",
-    "codex · gpt-6.2-sol · high",
+    "codex, gpt-6.2-sol, high",
   ]) {
     if (!taxPaneText?.includes(word)) {
       throw new Error(`worker pane missing ${word}: ${taxPaneText}`);
@@ -7117,14 +7271,14 @@ try {
   for (const word of [
     "promo-tests",
     "Worker",
-    "Finished · closes in ",
+    "Finished, closes in ",
     "Keep open",
     "Task",
     "Add regression tests for EU promo codes combined with VAT.",
     "Worked for 38s",
     "Done. Sent the result to the coordinator.",
     "Read 1 file and edited 1 file",
-    "grok · grok-4.7 · medium",
+    "grok, grok-4.7, medium",
   ]) {
     if (!promoPaneText?.includes(word)) {
       throw new Error(`worker pane missing ${word}: ${promoPaneText}`);
@@ -8410,6 +8564,96 @@ try {
     }
   }
 
+  // The shared Connect AI sheet in Settings Accounts: a rejected gateway key
+  // explains itself, a good key fetches models, saves to the fake keychain
+  // (never inline in config.json), and the new profile appears in the
+  // composer's Harness -> Profile -> Model -> Effort cascade.
+  await workspace.locator('[data-rail="settings"]').click();
+  await workspace.locator("#settings-accounts").waitFor({ timeout: 15000 });
+  const settingsSetup = workspace.locator("section.settings [data-provider-setup]");
+  await settingsSetup.waitFor({ timeout: 15000 });
+  if ((await settingsSetup.getAttribute("data-provider-setup")) === "ready") {
+    await settingsSetup.locator('[data-action="add-provider"]').click();
+  }
+  const chooseSetup = workspace.locator("section.settings [data-provider-setup='choose']");
+  await chooseSetup.waitFor({ timeout: 10000 });
+  if ((await chooseSetup.locator("[data-setup-method]").count()) !== 7) {
+    throw new Error("provider setup should list seven connection methods");
+  }
+  await chooseSetup.locator('[data-setup-method="subscription"]').click();
+  await chooseSetup.locator("[data-install-plan]").waitFor({ timeout: 15000 });
+  await chooseSetup.locator('[data-action="provider-setup-back"]').click();
+  await chooseSetup.locator('[data-setup-method="gateway"]').click();
+  const gatewaySheet = workspace.locator("[data-provider-sheet='gateway']");
+  await gatewaySheet.waitFor({ timeout: 10000 });
+  await gatewaySheet.locator('input[name="gatewayProfile"]').fill("litellm-e2e");
+  await gatewaySheet.locator('input[name="gatewayEndpoint"]').fill(gatewayUrl);
+  await gatewaySheet.locator('input[name="providerApiKey"]').fill("gw-key-bad");
+  await gatewaySheet.locator('[data-action="provider-test-save"]').click();
+  const gatewayError = workspace.locator("[data-provider-feedback='error']");
+  await gatewayError.waitFor({ timeout: 30000 });
+  const gatewayErrorText = (await gatewayError.textContent()) ?? "";
+  if (
+    !gatewayErrorText.includes("The API key was rejected.") ||
+    !gatewayErrorText.includes("Check that the key is active")
+  ) {
+    throw new Error(`gateway 401 did not explain itself: ${gatewayErrorText}`);
+  }
+  await gatewaySheet.locator('input[name="providerApiKey"]').fill("gw-key-good");
+  await gatewaySheet.locator('[data-action="gateway-fetch-models"]').click();
+  const gatewayModelSelect = gatewaySheet.locator('select[name="gatewayModel"]');
+  await gatewayModelSelect.waitFor({ timeout: 30000 });
+  const gatewayModels = await gatewayModelSelect
+    .locator("option")
+    .evaluateAll((options) =>
+      options.map((option) => (option as HTMLOptionElement).value),
+    );
+  if (!gatewayModels.includes("mock-gateway-a") || !gatewayModels.includes("mock-gateway-b")) {
+    throw new Error(`gateway models were not listed: ${JSON.stringify(gatewayModels)}`);
+  }
+  await gatewayModelSelect.selectOption("mock-gateway-b");
+  await gatewaySheet.locator('[data-action="provider-test-save"]').click();
+  const gatewayOk = workspace.locator("[data-provider-feedback='ok']");
+  await gatewayOk.waitFor({ timeout: 30000 });
+  if (!(await gatewayOk.textContent())?.includes("Connected.")) {
+    throw new Error(`gateway save did not confirm: ${await gatewayOk.textContent()}`);
+  }
+  const gatewayConfig = JSON.parse(readFileSync(join(batonHome, "config.json"), "utf8"));
+  const gatewayEntry = gatewayConfig.profiles?.claude?.["litellm-e2e"];
+  if (!gatewayEntry || gatewayEntry.mode !== "api" || gatewayEntry.apiSource !== "third-party") {
+    throw new Error(`gateway profile was not saved correctly: ${JSON.stringify(gatewayEntry)}`);
+  }
+  if (gatewayEntry.apiKey || gatewayEntry.api_key) {
+    throw new Error(`inline api key must never be written: ${JSON.stringify(gatewayEntry)}`);
+  }
+  if (!gatewayEntry.apiKeyKeychain) {
+    throw new Error(`gateway key should be referenced from the keychain: ${JSON.stringify(gatewayEntry)}`);
+  }
+  const gatewayKeychainPath = join(keychainStore, gatewayEntry.apiKeyKeychain);
+  if (!existsSync(gatewayKeychainPath)) {
+    throw new Error("the gateway key did not reach the keychain");
+  }
+  const storedGatewayKey = readFileSync(gatewayKeychainPath, "utf8");
+  if (storedGatewayKey !== "gw-key-good") {
+    throw new Error("the keychain does not hold the saved gateway key");
+  }
+  if (existsSync(join(batonHome, "secrets.env"))) {
+    throw new Error("the key fell back to secrets.env even though the keychain worked");
+  }
+  await workspace.locator('[data-rail="threads"]').click();
+  await openComposerPicker(workspace);
+  await workspace.locator('[data-picker-profile="litellm-e2e"]').waitFor({ timeout: 15000 });
+  if (
+    (await workspace.locator('[data-action="open-composer-picker"]').getAttribute("data-harness")) !==
+    "claude"
+  ) {
+    throw new Error("saving the gateway did not switch the composer to its harness");
+  }
+  await workspace.keyboard.press("Escape");
+  await workspace
+    .locator("[data-composer-picker]")
+    .waitFor({ state: "detached", timeout: 15000 });
+
   // Host reachability truth check: a transport timeout flips the status to
   // unavailable instead of claiming reachable, and Reconnect runs a real ping
   // + status check against the host to restore connected state.
@@ -8456,6 +8700,58 @@ try {
     .locator('.workspace__status[data-state="connected"]')
     .waitFor({ timeout: 15000 });
 
+  // Start without a folder: reset to the chooser, then open the host-managed
+  // scratch workspace. It lands on the new-thread composer with the Connect
+  // AI sheet, stays private, and is registered with the host.
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(async () => {
+      sessionStorage.removeItem("batonWorkspaceOpen");
+      await chrome.storage.local.remove(["defaultCwd", "thread", "providerOnboardingDismissed"]);
+      location.reload();
+    }),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-choose-project="true"]').waitFor({ timeout: 15000 });
+  await workspace.locator('[data-action="start-without-folder"]').click();
+  await workspace.locator('[data-choose-project="false"]').waitFor({ timeout: 15000 });
+  await workspace.locator('textarea[name="prompt"]').waitFor({ timeout: 15000 });
+  const scratchDir = realpathSync(join(batonHome, "scratch"));
+  if (!existsSync(scratchDir)) {
+    throw new Error("Start without a folder did not create the scratch workspace");
+  }
+  if ((statSync(scratchDir).mode & 0o077) !== 0) {
+    throw new Error(
+      `scratch workspace is not private: ${(statSync(scratchDir).mode & 0o777).toString(8)}`,
+    );
+  }
+  const scratchRegistered = await workspace.evaluate(async (expected) => {
+    const reply = await chrome.runtime.sendMessage({
+      type: "baton-request",
+      request: {
+        v: 1,
+        kind: "request",
+        id: 4241,
+        command: "project-list",
+        args: { limit: 8 },
+      },
+    });
+    if (!reply?.ok || !reply.response?.ok) throw new Error(JSON.stringify(reply));
+    const projects = reply.response.result.projects as Array<{ root: string }>;
+    return projects.some((project) => project.root === expected);
+  }, scratchDir);
+  if (!scratchRegistered) {
+    throw new Error("Start without a folder did not register the scratch workspace");
+  }
+  await workspace.locator("[data-provider-setup]").waitFor({ timeout: 15000 });
+  if (process.env.BATON_E2E_PROVIDER_SETUP_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_PROVIDER_SETUP_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
   if (errors.length > 0) throw new Error(`console errors: ${errors.join("; ")}`);
   const userAgent = await workspace.evaluate(() => navigator.userAgent);
   console.log(
@@ -8496,4 +8792,5 @@ try {
   rmSync(bareRemote, { recursive: true, force: true });
   rmSync(batonBinDir, { recursive: true, force: true });
   tabServer.stop(true);
+  gatewayServer.stop(true);
 }

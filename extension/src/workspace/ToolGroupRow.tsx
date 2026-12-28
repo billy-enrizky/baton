@@ -8,7 +8,7 @@ import {
 } from "./toolGroupModel";
 
 /// One collapsed turn run of tool calls, the Codex app's
-/// `17 tool calls · Terminal · /bin/zsh -c "..."` row. The group opens on
+/// `17 tool calls` row with its tool and preview. The group opens on
 /// click or Ctrl+T, and each tool call inside starts collapsed.
 export function ToolGroupRow({
   group,
@@ -44,17 +44,9 @@ export function ToolGroupRow({
           data-expanded={expanded ? "true" : "false"}
         />
         <span className="tool-group__count">{summary.countLabel}</span>
-        <span className="tool-group__sep" aria-hidden="true">
-          ·
-        </span>
         <span className="tool-group__tool">{summary.tool}</span>
         {summary.preview ? (
-          <>
-            <span className="tool-group__sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="tool-group__preview">{summary.preview}</span>
-          </>
+          <span className="tool-group__preview">{summary.preview}</span>
         ) : null}
         {summary.failed > 0 ? (
           <span className="tool-group__failed">

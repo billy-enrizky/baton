@@ -39,8 +39,8 @@ function SubagentRunRow({
   const { kind, name, words } = rowWords(row, listed);
   const stateWord = subagentRunStateWord(row);
   const time = subagentRunRowTime(row, nowMs);
-  const label = [words, stateWord, row.detail, row.facts].filter(Boolean).join(" · ");
-  const footer = [row.facts, time].filter(Boolean).join(" · ");
+  const label = [words, stateWord, row.detail, row.facts].filter(Boolean).join(", ");
+  const footer = [row.facts, time].filter(Boolean).join(", ");
 
   return (
     <div className="subagent-run__item">
@@ -157,7 +157,7 @@ export function SubagentRun({
     summary.alert ? `+${summary.alert}` : null,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
 
   return (
     <div
@@ -179,9 +179,6 @@ export function SubagentRun({
         <WorkerGlyph glyph={summary.glyph} />
         <span className="subagent-run__words">
           <span className="subagent-run__headline">{summary.headline}</span>
-          <span className="subagent-run__sep" aria-hidden="true">
-            ·
-          </span>
           <span
             className="subagent-run__verdict"
             data-state={summary.verdictState}
@@ -197,14 +194,9 @@ export function SubagentRun({
             </span>
           ) : null}
           {duration ? (
-            <>
-              <span className="subagent-run__sep" aria-hidden="true">
-                ·
-              </span>
-              <span className="subagent-run__time" aria-hidden="true">
-                {duration}
-              </span>
-            </>
+            <span className="subagent-run__time" aria-hidden="true">
+              {duration}
+            </span>
           ) : null}
         </span>
         <ChevronRightIcon

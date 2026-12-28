@@ -182,7 +182,7 @@ export function workerStatusLine(task: OrchestrationTask): WorkerStatusLine {
   const model = [task.provider, task.model, task.reasoning_effort]
     .map((part) => (part ?? "").trim())
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
   return {
     host: "Local host",
     folder,
@@ -253,7 +253,7 @@ export type WorkerLifetimeState =
 /// - Kept open: hides the auto-close text and button, never auto-closes.
 /// - Running/queued or active follow-up turn: shows `Closes 2 min after finishing`.
 /// - Settled temporary worker: counts down from the host's `auto_close.closes_at`
-///   (falling back to `finished_at + 2 min`) as `Finished · closes in m:ss`.
+///   (falling back to `finished_at + 2 min`) as `Finished, closes in m:ss`.
 export function workerLifetimeState(
   task: Pick<
     OrchestrationTask,
@@ -285,7 +285,7 @@ export function workerLifetimeState(
   const remainingMs = Math.max(0, closesAt - nowMs);
   return {
     kind: "countdown",
-    label: `Finished · closes in ${formatWorkerCountdown(remainingMs)}`,
+    label: `Finished, closes in ${formatWorkerCountdown(remainingMs)}`,
     remainingMs,
     shouldAutoClose: remainingMs <= 0,
   };

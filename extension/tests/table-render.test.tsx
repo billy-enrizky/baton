@@ -33,11 +33,11 @@ describe("rich transcript rendering", () => {
     expect(markup).toContain("Show more");
   });
 
-  test("a live stream stays plain text", () => {
+  test("a live stream renders rich Markdown while streaming", () => {
     const text = Array.from({ length: 20 }, () => "| A |\n| --- |\n| 1 |").join("\n");
     const markup = body(text, "assistant", true);
-    expect(markup).not.toContain("<table>");
-    expect(markup).toContain("| A |");
+    expect(markup).toContain("<table>");
+    expect(markup).toContain('data-streaming="true"');
     expect(markup).toContain("Show less");
   });
 });

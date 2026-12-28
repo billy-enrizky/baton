@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { renderMarkdown } from "./markdown";
+import { MathViewer } from "./MathViewer";
 import { typesetMathInElement } from "./mathTypeset";
 import { RichBlock } from "./RichBlock";
 import { splitRichBlocks } from "./richBlocks";
@@ -47,6 +48,10 @@ export function MessageBody({
     () => role !== "reasoning" && shouldStartCollapsed(text, role),
   );
   const [expanded, setExpanded] = useState(live);
+  const [mathViewer, setMathViewer] = useState<{ content: HTMLElement; label: string } | null>(
+    null,
+  );
+  const mathReturnFocus = useRef<HTMLElement | null>(null);
   const generatedControls = useRef<WeakSet<Element>>(new WeakSet());
   const generatedWrappers = useRef<WeakSet<Element>>(new WeakSet());
 
@@ -62,22 +67,40 @@ export function MessageBody({
   }, [role, text]);
 
   const collapsed = overflowing && !expanded;
+  // Live replies render with the same Markdown and rich-block path as
+  // settled ones, so controls inside a streamed `ui` or `chart` block stay
+  // interactive and keep their state across chunks. A trailing fence that is
+  // still streaming stays a plain code block until its JSON parses.
   const rendered = useMemo<RenderedSegment[]>(
     () =>
-      live
-        ? []
-        : splitRichBlocks(text).map((segment) =>
-            segment.kind === "markdown"
-              ? { kind: "markdown" as const, html: renderMarkdown(segment.text, sanitize) }
-              : segment,
-          ),
-    [live, sanitize, text],
+      splitRichBlocks(text).map((segment) =>
+        segment.kind === "markdown"
+          ? { kind: "markdown" as const, html: renderMarkdown(segment.text, sanitize) }
+          : segment,
+      ),
+    [sanitize, text],
   );
 
   useEffect(() => {
-    if (live) return;
-    void typesetMathInElement(bodyRef.current);
-  }, [live, rendered]);
+    void typesetMathInElement(bodyRef.current).then(() => {
+      const element = bodyRef.current;
+      if (!element) return;
+      for (const span of Array.from(
+        element.querySelectorAll<HTMLElement>(".md-math--display[data-math-typeset='true']"),
+      )) {
+        if (span.dataset.mathExpandReady === "true") continue;
+        span.dataset.mathExpandReady = "true";
+        const trigger = document.createElement("button");
+        trigger.type = "button";
+        trigger.className = "md-math__expand";
+        trigger.dataset.action = "expand-math";
+        trigger.setAttribute("aria-label", "Expand equation");
+        trigger.title = "Expand equation";
+        trigger.textContent = "Expand";
+        span.insertAdjacentElement("afterend", trigger);
+      }
+    });
+  }, [rendered]);
 
   useEffect(() => {
     const element = bodyRef.current;
@@ -122,7 +145,20 @@ export function MessageBody({
       box.closest("li")?.classList.toggle("md-task--done", next);
       return true;
     };
+    const openMath = (target: EventTarget | null) => {
+      const trigger = (target as HTMLElement | null)?.closest?.(
+        "[data-action='expand-math']",
+      ) as HTMLElement | null;
+      if (!trigger || !element.contains(trigger)) return false;
+      const span = trigger.previousElementSibling as HTMLElement | null;
+      const formula = span?.querySelector<HTMLElement>(".katex-display, .katex");
+      if (!formula) return false;
+      mathReturnFocus.current = trigger;
+      setMathViewer({ content: formula.cloneNode(true) as HTMLElement, label: "Equation" });
+      return true;
+    };
     const copy = (target: EventTarget | null) => {
+      if (openMath(target)) return;
       if (toggleTask(target)) return;
       const trigger = (target as HTMLElement | null)?.closest?.(".code-block__copy");
       if (!trigger || !controls.has(trigger)) return;
@@ -177,28 +213,27 @@ export function MessageBody({
         className="message-body__content"
         data-collapsed={collapsed ? "true" : undefined}
       >
-        {live ? (
-          <pre className="message-body__text">{text}</pre>
-        ) : (
-          <div className="message-body__markdown">
-            {rendered.map((segment, index) =>
-              segment.kind === "markdown" ? (
-                <div
-                  key={`md:${index}`}
-                  className="message-body__prose"
-                  dangerouslySetInnerHTML={{ __html: segment.html }}
-                />
-              ) : (
-                <RichBlock
-                  key={`rich:${index}`}
-                  segment={segment}
-                  onUsePrompt={onUsePrompt}
-                  onOpenUrl={onOpenUrl}
-                />
-              ),
-            )}
-          </div>
-        )}
+        <div
+          className="message-body__markdown"
+          data-streaming={live ? "true" : undefined}
+        >
+          {rendered.map((segment, index) =>
+            segment.kind === "markdown" ? (
+              <div
+                key={`md:${index}`}
+                className="message-body__prose"
+                dangerouslySetInnerHTML={{ __html: segment.html }}
+              />
+            ) : (
+              <RichBlock
+                key={`rich:${segment.kind}:${index}`}
+                segment={segment}
+                onUsePrompt={onUsePrompt}
+                onOpenUrl={onOpenUrl}
+              />
+            ),
+          )}
+        </div>
       </div>
       {overflowing ? (
         <button
@@ -210,6 +245,16 @@ export function MessageBody({
         >
           {expanded ? "Show less" : "Show more"}
         </button>
+      ) : null}
+      {mathViewer ? (
+        <MathViewer
+          content={mathViewer.content}
+          label={mathViewer.label}
+          onClose={() => {
+            setMathViewer(null);
+            mathReturnFocus.current?.focus();
+          }}
+        />
       ) : null}
     </div>
   );

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { CheckIcon, CubeIcon, MagnifyingGlassIcon } from "@radix-ui/react-icons";
+import { CheckIcon, MagnifyingGlassIcon } from "@radix-ui/react-icons";
+import { BrandLogo } from "./BrandLogo";
 import type { Harness, HarnessProfile } from "./catalog";
 import { composerTriggerLabel, filterModelOptions } from "./composer";
 
@@ -29,7 +30,7 @@ function profileSubtext(entry: HarnessProfile): string {
   }
   if (entry.status === "signed_out") parts.push("signed out");
   else if (entry.status === "cooling") parts.push("cooling");
-  return parts.join(" · ");
+  return parts.join(", ");
 }
 
 export function ComposerPicker({
@@ -170,7 +171,7 @@ export function ComposerPicker({
         aria-label={ariaSummary}
         onClick={() => setOpen((value) => !value)}
       >
-        <CubeIcon aria-hidden width={12} height={12} />
+        <BrandLogo id={harness} size={12} />
         <span className="composer-picker__trigger-harness">{labels.harness}</span>
         {labels.profile ? (
           <span className="composer-picker__trigger-profile" data-picker-trigger-profile>
@@ -217,7 +218,10 @@ export function ComposerPicker({
                       setActiveIndex(0);
                     }}
                   >
-                    <span className="composer-picker__row-label">{entry.name}</span>
+                    <span className="composer-picker__row-label">
+                      <BrandLogo id={entry.id} size={12} />
+                      {entry.name}
+                    </span>
                     {entry.id === harness ? (
                       <CheckIcon aria-hidden width={12} height={12} />
                     ) : null}

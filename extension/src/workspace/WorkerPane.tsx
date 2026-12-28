@@ -356,7 +356,7 @@ export function WorkerPane({
           </button>
         ) : null}
         <span className="sr-only" role="status" data-worker-lifetime-status>
-          {lifetime.kind === "countdown" ? "Worker finished · closes soon" : ""}
+          {lifetime.kind === "countdown" ? "Worker finished, closing soon" : ""}
         </span>
       </div>
       <div className="worker-pane__task" data-worker-task>

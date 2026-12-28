@@ -12,6 +12,7 @@ A harness is the coding agent CLI you already use, such as Codex, Claude Code, C
 
 - Keeps one conversation while you switch harness, profile, or model, and sends a returning harness only the turns it has not seen.
 - Keeps several named profiles per harness, with their own key, endpoint, and Codex native profile, and switches profile, model, and effort through `/switch` or `/profile`.
+- Shows rate limits per profile and spends banked Codex reset credits with `/redeem` after a confirmation.
 - Renders Markdown in the terminal with distinct heading, nested list, table, and code colors, and tints diffs.
 - Splits a goal into independent tasks, runs each task on a harness in its own git worktree, and runs a reviewer over each commit before merge.
 - Reviews a diff with line-anchored notes and sends those notes back to the agent as a steer or a new prompt.

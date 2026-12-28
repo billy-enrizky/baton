@@ -272,8 +272,9 @@ where
     if probe != HostProbe::Outdated {
         return Ok(stream);
     }
-    // The live host was started by an older helper. Stop only the process its
-    // claim names, then let the helper's own build take over the socket.
+    // The live host was started by an older helper. Its store schema can be
+    // older than this build, so the claim read ignores the schema gate; stop
+    // only the process the claim names, then let this build take over the socket.
     let _ = crate::host::stop(home);
     let still_running = crate::host::status(home)
         .map(|status| status.running)

@@ -2518,6 +2518,28 @@ impl BatonStore {
         })
     }
 
+    /// Reads the host claim without enforcing the current schema, so a client
+    /// whose binary is newer than the running host can still see which process
+    /// owns the store and stop it before taking over. A store that predates
+    /// the `host_claim` table has no claim.
+    pub fn read_host_claim_any_schema(path: &Path) -> Result<Option<HostClaimRow>> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < HOST_CLAIM_SCHEMA_VERSION {
+            return Ok(None);
+        }
+        let has_claim_table: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_claim')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_claim_table {
+            return Ok(None);
+        }
+        Self::get_host_claim_from(&db)
+    }
+
     pub fn memory() -> Result<BatonStore> {
         let db = Connection::open_in_memory()?;
         apply_schema(&db)?;
@@ -14247,6 +14269,65 @@ CREATE TABLE audit_events (
             .err()
             .expect("schema refusal");
         assert!(error.to_string().contains("schema_too_new"), "{error}");
+    }
+
+    #[test]
+    fn read_host_claim_any_schema_reads_a_store_from_another_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        drop(BatonStore::open(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO host_claim (singleton, host_id, kind, installation_id, pid, process_start, claimed_at, heartbeat_at) VALUES (1, 'old-host', 'serve', 'installation', 4321, 'start', 'now', 'now')",
+            [],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .unwrap();
+        drop(db);
+
+        let strict = BatonStore::open_read_only(&path)
+            .err()
+            .expect("read-only open refuses another release's schema");
+        assert!(strict.to_string().contains("schema_too_old"), "{strict}");
+        let claim = BatonStore::read_host_claim_any_schema(&path)
+            .unwrap()
+            .expect("the claim is readable across schema versions");
+        assert_eq!(claim.host_id, "old-host");
+        assert_eq!(claim.pid, 4321);
+        assert_eq!(claim.process_start, "start");
+
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            BatonStore::read_host_claim_any_schema(&path)
+                .unwrap()
+                .expect("the claim is readable from a newer store")
+                .pid,
+            4321
+        );
+    }
+
+    #[test]
+    fn read_host_claim_any_schema_treats_a_pre_claim_store_as_unclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        drop(db);
+        assert!(BatonStore::read_host_claim_any_schema(&path)
+            .unwrap()
+            .is_none());
+
+        let path = dir.path().join("no-claim-table.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        drop(db);
+        assert!(BatonStore::read_host_claim_any_schema(&path)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

@@ -76,8 +76,10 @@ pub fn status(home: &Path) -> Result<HostStatus> {
     if !database.exists() {
         return Ok(HostStatus::stopped(home));
     }
-    let store = BatonStore::open_read_only(&database)?;
-    let Some(claim) = store.get_host_claim()? else {
+    // A host started by another Baton release still names its process in the
+    // store. Read the claim without the schema gate so a newer client can
+    // stop that host and let its own build migrate the store.
+    let Some(claim) = BatonStore::read_host_claim_any_schema(&database)? else {
         return Ok(HostStatus::stopped(home));
     };
     let alive = crate::process::process_identity_alive(claim.pid, Some(&claim.process_start));
@@ -342,4 +344,32 @@ fn log_tail(path: &Path) -> String {
         .join("\n")
         .trim_end()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_reads_a_live_claim_from_an_older_store() {
+        let home = tempfile::tempdir().unwrap();
+        let database = database_path(home.path());
+        drop(BatonStore::open(&database).unwrap());
+        let pid = std::process::id();
+        let start = crate::process::process_start(pid).expect("current process start time");
+        let db = rusqlite::Connection::open(&database).unwrap();
+        db.execute(
+            "INSERT INTO host_claim (singleton, host_id, kind, installation_id, pid, process_start, claimed_at, heartbeat_at) VALUES (1, 'old-host', 'serve', 'installation', ?, ?, ?, ?)",
+            rusqlite::params![pid, start, "now", "now"],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", crate::store::SCHEMA_VERSION - 1)
+            .unwrap();
+        drop(db);
+
+        let status = status(home.path()).expect("status reads the claim on an older schema");
+        assert!(status.running, "{status:?}");
+        assert!(!status.stale, "{status:?}");
+        assert_eq!(status.pid, Some(pid));
+    }
 }

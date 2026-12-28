@@ -2406,6 +2406,120 @@ fn native_host_replaces_an_outdated_server_on_reconnect() {
 
 #[cfg(unix)]
 #[test]
+fn native_host_replaces_an_outdated_server_when_the_store_schema_is_older() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("serve.sock");
+    let db_path = home.path().join("baton.sqlite");
+    drop(baton::store::BatonStore::open(&db_path).unwrap());
+
+    let exe = std::env::current_exe().unwrap();
+    let mut fake = Command::new(exe)
+        .args([
+            "--exact",
+            "fake_old_host_answers_ping_without_a_commit",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BATON_TEST_FAKE_OLD_HOST_SOCKET", &socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fake old host did not bind the socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let fake_pid = fake.id();
+    let fake_start = baton::process::process_start(fake_pid).expect("fake host start time");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute(
+        "INSERT INTO host_claim (singleton, host_id, kind, installation_id, pid, process_start, claimed_at, heartbeat_at) VALUES (1, 'old-host', 'serve', 'installation', ?, ?, ?, ?)",
+        rusqlite::params![
+            fake_pid,
+            fake_start,
+            chrono::Utc::now().to_rfc3339(),
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )
+    .unwrap();
+    // The running host wrote this store from an older release, so its schema
+    // is below the helper's own version.
+    db.pragma_update(None, "user_version", baton::store::SCHEMA_VERSION - 1)
+        .unwrap();
+    drop(db);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("native-host")
+        .arg("--socket")
+        .arg(&socket)
+        .env("BATON_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_native_frame(&mut stdout));
+    });
+    write_native_frame(
+        &mut stdin,
+        &serde_json::json!({"v": 1, "kind": "request", "id": 1, "command": "ping"}),
+    );
+    let response = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("native host did not replace the outdated server on an older schema");
+    assert_eq!(response["result"]["pong"], true, "{response}");
+    assert_eq!(
+        response["result"]["commit"],
+        baton::version::COMMIT,
+        "{response}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "outdated host was not stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let version: i64 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        version,
+        baton::store::SCHEMA_VERSION,
+        "the replacement host migrates the older store"
+    );
+    drop(db);
+    let store = baton::store::BatonStore::open(&db_path).unwrap();
+    let claim = store
+        .get_host_claim()
+        .unwrap()
+        .expect("replacement server should claim the store");
+    assert_ne!(claim.pid, fake_pid, "the replacement host claims the store");
+    let replacement_pid = claim.pid;
+
+    unsafe {
+        libc::kill(replacement_pid as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while baton::process::process_identity_alive(claim.pid, Some(&claim.process_start)) {
+        assert!(Instant::now() < deadline, "replacement server did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
 fn native_host_starts_a_missing_server_on_demand() {
     let home = tempfile::tempdir().unwrap();
     let socket = home.path().join("serve.sock");

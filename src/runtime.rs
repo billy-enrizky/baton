@@ -335,6 +335,16 @@ pub enum EngineCommand {
         provider: ProviderId,
         request_id: u64,
     },
+    /// Spends one banked reset credit and, when it succeeds, refreshes the
+    /// same resolved profile binding's limits for the remaining count.
+    RedeemResetCredit {
+        thread_id: String,
+        cwd: String,
+        provider: ProviderId,
+        request_id: u64,
+        idempotency_key: String,
+        credit_id: Option<String>,
+    },
     /// Reads the signed-in member's account usage without starting a turn.
     ReadAccountUsage {
         thread_id: String,
@@ -354,6 +364,15 @@ pub enum EngineCommand {
         cwd: String,
     },
     Quit,
+}
+
+/// One completed reset-credit attempt and the same binding's refreshed limits
+/// when the provider spent a credit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetCreditRedemption {
+    pub outcome: crate::types::RateLimitResetCreditOutcome,
+    pub info: Option<Box<RateLimitInfo>>,
+    pub refresh_error: Option<String>,
 }
 
 pub enum EngineEvent {
@@ -417,6 +436,17 @@ pub enum EngineEvent {
         request_id: u64,
         info: Option<Box<crate::types::AccountUsageInfo>>,
         error: Option<String>,
+    },
+    ResetCreditRedeemed {
+        provider: ProviderId,
+        request_id: u64,
+        /// The profile the consume used, captured before the async query so
+        /// a later selection change cannot misattribute the result.
+        profile: Option<String>,
+        /// The native Codex profile digest the consume resolved with the same
+        /// config snapshot, matching `RateLimitsLoaded`.
+        codex_profile_digest: Option<String>,
+        redemption: Result<ResetCreditRedemption, String>,
     },
     TurnRejected {
         thread_id: String,
@@ -1635,6 +1665,54 @@ pub async fn run_engine(store: SharedStore, input: EngineInput) -> Result<()> {
                     });
                 });
             }
+            EngineCommand::RedeemResetCredit {
+                thread_id,
+                cwd,
+                provider,
+                request_id,
+                idempotency_key,
+                credit_id,
+            } => {
+                let pin = store
+                    .lock()
+                    .unwrap()
+                    .thread_effective_profile(&thread_id, provider)
+                    .ok()
+                    .flatten();
+                let home = home.clone();
+                let adapters = adapters.clone();
+                let adapter_indices = adapter_indices.clone();
+                let sender = engine_event_sender.clone();
+                tokio::spawn(async move {
+                    let config = crate::config::resolve_provider_config_pinned(
+                        provider,
+                        &home,
+                        std::path::Path::new(&cwd),
+                        None,
+                        None,
+                        None,
+                        pin.as_deref(),
+                    );
+                    let profile = config.profile.clone();
+                    let codex_profile_digest = config.model_cache_tag().map(str::to_string);
+                    let redemption = load_provider_redeem_reset_credit(
+                        &config,
+                        &adapters,
+                        &adapter_indices,
+                        &idempotency_key,
+                        credit_id.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| error.to_string());
+                    let _ = sender.send(EngineEvent::ResetCreditRedeemed {
+                        provider,
+                        request_id,
+                        profile,
+                        codex_profile_digest,
+                        redemption,
+                    });
+                });
+            }
             EngineCommand::ReadAccountUsage {
                 thread_id,
                 cwd,
@@ -2169,6 +2247,63 @@ async fn load_provider_rate_limits(
     )
     .await
     .map_err(|_| anyhow::anyhow!("{provider} rate-limit read timed out"))?
+}
+
+/// Spends one banked reset credit while the harness is idle and, when the
+/// provider spent one, refreshes the same binding's limits so the caller can
+/// show the remaining count without resolving a second profile.
+async fn load_provider_redeem_reset_credit(
+    config: &crate::config::EffectiveProviderConfig,
+    adapters: &[SharedAdapter],
+    adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
+    idempotency_key: &str,
+    credit_id: Option<&str>,
+) -> Result<ResetCreditRedemption> {
+    let provider = config.provider;
+    if provider != ProviderId::Codex {
+        anyhow::bail!("reset credit redemption is available for Codex only");
+    }
+    if idempotency_key.trim().is_empty() {
+        anyhow::bail!("reset credit redemption needs an idempotency key");
+    }
+    if credit_id.is_some_and(|value| value.trim().is_empty()) {
+        anyhow::bail!("reset credit id must not be empty");
+    }
+    let auth_env = provider_auth_env(config);
+    let index = adapter_indices
+        .get(&crate::types::ProviderKey::from(provider))
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("{provider} is not available"))?;
+    let mut adapter = adapters[index]
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("{provider} is busy; try again when the harness is idle"))?;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        adapter.consume_rate_limit_reset_credit(&auth_env, idempotency_key, credit_id),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{provider} reset credit redemption timed out"))?
+    .map_err(|error| anyhow::anyhow!("{provider} reset credit redemption failed: {error}"))?;
+    let mut info = None;
+    let mut refresh_error = None;
+    if matches!(
+        outcome,
+        crate::types::RateLimitResetCreditOutcome::Reset
+            | crate::types::RateLimitResetCreditOutcome::AlreadyRedeemed
+    ) {
+        match tokio::time::timeout(Duration::from_secs(20), adapter.read_rate_limits(&auth_env))
+            .await
+        {
+            Ok(Ok(snapshot)) => info = snapshot.map(Box::new),
+            Ok(Err(error)) => refresh_error = Some(error.to_string()),
+            Err(_) => refresh_error = Some(format!("{provider} rate-limit read timed out")),
+        }
+    }
+    Ok(ResetCreditRedemption {
+        outcome,
+        info,
+        refresh_error,
+    })
 }
 
 /// Reads the member usage summary while the harness is idle. It shares the
@@ -9075,6 +9210,477 @@ mod tests {
         .expect("rate-limit event arrives");
         match event {
             EngineEvent::RateLimitsLoaded {
+                profile,
+                codex_profile_digest,
+                ..
+            } => {
+                assert_eq!(profile.as_deref(), Some("work"));
+                assert_eq!(codex_profile_digest.as_deref(), Some("invalid"));
+            }
+            _ => unreachable!(),
+        }
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    type ResetCreditOutcomeResult =
+        std::result::Result<crate::types::RateLimitResetCreditOutcome, String>;
+    type ResetCreditConsumeLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    struct ResetCreditAdapter {
+        key: crate::types::ProviderKey,
+        outcome: ResetCreditOutcomeResult,
+        snapshot: Option<RateLimitInfo>,
+        snapshot_error: Option<String>,
+        consumed: ResetCreditConsumeLog,
+        reads: Arc<Mutex<usize>>,
+    }
+
+    impl ResetCreditAdapter {
+        fn new(outcome: ResetCreditOutcomeResult) -> Self {
+            Self {
+                key: ProviderId::Codex.into(),
+                outcome,
+                snapshot: None,
+                snapshot_error: None,
+                consumed: Arc::new(Mutex::new(Vec::new())),
+                reads: Arc::new(Mutex::new(0)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for ResetCreditAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            self.key.clone()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn consume_rate_limit_reset_credit(
+            &mut self,
+            _auth_env: &[(String, String)],
+            idempotency_key: &str,
+            credit_id: Option<&str>,
+        ) -> Result<crate::types::RateLimitResetCreditOutcome> {
+            self.consumed
+                .lock()
+                .unwrap()
+                .push((idempotency_key.to_string(), credit_id.map(str::to_string)));
+            match &self.outcome {
+                Ok(outcome) => Ok(*outcome),
+                Err(error) => anyhow::bail!("{error}"),
+            }
+        }
+
+        async fn read_rate_limits(
+            &mut self,
+            _auth_env: &[(String, String)],
+        ) -> Result<Option<RateLimitInfo>> {
+            *self.reads.lock().unwrap() += 1;
+            if let Some(error) = &self.snapshot_error {
+                anyhow::bail!("{error}");
+            }
+            Ok(self.snapshot.clone())
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            _emit: TurnEventSender,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn reset_credit_snapshot(available_count: i64) -> RateLimitInfo {
+        RateLimitInfo {
+            plan_type: Some("plus".into()),
+            primary: Some(crate::types::RateLimitWindow {
+                used_percent: 0,
+                window_duration_mins: Some(300),
+                resets_at: None,
+            }),
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reset_credits: Some(crate::types::RateLimitResetCredits {
+                available_count,
+                next_expires_at: None,
+                credits: Vec::new(),
+            }),
+            reported_at: "2026-11-26T03:00:00Z".into(),
+        }
+    }
+
+    async fn await_reset_credit_event(
+        event_receiver: &std::sync::mpsc::Receiver<EngineEvent>,
+    ) -> EngineEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match event_receiver.try_recv() {
+                    Ok(event @ EngineEvent::ResetCreditRedeemed { .. }) => break event,
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("reset-credit event arrives")
+    }
+
+    fn reset_credit_engine(
+        adapter: ResetCreditAdapter,
+    ) -> (
+        SharedStore,
+        tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        std::sync::mpsc::Receiver<EngineEvent>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
+            Box::new(adapter) as Box<dyn BatonAdapter>,
+        ))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: std::path::PathBuf::from("/tmp"),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        (store, command_sender, event_receiver, engine)
+    }
+
+    #[tokio::test]
+    async fn engine_redeem_reset_refreshes_the_same_binding_after_a_reset() {
+        let mut adapter =
+            ResetCreditAdapter::new(Ok(crate::types::RateLimitResetCreditOutcome::Reset));
+        adapter.snapshot = Some(reset_credit_snapshot(1));
+        let consumed = adapter.consumed.clone();
+        let reads = adapter.reads.clone();
+        let (store, command_sender, event_receiver, engine) = reset_credit_engine(adapter);
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "redeem".into(),
+                cwd: "/tmp/redeem".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        command_sender
+            .send(EngineCommand::RedeemResetCredit {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 4,
+                idempotency_key: "key-1".into(),
+                credit_id: Some("credit-1".into()),
+            })
+            .unwrap();
+        match await_reset_credit_event(&event_receiver).await {
+            EngineEvent::ResetCreditRedeemed {
+                provider,
+                request_id,
+                profile,
+                redemption,
+                ..
+            } => {
+                assert_eq!(provider, ProviderId::Codex);
+                assert_eq!(request_id, 4);
+                assert_eq!(profile, None);
+                let redemption = redemption.expect("a successful redemption");
+                assert_eq!(
+                    redemption.outcome,
+                    crate::types::RateLimitResetCreditOutcome::Reset
+                );
+                assert_eq!(redemption.refresh_error, None);
+                let info = redemption.info.expect("refreshed limits");
+                assert_eq!(
+                    info.reset_credits.expect("reset credits").available_count,
+                    1
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            *consumed.lock().unwrap(),
+            vec![("key-1".to_string(), Some("credit-1".to_string()))]
+        );
+        assert_eq!(*reads.lock().unwrap(), 1, "the limits refresh runs once");
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn engine_redeem_without_a_reset_skips_the_refresh() {
+        for outcome in [
+            crate::types::RateLimitResetCreditOutcome::NothingToReset,
+            crate::types::RateLimitResetCreditOutcome::NoCredit,
+        ] {
+            let mut adapter = ResetCreditAdapter::new(Ok(outcome));
+            adapter.snapshot = Some(reset_credit_snapshot(0));
+            let reads = adapter.reads.clone();
+            let (store, command_sender, event_receiver, engine) = reset_credit_engine(adapter);
+            let thread = store
+                .lock()
+                .unwrap()
+                .create_thread(NewThread {
+                    title: "redeem".into(),
+                    cwd: "/tmp/redeem".into(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            command_sender
+                .send(EngineCommand::RedeemResetCredit {
+                    thread_id: thread.id.clone(),
+                    cwd: thread.cwd.clone(),
+                    provider: ProviderId::Codex,
+                    request_id: 5,
+                    idempotency_key: "key-2".into(),
+                    credit_id: None,
+                })
+                .unwrap();
+            match await_reset_credit_event(&event_receiver).await {
+                EngineEvent::ResetCreditRedeemed { redemption, .. } => {
+                    let redemption = redemption.expect("a completed redemption");
+                    assert_eq!(redemption.outcome, outcome);
+                    assert!(redemption.info.is_none());
+                    assert_eq!(redemption.refresh_error, None);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(*reads.lock().unwrap(), 0, "no refresh for {outcome:?}");
+            command_sender.send(EngineCommand::Quit).unwrap();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_redeem_reports_a_refresh_failure_after_a_reset() {
+        let mut adapter = ResetCreditAdapter::new(Ok(
+            crate::types::RateLimitResetCreditOutcome::AlreadyRedeemed,
+        ));
+        adapter.snapshot_error = Some("refresh refused".into());
+        let reads = adapter.reads.clone();
+        let (store, command_sender, event_receiver, engine) = reset_credit_engine(adapter);
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "redeem".into(),
+                cwd: "/tmp/redeem".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        command_sender
+            .send(EngineCommand::RedeemResetCredit {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 6,
+                idempotency_key: "key-3".into(),
+                credit_id: Some("credit-3".into()),
+            })
+            .unwrap();
+        match await_reset_credit_event(&event_receiver).await {
+            EngineEvent::ResetCreditRedeemed { redemption, .. } => {
+                let redemption = redemption.expect("the spend itself succeeded");
+                assert_eq!(
+                    redemption.outcome,
+                    crate::types::RateLimitResetCreditOutcome::AlreadyRedeemed
+                );
+                assert!(redemption.info.is_none());
+                let error = redemption.refresh_error.expect("refresh error surfaced");
+                assert!(error.contains("refresh refused"), "{error}");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(*reads.lock().unwrap(), 1);
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn engine_redeem_failure_returns_the_error_without_a_refresh() {
+        let adapter =
+            ResetCreditAdapter::new(Err("codex reset credit redemption failed: boom".into()));
+        let reads = adapter.reads.clone();
+        let (store, command_sender, event_receiver, engine) = reset_credit_engine(adapter);
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "redeem".into(),
+                cwd: "/tmp/redeem".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        command_sender
+            .send(EngineCommand::RedeemResetCredit {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 7,
+                idempotency_key: "key-4".into(),
+                credit_id: Some("credit-4".into()),
+            })
+            .unwrap();
+        match await_reset_credit_event(&event_receiver).await {
+            EngineEvent::ResetCreditRedeemed { redemption, .. } => {
+                let error = redemption.expect_err("consume failure is an error");
+                assert!(error.contains("boom"), "{error}");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            *reads.lock().unwrap(),
+            0,
+            "a failed consume never refreshes"
+        );
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn engine_redeem_refuses_another_provider_and_an_empty_key() {
+        let adapter = ResetCreditAdapter::new(Ok(crate::types::RateLimitResetCreditOutcome::Reset));
+        let consumed = adapter.consumed.clone();
+        let (store, command_sender, event_receiver, engine) = reset_credit_engine(adapter);
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "redeem".into(),
+                cwd: "/tmp/redeem".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        command_sender
+            .send(EngineCommand::RedeemResetCredit {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Claude,
+                request_id: 8,
+                idempotency_key: "key-5".into(),
+                credit_id: None,
+            })
+            .unwrap();
+        match await_reset_credit_event(&event_receiver).await {
+            EngineEvent::ResetCreditRedeemed { redemption, .. } => {
+                let error = redemption.expect_err("claude has no reset credits");
+                assert!(error.contains("Codex only"), "{error}");
+            }
+            _ => unreachable!(),
+        }
+        command_sender
+            .send(EngineCommand::RedeemResetCredit {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 9,
+                idempotency_key: "  ".into(),
+                credit_id: None,
+            })
+            .unwrap();
+        match await_reset_credit_event(&event_receiver).await {
+            EngineEvent::ResetCreditRedeemed { redemption, .. } => {
+                let error = redemption.expect_err("an empty key is refused");
+                assert!(error.contains("idempotency key"), "{error}");
+            }
+            _ => unreachable!(),
+        }
+        assert!(consumed.lock().unwrap().is_empty(), "nothing was consumed");
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn engine_redeem_uses_the_thread_profile_pin() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription","codexProfile":"baton-test-missing-profile"}}}}"#,
+        )
+        .unwrap();
+        let mut adapter =
+            ResetCreditAdapter::new(Ok(crate::types::RateLimitResetCreditOutcome::Reset));
+        adapter.snapshot = Some(reset_credit_snapshot(0));
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
+            Box::new(adapter) as Box<dyn BatonAdapter>,
+        ))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            EngineInput {
+                home: home.path().to_path_buf(),
+                adapters,
+                interrupt_handles: Vec::new(),
+                steer_handles: Vec::new(),
+                command_receiver,
+                engine_event_sender: event_sender,
+                turn_event_sender: turn_sender,
+            },
+        ));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "redeem profile".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        command_sender
+            .send(EngineCommand::RedeemResetCredit {
+                thread_id: thread.id.clone(),
+                cwd: thread.cwd.clone(),
+                provider: ProviderId::Codex,
+                request_id: 10,
+                idempotency_key: "key-6".into(),
+                credit_id: None,
+            })
+            .unwrap();
+        match await_reset_credit_event(&event_receiver).await {
+            EngineEvent::ResetCreditRedeemed {
                 profile,
                 codex_profile_digest,
                 ..

@@ -214,7 +214,11 @@ def main() -> int:
     codex_home = root / "codex"
     reads_file = root / "reads.txt"
     evidence = Path(args.evidence_dir) / f"limits-probe-{int(time.time())}"
-    for directory in (home, workdir, codex_home, evidence):
+    empty_homes = {
+        name: root / f"{name}-empty"
+        for name in ("claude", "gemini", "cursor", "grok", "xdg")
+    }
+    for directory in (home, workdir, codex_home, evidence, *empty_homes.values()):
         directory.mkdir(parents=True, exist_ok=True)
     write_fake_codex(fake_bin)
     (home / "config.json").write_text(
@@ -241,6 +245,13 @@ def main() -> int:
     env["TERM"] = "xterm-256color"
     env["NO_COLOR"] = "1"
     env["BATON_PROBE_READS_FILE"] = str(reads_file)
+    env["BATON_TEST_NO_AUTO_IMPORT"] = "1"
+    env["CLAUDE_CONFIG_DIR"] = str(empty_homes["claude"])
+    env["GEMINI_HOME"] = str(empty_homes["gemini"])
+    env["CURSOR_HOME"] = str(empty_homes["cursor"])
+    env["GROK_HOME"] = str(empty_homes["grok"])
+    env["XDG_CONFIG_HOME"] = str(empty_homes["xdg"])
+    env["BATON_OPENCODE_BIN"] = str(root / "missing-opencode")
     for key in ("CODEX_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY"):
         env.pop(key, None)
 

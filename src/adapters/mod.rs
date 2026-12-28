@@ -1545,6 +1545,16 @@ pub trait BatonAdapter: Send {
     ) -> Result<Option<crate::types::RateLimitInfo>> {
         Ok(None)
     }
+    /// Spends one banked reset credit. Harnesses without reset credits keep
+    /// the default refusal so the caller can report it without guessing.
+    async fn consume_rate_limit_reset_credit(
+        &mut self,
+        _auth_env: &[(String, String)],
+        _idempotency_key: &str,
+        _credit_id: Option<&str>,
+    ) -> Result<crate::types::RateLimitResetCreditOutcome> {
+        anyhow::bail!("{} does not support reset credit redemption", self.id())
+    }
     /// Reads account-level usage for the signed-in member without starting a
     /// turn. Providers with no such endpoint keep the explicit unknown.
     async fn read_account_usage(

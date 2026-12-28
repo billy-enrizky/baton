@@ -258,6 +258,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "rate-limit windows the harness reported; r in the report refreshes any harness",
     ),
     (
+        "/redeem",
+        "redeem a banked Codex reset credit; v in the limits report opens the picker",
+    ),
+    (
         "/archive",
         "hide a thread from the default lists and the inbox: /archive [id or title]",
     ),
@@ -1840,6 +1844,30 @@ struct AgentAddForm {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResetCreditChoice {
+    credit_id: Option<String>,
+    title: String,
+    detail: Option<String>,
+    description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResetCreditRetry {
+    SameAttempt {
+        credit_id: Option<String>,
+        idempotency_key: String,
+    },
+    ReloadPicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetCreditResultKind {
+    Success,
+    Notice,
+    Failure,
+}
+
 enum Overlay {
     None,
     Terminal {
@@ -1862,6 +1890,35 @@ enum Overlay {
     },
     LimitsProviderPicker {
         selected: usize,
+    },
+    ResetCreditPicker {
+        provider: ProviderId,
+        selected: usize,
+        loading: bool,
+        request_id: Option<u64>,
+        choices: Vec<ResetCreditChoice>,
+    },
+    ResetCreditConfirm {
+        provider: ProviderId,
+        choice: ResetCreditChoice,
+        choices: Vec<ResetCreditChoice>,
+        picker_selected: usize,
+        selected: usize,
+        idempotency_key: String,
+    },
+    ResetCreditRedeeming {
+        provider: ProviderId,
+        credit_id: Option<String>,
+        idempotency_key: String,
+        request_id: u64,
+    },
+    ResetCreditResult {
+        provider: ProviderId,
+        kind: ResetCreditResultKind,
+        message: String,
+        detail: Option<String>,
+        selected: usize,
+        retry: Option<ResetCreditRetry>,
     },
     CompactPicker {
         selected: usize,
@@ -3186,6 +3243,7 @@ pub struct TuiState {
     /// Thread and reset pairs already auto-retried, so one window gets one attempt.
     fired_resumes: Vec<(String, i64)>,
     limits_request_id: u64,
+    reset_credit_request_id: u64,
     limits_refreshing: Option<ProviderId>,
     limits_error: Option<(ProviderId, String)>,
     /// The latest account-usage read; a stale reply is dropped.
@@ -3711,6 +3769,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         pending_resumes,
         fired_resumes: Vec::new(),
         limits_request_id: 0,
+        reset_credit_request_id: 0,
         usage_request_id: 0,
         limits_refreshing: None,
         limits_error: None,
@@ -6372,54 +6431,46 @@ fn apply_engine_event(
                 return;
             }
             state.limits_refreshing = None;
+            let mut loaded_credits = None;
+            let load_error = error.clone();
             let current = fresh_thread_provider_config(state, provider);
             if profile == current.profile
                 && codex_profile_digest.as_deref() != current.model_cache_tag()
             {
                 // The same profile's native binding changed while the read was
                 // in flight; the snapshot belongs to an old binding.
+                if let Overlay::ResetCreditPicker {
+                    provider: overlay_provider,
+                    loading: true,
+                    request_id: Some(waiting),
+                    ..
+                } = &state.overlay
+                {
+                    if *overlay_provider == provider && *waiting == request_id {
+                        state.overlay = Overlay::ResetCreditResult {
+                            provider,
+                            kind: ResetCreditResultKind::Failure,
+                            message: "Couldn't load usage limit resets. Please try again.".into(),
+                            detail: Some("the profile binding changed while loading resets".into()),
+                            selected: 0,
+                            retry: Some(ResetCreditRetry::ReloadPicker),
+                        };
+                    }
+                }
                 return;
             }
             let current_profile = profile == current.profile;
             match (info, error) {
                 (Some(info), _) => {
                     let mut info = *info;
-                    let quota_update = !info.is_reset_credits_only();
-                    merge_rate_limit_for_binding(
+                    apply_rate_limit_snapshot(
                         state,
                         provider,
                         profile.as_deref(),
                         codex_profile_digest.as_deref(),
                         &mut info,
                     );
-                    if current_profile {
-                        state.notice = None;
-                    }
-                    if quota_update {
-                        record_profile_cooldown(
-                            state,
-                            provider,
-                            profile.as_deref(),
-                            codex_profile_digest.as_deref(),
-                            &info,
-                            true,
-                        );
-                    }
-                    // A response for another queried profile still persists and
-                    // cools that profile (with a notice naming it), but it never
-                    // relabels the open thread.
-                    if current_profile {
-                        state.live_rate_limits.insert(
-                            crate::types::ProviderKey::from(provider),
-                            LiveRateLimit {
-                                info: info.clone(),
-                                profile: profile.clone(),
-                                codex_profile_digest: codex_profile_digest.clone(),
-                            },
-                        );
-                        state.rate_limits.insert(provider, info);
-                        state.limits_error = None;
-                    }
+                    loaded_credits = info.reset_credits.clone();
                 }
                 (None, Some(error)) => {
                     if current_profile {
@@ -6436,12 +6487,163 @@ fn apply_engine_event(
                     }
                 }
             }
+            let picker_waiting = matches!(
+                &state.overlay,
+                Overlay::ResetCreditPicker {
+                    provider: overlay_provider,
+                    loading: true,
+                    request_id: Some(waiting),
+                    ..
+                } if *overlay_provider == provider && *waiting == request_id
+            );
+            if picker_waiting {
+                state.overlay = match (loaded_credits, load_error.as_deref()) {
+                    (Some(credits), _) if credits.available_count > 0 => {
+                        let choices = reset_credit_choices_for(&credits);
+                        Overlay::ResetCreditPicker {
+                            provider,
+                            selected: 0,
+                            loading: false,
+                            request_id: None,
+                            choices,
+                        }
+                    }
+                    (Some(_), _) => Overlay::ResetCreditResult {
+                        provider,
+                        kind: ResetCreditResultKind::Notice,
+                        message: "No usage limit resets are available.".into(),
+                        detail: None,
+                        selected: 0,
+                        retry: None,
+                    },
+                    (None, Some(error)) => Overlay::ResetCreditResult {
+                        provider,
+                        kind: ResetCreditResultKind::Failure,
+                        message: "Couldn't load usage limit resets. Please try again.".into(),
+                        detail: Some(error.to_string()),
+                        selected: 0,
+                        retry: Some(ResetCreditRetry::ReloadPicker),
+                    },
+                    (None, None) => Overlay::ResetCreditResult {
+                        provider,
+                        kind: ResetCreditResultKind::Failure,
+                        message: "Couldn't load usage limit resets. Please try again.".into(),
+                        detail: Some("the harness returned no rate-limit snapshot".into()),
+                        selected: 0,
+                        retry: Some(ResetCreditRetry::ReloadPicker),
+                    },
+                };
+            }
             if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits") {
                 let lines = rate_limit_lines(state);
                 if let Overlay::UsageReport { lines: current, .. } = &mut state.overlay {
                     *current = lines;
                 }
             }
+        }
+        EngineEvent::ResetCreditRedeemed {
+            provider,
+            request_id,
+            profile,
+            codex_profile_digest,
+            redemption,
+        } => {
+            let Overlay::ResetCreditRedeeming {
+                provider: overlay_provider,
+                credit_id,
+                idempotency_key,
+                request_id: expected,
+            } = &state.overlay
+            else {
+                return;
+            };
+            if *expected != request_id || *overlay_provider != provider {
+                return;
+            }
+            let credit_id = credit_id.clone();
+            let idempotency_key = idempotency_key.clone();
+            state.overlay = match redemption {
+                Ok(redemption) => match redemption.outcome {
+                    crate::types::RateLimitResetCreditOutcome::Reset
+                    | crate::types::RateLimitResetCreditOutcome::AlreadyRedeemed => {
+                        let mut remaining = None;
+                        let detail = redemption.refresh_error.clone();
+                        if let Some(mut info) = redemption.info {
+                            let applied = apply_rate_limit_snapshot(
+                                state,
+                                provider,
+                                profile.as_deref(),
+                                codex_profile_digest.as_deref(),
+                                &mut info,
+                            );
+                            if applied {
+                                remaining = info
+                                    .reset_credits
+                                    .as_ref()
+                                    .map(|credits| credits.available_count);
+                            }
+                        }
+                        let message = match remaining {
+                            Some(count) => format!(
+                                "Usage reset. You have {count} {} left.",
+                                reset_credit_plural(count)
+                            ),
+                            None => "Usage reset.".to_string(),
+                        };
+                        Overlay::ResetCreditResult {
+                            provider,
+                            kind: ResetCreditResultKind::Success,
+                            message,
+                            detail,
+                            selected: 0,
+                            retry: None,
+                        }
+                    }
+                    crate::types::RateLimitResetCreditOutcome::NothingToReset => {
+                        Overlay::ResetCreditResult {
+                            provider,
+                            kind: ResetCreditResultKind::Notice,
+                            message: "Your usage does not need a reset right now.".into(),
+                            detail: None,
+                            selected: 0,
+                            retry: None,
+                        }
+                    }
+                    crate::types::RateLimitResetCreditOutcome::NoCredit
+                        if credit_id.is_some() =>
+                    {
+                        Overlay::ResetCreditResult {
+                            provider,
+                            kind: ResetCreditResultKind::Failure,
+                            message: "That reset is no longer available. Refresh to see your current resets.".into(),
+                            detail: None,
+                            selected: 0,
+                            retry: Some(ResetCreditRetry::ReloadPicker),
+                        }
+                    }
+                    crate::types::RateLimitResetCreditOutcome::NoCredit => {
+                        Overlay::ResetCreditResult {
+                            provider,
+                            kind: ResetCreditResultKind::Notice,
+                            message: "No usage limit resets are available.".into(),
+                            detail: None,
+                            selected: 0,
+                            retry: None,
+                        }
+                    }
+                },
+                Err(error) => Overlay::ResetCreditResult {
+                    provider,
+                    kind: ResetCreditResultKind::Failure,
+                    message: "Couldn't reset usage. Please try again.".into(),
+                    detail: Some(error),
+                    selected: 0,
+                    retry: Some(ResetCreditRetry::SameAttempt {
+                        credit_id,
+                        idempotency_key,
+                    }),
+                },
+            };
         }
         EngineEvent::AccountUsageLoaded {
             provider,
@@ -10669,7 +10871,7 @@ fn is_complete_command(input: &str) -> bool {
         (Some("/doctor"), Some("update"), None) => true,
         (Some("/doctor"), Some("update"), Some(value)) => ProviderId::parse(value).is_some(),
         (
-            Some("/auth" | "/profile" | "/switch" | "/login" | "/logout" | "/doctor"),
+            Some("/auth" | "/profile" | "/switch" | "/login" | "/logout" | "/doctor" | "/redeem"),
             Some(value),
             None,
         ) => ProviderId::parse(value).is_some(),
@@ -10818,6 +11020,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ),
         ("/changes", _) => Some("changes [turn]"),
         ("/limits", _) => Some("limits [provider] (no argument refreshes this thread's harness)"),
+        ("/redeem", _) => Some("redeem [codex]"),
         ("/archive", _) => Some("archive [thread id or title]"),
         ("/unarchive", _) => Some("unarchive [thread id or title]"),
         ("/delete", _) => Some("delete [this | thread id or title]"),
@@ -11835,6 +12038,14 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 );
             }
         }
+        "/redeem" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "codex",
+                "redeem a banked Codex reset credit",
+            );
+        }
         "/snooze" => {
             for preset in crate::snooze::PRESETS {
                 push_suggestion(
@@ -12193,6 +12404,166 @@ fn merge_rate_limit_for_binding(
             entry.info = info.clone();
         }
     }
+}
+
+/// Applies a live snapshot to the binding it came from and, while the open
+/// thread still resolves to that binding, to the visible state. A changed
+/// native digest for the same profile is discarded instead of relabeled.
+fn apply_rate_limit_snapshot(
+    state: &mut TuiState,
+    provider: ProviderId,
+    profile: Option<&str>,
+    codex_profile_digest: Option<&str>,
+    info: &mut crate::types::RateLimitInfo,
+) -> bool {
+    let current = fresh_thread_provider_config(state, provider);
+    if profile == current.profile.as_deref() && codex_profile_digest != current.model_cache_tag() {
+        return false;
+    }
+    let current_profile = profile == current.profile.as_deref();
+    let quota_update = !info.is_reset_credits_only();
+    merge_rate_limit_for_binding(state, provider, profile, codex_profile_digest, info);
+    if current_profile {
+        state.notice = None;
+    }
+    if quota_update {
+        record_profile_cooldown(state, provider, profile, codex_profile_digest, info, true);
+    }
+    if current_profile {
+        state.live_rate_limits.insert(
+            crate::types::ProviderKey::from(provider),
+            LiveRateLimit {
+                info: info.clone(),
+                profile: profile.map(str::to_string),
+                codex_profile_digest: codex_profile_digest.map(str::to_string),
+            },
+        );
+        state.rate_limits.insert(provider, info.clone());
+        state.limits_error = None;
+    }
+    true
+}
+
+fn reset_credit_plural(count: i64) -> &'static str {
+    if count == 1 {
+        "usage limit reset"
+    } else {
+        "usage limit resets"
+    }
+}
+
+fn reset_credit_expiry_label(expires_at: Option<i64>) -> String {
+    match expires_at {
+        Some(stamp) => chrono::DateTime::<chrono::Utc>::from_timestamp(stamp, 0)
+            .map(|when| {
+                let local = when.with_timezone(&chrono::Local);
+                format!(
+                    "Expires {} on {}",
+                    local.format("%H:%M"),
+                    local.format("%-d %b %Y")
+                )
+            })
+            .unwrap_or_else(|| "Expiration unavailable".to_string()),
+        None => "Does not expire".to_string(),
+    }
+}
+
+/// Picker rows for the available banked credits, earliest expiry first, capped
+/// at the provider's authoritative available count. With no detail rows the
+/// picker offers the same synthetic full reset Codex offers.
+fn reset_credit_choices_for(
+    credits: &crate::types::RateLimitResetCredits,
+) -> Vec<ResetCreditChoice> {
+    if credits.available_count <= 0 {
+        return Vec::new();
+    }
+    let limit = usize::try_from(credits.available_count).unwrap_or(usize::MAX);
+    let mut rows = credits.credits.clone();
+    rows.sort_by_key(|credit| credit.expires_at.unwrap_or(i64::MAX));
+    let mut choices = rows
+        .into_iter()
+        .take(limit)
+        .map(|credit| ResetCreditChoice {
+            credit_id: Some(credit.id),
+            title: credit
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("Full reset")
+                .to_string(),
+            detail: Some(reset_credit_expiry_label(credit.expires_at)),
+            description: credit
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+                .unwrap_or("Reset your current usage limits")
+                .to_string(),
+        })
+        .collect::<Vec<_>>();
+    if choices.is_empty() {
+        choices.push(ResetCreditChoice {
+            credit_id: None,
+            title: "Full reset".to_string(),
+            detail: None,
+            description: "Reset your current usage limits".to_string(),
+        });
+    }
+    choices
+}
+
+fn open_reset_credit_picker(
+    state: &mut TuiState,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    provider: ProviderId,
+) {
+    if provider != ProviderId::Codex {
+        state.notice = Some("reset credit redemption is available for Codex only".into());
+        return;
+    }
+    state.limits_request_id = state.limits_request_id.wrapping_add(1);
+    let request_id = state.limits_request_id;
+    state.limits_refreshing = Some(provider);
+    state.limits_error = None;
+    let _ = engine_command_sender.send(EngineCommand::ReadRateLimits {
+        thread_id: state.thread.id.clone(),
+        cwd: state.thread.cwd.clone(),
+        provider,
+        request_id,
+    });
+    state.overlay = Overlay::ResetCreditPicker {
+        provider,
+        selected: 0,
+        loading: true,
+        request_id: Some(request_id),
+        choices: Vec::new(),
+    };
+}
+
+fn send_reset_credit_consume(
+    state: &mut TuiState,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    provider: ProviderId,
+    credit_id: Option<String>,
+    idempotency_key: String,
+) {
+    state.reset_credit_request_id = state.reset_credit_request_id.wrapping_add(1);
+    let request_id = state.reset_credit_request_id;
+    let _ = engine_command_sender.send(EngineCommand::RedeemResetCredit {
+        thread_id: state.thread.id.clone(),
+        cwd: state.thread.cwd.clone(),
+        provider,
+        request_id,
+        idempotency_key: idempotency_key.clone(),
+        credit_id: credit_id.clone(),
+    });
+    state.overlay = Overlay::ResetCreditRedeeming {
+        provider,
+        credit_id,
+        idempotency_key,
+        request_id,
+    };
 }
 
 fn rate_limit_lines(state: &TuiState) -> Vec<String> {
@@ -16204,6 +16575,9 @@ fn handle_key(
                         state.overlay = Overlay::LimitsProviderPicker { selected };
                     }
                 }
+                KeyCode::Char('v') if title == "limits" => {
+                    open_reset_credit_picker(state, engine_command_sender, ProviderId::Codex);
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     scroll = scroll.saturating_sub(1);
                     state.overlay = Overlay::UsageReport {
@@ -16339,6 +16713,233 @@ fn handle_key(
                 state.overlay = Overlay::LimitsProviderPicker { selected };
             }
         },
+        Overlay::ResetCreditPicker {
+            provider,
+            mut selected,
+            loading,
+            request_id,
+            choices,
+        } => {
+            if loading {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    _ => {
+                        state.overlay = Overlay::ResetCreditPicker {
+                            provider,
+                            selected,
+                            loading,
+                            request_id,
+                            choices,
+                        };
+                    }
+                }
+            } else {
+                let count = choices.len() + 1;
+                selected = selected.min(count - 1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = (selected + count - 1) % count;
+                        state.overlay = Overlay::ResetCreditPicker {
+                            provider,
+                            selected,
+                            loading,
+                            request_id,
+                            choices,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = (selected + 1) % count;
+                        state.overlay = Overlay::ResetCreditPicker {
+                            provider,
+                            selected,
+                            loading,
+                            request_id,
+                            choices,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if let Some(choice) = choices.get(selected).cloned() {
+                            state.overlay = Overlay::ResetCreditConfirm {
+                                provider,
+                                choice,
+                                choices,
+                                picker_selected: selected,
+                                selected: 1,
+                                idempotency_key: uuid::Uuid::new_v4().to_string(),
+                            };
+                        } else {
+                            // Enter on the trailing Cancel row keeps the picker open.
+                            state.overlay = Overlay::ResetCreditPicker {
+                                provider,
+                                selected,
+                                loading,
+                                request_id,
+                                choices,
+                            };
+                        }
+                    }
+                    _ => {
+                        state.overlay = Overlay::ResetCreditPicker {
+                            provider,
+                            selected,
+                            loading,
+                            request_id,
+                            choices,
+                        };
+                    }
+                }
+            }
+        }
+        Overlay::ResetCreditConfirm {
+            provider,
+            choice,
+            choices,
+            picker_selected,
+            mut selected,
+            idempotency_key,
+        } => {
+            selected = if selected == 0 { 0 } else { 1 };
+            let back = Overlay::ResetCreditPicker {
+                provider,
+                selected: picker_selected.min(choices.len().saturating_sub(1)),
+                loading: false,
+                request_id: None,
+                choices: choices.clone(),
+            };
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    state.overlay = back;
+                }
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::Char('k')
+                | KeyCode::Char('j') => {
+                    selected = if selected == 0 { 1 } else { 0 };
+                    state.overlay = Overlay::ResetCreditConfirm {
+                        provider,
+                        choice,
+                        choices,
+                        picker_selected,
+                        selected,
+                        idempotency_key,
+                    };
+                }
+                KeyCode::Enter => {
+                    if selected == 0 {
+                        send_reset_credit_consume(
+                            state,
+                            engine_command_sender,
+                            provider,
+                            choice.credit_id,
+                            idempotency_key,
+                        );
+                    } else {
+                        state.overlay = back;
+                    }
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    send_reset_credit_consume(
+                        state,
+                        engine_command_sender,
+                        provider,
+                        choice.credit_id,
+                        idempotency_key,
+                    );
+                }
+                _ => {
+                    state.overlay = Overlay::ResetCreditConfirm {
+                        provider,
+                        choice,
+                        choices,
+                        picker_selected,
+                        selected,
+                        idempotency_key,
+                    };
+                }
+            }
+        }
+        Overlay::ResetCreditRedeeming {
+            provider,
+            credit_id,
+            idempotency_key,
+            request_id,
+        } => {
+            // A redemption in flight is not cancellable; its response or
+            // timeout moves it to a result screen.
+            state.overlay = Overlay::ResetCreditRedeeming {
+                provider,
+                credit_id,
+                idempotency_key,
+                request_id,
+            };
+        }
+        Overlay::ResetCreditResult {
+            provider,
+            kind,
+            message,
+            detail,
+            mut selected,
+            retry,
+        } => {
+            let has_retry = retry.is_some();
+            selected = if has_retry { selected.min(1) } else { 0 };
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::Char('k')
+                | KeyCode::Char('j')
+                    if has_retry =>
+                {
+                    selected = if selected == 0 { 1 } else { 0 };
+                    state.overlay = Overlay::ResetCreditResult {
+                        provider,
+                        kind,
+                        message,
+                        detail,
+                        selected,
+                        retry,
+                    };
+                }
+                KeyCode::Enter => {
+                    if has_retry && selected == 0 {
+                        match retry {
+                            Some(ResetCreditRetry::SameAttempt {
+                                credit_id,
+                                idempotency_key,
+                            }) => {
+                                send_reset_credit_consume(
+                                    state,
+                                    engine_command_sender,
+                                    provider,
+                                    credit_id,
+                                    idempotency_key,
+                                );
+                            }
+                            Some(ResetCreditRetry::ReloadPicker) => {
+                                open_reset_credit_picker(state, engine_command_sender, provider);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                _ => {
+                    state.overlay = Overlay::ResetCreditResult {
+                        provider,
+                        kind,
+                        message,
+                        detail,
+                        selected,
+                        retry,
+                    };
+                }
+            }
+        }
         Overlay::CompactPicker { mut selected } => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
@@ -32102,6 +32703,28 @@ fn handle_command(
                 scroll: 0,
             };
         }
+        "/redeem" => {
+            let provider = match (args.first(), args.len()) {
+                (None, _) => ProviderId::Codex,
+                (Some(name), 1) => match ProviderId::parse(name) {
+                    Some(ProviderId::Codex) => ProviderId::Codex,
+                    Some(_) => {
+                        state.notice =
+                            Some("reset credit redemption is available for Codex only".into());
+                        return;
+                    }
+                    None => {
+                        state.notice = Some("usage: /redeem [codex]".into());
+                        return;
+                    }
+                },
+                _ => {
+                    state.notice = Some("usage: /redeem [codex]".into());
+                    return;
+                }
+            };
+            open_reset_credit_picker(state, engine_command_sender, provider);
+        }
         "/changes" => {
             let requested = match args.first() {
                 None => Ok(None),
@@ -33610,6 +34233,24 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
             Overlay::DoctorUpdatePicker { rows, .. } => rows.len() + 6,
             Overlay::LimitsProviderPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::ResetCreditPicker {
+                choices, loading, ..
+            } => {
+                if *loading {
+                    7
+                } else {
+                    choices.len().min(8) + 5
+                }
+            }
+            Overlay::ResetCreditConfirm { .. } => 11,
+            Overlay::ResetCreditRedeeming { .. } => 7,
+            Overlay::ResetCreditResult { retry, .. } => {
+                if retry.is_some() {
+                    10
+                } else {
+                    8
+                }
+            }
             Overlay::CompactPicker { .. } => 8,
             Overlay::FileLinkPicker { links, .. } => links.len().min(10) + 6,
             Overlay::WorktreePicker {
@@ -34638,6 +35279,40 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::LimitsProviderPicker { selected } => {
                 draw_limits_provider_picker(frame, chunks[2], state, *selected)
             }
+            Overlay::ResetCreditPicker {
+                provider,
+                selected,
+                loading,
+                choices,
+                ..
+            } => {
+                draw_reset_credit_picker(frame, chunks[2], *provider, choices, *selected, *loading)
+            }
+            Overlay::ResetCreditConfirm {
+                provider,
+                choice,
+                selected,
+                ..
+            } => draw_reset_credit_confirm(frame, chunks[2], *provider, choice, *selected),
+            Overlay::ResetCreditRedeeming { provider, .. } => {
+                draw_reset_credit_redeeming(frame, chunks[2], *provider)
+            }
+            Overlay::ResetCreditResult {
+                kind,
+                message,
+                detail,
+                selected,
+                retry,
+                ..
+            } => draw_reset_credit_result(
+                frame,
+                chunks[2],
+                *kind,
+                message,
+                detail.as_deref(),
+                *selected,
+                retry.is_some(),
+            ),
             Overlay::WorktreePicker {
                 selected,
                 entries,
@@ -44028,7 +44703,7 @@ fn draw_usage_report(
         scroll.min(lines.len() - visible)
     };
     let header = if title == "limits" {
-        "limits | ↑↓ scroll | r refresh a harness | esc close".to_string()
+        "limits | ↑↓ scroll | r refresh a harness | v redeem a reset credit | esc close".to_string()
     } else if title == "doctor" {
         "doctor | ↑↓ scroll | r recheck | esc close".to_string()
     } else {
@@ -44149,6 +44824,260 @@ fn draw_limits_provider_picker(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_reset_credit_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    choices: &[ResetCreditChoice],
+    selected: usize,
+    loading: bool,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if loading {
+        let lines = vec![
+            Line::styled(
+                "Usage limit resets".to_string(),
+                Style::default()
+                    .fg(COLORS.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!(
+                    "Checking your available resets on {}...",
+                    provider_label(provider)
+                ),
+                Style::default().fg(COLORS.text),
+            ),
+            Line::styled("Loading...".to_string(), Style::default().fg(COLORS.muted)),
+        ];
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    }
+    let count = choices.len();
+    let total = count + 1;
+    let selected = selected.min(count);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            "Usage limit resets".to_string(),
+            Style::default()
+                .fg(COLORS.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" | {count} available | {}/{} ", selected + 1, total),
+            Style::default().fg(COLORS.accent),
+        ),
+        Span::styled(
+            "| ↑↓ select | enter choose | esc close".to_string(),
+            Style::default().fg(COLORS.muted),
+        ),
+    ])];
+    let visible = (inner.height as usize).saturating_sub(1).max(1);
+    let start = if total <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(total - visible)
+    };
+    for index in start..(start + visible).min(total) {
+        let is_selected = index == selected;
+        let cursor = if is_selected { "❯" } else { " " };
+        if let Some(choice) = choices.get(index) {
+            let detail = choice
+                .detail
+                .clone()
+                .unwrap_or_else(|| choice.description.clone());
+            let title_style = if is_selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.text)
+            };
+            lines.push(fit_picker_row(
+                Line::from(vec![
+                    Span::styled(format!("{cursor} "), title_style),
+                    Span::styled(choice.title.clone(), title_style),
+                    Span::styled(format!("  {detail}"), Style::default().fg(COLORS.muted)),
+                ]),
+                inner.width as usize,
+            ));
+        } else {
+            let style = if is_selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.muted)
+            };
+            lines.push(fit_picker_row(
+                Line::styled(format!("{cursor} Cancel"), style),
+                inner.width as usize,
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_reset_credit_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    choice: &ResetCreditChoice,
+    selected: usize,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let subtitle = match choice.detail.as_deref() {
+        Some(detail) => format!("{} | {detail}", choice.title),
+        None => choice.title.clone(),
+    };
+    let mut lines = vec![
+        Line::styled(
+            "Use this reset? | ↑↓ select | enter confirm | esc back".to_string(),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!("{} | {subtitle}", provider_label(provider)),
+            Style::default()
+                .fg(COLORS.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        fit_picker_row(
+            Line::styled(
+                crate::sanitize::sanitize_terminal_text(&choice.description).into_owned(),
+                Style::default().fg(COLORS.text),
+            ),
+            inner.width as usize,
+        ),
+        Line::styled(
+            "spends 1 banked reset credit | y confirms, n or esc goes back".to_string(),
+            Style::default().fg(COLORS.warning),
+        ),
+        Line::default(),
+    ];
+    for (index, label) in ["Yes, use reset", "No, go back"].iter().enumerate() {
+        let is_selected = index == selected;
+        let cursor = if is_selected { "❯" } else { " " };
+        let style = if is_selected {
+            Style::default()
+                .fg(if index == 0 {
+                    COLORS.success
+                } else {
+                    COLORS.accent
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.text)
+        };
+        lines.push(fit_picker_row(
+            Line::styled(format!("{cursor} {label}"), style),
+            inner.width as usize,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_reset_credit_redeeming(frame: &mut ratatui::Frame, area: Rect, provider: ProviderId) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.accent));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = vec![
+        Line::styled(
+            "Usage limit resets".to_string(),
+            Style::default()
+                .fg(COLORS.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!("Resetting your usage on {}...", provider_label(provider)),
+            Style::default().fg(COLORS.text),
+        ),
+        Line::styled(
+            "Using a reset...".to_string(),
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_reset_credit_result(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    kind: ResetCreditResultKind,
+    message: &str,
+    detail: Option<&str>,
+    selected: usize,
+    has_retry: bool,
+) {
+    let color = match kind {
+        ResetCreditResultKind::Success => COLORS.success,
+        ResetCreditResultKind::Notice => COLORS.accent,
+        ResetCreditResultKind::Failure => COLORS.error,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(color));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![
+        Line::styled(
+            "Usage limit resets".to_string(),
+            Style::default()
+                .fg(COLORS.secondary)
+                .add_modifier(Modifier::BOLD),
+        ),
+        fit_picker_row(
+            Line::styled(
+                crate::sanitize::sanitize_terminal_text(message).into_owned(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            inner.width as usize,
+        ),
+    ];
+    if let Some(detail) = detail {
+        lines.push(fit_picker_row(
+            Line::styled(
+                crate::sanitize::sanitize_terminal_text(detail).into_owned(),
+                Style::default().fg(COLORS.muted),
+            ),
+            inner.width as usize,
+        ));
+    }
+    lines.push(Line::default());
+    if has_retry {
+        for (index, label) in ["Try again", "Close"].iter().enumerate() {
+            let is_selected = index == selected;
+            let cursor = if is_selected { "❯" } else { " " };
+            let style = if is_selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.text)
+            };
+            lines.push(fit_picker_row(
+                Line::styled(format!("{cursor} {label}"), style),
+                inner.width as usize,
+            ));
+        }
+    } else {
+        lines.push(Line::styled(
+            "enter or esc closes".to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn worktree_entry_title(entry: &crate::worktree::ManagedWorktree) -> String {
@@ -52514,6 +53443,7 @@ mod tests {
             pending_resumes,
             fired_resumes: Vec::new(),
             limits_request_id: 0,
+            reset_credit_request_id: 0,
             usage_request_id: 0,
             limits_refreshing: None,
             limits_error: None,
@@ -78151,6 +79081,959 @@ exit 1
         );
     }
 
+    fn reset_credits_with_details() -> crate::types::RateLimitResetCredits {
+        crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: Some(1_767_003_600),
+            credits: vec![
+                crate::types::RateLimitResetCredit {
+                    id: "later".into(),
+                    expires_at: Some(1_767_007_200),
+                    title: Some("Later reset".into()),
+                    description: Some("Use before the week ends".into()),
+                },
+                crate::types::RateLimitResetCredit {
+                    id: "earliest".into(),
+                    expires_at: Some(1_767_003_600),
+                    title: Some("Full reset".into()),
+                    description: Some("Reset your current usage limits".into()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn reset_credit_choices_sort_cap_and_fall_back_to_full_reset() {
+        let credits = reset_credits_with_details();
+        let choices = reset_credit_choices_for(&credits);
+        assert_eq!(
+            choices
+                .iter()
+                .filter_map(|choice| choice.credit_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["earliest", "later"]
+        );
+        assert!(choices[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("Expires ")));
+        assert!(choices[1]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("Expires ")));
+
+        let mut capped = credits.clone();
+        capped.available_count = 1;
+        assert_eq!(reset_credit_choices_for(&capped).len(), 1);
+
+        let mut no_details = credits;
+        no_details.credits.clear();
+        let fallback = reset_credit_choices_for(&no_details);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].credit_id, None);
+        assert_eq!(fallback[0].title, "Full reset");
+        assert!(
+            reset_credit_choices_for(&crate::types::RateLimitResetCredits {
+                available_count: 0,
+                next_expires_at: None,
+                credits: Vec::new(),
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn redeem_command_loads_ordered_choices_and_requires_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let request_id = match receiver.try_recv().expect("rate-limit read") {
+            EngineCommand::ReadRateLimits {
+                provider: ProviderId::Codex,
+                request_id,
+                ..
+            } => request_id,
+            _ => panic!("expected a codex rate-limit read"),
+        };
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { loading: true, .. }
+        ));
+
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(info)),
+                error: None,
+            },
+            &sender,
+        );
+        let Overlay::ResetCreditPicker {
+            loading,
+            choices,
+            selected,
+            ..
+        } = &state.overlay
+        else {
+            panic!("expected the loaded picker");
+        };
+        assert!(!loading);
+        assert_eq!(*selected, 0);
+        assert_eq!(
+            choices
+                .iter()
+                .filter_map(|choice| choice.credit_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["earliest", "later"]
+        );
+        let rendered = buffer_lines(&render_state(&state, 110, 40)).join("\n");
+        assert!(rendered.contains("Usage limit resets"), "{rendered}");
+        assert!(rendered.contains("2 available"), "{rendered}");
+        assert!(rendered.contains("Full reset"), "{rendered}");
+        assert!(rendered.contains("Cancel"), "{rendered}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::ResetCreditConfirm {
+            selected,
+            choice,
+            idempotency_key,
+            ..
+        } = &state.overlay
+        else {
+            panic!("expected the confirmation");
+        };
+        assert_eq!(*selected, 1, "confirmation defaults to No");
+        assert_eq!(choice.credit_id.as_deref(), Some("earliest"));
+        assert!(uuid::Uuid::parse_str(idempotency_key).is_ok());
+        assert!(receiver.try_recv().is_err(), "no consume before Yes");
+        let rendered = buffer_lines(&render_state(&state, 110, 40)).join("\n");
+        assert!(rendered.contains("Use this reset?"), "{rendered}");
+        assert!(rendered.contains("Yes, use reset"), "{rendered}");
+        assert!(rendered.contains("No, go back"), "{rendered}");
+
+        // Enter on the default No returns to the picker and sends nothing.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { loading: false, .. }
+        ));
+        assert!(receiver.try_recv().is_err());
+
+        // Selecting the credit and pressing y sends the consume request.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::ResetCreditConfirm {
+            idempotency_key, ..
+        } = &state.overlay
+        else {
+            panic!("expected the confirmation");
+        };
+        let confirm_key = idempotency_key.clone();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        match receiver.try_recv().expect("consume command") {
+            EngineCommand::RedeemResetCredit {
+                provider: ProviderId::Codex,
+                request_id,
+                idempotency_key,
+                credit_id,
+                ..
+            } => {
+                assert_eq!(request_id, 1);
+                assert_eq!(idempotency_key, confirm_key);
+                assert_eq!(credit_id.as_deref(), Some("earliest"));
+            }
+            _ => panic!("expected a redeem command"),
+        }
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditRedeeming { request_id: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn redeem_success_refreshes_limits_and_reports_the_remaining_count() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let read_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: read_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(info)),
+                error: None,
+            },
+            &sender,
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let consume_id = match receiver.try_recv().expect("consume") {
+            EngineCommand::RedeemResetCredit { request_id, .. } => request_id,
+            _ => panic!("expected consume"),
+        };
+        let mut refreshed = codex_rate_limits();
+        refreshed.reported_at =
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        refreshed.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: Some(1_767_007_200),
+            credits: vec![crate::types::RateLimitResetCredit {
+                id: "later".into(),
+                expires_at: Some(1_767_007_200),
+                title: Some("Later reset".into()),
+                description: Some("Use before the week ends".into()),
+            }],
+        });
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: consume_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Ok(crate::runtime::ResetCreditRedemption {
+                    outcome: crate::types::RateLimitResetCreditOutcome::Reset,
+                    info: Some(Box::new(refreshed)),
+                    refresh_error: None,
+                }),
+            },
+            &sender,
+        );
+        let Overlay::ResetCreditResult {
+            kind,
+            message,
+            detail,
+            retry,
+            ..
+        } = &state.overlay
+        else {
+            panic!("expected the result screen");
+        };
+        assert_eq!(*kind, ResetCreditResultKind::Success);
+        assert_eq!(message, "Usage reset. You have 1 usage limit reset left.");
+        assert!(detail.is_none());
+        assert!(retry.is_none());
+        assert_eq!(
+            state.rate_limits[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1)
+        );
+        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        assert_eq!(
+            stored[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1)
+        );
+        let rendered = buffer_lines(&render_state(&state, 110, 40)).join("\n");
+        assert!(
+            rendered.contains("Usage reset. You have 1 usage limit reset left."),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn redeem_error_retries_with_the_same_idempotency_key_and_credit() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let read_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: read_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(info)),
+                error: None,
+            },
+            &sender,
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let (first_id, first_key, first_credit) = match receiver.try_recv().expect("consume") {
+            EngineCommand::RedeemResetCredit {
+                request_id,
+                idempotency_key,
+                credit_id,
+                ..
+            } => (request_id, idempotency_key, credit_id),
+            _ => panic!("expected consume"),
+        };
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: first_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Err("network timeout".into()),
+            },
+            &sender,
+        );
+        let Overlay::ResetCreditResult {
+            kind,
+            message,
+            detail,
+            selected,
+            retry,
+            ..
+        } = &state.overlay
+        else {
+            panic!("expected the error result");
+        };
+        assert_eq!(*kind, ResetCreditResultKind::Failure);
+        assert_eq!(message, "Couldn't reset usage. Please try again.");
+        assert_eq!(detail.as_deref(), Some("network timeout"));
+        assert_eq!(*selected, 0);
+        assert!(matches!(
+            retry,
+            Some(ResetCreditRetry::SameAttempt { credit_id, idempotency_key })
+                if credit_id == &first_credit && idempotency_key == &first_key
+        ));
+        let rendered = buffer_lines(&render_state(&state, 110, 40)).join("\n");
+        assert!(rendered.contains("Try again"), "{rendered}");
+        assert!(rendered.contains("Close"), "{rendered}");
+
+        // Enter on Try again reuses the exact attempt key and credit id.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match receiver.try_recv().expect("retry consume") {
+            EngineCommand::RedeemResetCredit {
+                request_id,
+                idempotency_key,
+                credit_id,
+                ..
+            } => {
+                assert_eq!(request_id, first_id + 1);
+                assert_eq!(idempotency_key, first_key);
+                assert_eq!(credit_id, first_credit);
+            }
+            _ => panic!("expected retry consume"),
+        }
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditRedeeming { .. }
+        ));
+
+        // A stale response for the first attempt is ignored.
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: first_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Ok(crate::runtime::ResetCreditRedemption {
+                    outcome: crate::types::RateLimitResetCreditOutcome::NothingToReset,
+                    info: None,
+                    refresh_error: None,
+                }),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditRedeeming { .. }
+        ));
+    }
+
+    #[test]
+    fn redeem_outcomes_map_to_codex_messages_and_retries() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        let drain = |receiver: &mut tokio::sync::mpsc::UnboundedReceiver<EngineCommand>| {
+            while receiver.try_recv().is_ok() {}
+        };
+
+        // AlreadyRedeemed counts as success and keeps the refreshed count.
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let read_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: read_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(info)),
+                error: None,
+            },
+            &sender,
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let consume_id = match receiver.try_recv().expect("consume") {
+            EngineCommand::RedeemResetCredit { request_id, .. } => request_id,
+            _ => panic!("expected consume"),
+        };
+        let mut refreshed = codex_rate_limits();
+        refreshed.reported_at =
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        refreshed.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 0,
+            next_expires_at: None,
+            credits: Vec::new(),
+        });
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: consume_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Ok(crate::runtime::ResetCreditRedemption {
+                    outcome: crate::types::RateLimitResetCreditOutcome::AlreadyRedeemed,
+                    info: Some(Box::new(refreshed)),
+                    refresh_error: None,
+                }),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult { message, .. }
+                if message == "Usage reset. You have 0 usage limit resets left."
+        ));
+        drain(&mut receiver);
+
+        // NothingToReset closes without another read.
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let read_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: read_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(info)),
+                error: None,
+            },
+            &sender,
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let consume_id = match receiver.try_recv().expect("consume") {
+            EngineCommand::RedeemResetCredit { request_id, .. } => request_id,
+            _ => panic!("expected consume"),
+        };
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: consume_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Ok(crate::runtime::ResetCreditRedemption {
+                    outcome: crate::types::RateLimitResetCreditOutcome::NothingToReset,
+                    info: None,
+                    refresh_error: None,
+                }),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult { message, retry: None, .. }
+                if message == "Your usage does not need a reset right now."
+        ));
+        assert!(receiver.try_recv().is_err());
+        drain(&mut receiver);
+
+        // NoCredit for a selected detail row offers a reloading retry.
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let read_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        let mut info = codex_rate_limits();
+        info.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: read_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(info)),
+                error: None,
+            },
+            &sender,
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let consume_id = match receiver.try_recv().expect("consume") {
+            EngineCommand::RedeemResetCredit { request_id, .. } => request_id,
+            _ => panic!("expected consume"),
+        };
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: consume_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Ok(crate::runtime::ResetCreditRedemption {
+                    outcome: crate::types::RateLimitResetCreditOutcome::NoCredit,
+                    info: None,
+                    refresh_error: None,
+                }),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult {
+                message,
+                retry: Some(ResetCreditRetry::ReloadPicker),
+                ..
+            } if message.starts_with("That reset is no longer available")
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { loading: true, .. }
+        ));
+        assert!(matches!(
+            receiver.try_recv().expect("reload read"),
+            EngineCommand::ReadRateLimits { .. }
+        ));
+        drain(&mut receiver);
+
+        // NoCredit without a credit id means the account has none.
+        state.overlay = Overlay::ResetCreditPicker {
+            provider: ProviderId::Codex,
+            selected: 0,
+            loading: false,
+            request_id: None,
+            choices: vec![ResetCreditChoice {
+                credit_id: None,
+                title: "Full reset".into(),
+                detail: None,
+                description: "Reset your current usage limits".into(),
+            }],
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let consume_id = match receiver.try_recv().expect("consume") {
+            EngineCommand::RedeemResetCredit { request_id, .. } => request_id,
+            _ => panic!("expected consume"),
+        };
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ResetCreditRedeemed {
+                provider: ProviderId::Codex,
+                request_id: consume_id,
+                profile: None,
+                codex_profile_digest: None,
+                redemption: Ok(crate::runtime::ResetCreditRedemption {
+                    outcome: crate::types::RateLimitResetCreditOutcome::NoCredit,
+                    info: None,
+                    refresh_error: None,
+                }),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult { message, retry: None, .. }
+                if message == "No usage limit resets are available."
+        ));
+    }
+
+    #[test]
+    fn redeem_picker_surfaces_load_failures_stale_replies_and_binding_drift() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let request_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        // A reply for another request id leaves the loading picker alone.
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: request_id + 100,
+                profile: None,
+                codex_profile_digest: None,
+                info: None,
+                error: Some("stale failure".into()),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { loading: true, .. }
+        ));
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: None,
+                error: Some("offline".into()),
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult {
+                kind: ResetCreditResultKind::Failure,
+                retry: Some(ResetCreditRetry::ReloadPicker),
+                detail: Some(detail),
+                ..
+            } if detail == "offline"
+        ));
+        let rendered = buffer_lines(&render_state(&state, 110, 40)).join("\n");
+        assert!(
+            rendered.contains("Couldn't load usage limit resets. Please try again."),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Try again"), "{rendered}");
+
+        // Enter on Try again reloads; a snapshot with no reset summary is a failure.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let reload_id = match receiver.try_recv().expect("reload") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected reload"),
+        };
+        assert!(reload_id > request_id);
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: reload_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(codex_rate_limits())),
+                error: None,
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult {
+                kind: ResetCreditResultKind::Failure,
+                retry: Some(ResetCreditRetry::ReloadPicker),
+                detail: Some(detail),
+                ..
+            } if detail == "the harness returned no rate-limit snapshot"
+        ));
+
+        // A zero count is a notice with no retry.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let zero_id = match receiver.try_recv().expect("reload") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected reload"),
+        };
+        let mut zero = codex_rate_limits();
+        zero.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 0,
+            next_expires_at: None,
+            credits: Vec::new(),
+        });
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: zero_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(zero)),
+                error: None,
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult {
+                kind: ResetCreditResultKind::Notice,
+                retry: None,
+                ..
+            }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+
+        // A response whose binding no longer matches the thread is discarded.
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription","codexProfile":"baton-test-missing-profile"}}}}"#,
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let drift_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        let mut drifted = codex_rate_limits();
+        drifted.reset_credits = Some(reset_credits_with_details());
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: drift_id,
+                profile: Some("work".into()),
+                codex_profile_digest: None,
+                info: Some(Box::new(drifted)),
+                error: None,
+            },
+            &sender,
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ResetCreditResult {
+                kind: ResetCreditResultKind::Failure,
+                detail: Some(detail),
+                retry: Some(ResetCreditRetry::ReloadPicker),
+                ..
+            } if detail == "the profile binding changed while loading resets"
+        ));
+    }
+
+    #[test]
+    fn redeem_picker_uses_saved_credits_when_the_read_omits_them() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let mut saved = codex_rate_limits();
+        saved.reset_credits = Some(reset_credits_with_details());
+        store
+            .lock()
+            .unwrap()
+            .save_rate_limits_for(ProviderId::Codex, None, None, &saved)
+            .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/redeem");
+        let request_id = match receiver.try_recv().expect("read") {
+            EngineCommand::ReadRateLimits { request_id, .. } => request_id,
+            _ => panic!("expected read"),
+        };
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id,
+                profile: None,
+                codex_profile_digest: None,
+                info: Some(Box::new(codex_rate_limits())),
+                error: None,
+            },
+            &sender,
+        );
+        let Overlay::ResetCreditPicker {
+            loading, choices, ..
+        } = &state.overlay
+        else {
+            panic!("expected the merged picker");
+        };
+        assert!(!loading);
+        assert_eq!(
+            choices
+                .iter()
+                .filter_map(|choice| choice.credit_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["earliest", "later"]
+        );
+    }
+
+    #[test]
+    fn redeem_command_refuses_other_harnesses_and_bad_usage() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/redeem claude");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("reset credit redemption is available for Codex only")
+        );
+        handle_command(&mut state, &store, &sender, "/redeem nope");
+        assert_eq!(state.notice.as_deref(), Some("usage: /redeem [codex]"));
+        handle_command(&mut state, &store, &sender, "/redeem codex extra");
+        assert_eq!(state.notice.as_deref(), Some("usage: /redeem [codex]"));
+        assert!(receiver.try_recv().is_err(), "nothing was requested");
+        handle_command(&mut state, &store, &sender, "/redeem codex");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(EngineCommand::ReadRateLimits {
+                provider: ProviderId::Codex,
+                ..
+            })
+        ));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { loading: true, .. }
+        ));
+    }
+
+    #[test]
+    fn redeem_overlay_keys_cancel_and_close_without_spending() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::ResetCreditPicker {
+            provider: ProviderId::Codex,
+            selected: 0,
+            loading: false,
+            request_id: None,
+            choices: vec![ResetCreditChoice {
+                credit_id: Some("only".into()),
+                title: "Full reset".into(),
+                detail: None,
+                description: "Reset your current usage limits".into(),
+            }],
+        };
+        // Enter on the Cancel row does nothing.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { selected: 1, .. }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker { selected: 1, .. }
+        ));
+        assert!(receiver.try_recv().is_err());
+        // Esc closes the picker.
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+
+        // The redeem overlay ignores keys while a spend is in flight.
+        state.overlay = Overlay::ResetCreditRedeeming {
+            provider: ProviderId::Codex,
+            credit_id: Some("only".into()),
+            idempotency_key: "key".into(),
+            request_id: 3,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditRedeeming { request_id: 3, .. }
+        ));
+        assert!(receiver.try_recv().is_err());
+
+        // A result with a retry closes when Enter selects Close.
+        state.overlay = Overlay::ResetCreditResult {
+            provider: ProviderId::Codex,
+            kind: ResetCreditResultKind::Failure,
+            message: "Couldn't reset usage. Please try again.".into(),
+            detail: None,
+            selected: 0,
+            retry: Some(ResetCreditRetry::ReloadPicker),
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(receiver.try_recv().is_err());
+
+        // `v` inside the limits report opens the redeem picker.
+        state.overlay = Overlay::UsageReport {
+            title: "limits".into(),
+            lines: vec!["codex | no snapshot".into()],
+            scroll: 0,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('v')));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ResetCreditPicker {
+                provider: ProviderId::Codex,
+                loading: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(EngineCommand::ReadRateLimits {
+                provider: ProviderId::Codex,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn limits_report_names_banked_reset_credits() {
         let home = tempfile::tempdir().unwrap();
@@ -78162,6 +80045,7 @@ exit 1
         info.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: Some(reset),
+            credits: Vec::new(),
         });
         state.rate_limits.insert(ProviderId::Codex, info);
         let lines = rate_limit_lines(&state);
@@ -78190,6 +80074,7 @@ exit 1
         first.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: Some(reset),
+            credits: Vec::new(),
         });
         for info in [first, codex_rate_limits()] {
             apply_turn_event(
@@ -78230,11 +80115,13 @@ exit 1
         first.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let mut zero = codex_rate_limits();
         zero.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 0,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         for (info, expected) in [(first, 2), (zero, 0)] {
             apply_turn_event(
@@ -78276,6 +80163,7 @@ exit 1
         full.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         apply_turn_event(
             &mut state,
@@ -78298,6 +80186,7 @@ exit 1
             reset_credits: Some(crate::types::RateLimitResetCredits {
                 available_count: 0,
                 next_expires_at: None,
+                credits: Vec::new(),
             }),
             local_usage: None,
             reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -78344,6 +80233,7 @@ exit 1
         full.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         apply_turn_event(
             &mut state,
@@ -78373,6 +80263,7 @@ exit 1
             reset_credits: Some(crate::types::RateLimitResetCredits {
                 available_count: 0,
                 next_expires_at: None,
+                credits: Vec::new(),
             }),
             local_usage: None,
             reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -78414,6 +80305,7 @@ exit 1
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: Some(reset),
+            credits: Vec::new(),
         });
         apply_turn_event(
             &mut state,
@@ -78476,6 +80368,7 @@ exit 1
         open.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 3,
             next_expires_at: Some(reset),
+            credits: Vec::new(),
         });
         state.rate_limits.insert(ProviderId::Codex, open.clone());
         state.live_rate_limits.insert(
@@ -78572,6 +80465,7 @@ exit 1
         open.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: Some(now + 1800),
+            credits: Vec::new(),
         });
         state.rate_limits.insert(ProviderId::Codex, open.clone());
         state.live_rate_limits.insert(
@@ -78633,6 +80527,7 @@ exit 1
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         state.rate_limits.insert(ProviderId::Codex, work.clone());
         state.live_rate_limits.insert(
@@ -78666,6 +80561,7 @@ exit 1
             reset_credits: Some(crate::types::RateLimitResetCredits {
                 available_count: 1,
                 next_expires_at: None,
+                credits: Vec::new(),
             }),
             reported_at: "2026-11-26T04:00:00Z".into(),
         };
@@ -78761,6 +80657,7 @@ exit 1
         open.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: Some(now + 3600),
+            credits: Vec::new(),
         });
         state.live_rate_limits.insert(
             ProviderId::Codex.into(),
@@ -78838,6 +80735,7 @@ exit 1
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .lock()
@@ -78848,6 +80746,7 @@ exit 1
         personal.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .lock()
@@ -78926,6 +80825,7 @@ exit 1
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .lock()
@@ -78970,6 +80870,7 @@ exit 1
         personal.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .lock()
@@ -79024,6 +80925,7 @@ exit 1
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &work)

@@ -1099,14 +1099,21 @@ export function App() {
     window.scrollTo({ top, behavior });
   }
 
+  const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
+  // The transcript scrolls the window, and Settings, Files, and Usage share
+  // that document, so follow only while the transcript is on screen.
+  const transcriptVisible = !chooseProjectView && workspaceSection === "threads";
+  const transcriptWasVisible = useRef(false);
+
   // A thread switch follows the end again, and new output keeps the end of the
   // transcript in view until the user scrolls away.
   useEffect(() => {
-    applyFollow({ type: "thread", threadId: thread?.id ?? null });
-    scrollToTranscriptEnd("auto");
-  }, [thread?.id]);
+    const next = applyFollow({ type: "thread", threadId: thread?.id ?? null });
+    if (transcriptVisible && next.following) scrollToTranscriptEnd("auto");
+  }, [thread?.id, transcriptVisible]);
 
   useEffect(() => {
+    if (!transcriptVisible) return;
     const onScroll = () => {
       if (performance.now() < scrollGuardUntil.current) return;
       applyFollow({ type: "user-scroll", metrics: documentScrollMetrics() });
@@ -1133,22 +1140,36 @@ export function App() {
       window.removeEventListener("keydown", releaseGuard);
       window.removeEventListener("resize", onResize);
     };
-  }, []);
+  }, [transcriptVisible]);
 
   useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
+    if (!transcriptVisible || typeof ResizeObserver === "undefined") return;
+    let initial = true;
     const observer = new ResizeObserver(() => {
+      if (initial) {
+        initial = false;
+        return;
+      }
       if (followRef.current.following) scrollToTranscriptEnd("auto");
       else applyFollow({ type: "content" });
     });
     observer.observe(document.body);
     return () => observer.disconnect();
-  }, []);
+  }, [transcriptVisible]);
 
   useEffect(() => {
+    const wasVisible = transcriptWasVisible.current;
+    transcriptWasVisible.current = transcriptVisible;
+    if (!transcriptVisible) return;
+    // Re-entering the transcript follows the end again only when the user was
+    // following; new output while visible also raises the pill when paused.
+    if (!wasVisible) {
+      if (followRef.current.following) scrollToTranscriptEnd("auto");
+      return;
+    }
     if (followRef.current.following) scrollToTranscriptEnd("auto");
     else applyFollow({ type: "content" });
-  }, [messages, live, liveReasoning]);
+  }, [messages, live, liveReasoning, transcriptVisible]);
   const tourReturnFocus = useRef<HTMLElement | null>(null);
   const retryFirst = retryable[0];
   const statusThreads = threads.filter((entry) => {
@@ -1168,7 +1189,6 @@ export function App() {
   const projectScopeLabel = projectScope
     ? projectLabelFor(projectScope)
     : "All projects";
-  const chooseProjectView = !workspaceOpen && !thread && messages.length === 0;
   const helperVisible = chooseProjectView && bridge.kind === "unavailable";
   const openBrowserState = !openBrowser
     ? "checking"

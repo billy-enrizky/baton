@@ -229,6 +229,27 @@ pub fn store_api_key(
     }
 }
 
+/// Stores a key in the OS keychain and returns its account name. Unlike
+/// [`store_api_key`], a missing or failed keychain is an error so host RPCs can
+/// fall back to `secrets.env` instead of writing a plaintext key to config.
+pub fn store_api_key_strict(
+    keychain: Option<&Keychain>,
+    provider: ProviderId,
+    key: &str,
+) -> Result<String, String> {
+    if key.trim().is_empty() {
+        return Err("the API key must not be empty".into());
+    }
+    let Some(keychain) = keychain else {
+        return Err("no system keychain available".into());
+    };
+    let account = new_account(provider);
+    keychain
+        .store(&account, key)
+        .map_err(|error| error.to_string())?;
+    Ok(account)
+}
+
 pub fn delete_account(keychain: Option<&Keychain>, account: &str) -> Result<()> {
     match keychain {
         Some(keychain) => keychain.delete(account),
@@ -476,6 +497,26 @@ mod tests {
         let second = new_account(ProviderId::Codex);
         assert!(first.starts_with("codex-"));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn strict_storage_never_returns_an_inline_key() {
+        let root = tempfile::tempdir().unwrap();
+        let keychain = Keychain::with_command(Kind::Security, fake_security(root.path()));
+        let account = retry_text_file_busy(|| {
+            store_api_key_strict(Some(&keychain), ProviderId::Codex, "sk-strict")
+                .map_err(anyhow::Error::msg)
+        })
+        .unwrap();
+        assert!(account.starts_with("codex-"));
+        assert_eq!(
+            retry_text_file_busy(|| keychain.load(&account))
+                .unwrap()
+                .as_deref(),
+            Some("sk-strict")
+        );
+        let missing = store_api_key_strict(None, ProviderId::Codex, "sk-strict").unwrap_err();
+        assert!(missing.contains("no system keychain"), "{missing}");
     }
 
     #[test]

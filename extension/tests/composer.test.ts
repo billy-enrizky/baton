@@ -8,10 +8,12 @@ import {
   composerTriggerLabel,
   effortsForModel,
   filterModelOptions,
+  orderedComposerEfforts,
   pickComposerValue,
   requestedEffort,
   resolveComposerSelection,
   shouldQueueSubmit,
+  stepComposerEffort,
 } from "../src/workspace/composer";
 
 describe("composer selection", () => {
@@ -218,6 +220,70 @@ describe("composer field rows", () => {
     expect(
       shouldQueueSubmit({ turnRunning: false, pendingSubmit: false, queueLength: 1 }),
     ).toBe(true);
+  });
+});
+
+describe("composer effort shortcut", () => {
+  const efforts = ["default", "low", "medium", "high"];
+
+  test("steps through effort levels with default leading", () => {
+    expect(stepComposerEffort(efforts, "default", 1)).toEqual({
+      handled: true,
+      next: "low",
+    });
+    expect(stepComposerEffort(efforts, "low", 1)).toEqual({
+      handled: true,
+      next: "medium",
+    });
+    expect(stepComposerEffort(efforts, "low", -1)).toEqual({
+      handled: true,
+      next: "default",
+    });
+    expect(stepComposerEffort(efforts, "high", -1)).toEqual({
+      handled: true,
+      next: "medium",
+    });
+  });
+
+  test("consumes the key at a boundary without inventing a level", () => {
+    expect(stepComposerEffort(efforts, "high", 1)).toEqual({
+      handled: true,
+      next: null,
+    });
+    expect(stepComposerEffort(efforts, "default", -1)).toEqual({
+      handled: true,
+      next: null,
+    });
+  });
+
+  test("orders reported levels weak to strong with default leading", () => {
+    expect(orderedComposerEfforts(["default", "high", "low", "medium"])).toEqual([
+      "default",
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(stepComposerEffort(["default", "high", "low", "medium"], "low", 1)).toEqual({
+      handled: true,
+      next: "medium",
+    });
+    expect(
+      stepComposerEffort(["default", "low", "max", "persistent"], "max", 1),
+    ).toEqual({
+      handled: true,
+      next: "persistent",
+    });
+  });
+
+  test("leaves text selection alone when there is no effort stop to step", () => {
+    expect(stepComposerEffort(["default"], "default", 1)).toEqual({
+      handled: false,
+      next: null,
+    });
+    expect(stepComposerEffort(efforts, "turbo", 1)).toEqual({
+      handled: false,
+      next: null,
+    });
   });
 });
 

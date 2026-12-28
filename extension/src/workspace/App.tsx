@@ -177,6 +177,7 @@ import {
   requestedEffort,
   resolveComposerSelection,
   shouldQueueSubmit,
+  stepComposerEffort,
   type ComposerCatalog,
 } from "./composer";
 import { notifyNewInteractions, workspaceInBackground } from "./notifications";
@@ -1240,6 +1241,7 @@ export function App() {
           ]
         : [];
   const efforts = effortsForModel(model, providerEfforts, modelEfforts);
+  const effortSupported = selectedHarness?.effort.supported ?? true;
   const authNotice = harnessAuthNotice(selectedHarness, activeProviderProfiles);
   const activeCwd = (thread?.cwd ?? cwd).trim();
   const taskCwd = (
@@ -10187,6 +10189,7 @@ export function App() {
           <li><span>Find in transcript</span><span className="tab-origin">Ctrl+F or Cmd+F</span></li>
           <li><span>New thread</span><span className="tab-origin">Alt+N</span></li>
           <li><span>Expand tool calls</span><span className="tab-origin">Alt+Shift+T, or Ctrl+T / Cmd+T when the browser passes it through</span></li>
+          <li><span>Change reasoning effort</span><span className="tab-origin">Shift+Up or Shift+Down in the prompt</span></li>
           <li><span>Cycle threads</span><span className="tab-origin">Alt+Left or Alt+Right</span></li>
           <li><span>Jump to thread</span><span className="tab-origin">Ctrl+Shift+1..9</span></li>
           <li><span>Toggle terminal</span><span className="tab-origin">Alt+T</span></li>
@@ -11246,6 +11249,31 @@ export function App() {
                     saveDraft(thread?.id ?? "new", text);
                   }}
                   onKeyDown={(event) => {
+                    if (
+                      event.shiftKey &&
+                      (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+                      !event.altKey &&
+                      !event.ctrlKey &&
+                      !event.metaKey &&
+                      !event.defaultPrevented &&
+                      !event.nativeEvent.isComposing &&
+                      event.keyCode !== 229 &&
+                      !mentionOpen &&
+                      slashMatches.length === 0 &&
+                      effortSupported
+                    ) {
+                      const step = stepComposerEffort(
+                        efforts,
+                        effort,
+                        event.key === "ArrowUp" ? 1 : -1,
+                      );
+                      if (step.handled) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        if (step.next) changeEffort(step.next);
+                        return;
+                      }
+                    }
                     if (mentionOpen && mentionOptions.length > 0) {
                       if (event.key === "ArrowDown") {
                         event.preventDefault();
@@ -11477,7 +11505,7 @@ export function App() {
                     modelsLoading={modelsLoading}
                     effort={effort}
                     efforts={efforts}
-                    effortSupported={selectedHarness?.effort.supported ?? true}
+                    effortSupported={effortSupported}
                     onOpen={() => {
                       void refreshProfiles();
                     }}

@@ -169,6 +169,11 @@ export function ComposerPicker({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={ariaSummary}
+        title={
+          effortSupported && efforts.length > 1
+            ? "Shift+Up or Shift+Down changes effort"
+            : undefined
+        }
         onClick={() => setOpen((value) => !value)}
       >
         <BrandLogo id={harness} size={12} />

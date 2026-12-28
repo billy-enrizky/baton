@@ -4514,10 +4514,13 @@ impl BatonStore {
     /// it in one transaction. A provider session names a conversation tied to
     /// the old working tree, so it must not survive the move.
     pub fn move_thread_cwd(&self, id: &str, cwd: &str) -> Result<usize> {
+        let project_root = crate::worktree::moved_project_root(Path::new(cwd))
+            .map_err(anyhow::Error::msg)?
+            .map(|path| path.to_string_lossy().to_string());
         let write = self.write()?;
         let changed = write.execute(
-            "UPDATE threads SET cwd = ?, updated_at = ? WHERE id = ?",
-            params![cwd, now_iso(), id],
+            "UPDATE threads SET cwd = ?, project_root = ?, updated_at = ? WHERE id = ?",
+            params![cwd, project_root, now_iso(), id],
         )?;
         if changed == 0 {
             anyhow::bail!("thread {id} not found");

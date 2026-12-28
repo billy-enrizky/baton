@@ -3209,6 +3209,49 @@ fn projects_json_lists_recent_projects_and_limit() {
 }
 
 #[test]
+fn projects_json_marks_a_missing_root() {
+    let home = tempfile::tempdir().unwrap();
+    let gone = tempfile::tempdir().unwrap();
+    let gone_path = gone.path().to_path_buf();
+    drop(gone);
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    store
+        .create_thread(NewThread {
+            title: "gone".to_string(),
+            cwd: gone_path.to_string_lossy().to_string(),
+            provider_key: None,
+            current_provider: ProviderId::Claude,
+            current_model: None,
+        })
+        .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let projects = value["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["path"], gone_path.to_string_lossy().to_string());
+    assert_eq!(projects[0]["missing"], true);
+
+    let plain = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("projects")
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let text = String::from_utf8_lossy(&plain.stdout);
+    assert!(text.contains("missing"), "{text}");
+}
+
+#[test]
 fn threads_json_reports_pinned() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
@@ -4547,6 +4590,45 @@ fn store_move_thread_updates_cwd_and_clears_sessions() {
 }
 
 #[cfg(unix)]
+#[test]
+fn moving_a_thread_to_another_directory_moves_its_project_root() {
+    let store = BatonStore::memory().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "move project".into(),
+            cwd: first.path().to_string_lossy().to_string(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let before = thread.project_root.clone().expect("project root");
+
+    store
+        .move_thread_cwd(&thread.id, &second.path().to_string_lossy())
+        .unwrap();
+
+    let moved = store.get_thread(&thread.id).unwrap().unwrap();
+    assert_eq!(moved.cwd, second.path().to_string_lossy());
+    assert_eq!(
+        moved.project_root.as_deref(),
+        Some(second.path().to_string_lossy().as_ref())
+    );
+    assert_ne!(moved.project_root.as_deref(), Some(before.as_str()));
+    let projects = baton::projects::list(&store, 10).unwrap();
+    let roots: Vec<&str> = projects.iter().map(|row| row.root.as_str()).collect();
+    assert!(
+        roots.contains(&second.path().to_string_lossy().as_ref()),
+        "{roots:?}"
+    );
+    assert!(
+        !roots.contains(&first.path().to_string_lossy().as_ref()),
+        "{roots:?}"
+    );
+}
+
 #[test]
 fn moving_a_thread_preserves_the_git_index() {
     let repo = tempfile::tempdir().unwrap();

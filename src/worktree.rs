@@ -198,6 +198,23 @@ pub fn project_identity_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The project root stored after a thread moves into `cwd`: the repository
+/// identity root, or `cwd` itself when it is confirmed outside Git. A folder
+/// with a `.git` marker that Git cannot resolve is an error, so a linked
+/// worktree path is never stored as its own project root.
+pub fn moved_project_root(cwd: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    if let Some(root) = project_identity_root(cwd) {
+        return Ok(Some(root));
+    }
+    if has_git_marker(cwd) {
+        return Err(format!(
+            "cannot resolve the repository root for {}",
+            cwd.display()
+        ));
+    }
+    Ok(cwd.is_dir().then(|| cwd.to_path_buf()))
+}
+
 /// Cheap filesystem proof that `cwd` can be a Git worktree. The explicit
 /// `GIT_DIR` environment keeps unusual layouts on the full Git path.
 pub fn has_git_marker(cwd: &Path) -> bool {
@@ -5112,6 +5129,27 @@ mod tests {
             git(root.path(), &["show-ref", "--verify", &shipped_ref]).is_err(),
             "the local shipped branch is deleted after the worktree is removed"
         );
+    }
+
+    #[test]
+    fn a_moved_project_root_prefers_the_repository_root() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(
+            moved_project_root(plain.path()).unwrap(),
+            Some(plain.path().to_path_buf())
+        );
+        let linked = create(home.path(), &repo_root, "run-move-root", "move root").unwrap();
+        assert_eq!(
+            moved_project_root(&linked.path).unwrap().as_deref(),
+            Some(repo_root.as_path())
+        );
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+        assert!(moved_project_root(broken.path()).is_err());
+        remove(&linked).unwrap();
     }
 
     #[test]

@@ -2,9 +2,10 @@
 
 ## Sub-features
 - `/move <path>` moves the current thread to an existing directory. Absolute, `~/`, and relative paths are accepted; the path is canonicalized and must be a directory.
-- A stored thread updates its cwd and deletes every native provider session for that thread in one `BatonStore::move_thread_cwd` transaction. A draft thread updates only its in-memory cwd.
+- A stored thread updates its cwd, moves its `project_root` to the new directory's repository identity root (or the directory itself outside Git), and deletes every native provider session for that thread in one `BatonStore::move_thread_cwd` transaction. A draft thread updates only its in-memory cwd and project root.
 - `/move` with no argument prints `use /move <path>`. Completion after `/move ` offers recent project roots.
 - A running turn or orchestration refuses the move and leaves the cwd unchanged.
+- `/move` clears a missing-workspace warning and lets the next prompt send in the new directory. Clear the composer first (ctrl+u) to type `/move`, which drops the kept prompt.
 - The move never runs a git command, so a staged file in the old working tree stays staged.
 - An open split or full-screen terminal that followed the old cwd restarts the same command in the new directory. A terminal opened for its own directory stays there. If the new terminal cannot open, the old one keeps running and the notice names the error.
 - `baton move <path>` moves the thread selected by global `-t/--thread`, or the newest thread in the current `-C` directory. It accepts the same path rules, refuses open work and invalid paths, clears sessions, and supports `--json` schema 1 with `thread_id`, `cwd`, and `cleared_sessions`.
@@ -30,3 +31,4 @@ For the CLI surface, run `cargo test --test move_cli`; it covers JSON, newest-th
 - A terminal is restarted only when its directory matches the old thread cwd. A project terminal with its own directory is left alone.
 - A draft thread has no store row, so its move cannot clear sessions.
 - The TUI refuses a move while a turn or orchestration is live; the completion list is a convenience, not a replacement for the path check.
+- After a paused send names a missing folder, `/move <path>` is the recovery path; clear the composer first (ctrl+u) if the kept prompt is still in it, and note ctrl+u drops that prompt.

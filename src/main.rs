@@ -1638,6 +1638,7 @@ fn main_result(started: Instant) -> Result<()> {
                             "latest_title": project.latest_title,
                             "config": config,
                             "trusted": project.trusted,
+                            "missing": project.missing,
                             "setup_commands": setup_commands,
                             "teardown_commands": teardown_commands,
                             "config_sha256": config_sha256,
@@ -1678,8 +1679,9 @@ fn main_result(started: Instant) -> Result<()> {
                     baton::projects::ProjectConfigSummary::Missing => "no setup config",
                     baton::projects::ProjectConfigSummary::Invalid => "invalid setup config",
                 };
+                let missing = if project.missing { "  missing" } else { "" };
                 println!(
-                    "{name:<24} {:>3} threads  {}  {title}  {trust}  {root}",
+                    "{name:<24} {:>3} threads  {}  {title}  {trust}{missing}  {root}",
                     project.threads,
                     baton::schedule::local_stamp(&project.last_active)
                 );

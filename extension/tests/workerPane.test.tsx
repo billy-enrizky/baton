@@ -206,7 +206,7 @@ describe("worker pane status line and task words", () => {
       host: "Local host",
       folder: "eu-promo-checkout",
       branch: "fix/eu-promo-checkout",
-      model: "codex · gpt-6.2-sol · high",
+      model: "codex, gpt-6.2-sol, high",
     });
     const bare = task({
       worktree_path: null,
@@ -276,7 +276,7 @@ describe("worker pane markup", () => {
     expect(html).toContain("data-worker-status");
     expect(html).toContain("eu-promo-checkout");
     expect(html).toContain("fix/eu-promo-checkout");
-    expect(html).toContain("codex · gpt-6.2-sol · high");
+    expect(html).toContain("codex, gpt-6.2-sol, high");
   });
 
   test("settles to Worked for with a send control instead of Stop", () => {
@@ -330,7 +330,7 @@ describe("worker pane markup", () => {
     });
     expect(workerLifetimeState(settled, NOW)).toEqual({
       kind: "countdown",
-      label: "Finished · closes in 1:54",
+      label: "Finished, closes in 1:54",
       remainingMs: 114_000,
       shouldAutoClose: false,
     });

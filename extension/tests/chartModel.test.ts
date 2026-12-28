@@ -128,6 +128,33 @@ describe("chart geometry", () => {
     expect(geometry.areas[0]?.d.endsWith("Z")).toBe(true);
   });
 
+  test("a point with no drawn neighbour is marked isolated and breaks the line", () => {
+    const parsed = spec({
+      type: "line",
+      categories: ["A", "B", "C", "D"],
+      series: [{ name: "S", values: [1, null, 4, 5] }],
+    });
+    if (!parsed) throw new Error("expected spec");
+    const geometry = buildChartGeometry(parsed);
+    const points = geometry.lines[0]?.points ?? [];
+    expect(points.map((point) => point.categoryIndex)).toEqual([0, 2, 3]);
+    expect(points.map((point) => point.isolated)).toEqual([true, false, false]);
+    expect(geometry.lines[0]?.d.match(/M /g)).toHaveLength(2);
+  });
+
+  test("an area chart splits fills across gaps instead of bridging them", () => {
+    const parsed = spec({
+      type: "area",
+      categories: ["A", "B", "C", "D", "E"],
+      series: [{ name: "S", values: [1, 2, null, 4, 5] }],
+    });
+    if (!parsed) throw new Error("expected spec");
+    const geometry = buildChartGeometry(parsed);
+    expect(geometry.areas).toHaveLength(2);
+    expect(geometry.areas.every((area) => area.d.endsWith("Z"))).toBe(true);
+    expect(geometry.areas[0]?.d.match(/M /g)).toHaveLength(1);
+  });
+
   test("pie slices sum to a full turn and hiding a part removes it", () => {
     const parsed = spec({ type: "donut", categories: ["A", "B", "C"], values: [3, 2, 1] });
     if (!parsed) throw new Error("expected spec");

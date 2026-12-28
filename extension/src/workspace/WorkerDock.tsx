@@ -81,9 +81,6 @@ export function WorkerDock({
       buttons[Math.min(next, buttons.length - 1)]?.focus();
     }
   };
-  const labelParts = summary.label.split(" · ");
-  const [lead, ...rest] = labelParts;
-
   return (
     <div className="worker-dock" data-worker-dock ref={rootRef}>
       {open ? (
@@ -93,7 +90,7 @@ export function WorkerDock({
           data-worker-dock-panel
           data-motion={motion ? "enter" : undefined}
           role="region"
-          aria-label={`${summary.label} · Subagents`}
+          aria-label={`Subagents: ${summary.label}`}
           onKeyDown={onPanelKeyDown}
         >
           <ul className="worker-dock__list">
@@ -119,7 +116,7 @@ export function WorkerDock({
                       row.facts,
                     ]
                       .filter(Boolean)
-                      .join(" · ")}
+                      .join(", ")}
                     onClick={() => onOpen(row.subagent)}
                   >
                     <WorkerGlyph glyph={row.glyph} />
@@ -160,10 +157,7 @@ export function WorkerDock({
       >
         <WorkerGlyph glyph={summary.topGlyph} chip />
         <span className="worker-dock__pill-title" data-worker-dock-pill-title>
-          <span>{lead}</span>
-          {rest.map((part, index) => (
-            <span key={index}>{` · ${part}`}</span>
-          ))}
+          <span>{summary.label}</span>
         </span>
         <ChevronUpIcon
           aria-hidden

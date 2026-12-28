@@ -225,9 +225,9 @@ export function ChartBlock({ spec, source }: { spec: ChartSpec; source: string }
                         {label.text}
                       </text>
                     ))}
-                    {geometry.areas.map((area) => (
+                    {geometry.areas.map((area, index) => (
                       <path
-                        key={area.seriesIndex}
+                        key={`${area.seriesIndex}:${index}`}
                         className="chart__area"
                         d={area.d}
                         fill={colorVar(area.seriesIndex)}
@@ -241,6 +241,8 @@ export function ChartBlock({ spec, source }: { spec: ChartSpec; source: string }
                         fill="none"
                         stroke={colorVar(line.seriesIndex)}
                         strokeWidth={2}
+                        strokeLinecap="butt"
+                        strokeLinejoin="miter"
                       />
                     ))}
                     {geometry.lines.flatMap((line) =>
@@ -249,14 +251,17 @@ export function ChartBlock({ spec, source }: { spec: ChartSpec; source: string }
                           active !== null &&
                           active.seriesIndex === line.seriesIndex &&
                           active.categoryIndex === point.categoryIndex;
+                        const size = activePoint ? 9 : 6;
                         return (
-                          <circle
+                          <rect
                             key={`${line.seriesIndex}:${point.categoryIndex}`}
                             className="chart__point"
                             data-chart-mark={point.categoryIndex}
-                            cx={point.x}
-                            cy={point.y}
-                            r={activePoint ? 4.5 : 3}
+                            data-chart-isolated={point.isolated ? "true" : undefined}
+                            x={point.x - size / 2}
+                            y={point.y - size / 2}
+                            width={size}
+                            height={size}
                             fill={colorVar(line.seriesIndex)}
                             tabIndex={0}
                             aria-label={`${spec.categories[point.categoryIndex] ?? ""}: ${formatChartValue(

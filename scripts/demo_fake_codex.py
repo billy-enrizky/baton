@@ -385,6 +385,20 @@ for line in sys.stdin:
                 "```ui\n" + json.dumps(ui) + "\n```\n\n"
                 "Everything else stays the same."
             )
+        if "line chart sample" in prompt_text:
+            line_chart = {
+                "type": "line",
+                "title": "Weekly trend",
+                "unit": "h",
+                "categories": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+                "series": [
+                    {"name": "Trend", "values": [1.5, 2.5, None, 3.5, None]},
+                ],
+            }
+            final_text = (
+                "Here is a line chart with a gap and one isolated point.\n\n"
+                "```chart\n" + json.dumps(line_chart) + "\n```"
+            )
         if "mermaid sample" in prompt_text:
             final_text = (
                 "Here is the request flow, a sequence, and a broken diagram.\n\n"

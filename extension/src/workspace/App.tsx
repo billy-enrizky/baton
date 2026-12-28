@@ -110,6 +110,8 @@ import {
   type GoalAction,
 } from "./goalModel";
 import { harnessAuthNotice, type HarnessAuthNotice } from "./auth";
+import { BrandLogo } from "./BrandLogo";
+import { ProviderSetup } from "./ProviderSetup";
 import { parseRailHidden, toggleRailHidden } from "./rail";
 import { parseHostUsage, usageStatusChip, type HostUsage } from "./usage";
 import { TasksPage } from "./TasksPage";
@@ -126,7 +128,7 @@ import {
 import { SurfaceIcon } from "./SurfaceIcon";
 import { SurfaceLauncher } from "./SurfaceLauncher";
 import type { PermissionMode } from "./permissions";
-import { filterProjects, projectChoiceView } from "./projects";
+import { filterProjects, projectChoiceView, projectParentPath } from "./projects";
 import { profileOptionLabel, profileSwitchMessage } from "./profiles";
 import { formatRelativeTime } from "./relativeTime";
 import {
@@ -811,6 +813,7 @@ export function App() {
   const [projectChoiceError, setProjectChoiceError] = useState<string | null>(null);
   const [projectChoiceChecking, setProjectChoiceChecking] = useState(false);
   const [projectCreating, setProjectCreating] = useState(false);
+  const [scratchCreating, setScratchCreating] = useState(false);
   const [projectPickerBusy, setProjectPickerBusy] = useState(false);
   const [projectList, setProjectList] = useState<ProjectListRow[]>([]);
   const [projectSettings, setProjectSettings] = useState<
@@ -843,6 +846,7 @@ export function App() {
   const [profileForms, setProfileForms] = useState<Record<string, string>>({});
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
+  const [providerOnboardingDismissed, setProviderOnboardingDismissed] = useState(false);
   const [projectForm, setProjectForm] = useState<ProjectSettings>({
     name: "",
     model: "",
@@ -1331,6 +1335,7 @@ export function App() {
           "themeBg",
           "themeText",
           "notificationsEnabled",
+          "providerOnboardingDismissed",
           "defaultCwd",
           "projectSettings",
           "launchDefaults",
@@ -1372,6 +1377,9 @@ export function App() {
           setThemeText(stored.themeText);
         }
         if (active && stored.notificationsEnabled === false) setNotificationsEnabled(false);
+        if (active && stored.providerOnboardingDismissed === true) {
+          setProviderOnboardingDismissed(true);
+        }
         const savedDefaultCwd = stored.defaultCwd;
         if (active && typeof savedDefaultCwd === "string") {
           setDefaultCwd(savedDefaultCwd);
@@ -1862,6 +1870,29 @@ export function App() {
     } catch {
       return null;
     }
+  }
+
+  function dismissProviderOnboarding() {
+    setProviderOnboardingDismissed(true);
+    void chrome.storage.local.set({ providerOnboardingDismissed: true });
+  }
+
+  async function handleProviderConnected(providerId: string) {
+    const updated = await refreshHarnesses();
+    const catalog = await refreshProfiles();
+    const harness = updated.find((entry) => entry.id === providerId);
+    if (harness) {
+      setSelected(harness.id);
+      const profile =
+        catalog?.providers.find((entry) => entry.id === providerId)?.active ??
+        harness.profile ??
+        "default";
+      const selectionKey = composerSelectionKey(harness.id, profile);
+      const remembered = harnessSelections.current[selectionKey];
+      const selection = await loadHarness(harness, remembered, profile);
+      if (selection) rememberHarnessSelection(selectionKey, selection.model, selection.effort);
+    }
+    dismissProviderOnboarding();
   }
 
   async function switchProfile(provider: string, profile: string) {
@@ -3440,15 +3471,7 @@ export function App() {
     setProjectSaved(true);
   }
 
-  function resolveAuthNotice(notice: HarnessAuthNotice) {
-    if (notice.action === "api-key" && !chooseProjectView) {
-      setSessionSettingsOpen(true);
-      void chrome.storage.local.set({ sessionSettingsOpen: true });
-      requestAnimationFrame(() =>
-        document.querySelector<HTMLInputElement>('input[name="apiKey"]')?.focus(),
-      );
-      return;
-    }
+  function resolveAuthNotice(_notice: HarnessAuthNotice) {
     revealWorkspace("settings", "settings-accounts");
   }
 
@@ -3582,6 +3605,34 @@ export function App() {
       setProjectChoiceError(String(caught));
     } finally {
       setProjectCreating(false);
+    }
+  }
+
+  async function startWithoutFolder() {
+    if (scratchCreating || projectCreating) return;
+    setScratchCreating(true);
+    setProjectChoiceError(null);
+    try {
+      const created = await request<ProjectCreateResult>("project-scratch", {});
+      setCwd(created.path);
+      setDefaultCwd(created.path);
+      void chrome.storage.local.set({ defaultCwd: created.path });
+      setProjectScope("");
+      setProjectInput("");
+      setProjectChoice(null);
+      setProjectChoiceChecking(false);
+      openWorkspace();
+      void refreshThreads();
+      void request<{ projects: ProjectListRow[] }>("project-list", { limit: 8 })
+        .then((page) => setProjectList(page.projects))
+        .catch(() => {
+          // The recent list is optional; the scratch workspace still opens.
+        });
+    } catch (caught) {
+      setProjectChoice(null);
+      setProjectChoiceError(String(caught));
+    } finally {
+      setScratchCreating(false);
     }
   }
 
@@ -4820,6 +4871,9 @@ export function App() {
     if (!selected || !prompt.trim() || sending || handoffBusy) return;
     setSending(true);
     setError(null);
+    if (!providerOnboardingDismissed && !thread && messages.length === 0) {
+      dismissProviderOnboarding();
+    }
     try {
       const expanded = await expandTabMentions(withAttachmentMarkers(prompt, attachments));
       const outbound = expanded.text;
@@ -6456,9 +6510,13 @@ export function App() {
               ) : null}
             </div>
             <p className="workspace__detail">
-              {checksReport.pr.head_ref}
-              {checksReport.pr.draft ? " · Draft" : ""}
-              {checksReport.pr.state ? ` · ${checksReport.pr.state}` : ""}
+              {[
+                checksReport.pr.head_ref,
+                checksReport.pr.draft ? "Draft" : null,
+                checksReport.pr.state,
+              ]
+                .filter(Boolean)
+                .join(", ")}
             </p>
           </div>
         ) : null}
@@ -7634,9 +7692,6 @@ export function App() {
         <section className="project-chooser" aria-labelledby="choose-project-heading">
           <header className="project-chooser__intro">
             <h2 id="choose-project-heading">Choose a project</h2>
-            <p>
-              Type a folder path or name, or select a folder on this computer.
-            </p>
           </header>
           <form
             className="project-chooser__form"
@@ -7652,7 +7707,7 @@ export function App() {
                   name="projectPath"
                   type="text"
                   value={projectInput}
-                  placeholder="Type a path or choose a folder"
+                  placeholder="Type a folder path or name"
                   autoComplete="off"
                   spellCheck={false}
                   autoFocus
@@ -7679,6 +7734,15 @@ export function App() {
             </p>
             <div className="project-chooser__actions">
               <button
+                type="button"
+                className="project-chooser__scratch"
+                data-action="start-without-folder"
+                onClick={() => void startWithoutFolder()}
+                disabled={scratchCreating || projectCreating}
+              >
+                {scratchCreating ? "Preparing..." : "Start without a folder"}
+              </button>
+              <button
                 type="submit"
                 className="project-chooser__submit"
                 data-action="choose-project"
@@ -7690,7 +7754,6 @@ export function App() {
           </form>
           {projectList.length > 0 ? (
             <div className="project-chooser__recent">
-              <h3>Recent projects</h3>
               <ul>
                 {projectList.map((project) => (
                   <li key={project.root}>
@@ -7701,7 +7764,9 @@ export function App() {
                       onClick={() => setProjectInput(project.root)}
                     >
                       <span className="project-chooser__recent-name">{project.name}</span>
-                      <span className="project-chooser__recent-path">{project.root}</span>
+                      <span className="project-chooser__recent-path">
+                        {projectParentPath(project.root)}
+                      </span>
                     </button>
                   </li>
                 ))}
@@ -9238,6 +9303,11 @@ export function App() {
           Harness profiles from Baton config. Switching applies to new turns;
           a thread with a pinned profile keeps it.
         </p>
+        <ProviderSetup
+          harnesses={harnesses}
+          profiles={profileCatalog}
+          onConnected={handleProviderConnected}
+        />
         {profileCatalog ? (
           profileCatalog.providers.map((provider) => {
             const active = provider.profiles.find((profile) => profile.active);
@@ -9249,7 +9319,10 @@ export function App() {
                 data-profile-active={active?.name ?? provider.active}
               >
                 <label>
-                  {provider.name}
+                  <span className="settings__provider-label">
+                    <BrandLogo id={provider.id} size={13} />
+                    {provider.name}
+                  </span>
                   <select
                     name={`profile-${provider.id}`}
                     value={profileForms[provider.id] ?? provider.active}
@@ -9936,6 +10009,22 @@ export function App() {
       {!chooseProjectView && workspaceSection === "threads" ? (
       <section className="transcript" aria-labelledby="transcript-heading" aria-live="polite">
         <h2 id="transcript-heading" className="sr-only">Transcript</h2>
+        {!providerOnboardingDismissed && harnesses.length > 0 && !thread && messages.length === 0 ? (
+          <ProviderSetup
+            harnesses={harnesses}
+            profiles={profileCatalog}
+            onConnected={handleProviderConnected}
+            onStartChatting={() => {
+              dismissProviderOnboarding();
+              requestAnimationFrame(() =>
+                document
+                  .querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')
+                  ?.focus(),
+              );
+            }}
+            onDismiss={dismissProviderOnboarding}
+          />
+        ) : null}
         {findOpen ? (
           <div className="find-bar" data-find>
             <input

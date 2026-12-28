@@ -15,6 +15,15 @@ export function filterProjects(entries: ProjectOption[], query: string) {
   );
 }
 
+/// The folder that contains the project, for the muted second line of the
+/// recent list. The root's own name is already the first line.
+export function projectParentPath(root: string): string {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (index <= 0) return root;
+  return trimmed.slice(0, index);
+}
+
 export type ProjectChoiceView = {
   state: "idle" | "checking" | "existing" | "create" | "error";
   message: string;
@@ -36,7 +45,7 @@ export function projectChoiceView(
   if (!choice) {
     return {
       state: "idle",
-      message: "Type a folder path or name, or select a folder on this computer.",
+      message: "",
       canSubmit: false,
       actionLabel: "Open project",
     };

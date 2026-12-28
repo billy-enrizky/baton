@@ -260,6 +260,122 @@ describe("rich transcript controls", () => {
     await act(async () => root.unmount());
   });
 
+  test("a line chart draws square marks and straight segment caps", async () => {
+    const chart = JSON.stringify({
+      type: "line",
+      categories: ["A", "B", "C"],
+      series: [{ name: "S", values: [1, null, 3] }],
+    });
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody text={"```chart\n" + chart + "\n```"} role="assistant" sanitize={sanitize} />,
+      );
+    });
+    const svg = document.querySelector<SVGSVGElement>("svg.chart__svg");
+    expect(svg).not.toBeNull();
+    expect(svg!.querySelectorAll("circle").length).toBe(0);
+    const marks = Array.from(svg!.querySelectorAll("rect.chart__point"));
+    expect(marks.length).toBe(2);
+    expect(marks.every((mark) => mark.getAttribute("data-chart-isolated") === "true")).toBe(true);
+    const line = svg!.querySelector(".chart__line");
+    expect(line?.getAttribute("stroke-linecap")).toBe("butt");
+    expect(line?.getAttribute("stroke-linejoin")).toBe("miter");
+    await act(async () => root.unmount());
+  });
+
+  test("a live reply renders Markdown, keeps rich block state, and shows a trailing fence", async () => {
+    const ui = JSON.stringify({
+      blocks: [{ type: "checklist", items: ["Alpha", "Beta"] }],
+    });
+    const first = "Streaming intro\n\n```ui\n" + ui + "\n```\n\nTail";
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(<MessageBody text={first} role="assistant" live sanitize={sanitize} />);
+    });
+    expect(document.querySelector("pre.message-body__text")).toBeNull();
+    expect(document.querySelector("[data-rich-block='ui']")).not.toBeNull();
+    const checkbox = document.querySelector<HTMLInputElement>("[data-rich-check]");
+    await act(async () => {
+      checkbox?.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    expect(document.querySelector("[data-rich-checklist-count]")?.textContent).toBe(
+      "1 of 2 done",
+    );
+
+    await act(async () => {
+      root.render(
+        <MessageBody
+          text={first + "\n\nMore streamed text"}
+          role="assistant"
+          live
+          sanitize={sanitize}
+        />,
+      );
+    });
+    expect(document.querySelector("[data-rich-block='ui']")).not.toBeNull();
+    expect(document.querySelector("[data-rich-checklist-count]")?.textContent).toBe(
+      "1 of 2 done",
+    );
+    expect(document.querySelector(".message-body__content")?.textContent).toContain(
+      "More streamed text",
+    );
+
+    const partial = "Before\n\n```chart\n{\"type\":\"bar\"";
+    await act(async () => {
+      root.render(<MessageBody text={partial} role="assistant" live sanitize={sanitize} />);
+    });
+    expect(document.querySelector("[data-rich-block='chart']")).toBeNull();
+    expect(document.querySelector(".message-body__prose pre > code")?.textContent).toContain(
+      "type",
+    );
+    const complete =
+      partial +
+      ',"categories":["A"],"series":[{"name":"S","values":[2]}]}\n```';
+    await act(async () => {
+      root.render(<MessageBody text={complete} role="assistant" live sanitize={sanitize} />);
+    });
+    expect(document.querySelector("[data-rich-block='chart']")).not.toBeNull();
+    await act(async () => root.unmount());
+  });
+
+  test("a display equation expands into the zoomable viewer and closes on Escape", async () => {
+    const root = createRoot(document.getElementById("root")!);
+    await act(async () => {
+      root.render(
+        <MessageBody text={"Energy\n\n$$E = mc^2$$\n\nAfter"} role="assistant" sanitize={sanitize} />,
+      );
+    });
+    let expand: HTMLButtonElement | null = null;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      expand = document.querySelector<HTMLButtonElement>("[data-action='expand-math']");
+      if (expand) break;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+    expect(expand).not.toBeNull();
+    const span = document.querySelector(".md-math--display");
+    expect(span?.getAttribute("aria-label")).toBe("Scroll display equation");
+    expect(span?.getAttribute("tabindex")).toBe("0");
+    expand!.focus();
+    await act(async () => {
+      expand!.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+    });
+    const dialog = document.querySelector<HTMLElement>("[data-math-viewer]");
+    expect(dialog).not.toBeNull();
+    expect(dialog!.getAttribute("role")).toBe("dialog");
+    expect(dialog!.parentElement).toBe(dom.window.document.body);
+    expect(document.querySelector("[data-math-content] .katex")).not.toBeNull();
+    expect(document.querySelector("[data-math-zoom]")?.textContent).toBe("100%");
+    await act(async () => {
+      dialog!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(document.querySelector("[data-math-viewer]")).toBeNull();
+    expect(document.activeElement).toBe(expand);
+    await act(async () => root.unmount());
+  });
+
   test("an invalid rich fence falls back to a plain code block", async () => {
     const root = createRoot(document.getElementById("root")!);
     await act(async () => {

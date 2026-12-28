@@ -50,9 +50,9 @@ describe("worker dock state mapping", () => {
     expect(row.stateLabel).toBe("Running");
     expect(row.glyph).toBe("running");
     expect(row.title).toBe("Explore");
-    expect(row.facts).toBe("codex · medium effort");
+    expect(row.facts).toBe("codex, medium effort");
     expect(row.startedAt).toBe(Date.parse(live.started_at));
-    expect(workerDockRowDetail(row)).toBe("parser · codex · medium effort");
+    expect(workerDockRowDetail(row)).toBe("parser, codex, medium effort");
     expect(workerDockRowTime(row, NOW)).toBe("1m 0s");
 
     const settled = subagentDockRow(
@@ -65,7 +65,7 @@ describe("worker dock state mapping", () => {
     expect(settled.state).toBe("done");
     expect(settled.glyph).toBe("done");
     expect(workerDockRowDetail(settled)).toBe(
-      "Done · found the parser · codex · medium effort",
+      "Done, found the parser, codex, medium effort",
     );
     expect(workerDockRowTime(settled, NOW)).toBe("now");
     expect(
@@ -175,7 +175,7 @@ describe("worker dock summary", () => {
     );
     const summary = workerDockSummary(rows);
     expect(summary.label).toBe("1 running");
-    expect(summary.spoken).toBe("1 running · 1 settled");
+    expect(summary.spoken).toBe("1 running, 1 settled");
     expect(summary.topGlyph).toBe("running");
     expect(summary.latestTitle).toBe("one");
     expect(workerDockPillLabel(summary)).toBe("1 running. 1 settled. Latest: one");
@@ -189,7 +189,7 @@ describe("worker dock summary", () => {
       ],
       "thread-1",
     );
-    expect(workerDockSummary(rows).label).toBe("1 failed · 2 subagents");
+    expect(workerDockSummary(rows).label).toBe("1 failed, 2 subagents");
     const allFailed = latestTurnSubagents(
       [
         subagent({ name: "one", status: "failed" }),

@@ -1,7 +1,7 @@
-//! A policy-selected update feed. The feed is a small JSON manifest with one
-//! archive for the current target. An administrator controls the URL; Baton
-//! verifies the SHA-256 and the new binary's `--version` before replacing the
-//! running executable.
+//! The helper update feed. The feed is a small JSON manifest with one archive
+//! for the current target. Baton verifies the SHA-256 and the new binary's
+//! `--version` before replacing the installed executable. An administrator can
+//! point the managed policy at another feed or turn updates off.
 
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
@@ -12,6 +12,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
+/// The public release feed used when a managed policy does not name another
+/// one. GitHub serves the manifest from the newest release.
+pub const DEFAULT_FEED_URL: &str =
+    "https://github.com/billy-enrizky/baton/releases/latest/download/update-manifest.json";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
@@ -42,8 +46,8 @@ struct AssetFile {
 }
 
 /// A target key matches the archive name Baton publishes, for example
-/// `aarch64-apple-darwin`. Windows self-update is not implemented because a
-/// running executable cannot be replaced in place.
+/// `aarch64-apple-darwin`. Unix archives are tar.gz and the Windows archive is
+/// a zip holding `baton.exe`.
 pub fn target_triple() -> Option<&'static str> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -61,11 +65,16 @@ pub fn target_triple() -> Option<&'static str> {
     {
         Some("x86_64-unknown-linux-gnu")
     }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some("x86_64-pc-windows-msvc")
+    }
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "macos", target_arch = "x86_64"),
         all(target_os = "linux", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64")
     )))]
     {
         None
@@ -88,6 +97,15 @@ pub fn validate_feed_url(value: &str) -> Result<reqwest::Url> {
         }
         _ => bail!("update feed URL must use https (http is allowed only for localhost)"),
     }
+}
+
+/// The result of checking the feed without replacing the executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedCheck {
+    pub current: String,
+    pub latest: String,
+    pub available: bool,
+    pub feed_url: String,
 }
 
 /// Parses a manifest and resolves the selected asset URL against the feed URL.
@@ -251,6 +269,57 @@ fn extract_baton(archive: &[u8]) -> Result<Vec<u8>> {
     binary.context("update archive does not contain baton")
 }
 
+/// Reads a zip containing exactly one regular `baton.exe` file.
+fn extract_baton_zip(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(archive)).context("read the update zip archive")?;
+    let mut binary = None;
+    let mut extracted = 0u64;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .context("read an update zip entry")?;
+        if !entry.is_file() {
+            bail!("update archive contains a non-file entry");
+        }
+        let name = entry
+            .name()
+            .context("read an update zip path")?
+            .to_string();
+        if name != "baton.exe" && name != "./baton.exe" {
+            bail!("update archive contains unexpected entry {name:?}");
+        }
+        if binary.is_some() {
+            bail!("update archive contains more than one baton entry");
+        }
+        let size = entry.size();
+        extracted = extracted
+            .checked_add(size)
+            .context("update archive size overflow")?;
+        if extracted > MAX_EXTRACTED_BYTES {
+            bail!("update archive expands beyond {MAX_EXTRACTED_BYTES} bytes");
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        entry
+            .read_to_end(&mut bytes)
+            .context("read the update binary")?;
+        if bytes.len() as u64 != size {
+            bail!("update archive entry size does not match its header");
+        }
+        binary = Some(bytes);
+    }
+    binary.context("update archive does not contain baton.exe")
+}
+
+/// Windows releases ship a zip; every other target ships a tar.gz.
+fn extract_for_target(archive: &[u8], target: &str) -> Result<Vec<u8>> {
+    if target.contains("windows") {
+        extract_baton_zip(archive)
+    } else {
+        extract_baton(archive)
+    }
+}
+
 #[cfg(unix)]
 fn replace_executable(exe: &Path, bytes: &[u8], version: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -314,7 +383,93 @@ fn replace_executable(exe: &Path, bytes: &[u8], version: &str) -> Result<()> {
     result
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn cleanup_stale_updates(exe: &Path, name: &str) {
+    let Some(parent) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let old_prefix = format!(".{name}.old-");
+    let update_prefix = format!(".{name}.update-");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(text) = file_name.to_str() else {
+            continue;
+        };
+        if text.starts_with(&old_prefix) || text.starts_with(&update_prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_executable(exe: &Path, bytes: &[u8], version: &str) -> Result<()> {
+    let exe = exe
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", exe.display()))?;
+    if !exe.is_file() {
+        bail!("update target is not a regular file: {}", exe.display());
+    }
+    let name = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("update target has no file name")?;
+    cleanup_stale_updates(&exe, name);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temp = exe.with_file_name(format!(".{name}.update-{}-{stamp}", std::process::id()));
+    let backup = exe.with_file_name(format!(".{name}.old-{}-{stamp}", std::process::id()));
+    let result = (|| -> Result<()> {
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .with_context(|| format!("cannot create {}", temp.display()))?;
+            file.write_all(bytes)
+                .context("cannot write the update binary")?;
+            file.sync_all().context("cannot sync the update binary")?;
+        }
+        let mut command = std::process::Command::new(&temp);
+        command
+            .arg("--version")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = crate::git_workflow::spawn_child(&mut command, "the update binary")?
+            .wait_with_output()
+            .context("cannot run the update binary")?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() || !text.contains(&format!("baton {version}")) {
+            bail!("update binary did not report version {version}");
+        }
+        // Windows lets a running executable be renamed, but not overwritten.
+        // Move the running image aside, put the verified binary in its place,
+        // and remove the old image after it exits on a later run if it is
+        // still locked.
+        std::fs::rename(&exe, &backup)
+            .with_context(|| format!("cannot move the running executable at {}", exe.display()))?;
+        if let Err(error) = std::fs::rename(&temp, &exe) {
+            let _ = std::fs::rename(&backup, &exe);
+            return Err(error).with_context(|| format!("cannot replace {}", exe.display()));
+        }
+        let _ = std::fs::remove_file(&backup);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+#[cfg(not(any(unix, windows)))]
 fn replace_executable(_exe: &Path, _bytes: &[u8], _version: &str) -> Result<()> {
     bail!("custom-feed self-update is not supported on this platform; use the installer")
 }
@@ -335,28 +490,98 @@ fn version_is_older(candidate: &str, current: &str) -> bool {
     }
 }
 
-/// Fetches the manifest, verifies the archive, and replaces the running
-/// executable. A manifest naming the running version makes no change, and a
-/// manifest naming an older version is refused.
-pub fn update_from_feed(feed_url: &str, exe: &Path) -> Result<String> {
+fn managed_path_block_reason(exe: &Path) -> Option<String> {
+    let text = exe.to_string_lossy().replace('\\', "/");
+    const MANAGED: [&str; 4] = [
+        "/opt/homebrew/",
+        "/usr/local/Cellar/",
+        "/usr/local/Homebrew/",
+        "/home/linuxbrew/.linuxbrew/",
+    ];
+    if MANAGED.iter().any(|prefix| text.starts_with(prefix)) {
+        return Some("Homebrew manages this install.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let writable = |path: &Path| {
+            CString::new(path.as_os_str().as_bytes())
+                .ok()
+                .is_some_and(|value| unsafe { libc::access(value.as_ptr(), libc::W_OK) == 0 })
+        };
+        let parent = exe.parent().unwrap_or_else(|| Path::new("/"));
+        if !writable(exe) || !writable(parent) {
+            return Some("Your package manager manages this install.".to_string());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if text.to_ascii_lowercase().contains("/program files") {
+            return Some("This install needs an administrator to update.".to_string());
+        }
+    }
+    None
+}
+
+/// Why a running helper cannot replace itself in place. Installed helpers
+/// update from the release feed; a development build, a Homebrew install, or a
+/// system package must be updated by its owner.
+pub fn update_block_reason(exe: &Path) -> Option<String> {
+    if cfg!(debug_assertions) {
+        return Some("This copy of Baton runs from a source build and is not updated here.".to_string());
+    }
+    if std::env::var_os("BATON_DISABLE_AUTO_UPDATE").is_some() {
+        return Some("Automatic updates are turned off on this computer.".to_string());
+    }
+    managed_path_block_reason(exe)
+}
+
+fn resolve_feed(feed_url: &str) -> Result<(FeedCheck, Manifest)> {
     let target =
         target_triple().context("custom-feed self-update is not supported for this target")?;
     let feed = validate_feed_url(feed_url)?;
     let manifest_bytes = download(feed.as_str(), MAX_MANIFEST_BYTES)?;
     let manifest = parse_manifest(&manifest_bytes, target, &feed)?;
     let current = env!("CARGO_PKG_VERSION");
-    if manifest.version == current {
+    let available = manifest.version != current && !version_is_older(&manifest.version, current);
+    Ok((
+        FeedCheck {
+            current: current.to_string(),
+            latest: manifest.version.clone(),
+            available,
+            feed_url: feed.to_string(),
+        },
+        manifest,
+    ))
+}
+
+/// Reads the feed manifest and reports whether a newer version is published
+/// without downloading or replacing the executable.
+pub fn check_feed(feed_url: &str) -> Result<FeedCheck> {
+    resolve_feed(feed_url).map(|(check, _)| check)
+}
+
+/// Fetches the manifest, verifies the archive, and replaces the running
+/// executable. A manifest naming the running version makes no change, and a
+/// manifest naming an older version is refused.
+pub fn update_from_feed(feed_url: &str, exe: &Path) -> Result<String> {
+    let (check, manifest) = resolve_feed(feed_url)?;
+    if manifest.version == check.current {
         return Ok(format!("already up to date at {}", manifest.version));
     }
-    if version_is_older(&manifest.version, current) {
+    if version_is_older(&manifest.version, &check.current) {
         bail!(
-            "update feed offers older version {}; running {current}",
-            manifest.version
+            "update feed offers older version {}; running {}",
+            manifest.version,
+            check.current
         );
     }
+    let target =
+        target_triple().context("custom-feed self-update is not supported for this target")?;
     let archive = download(&manifest.url, MAX_ARCHIVE_BYTES)?;
     verify_sha(&archive, &manifest.sha256)?;
-    let binary = extract_baton(&archive)?;
+    let binary = extract_for_target(&archive, target)?;
     replace_executable(exe, &binary, &manifest.version)?;
     Ok(format!("updated to {}", manifest.version))
 }
@@ -466,6 +691,70 @@ mod tests {
         let bytes = b"baton archive";
         assert!(verify_sha(bytes, &sha256_hex(bytes)).is_ok());
         assert!(verify_sha(bytes, SHA).is_err());
+    }
+
+    fn zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use zip::write::SimpleFileOptions;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            for (name, data) in entries {
+                writer
+                    .start_file(*name, SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn extract_zip_accepts_one_windows_binary_and_refuses_other_entries() {
+        let archive = zip_archive(&[("baton.exe", b"binary")]);
+        assert_eq!(extract_baton_zip(&archive).unwrap(), b"binary");
+        assert_eq!(
+            extract_for_target(&archive, "x86_64-pc-windows-msvc").unwrap(),
+            b"binary"
+        );
+        let other = zip_archive(&[("other.exe", b"binary")]);
+        assert!(extract_baton_zip(&other)
+            .unwrap_err()
+            .to_string()
+            .contains("unexpected entry"));
+        let empty = zip_archive(&[]);
+        assert!(extract_baton_zip(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("does not contain baton.exe"));
+    }
+
+    #[test]
+    fn unix_targets_use_the_tar_extractor() {
+        let archive = tar_gz(&[("baton", b"binary")]);
+        assert_eq!(
+            extract_for_target(&archive, "aarch64-apple-darwin").unwrap(),
+            b"binary"
+        );
+        assert!(extract_for_target(&archive, "x86_64-pc-windows-msvc").is_err());
+    }
+
+    #[test]
+    fn managed_paths_refuse_self_replacement() {
+        assert!(managed_path_block_reason(Path::new("/opt/homebrew/bin/baton"))
+            .unwrap()
+            .contains("Homebrew"));
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("baton");
+        std::fs::write(&exe, b"baton").unwrap();
+        assert!(managed_path_block_reason(&exe).is_none());
+    }
+
+    #[test]
+    fn debug_builds_never_replace_themselves() {
+        assert!(update_block_reason(Path::new("/tmp/baton"))
+            .unwrap()
+            .contains("source build"));
     }
 
     #[cfg(unix)]

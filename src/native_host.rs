@@ -71,19 +71,83 @@ fn inject_credentials(message: &mut Value, credentials: &Credentials) {
     }
 }
 
-#[cfg(unix)]
-fn bootstrap(stream: &mut std::os::unix::net::UnixStream, home: &Path) -> Result<Credentials> {
-    use std::time::Duration;
+/// Blocking host-socket stream the native host bridges Chrome to. Unix uses a
+/// Unix socket; Windows uses a handle to the per-user named pipe opened with
+/// std file I/O.
+trait BridgeStream: Read + Write + Send + 'static {
+    fn duplicate(&self) -> io::Result<Self>
+    where
+        Self: Sized;
+    /// Wakes the reader thread blocked on the stream before dropping it.
+    fn shutdown_both(&mut self);
+    /// Mints the first grant through the host's native-bootstrap command and
+    /// stores it under the private Baton home.
+    fn bootstrap(&mut self, home: &Path) -> Result<Credentials>;
+}
 
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+#[cfg(unix)]
+impl BridgeStream for std::os::unix::net::UnixStream {
+    fn duplicate(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_both(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn bootstrap(&mut self, home: &Path) -> Result<Credentials> {
+        use std::time::Duration;
+        self.set_read_timeout(Some(Duration::from_secs(10)))?;
+        write_bootstrap_request(self)?;
+        let mut reader = io::BufReader::new(self.try_clone()?);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        self.set_read_timeout(None)?;
+        finish_bootstrap(&line, home)
+    }
+}
+
+#[cfg(windows)]
+impl BridgeStream for std::fs::File {
+    fn duplicate(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn shutdown_both(&mut self) {
+        // Closing a blocking named-pipe handle does not wake a pending read.
+        // Chrome closes the native port and this process exits, which ends
+        // the reader thread.
+    }
+
+    fn bootstrap(&mut self, home: &Path) -> Result<Credentials> {
+        // A blocking named-pipe read has no timeout, so read on a helper
+        // thread and bound the wait: a wedged host cannot freeze the port.
+        use std::sync::mpsc;
+        use std::time::Duration;
+        write_bootstrap_request(self)?;
+        let mut reader = io::BufReader::new(self.try_clone()?);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let result = reader.read_line(&mut line).map(|_| line);
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => finish_bootstrap(&result?, home),
+            Err(_) => anyhow::bail!("native host bootstrap timed out"),
+        }
+    }
+}
+
+fn write_bootstrap_request(stream: &mut impl Write) -> Result<()> {
     let request = json!({"v": 1, "id": "native-bootstrap", "command": "native-bootstrap"});
     stream.write_all(&serde_json::to_vec(&request)?)?;
     stream.write_all(b"\n")?;
     stream.flush()?;
-    let mut reader = io::BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    stream.set_read_timeout(None)?;
+    Ok(())
+}
+
+fn finish_bootstrap(line: &str, home: &Path) -> Result<Credentials> {
     let response: Value = serde_json::from_str(line.trim()).context("bootstrap response")?;
     if response.get("ok").and_then(Value::as_bool) != Some(true) {
         anyhow::bail!("native host bootstrap failed: {response}");
@@ -113,12 +177,7 @@ fn bootstrap(stream: &mut std::os::unix::net::UnixStream, home: &Path) -> Result
     Ok(credentials)
 }
 
-#[cfg(unix)]
-fn start_server(home: &Path, socket: &Path) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let executable = std::env::current_exe().context("locate the baton executable")?;
+fn serve_log(home: &Path) -> Result<(PathBuf, std::fs::File)> {
     let log_dir = home.join("native-host");
     crate::claim::create_private_dir(&log_dir)?;
     let log_path = log_dir.join("serve.log");
@@ -127,6 +186,16 @@ fn start_server(home: &Path, socket: &Path) -> Result<()> {
         .append(true)
         .open(&log_path)
         .with_context(|| format!("open {}", log_path.display()))?;
+    Ok((log_path, log))
+}
+
+#[cfg(unix)]
+fn start_server(home: &Path, socket: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let executable = std::env::current_exe().context("locate the baton executable")?;
+    let (log_path, log) = serve_log(home)?;
     let mut command = Command::new(executable);
     command
         .arg("serve")
@@ -150,6 +219,41 @@ fn start_server(home: &Path, socket: &Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("start baton serve; log {}", log_path.display()))?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn start_server(home: &Path, pipe: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let executable = std::env::current_exe().context("locate the baton executable")?;
+    let (log_path, log) = serve_log(home)?;
+    let mut command = Command::new(executable);
+    command
+        .arg("serve")
+        .arg("--socket")
+        .arg(pipe)
+        .env("BATON_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        // No console and a new process group, so closing Chrome's native port
+        // cannot take the server down with the host process.
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    command
+        .spawn()
+        .with_context(|| format!("start baton serve; log {}", log_path.display()))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn connect_pipe(pipe: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
 }
 
 #[cfg(unix)]
@@ -183,10 +287,40 @@ fn connect_or_start(home: &Path, socket: &Path) -> Result<std::os::unix::net::Un
     ))
 }
 
-#[cfg(unix)]
-pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
-    use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+fn connect_or_start(home: &Path, pipe: &Path) -> Result<std::fs::File> {
+    use std::time::{Duration, Instant};
 
+    if let Ok(stream) = connect_pipe(pipe) {
+        return Ok(stream);
+    }
+    start_server(home, pipe)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        match connect_pipe(pipe) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                last_error = Some(error);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let log = home.join("native-host").join("serve.log");
+    Err(anyhow::anyhow!(
+        "Baton host did not start at {} within 15s ({}); see {}",
+        pipe.display(),
+        last_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "no pipe".to_string()),
+        log.display()
+    ))
+}
+
+/// Bridges Chrome's native messaging frames to the local host. The host is
+/// started on demand unless `BATON_NATIVE_HOST_NO_AUTOSTART` is set.
+#[cfg(any(unix, windows))]
+pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
     let path = socket
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::serve::socket_path(home));
@@ -194,17 +328,37 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
         std::env::var("BATON_NATIVE_HOST_NO_AUTOSTART").as_deref(),
         Ok("1") | Ok("true")
     );
-    let mut stream = if no_autostart {
-        UnixStream::connect(&path)
+    #[cfg(unix)]
+    let stream = if no_autostart {
+        std::os::unix::net::UnixStream::connect(&path)
             .with_context(|| format!("connect native host to {}", path.display()))?
     } else {
         connect_or_start(home, &path)?
     };
+    #[cfg(windows)]
+    let stream = {
+        let pipe = crate::serve::windows_pipe_path(&path.to_string_lossy());
+        if no_autostart {
+            connect_pipe(&pipe)
+                .with_context(|| format!("connect native host to {}", pipe.display()))?
+        } else {
+            connect_or_start(home, &pipe)?
+        }
+    };
+    run_bridge(home, stream)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn run(_home: &Path, _socket: Option<&Path>) -> Result<()> {
+    anyhow::bail!("the native messaging host is not supported on this platform")
+}
+
+fn run_bridge<S: BridgeStream>(home: &Path, mut stream: S) -> Result<()> {
     let credentials = match read_credentials(home) {
         Some(credentials) => credentials,
-        None => bootstrap(&mut stream, home)?,
+        None => stream.bootstrap(home)?,
     };
-    let mut socket_writer = stream.try_clone().context("clone host socket")?;
+    let mut socket_writer = stream.duplicate().context("clone host socket")?;
     let mut socket_reader = io::BufReader::new(stream);
     let credentials_file = credentials_path(home);
 
@@ -256,15 +410,13 @@ pub fn run(home: &Path, socket: Option<&Path>) -> Result<()> {
     }
     // Chrome closed the native port. Shut down the server side so the reader
     // thread can finish even when the auto-started server stays alive.
-    let _ = socket_writer.shutdown(std::net::Shutdown::Both);
+    socket_writer.shutdown_both();
     drop(socket_writer);
+    #[cfg(unix)]
     let _ = reader_thread.join();
+    #[cfg(windows)]
+    drop(reader_thread);
     Ok(())
-}
-
-#[cfg(not(unix))]
-pub fn run(_home: &Path, _socket: Option<&Path>) -> Result<()> {
-    anyhow::bail!("the native messaging host needs the Unix host socket")
 }
 
 fn read_frame(reader: &mut impl Read) -> Result<Option<Value>> {

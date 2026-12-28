@@ -62,13 +62,29 @@ cargo install --path . --locked
   </Step>
 </Steps>
 
+## Baton Helper for the Chrome extension
+
+The Baton Chrome extension talks to this binary through a local helper. Web Store rules do not let an extension install or launch a local program, so the first tab shows one setup screen with a download button and a copyable one-line command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.sh | sh -s -- --extension-id <id>
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.ps1))) -ExtensionId <id>
+```
+
+The helper script installs the latest `baton` release, verifies it, registers the native host for Chrome, Chrome for Testing, Chromium, Brave, Edge, Arc, and Vivaldi under your user account, and creates a private `~/.baton/secrets.env`. The page keeps checking in the background and moves on as soon as the helper is ready, with no reload. Release downloads are also available as `Baton-macOS-arm64.pkg`, `Baton-macOS-x64.pkg`, `Baton-Windows-x64.msi`, `Baton-Linux-x64.deb`, and `Baton-Linux-arm64.deb`. The installers are unsigned: on macOS choose Open anyway, and on Windows choose More info then Run anyway. On Linux the deb installs `/usr/bin/baton` and registers system-wide Chrome, Chrome for Testing, and Chromium manifests plus user-level manifests for your installed browsers. Running the helper first and opening the Chrome Web Store listing afterwards also works; `install-helper.sh --open-store` and `install-helper.ps1 -OpenStore` do both.
+
+The extension checks the published release feed when it connects. A release helper with the policy update mode set to `auto` downloads a newer archive, verifies its SHA-256 and `--version`, and replaces itself once per published version, so you do not need to rerun the installer. Development builds, Homebrew installs, system packages, and installs with `BATON_DISABLE_AUTO_UPDATE` set are never replaced. A managed policy `limits.updates.mode: "off"` disables the check, and `limits.updates.feedUrl` points at another feed. If the page needs a newer helper, Settings shows an update row with an Update helper button.
+
 ## Upgrade
 
 ```sh
 baton update
 ```
 
-`baton update` detects a Homebrew copy, a Cargo or install-script copy under your home directory, and a source checkout, then runs the matching upgrade. A copy installed outside your home directory prints the exact upgrade commands. A Homebrew install also upgrades with `brew`.
+`baton update` detects a Homebrew copy, a Cargo or install-script copy under your home directory, and a source checkout, then runs the matching upgrade. A copy installed outside your home directory prints the exact upgrade commands. A Homebrew install also upgrades with `brew`. When a managed policy supplies an update feed, `baton update` reads that feed instead, verifies the archive SHA-256 and the new binary's `--version`, and replaces the executable on macOS, Linux, and Windows.
 
 ## Uninstall
 

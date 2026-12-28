@@ -68,14 +68,7 @@ fn log_path(home: &Path) -> PathBuf {
 }
 
 fn socket_path(home: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        crate::serve::socket_path(home)
-    }
-    #[cfg(not(unix))]
-    {
-        home.join("serve.sock")
-    }
+    crate::serve::socket_path(home)
 }
 
 pub fn status(home: &Path) -> Result<HostStatus> {
@@ -171,10 +164,101 @@ pub fn start(home: &Path) -> Result<HostStatus> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn start(home: &Path) -> Result<HostStatus> {
-    let _ = home;
-    anyhow::bail!("host start is available on macOS and Linux; use baton serve --stdio on Windows")
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let current = status(home)?;
+    if current.running {
+        anyhow::bail!(
+            "a host is already running with pid {}",
+            current.pid.unwrap_or_default()
+        );
+    }
+    std::fs::create_dir_all(home).with_context(|| format!("create {}", home.display()))?;
+    let log_path = log_path(home);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .context("open the host log")?;
+    let log_err = log.try_clone().context("clone the host log")?;
+    let executable = std::env::current_exe().context("find the baton executable")?;
+    let pipe = socket_path(home);
+    let mut command = Command::new(executable);
+    command
+        .arg("serve")
+        .arg("--socket")
+        .arg(&pipe)
+        .env("BATON_HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().context("start the host process")?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(exit) = child.try_wait()? {
+            anyhow::bail!(
+                "host process exited with {exit}: {}",
+                log_tail(&log_path)
+            );
+        }
+        if let Ok(state) = status(home) {
+            if state.running
+                && state.pid == Some(pid)
+                && std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&state.socket)
+                    .is_ok()
+            {
+                return Ok(state);
+            }
+        }
+        if Instant::now() >= deadline {
+            // The pid was captured at spawn; never look a host up by name.
+            let _ = terminate_pid(pid);
+            anyhow::bail!(
+                "host did not become ready within 10s; see {}",
+                log_path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn start(_home: &Path) -> Result<HostStatus> {
+    anyhow::bail!("host start is not supported on this platform")
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+    };
+    if pid == 0 {
+        anyhow::bail!("cannot stop pid 0");
+    }
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open host pid {pid}"));
+    }
+    let stopped = unsafe { TerminateProcess(handle, 1) };
+    let error = (stopped == 0).then(std::io::Error::last_os_error);
+    unsafe { CloseHandle(handle) };
+    if let Some(error) = error {
+        return Err(error).with_context(|| format!("stop host pid {pid}"));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -217,10 +301,35 @@ pub fn stop(home: &Path) -> Result<HostStatus> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 pub fn stop(home: &Path) -> Result<HostStatus> {
-    let _ = home;
-    anyhow::bail!("host stop is available on macOS and Linux; use Ctrl-C on the host terminal")
+    let state = status(home)?;
+    let Some(pid) = state.pid else {
+        return Ok(state);
+    };
+    if !crate::process::process_identity_alive(pid, state.process_start.as_deref()) {
+        anyhow::bail!("host pid {pid} is not live; its claim is stale; start a new host instead");
+    }
+    terminate_pid(pid)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let current = status(home)?;
+        if !current.running {
+            return Ok(current);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!(
+                "host pid {pid} did not stop within 10s; see {}",
+                state.log.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn stop(_home: &Path) -> Result<HostStatus> {
+    anyhow::bail!("host stop is not supported on this platform")
 }
 
 fn log_tail(path: &Path) -> String {

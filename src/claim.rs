@@ -376,12 +376,9 @@ fn acquire_named_lock(home: &Path, name: &str, timeout: Duration) -> Result<Lock
     }
     #[cfg(windows)]
     {
-        // Windows has no flock. The config transaction gets an exclusive open
-        // on config.lock. The store write lock keeps its old unsupported result
-        // so this change does not alter host claim or store write behavior.
-        if name != "config.lock" {
-            return Ok(LockAttempt::Unsupported);
-        }
+        // Windows has no flock. Both config.lock and write.lock use an
+        // exclusive open (share_mode 0), which blocks a second process until
+        // the first handle closes.
         use std::os::windows::fs::OpenOptionsExt;
         let path = home.join(name);
         let mut options = OpenOptions::new();

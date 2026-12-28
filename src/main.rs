@@ -6784,6 +6784,8 @@ fn run_serve(
         },
         None => None,
     };
+    #[cfg(windows)]
+    let socket_target = listener.clone();
     eprintln!(
         "baton: host ready pid {} host {} installation {}{}",
         claimed.pid,

@@ -2977,10 +2977,282 @@ pub fn git_pr_merge(
     )
 }
 
+/// Reads the managed update policy and returns the mode, an optional denial
+/// message, and the feed URL to use.
+fn update_target() -> std::result::Result<(String, Option<String>, String), String> {
+    let policy = crate::policy::load()
+        .map_err(|error| format!("Baton could not read its update policy: {error}"))?;
+    let mode = policy
+        .as_ref()
+        .map(|policy| policy.update_mode())
+        .unwrap_or("auto")
+        .to_string();
+    if let Some(reason) = policy.as_ref().and_then(|policy| policy.update_denial()) {
+        return Ok((mode, Some(reason), String::new()));
+    }
+    let feed = policy
+        .as_ref()
+        .and_then(|policy| policy.update_feed_url())
+        .unwrap_or(crate::updater::DEFAULT_FEED_URL)
+        .to_string();
+    Ok((mode, None, feed))
+}
+
+fn update_failure_message(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    if text.contains("checksum") {
+        "The update failed its integrity check, so nothing changed. Try again later.".to_string()
+    } else if text.contains("older version") {
+        "This install is newer than the published version.".to_string()
+    } else if text.contains("permission denied")
+        || text.contains("cannot create")
+        || text.contains("cannot replace")
+        || text.contains("cannot move")
+        || text.contains("cannot write")
+        || text.contains("read-only")
+    {
+        "Baton Helper could not replace this install. Download the latest installer and run it again."
+            .to_string()
+    } else if text.contains("reach")
+        || text.contains("timed out")
+        || text.contains("connect")
+        || text.contains("dns")
+        || text.contains("status")
+    {
+        "Could not reach the update service. Check your connection and try again.".to_string()
+    } else {
+        "Baton Helper could not update. Try again later or download the latest installer."
+            .to_string()
+    }
+}
+
+/// Reports whether a newer helper is published without downloading it. This
+/// never returns a credential and never touches the network for a development
+/// build, a managed install, or a policy that disables updates.
+pub fn update_check(id: Value) -> Value {
+    let current = env!("CARGO_PKG_VERSION");
+    let (mode, denial, feed) = match update_target() {
+        Ok(value) => value,
+        Err(message) => {
+            return crate::serve::response(
+                id,
+                json!({
+                    "ok": false,
+                    "current": current,
+                    "latest": Value::Null,
+                    "available": false,
+                    "mode": "auto",
+                    "feed": Value::Null,
+                    "eligible": false,
+                    "message": message,
+                }),
+            )
+        }
+    };
+    if let Some(reason) = denial {
+        return crate::serve::response(
+            id,
+            json!({
+                "ok": true,
+                "current": current,
+                "latest": Value::Null,
+                "available": false,
+                "mode": mode,
+                "feed": Value::Null,
+                "eligible": false,
+                "message": reason,
+            }),
+        );
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            return crate::serve::response(
+                id,
+                json!({
+                    "ok": false,
+                    "current": current,
+                    "latest": Value::Null,
+                    "available": false,
+                    "mode": mode,
+                    "feed": feed,
+                    "eligible": false,
+                    "message": format!("Baton could not locate its own executable: {error}"),
+                }),
+            )
+        }
+    };
+    if let Some(reason) = crate::updater::update_block_reason(&exe) {
+        return crate::serve::response(
+            id,
+            json!({
+                "ok": true,
+                "current": current,
+                "latest": Value::Null,
+                "available": false,
+                "mode": mode,
+                "feed": feed,
+                "eligible": false,
+                "message": reason,
+            }),
+        );
+    }
+    match crate::updater::check_feed(&feed) {
+        Ok(check) => crate::serve::response(
+            id,
+            json!({
+                "ok": true,
+                "current": check.current,
+                "latest": check.latest,
+                "available": check.available,
+                "mode": mode,
+                "feed": check.feed_url,
+                "eligible": true,
+                "message": if check.available {
+                    format!("Baton Helper {} is available.", check.latest)
+                } else {
+                    "Baton Helper is up to date.".to_string()
+                },
+            }),
+        ),
+        Err(error) => crate::serve::response(
+            id,
+            json!({
+                "ok": false,
+                "current": current,
+                "latest": Value::Null,
+                "available": false,
+                "mode": mode,
+                "feed": feed,
+                "eligible": true,
+                "message": update_failure_message(&error),
+            }),
+        ),
+    }
+}
+
+/// Downloads the feed archive, verifies the SHA-256 and `--version`, and
+/// replaces the installed helper. Refuses builds that cannot replace
+/// themselves and installs managed by a package owner.
+pub fn update_apply(id: Value) -> Value {
+    let current = env!("CARGO_PKG_VERSION");
+    let (mode, denial, feed) = match update_target() {
+        Ok(value) => value,
+        Err(message) => {
+            return crate::serve::response(
+                id,
+                json!({
+                    "ok": false,
+                    "updated": false,
+                    "current": current,
+                    "mode": "auto",
+                    "message": message,
+                }),
+            )
+        }
+    };
+    if let Some(reason) = denial {
+        return crate::serve::response(
+            id,
+            json!({
+                "ok": true,
+                "updated": false,
+                "current": current,
+                "mode": mode,
+                "message": reason,
+            }),
+        );
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            return crate::serve::response(
+                id,
+                json!({
+                    "ok": false,
+                    "updated": false,
+                    "current": current,
+                    "mode": mode,
+                    "message": format!("Baton could not locate its own executable: {error}"),
+                }),
+            )
+        }
+    };
+    if let Some(reason) = crate::updater::update_block_reason(&exe) {
+        return crate::serve::response(
+            id,
+            json!({
+                "ok": true,
+                "updated": false,
+                "current": current,
+                "mode": mode,
+                "message": reason,
+            }),
+        );
+    }
+    match crate::updater::update_from_feed(&feed, &exe) {
+        Ok(outcome) => {
+            let updated = outcome.starts_with("updated to");
+            let message = if updated {
+                format!(
+                    "Baton Helper updated to {}. Restart Baton to use the new version.",
+                    outcome.trim_start_matches("updated to ")
+                )
+            } else {
+                "Baton Helper is already up to date.".to_string()
+            };
+            crate::serve::response(
+                id,
+                json!({
+                    "ok": true,
+                    "updated": updated,
+                    "current": current,
+                    "mode": mode,
+                    "message": message,
+                }),
+            )
+        }
+        Err(error) => crate::serve::response(
+            id,
+            json!({
+                "ok": false,
+                "updated": false,
+                "current": current,
+                "mode": mode,
+                "message": update_failure_message(&error),
+            }),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn update_check_reports_development_builds_without_network_access() {
+        let checked = update_check(json!(1));
+        assert_eq!(checked["ok"], true, "{checked}");
+        assert_eq!(checked["result"]["eligible"], false, "{checked}");
+        assert_eq!(checked["result"]["available"], false, "{checked}");
+        assert!(checked["result"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("source build"));
+    }
+
+    #[test]
+    fn update_failures_are_explained_in_plain_language() {
+        let checksum = anyhow::anyhow!("update archive checksum mismatch");
+        assert!(update_failure_message(&checksum).contains("integrity check"));
+        let permission = anyhow::anyhow!("cannot replace /usr/bin/baton: Permission denied");
+        assert!(update_failure_message(&permission).contains("latest installer"));
+        let network = anyhow::anyhow!("cannot reach the update feed: connection refused");
+        assert!(update_failure_message(&network).contains("Check your connection"));
+        let older = anyhow::anyhow!("update feed offers older version 0.1.0; running 0.2.0");
+        assert!(update_failure_message(&older).contains("newer than the published version"));
+    }
 
     #[test]
     fn requested_effort_clears_ui_sentinels_and_rejects_unknown_levels() {

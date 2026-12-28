@@ -114,6 +114,14 @@ import { BrandLogo } from "./BrandLogo";
 import { ProviderSetup } from "./ProviderSetup";
 import { HelperSetup } from "./HelperSetup";
 import { helperPollDelay } from "./helperInstall";
+import {
+  hostUpdateState,
+  parseHostPing,
+  updateAppliedMessage,
+  type HostPing,
+  type HostUpdateInfo,
+  type UpdateCheckResult,
+} from "./updateModel";
 import { Tour } from "./Tour";
 import { TOUR_DONE_KEY } from "./tourModel";
 import { parseRailHidden, toggleRailHidden } from "./rail";
@@ -656,6 +664,15 @@ export function App() {
   const [helperChecking, setHelperChecking] = useState(false);
   const [bootNonce, setBootNonce] = useState(0);
   const helperRecoveredRef = useRef(false);
+  const [hostInfo, setHostInfo] = useState<HostUpdateInfo>({
+    version: null,
+    protocol: null,
+  });
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
+  const helperUpdate = hostUpdateState(hostInfo, updateCheck);
+  const helperUpdateVisible = helperUpdate.kind !== "none" || updateNotice !== null;
   const [harnesses, setHarnesses] = useState<Harness[]>([]);
   const [selected, setSelected] = useState("");
   const [models, setModels] = useState<string[]>([]);
@@ -1490,6 +1507,12 @@ export function App() {
           if (typeof ceiling === "string" && ceiling) setGrantCeiling(ceiling);
           setHostUsage(parseHostUsage(reply.response.result?.usage));
           void refreshThreads();
+          void request<HostPing>("ping")
+            .then((ping) => {
+              if (active) setHostInfo(parseHostPing(ping));
+            })
+            .catch(() => undefined);
+          if (active) void refreshHelperUpdate();
         } else {
           setBridge({
             kind: "unavailable",
@@ -2022,7 +2045,8 @@ export function App() {
     setBridge({ kind: "connecting" });
     setError(null);
     try {
-      await request("ping");
+      const ping = await request<HostPing>("ping");
+      setHostInfo(parseHostPing(ping));
       const result = await request<{
         permission_ceiling?: string;
         usage?: unknown;
@@ -2034,6 +2058,7 @@ export function App() {
       setHostUsage(parseHostUsage(result.usage));
       void refreshThreads();
       void refreshHarnesses();
+      void refreshHelperUpdate();
     } catch (caught) {
       setBridge({ kind: "unavailable", detail: String(caught) });
     } finally {
@@ -2847,6 +2872,55 @@ export function App() {
       setError(String(caught));
     } finally {
       setWorktreesBusy(false);
+    }
+  }
+
+  /// Reads the helper update status once when the bridge connects. A release
+  /// helper with automatic updates downloads and applies a newer version
+  /// silently; a development or package-managed install reports that it is
+  /// not eligible so no banner appears.
+  async function refreshHelperUpdate() {
+    try {
+      const result = await request<UpdateCheckResult>("update-check");
+      setUpdateCheck(result);
+      if (!result.available || !result.eligible || result.mode !== "auto") return;
+      const stored = await chrome.storage.local.get("autoUpdateVersion");
+      if (stored.autoUpdateVersion === result.latest) return;
+      await chrome.storage.local.set({ autoUpdateVersion: result.latest });
+      try {
+        const applied = await request<{ updated?: boolean; message?: string }>(
+          "update-apply",
+        );
+        setUpdateNotice(updateAppliedMessage(applied));
+        setUpdateCheck((current) =>
+          current ? { ...current, available: false } : current,
+        );
+      } catch {
+        // Keep the Settings row so the user can retry.
+      }
+    } catch {
+      // Update checks are optional and never block the workspace.
+    }
+  }
+
+  async function applyHelperUpdate() {
+    if (updateBusy) return;
+    setUpdateBusy(true);
+    setUpdateNotice(null);
+    try {
+      const applied = await request<{ updated?: boolean; message?: string }>(
+        "update-apply",
+      );
+      setUpdateNotice(updateAppliedMessage(applied));
+      if (applied.updated) {
+        setUpdateCheck((current) =>
+          current ? { ...current, available: false } : current,
+        );
+      }
+    } catch (caught) {
+      setUpdateNotice(String(caught));
+    } finally {
+      setUpdateBusy(false);
     }
   }
 
@@ -9252,6 +9326,27 @@ export function App() {
           </button>
         </nav>
         <h3 id="settings-general">General</h3>
+        {helperUpdateVisible ? (
+          <div
+            className="settings-update"
+            data-settings-update
+            data-update-kind={helperUpdate.kind}
+          >
+            <p className="settings-update__message">
+              {updateNotice ?? helperUpdate.message}
+            </p>
+            {helperUpdate.kind !== "none" ? (
+              <button
+                type="button"
+                data-action="update-helper"
+                onClick={() => void applyHelperUpdate()}
+                disabled={updateBusy}
+              >
+                {updateBusy ? "Updating..." : helperUpdate.actionLabel}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <div className="picker-row">
           <label>
             Theme

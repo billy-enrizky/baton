@@ -12,6 +12,7 @@
 - Projects are grouped by `worktree::project_identity_root`, so every worktree of one repository shares one row and the main checkout's root is the path shown.
 - Each thread stores its project root at creation in `threads.project_root`. A removed linked worktree keeps its repository project instead of becoming a phantom project at the deleted path. Threads written before schema version 12 backfill once from their working directory; a missing directory stays unknown.
 - The store returns threads newest first, so the first thread of a project supplies its latest activity, its latest thread id, and the thread Enter opens.
+- A thread moved with `/move` or `baton move` stores the new directory's repository identity root as its project root, so its project row follows the thread.
 - The default limit is 20 projects and the accepted range is 1 to 200. A project already in the list still counts threads after the cap, while a new project beyond the cap is omitted.
 - `/projects` opens the same list as a picker. Up and Down select, Enter opens the latest thread in the selected project, and Esc closes.
 - The picker names the selected project's setup state: `trust: no setup config`, `trust: invalid setup config`, or `trust: trusted|untrusted | N setup commands`. `t` re-reads the config and opens a confirmation that lists the exact commands and the config digest; Enter re-reads again, refuses if the bytes changed, and only then writes trust with a `tui` audit row. `u` clears trust with its own audit row. A vanished trust-only project closes the picker instead of moving the cursor to another project. A dangling config symlink is reported as invalid, not missing.
@@ -19,6 +20,8 @@
 - `/task` and `/worktree` re-read the source repository config after creating the new checkout. A matching trust digest starts the same background setup report and runs the commands in the new worktree; an untrusted or changed config is skipped with a notice. The audit target remains the source repository root, and the worktree path is a separate payload field.
 - Orchestration resolves the trusted setup once from the source identity root, then runs the same commands in every worker worktree before the implementor hook and provider turn. This covers `/multi --worktrees`, a normal orchestration run, and `baton spawn`. A missing, invalid, or untrusted config is skipped. A trusted command that fails stops only that worker, keeps the worktree for inspection, and never starts its provider turn. Each worker writes its own `project.setup` audit row with actor `local_cli`, the source root as target, and its worktree path in the payload. A cancelled run kills the running setup command, marks that worker cancelled, and records a `cancelled` setup result.
 - The picker header names the thread that Enter opens for the selected row.
+- A project root whose folder no longer exists or is not a directory is marked `missing`: `baton projects` prints `missing` before the root, `--json` carries `"missing": true`, and the `/projects` picker appends `| missing` to the row. An unreadable folder is not treated as missing.
+- A thread whose workspace folder is missing pauses sends in the TUI: Enter keeps the prompt in the composer, names the path with `/move <path>`, and holds the queue drain, queue send, review notes, handoff and harness-command confirms, custom commands, `/orchestrate`, `/multi`, `/retry`, auto-continue, a due limit retry, a rejected steer, and a background question answer. Restoring the folder flips the hint to `workspace folder is back | enter sends your prompt again` and Enter sends the kept prompt; `/move <path>` or switching threads clears the warning.
 - An empty store prints or shows that no project exists yet instead of opening an empty picker.
 - JSON uses schema version 1 and carries `path`, `name`, `threads`, `last_active`, `latest_thread`, and `latest_title` for every project.
 
@@ -48,6 +51,17 @@ cargo test --locked --lib a_dangling_config_symlink_is_invalid_not_missing
 cargo test --locked --lib thread_project_root_is_stored_and_backfilled
 cargo test --locked --lib projects_lists_recent_projects_and_opens_the_latest_thread
 cargo test --locked --test core projects_json_lists_recent_projects_and_limit
+cargo test --locked --test core projects_json_marks_a_missing_root
+cargo test --locked --test core moving_a_thread_to_another_directory_moves_its_project_root
+cargo test --locked --lib projects_picker_marks_a_missing_root
+cargo test --locked --lib missing_workspace_pauses_enter_and_keeps_the_prompt
+cargo test --locked --lib a_restored_workspace_lets_enter_send_again
+cargo test --locked --lib a_missing_workspace_keeps_the_queue_on_turn_finish
+cargo test --locked --lib a_missing_workspace_holds_a_due_limit_resume_until_the_folder_is_back
+cargo test --locked --lib a_rejected_steer_is_queued_when_the_workspace_folder_is_missing
+cargo test --locked --lib move_command_clears_a_missing_workspace_warning
+cargo test --locked --lib switching_threads_clears_a_missing_workspace_warning
+cargo test --locked --lib a_missing_workspace_holds_the_orchestrate_command_in_the_composer
 cargo test --locked --test core project_add_registers_a_directory_and_projects_json_lists_it
 cargo test --locked --test core project_remove_unregisters_a_project_and_keeps_threads
 cargo test --locked --lib project_config::tests
@@ -64,6 +78,7 @@ cargo test --locked --lib task_from_a_linked_worktree_uses_the_source_trust_root
 cargo test --locked --test core project_setup_runs_only_after_trust_and_records_an_audit_row
 cargo test --locked --test core project_setup_reports_a_failed_command_and_audits_it
 bash local_docs/verification/project-setup-state-machine/run.sh
+bash local_docs/verification/workspace-recovery-state-machine/run.sh
 bash local_docs/verification/setup-cancel-state-machine/run.sh
 cargo test --locked --lib registered_projects_upsert_and_list_by_recent_open
 cargo test --locked --lib remove_project_is_idempotent_and_leaves_threads_alone
@@ -81,6 +96,13 @@ uv run --no-project python .agents/skills/verify-baton/scripts/slash_sweep.py \
 The sweep includes `/projects` and requires the picker header and the `enter opens:` line.
 
 ```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/workspace_recovery_probe.py \
+  --binary target/debug/baton
+```
+
+The workspace recovery probe runs a fake Codex app server against a throwaway folder. It sends a normal prompt, deletes the folder, proves Enter pauses the send with the prompt still in the composer and no new turn recorded, restores the folder and checks the ready-to-send hint and the kept prompt sending, deletes the folder again, recovers with `/move`, checks the moved turn's cwd, and opens `/projects` to verify the `| missing` marker. It also checks `baton projects --json` and the plain `baton projects` output for the missing flag.
+
+```sh
 python3 .agents/skills/verify-baton/scripts/socket_trust_probe.py --binary target/debug/baton
 python3 .agents/skills/verify-baton/scripts/trust_queue_probe.py --binary target/debug/baton
 ```
@@ -95,3 +117,4 @@ The socket probe proves a default grant is refused by `--trust`, then queues, de
 - Archived threads still count as project activity, so a project with only archived threads remains listed.
 - A thread whose working directory is not a git repository is its own project and uses the stored path unchanged.
 - Project names can collide. The path disambiguates them.
+- A folder this process cannot read is not reported as missing; the provider reports the permission error. Only a deleted path or a non-directory root is marked missing.

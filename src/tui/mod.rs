@@ -3043,6 +3043,10 @@ pub struct TuiState {
     /// The latest request's input plus cache tokens for each thread, so the
     /// composer can warn before a turn reaches the reported window.
     context_used: std::collections::HashMap<String, i64>,
+    /// A send this thread paused because its workspace folder is gone. The
+    /// prompt stays in the composer until the folder is back or `/move`
+    /// rekeys the thread.
+    workspace_warning: Option<WorkspaceWarning>,
     /// Percentage of the transcript area the primary pane keeps when the
     /// secondary pane is open. Clamped to 20 through 80.
     secondary_split: u16,
@@ -3624,6 +3628,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         pane_drag: std::cell::Cell::new(None),
         context_windows: std::collections::HashMap::new(),
         context_used: std::collections::HashMap::new(),
+        workspace_warning: None,
         secondary_split: 50,
         secondary_history: Vec::new(),
         secondary_diff: None,
@@ -3984,7 +3989,15 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
                         state.goal_status,
                     );
                 }
-                dispatch_message(&mut state, &store, &engine_command_sender, prompt, false);
+                if !dispatch_message(
+                    &mut state,
+                    &store,
+                    &engine_command_sender,
+                    prompt.clone(),
+                    false,
+                ) {
+                    state.set_input(prompt);
+                }
             }
         }
     }
@@ -4389,6 +4402,9 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
             TuiWait::Event(Some(Err(error))) => return Err(error.into()),
             TuiWait::Event(None) => std::thread::sleep(interval),
             TuiWait::Output | TuiWait::Timeout => {}
+        }
+        if refresh_workspace_warning(&mut state) {
+            redraw = true;
         }
         if state.trust_requests_checked_at.elapsed() >= TRUST_REQUEST_POLL_INTERVAL {
             state.trust_requests_checked_at = Instant::now();
@@ -6127,23 +6143,32 @@ fn apply_engine_event(
                     ));
                 }
             } else if ok && !had_queued_work {
-                let next = store
-                    .lock()
-                    .unwrap()
-                    .pop_queued_message(&state.thread.id)
-                    .unwrap_or(None);
-                if let Some(next) = next {
-                    state.queued_messages = store
+                if !state.queued_messages.is_empty() && workspace_send_blocked(state) {
+                    let waiting = state.queued_messages.len();
+                    let prefix = state.notice.take();
+                    state.notice = Some(join_notices(
+                        prefix,
+                        format!("{waiting} queued message(s) kept; press enter to send"),
+                    ));
+                } else {
+                    let next = store
                         .lock()
                         .unwrap()
-                        .list_queued_messages(&state.thread.id)
-                        .unwrap_or_default();
-                    let remaining = state.queued_messages.len();
-                    let preview: String = next.chars().take(60).collect();
-                    state.notice = Some(format!(
-                        "sending queued message ({remaining} remaining): {preview}"
-                    ));
-                    submit(state, store, engine_command_sender, next);
+                        .pop_queued_message(&state.thread.id)
+                        .unwrap_or(None);
+                    if let Some(next) = next {
+                        state.queued_messages = store
+                            .lock()
+                            .unwrap()
+                            .list_queued_messages(&state.thread.id)
+                            .unwrap_or_default();
+                        let remaining = state.queued_messages.len();
+                        let preview: String = next.chars().take(60).collect();
+                        state.notice = Some(format!(
+                            "sending queued message ({remaining} remaining): {preview}"
+                        ));
+                        submit(state, store, engine_command_sender, next);
+                    }
                 }
             } else if !state.queued_messages.is_empty() {
                 let waiting = state.queued_messages.len();
@@ -6561,6 +6586,16 @@ fn apply_engine_event(
                     state.notice = Some(format!(
                         "steer not delivered ({reason}); queued after the stop ({} waiting)",
                         state.queued_messages.len()
+                    ));
+                } else if workspace_send_blocked(state) {
+                    enqueue_message(state, store, text);
+                    let prefix = state.notice.take();
+                    state.notice = Some(join_notices(
+                        prefix,
+                        format!(
+                            "steer not delivered ({reason}); queued ({} waiting)",
+                            state.queued_messages.len()
+                        ),
                     ));
                 } else {
                     // The turn ended before the harness took the steer. Run it
@@ -8873,6 +8908,13 @@ fn background_queue_advance(
         ));
         return;
     }
+    if crate::projects::workspace_folder(std::path::Path::new(&thread.cwd)).is_missing() {
+        state.notice = Some(format!(
+            "queued message kept for {title}: workspace folder missing: {}",
+            thread.cwd
+        ));
+        return;
+    }
     let next = store
         .lock()
         .unwrap()
@@ -9764,6 +9806,13 @@ fn restore_context(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread:
 }
 
 fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread: ThreadRow) {
+    if state
+        .workspace_warning
+        .as_ref()
+        .is_some_and(|warning| warning.thread_id != thread.id)
+    {
+        state.workspace_warning = None;
+    }
     record_view_visit(state, &thread.id);
     state.file_preview = None;
     state.file_preview_scroll_max.set(0);
@@ -14250,6 +14299,13 @@ fn activate_thread(
     thread: ThreadRow,
     unarchive: bool,
 ) {
+    if state
+        .workspace_warning
+        .as_ref()
+        .is_some_and(|warning| warning.thread_id != thread.id)
+    {
+        state.workspace_warning = None;
+    }
     record_view_visit(state, &thread.id);
     state.file_preview = None;
     state.transcript_select.set(None);
@@ -22515,6 +22571,9 @@ fn handle_key(
                 state.overlay = Overlay::HandoffPreview { pending };
             }
             KeyCode::Enter => {
+                if workspace_send_blocked(state) {
+                    return;
+                }
                 state.overlay = Overlay::None;
                 dispatch_submit(
                     state,
@@ -22529,6 +22588,9 @@ fn handle_key(
                 );
             }
             KeyCode::Char('n') | KeyCode::Char('N') => {
+                if workspace_send_blocked(state) {
+                    return;
+                }
                 state.overlay = Overlay::None;
                 state.notice = Some("sending without a handoff".into());
                 dispatch_submit(
@@ -22606,6 +22668,9 @@ fn handle_key(
         },
         Overlay::HarnessCommandConfirm { text } => match key.code {
             KeyCode::Enter => {
+                if workspace_send_blocked(state) {
+                    return;
+                }
                 let command = text.split_whitespace().next().unwrap_or("/").to_string();
                 state.notice = Some(format!("sent {command} to the active harness"));
                 submit(state, store, engine_command_sender, text);
@@ -24723,6 +24788,9 @@ fn send_queued_item(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     index: usize,
 ) -> bool {
+    if workspace_send_blocked(state) {
+        return false;
+    }
     let taken = store
         .lock()
         .unwrap()
@@ -25527,7 +25595,7 @@ fn dispatch_message(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     text: String,
     allow_commands: bool,
-) {
+) -> bool {
     dispatch_message_with_drain(
         state,
         store,
@@ -25535,9 +25603,11 @@ fn dispatch_message(
         text,
         allow_commands,
         false,
-    );
+    )
 }
 
+/// Dispatches one composer message. Returns false only when the workspace send
+/// gate paused it, so the caller keeps the text instead of dropping it.
 fn dispatch_message_with_drain(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -25545,8 +25615,12 @@ fn dispatch_message_with_drain(
     text: String,
     allow_commands: bool,
     drain_queued: bool,
-) {
+) -> bool {
     let mut text = text;
+    let command = allow_commands && text.starts_with('/');
+    if !command && !text.starts_with('!') && workspace_send_blocked(state) {
+        return false;
+    }
     if allow_commands
         && (!state.pending_images.is_empty() || !state.pending_files.is_empty())
         && !text.starts_with('/')
@@ -25554,11 +25628,11 @@ fn dispatch_message_with_drain(
     {
         if !state.pending_images.is_empty() && !image_attachments_allowed(state) {
             state.notice = Some(IMAGE_ATTACHMENT_SUPPORT.into());
-            return;
+            return true;
         }
         if !state.pending_files.is_empty() && !file_attachments_allowed(state) {
             state.notice = Some(FILE_ATTACHMENT_SUPPORT.into());
-            return;
+            return true;
         }
         let mut marked = text.trim_end().to_string();
         for path in state.pending_images.drain(..) {
@@ -25576,7 +25650,7 @@ fn dispatch_message_with_drain(
     }
     if let Some(command) = text.strip_prefix('!') {
         run_shell_command(state, command.trim().to_string());
-        return;
+        return true;
     }
     if allow_commands && text.starts_with('/') {
         handle_command(state, store, engine_command_sender, &text);
@@ -25598,7 +25672,7 @@ fn dispatch_message_with_drain(
                 text,
             });
             state.notice = Some("steering the current turn...".into());
-            return;
+            return true;
         }
         if state.orchestration_pending {
             remember_prompt(state, store, &text);
@@ -25607,18 +25681,18 @@ fn dispatch_message_with_drain(
                 "queued; press enter after the orchestration finishes ({} waiting)",
                 state.queued_messages.len()
             ));
-            return;
+            return true;
         }
         if orchestrate::is_conversational_greeting(&text) {
             submit_with_drain(state, store, engine_command_sender, text, drain_queued);
-            return;
+            return true;
         }
         if crate::worktree::repo_root(std::path::Path::new(&state.thread.cwd)).is_err() {
             state.notice = Some(
                 "orchestrate needs a git repository; this prompt runs on a single harness".into(),
             );
             submit_with_drain(state, store, engine_command_sender, text, drain_queued);
-            return;
+            return true;
         }
         remember_prompt(state, store, &text);
         let text = if let Some(goal) = &state.goal {
@@ -25645,6 +25719,7 @@ fn dispatch_message_with_drain(
     } else {
         submit_with_drain(state, store, engine_command_sender, text, drain_queued);
     }
+    true
 }
 
 fn parse_queue_index(raw: Option<&String>, len: usize) -> Option<usize> {
@@ -26001,6 +26076,10 @@ fn handle_review_key(
             if review.notes.is_empty() {
                 state.notice =
                     Some("no review notes to send yet; press n on a changed line".into());
+                state.review = Some(review);
+                return;
+            }
+            if workspace_send_blocked(state) {
                 state.review = Some(review);
                 return;
             }
@@ -26517,6 +26596,9 @@ fn handle_composer_key_inner(
                         Some("wait for the current work to finish before sending the queue".into());
                     return;
                 }
+                if workspace_send_blocked(state) {
+                    return;
+                }
                 let next = store
                     .lock()
                     .unwrap()
@@ -26531,6 +26613,9 @@ fn handle_composer_key_inner(
                     .list_queued_messages(&state.thread.id)
                     .unwrap_or_default();
                 dispatch_message_with_drain(state, store, engine_command_sender, next, false, true);
+                return;
+            }
+            if !text.starts_with('/') && !text.starts_with('!') && workspace_send_blocked(state) {
                 return;
             }
             state.set_input(String::new());
@@ -26900,6 +26985,9 @@ fn submit_with_drain(
     text: String,
     drain_queued: bool,
 ) {
+    if workspace_send_blocked(state) {
+        return;
+    }
     let text = if let Some(goal) = &state.goal {
         if state.goal_status.is_active() {
             format!("{}{text}", crate::skill_dispatch::goal_prefix(goal))
@@ -27050,6 +27138,9 @@ fn dispatch_submit(
     text: String,
     options: SubmitOptions,
 ) -> bool {
+    if workspace_send_blocked(state) {
+        return false;
+    }
     // Any real submission, including a manual retry, replaces a queued limit
     // retry for this thread.
     state
@@ -27110,6 +27201,12 @@ fn retry_blocked_reason(
     state: &TuiState,
     store: &Arc<Mutex<BatonStore>>,
 ) -> std::result::Result<Option<String>, String> {
+    if crate::projects::workspace_folder(std::path::Path::new(&state.thread.cwd)).is_missing() {
+        return Ok(Some(format!(
+            "workspace folder missing: {} | restore it or /move <path>",
+            state.thread.cwd
+        )));
+    }
     if state.running {
         return Ok(Some(
             "wait for the current work to finish before retrying".into(),
@@ -27574,6 +27671,9 @@ fn fire_due_limit_resume(
         });
         return true;
     }
+    if crate::projects::workspace_folder(std::path::Path::new(&thread.cwd)).is_missing() {
+        return false;
+    }
     let active = thread.id == state.thread.id;
     if active && (state.running || !state.queued_messages.is_empty()) {
         return false;
@@ -27678,6 +27778,13 @@ fn auto_continue_interrupted_turn(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
 ) {
     if state.client_refusal.is_some() {
+        return;
+    }
+    if crate::projects::workspace_folder(std::path::Path::new(&state.thread.cwd)).is_missing() {
+        state.notice = Some(format!(
+            "auto-continue paused: workspace folder missing: {} | restore it and reopen",
+            state.thread.cwd
+        ));
         return;
     }
     let thread_id = state.thread.id.clone();
@@ -28114,6 +28221,7 @@ fn switch_thread_worktree(
             .map_err(|error| format!("cannot switch worktree: {error}"))?;
     }
     state.thread.cwd = cwd.clone();
+    clear_workspace_warning(state);
     state.branch_label = state.branch_label_cache.label(&entry.path);
     clear_diff_views(state);
     state.shell_output = None;
@@ -29048,6 +29156,10 @@ fn handle_command(
                     return;
                 }
             };
+            if workspace_send_blocked(state) {
+                state.set_input(raw.to_string());
+                return;
+            }
             if parsed.worktrees {
                 if let Err(error) =
                     crate::worktree::repo_root(std::path::Path::new(&state.thread.cwd))
@@ -29172,6 +29284,10 @@ fn handle_command(
             }
             match parse_orchestrate_args(&args) {
                 Ok(parsed) => {
+                    if workspace_send_blocked(state) {
+                        state.set_input(raw.to_string());
+                        return;
+                    }
                     if parsed.plan_only {
                         request_orchestration_preview(
                             state,
@@ -29569,6 +29685,9 @@ fn handle_command(
                     }
                 }
                 "send" => {
+                    if workspace_send_blocked(state) {
+                        return;
+                    }
                     let Some(index) = parse_queue_index(args.get(1), state.queued_messages.len()) else {
                         state.notice = Some(format!(
                             "usage: /queue send <1-{}>",
@@ -31782,6 +31901,8 @@ fn handle_command(
                     .replace("{{cwd}}", &state.thread.cwd);
                 if let Some(command) = expanded.strip_prefix('!') {
                     run_shell_command(state, command.trim().to_string());
+                } else if workspace_send_blocked(state) {
+                    state.set_input(raw.to_string());
                 } else {
                     submit(state, store, engine_command_sender, expanded);
                 }
@@ -34295,6 +34416,10 @@ fn apply_thread_move(
 ) {
     let previous_cwd = state.thread.cwd.clone();
     state.thread.cwd = cwd.clone();
+    state.thread.project_root = crate::worktree::project_identity_root(std::path::Path::new(&cwd))
+        .map(|path| path.to_string_lossy().to_string())
+        .or_else(|| std::path::Path::new(&cwd).is_dir().then(|| cwd.clone()));
+    clear_workspace_warning(state);
     let terminal_note = terminal_follow_note(restart_terminal_for_cwd(
         state,
         std::path::Path::new(&previous_cwd),
@@ -46030,9 +46155,10 @@ fn draw_projects_picker(
         let name = crate::sanitize::sanitize_single_line(&project.name);
         let root = crate::sanitize::sanitize_single_line(&project.root);
         let cursor = if index == selected { "❯" } else { " " };
+        let missing = if project.missing { " | missing" } else { "" };
         lines.push(Line::styled(
             format!(
-                "{cursor} {name} | {} threads | {} | {root}",
+                "{cursor} {name} | {} threads | {} | {root}{missing}",
                 project.threads,
                 crate::schedule::local_stamp(&project.last_active)
             ),
@@ -47607,6 +47733,13 @@ fn submit_question_follow_up(
             }
         }
     };
+    if crate::projects::workspace_folder(std::path::Path::new(&thread.cwd)).is_missing() {
+        state.notice = Some(format!(
+            "send paused: workspace folder missing: {} | restore it and answer again",
+            thread.cwd
+        ));
+        return false;
+    }
     let prefix = follow_up_goal_prefix(thread.goal.as_deref(), thread.goal_status);
     prompt.provider_text = format!("{prefix}{}", prompt.provider_text);
     prompt.display_text = format!("{prefix}{}", prompt.display_text);
@@ -48714,6 +48847,93 @@ fn tab_switch_hint(state: &TuiState) -> &'static str {
     }
 }
 
+/// A paused send: the thread's workspace folder cannot hold a turn. Cleared
+/// when a later send finds the folder again or `/move` rekeys the thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceWarning {
+    thread_id: String,
+    path: String,
+    missing: bool,
+}
+
+fn workspace_missing_label(folder: crate::projects::WorkspaceFolder) -> &'static str {
+    if folder == crate::projects::WorkspaceFolder::NotADirectory {
+        "workspace path is not a folder"
+    } else {
+        "workspace folder missing"
+    }
+}
+
+/// The workspace send gate: a missing or non-directory folder pauses the send
+/// before it reaches the engine and keeps the prompt in the composer. Returns
+/// true when the send must not proceed.
+fn workspace_send_blocked(state: &mut TuiState) -> bool {
+    let folder = crate::projects::workspace_folder(std::path::Path::new(&state.thread.cwd));
+    if !folder.is_missing() {
+        clear_workspace_warning(state);
+        return false;
+    }
+    state.workspace_warning = Some(WorkspaceWarning {
+        thread_id: state.thread.id.clone(),
+        path: state.thread.cwd.clone(),
+        missing: true,
+    });
+    state.notice = Some(format!(
+        "send paused: {}: {} | restore it and press enter, or /move <path> to use another folder",
+        workspace_missing_label(folder),
+        state.thread.cwd
+    ));
+    true
+}
+
+fn clear_workspace_warning(state: &mut TuiState) {
+    if state
+        .workspace_warning
+        .as_ref()
+        .is_some_and(|warning| warning.thread_id == state.thread.id)
+    {
+        state.workspace_warning = None;
+    }
+}
+
+/// Rechecks the paused folder while idle, so the composer hint flips between
+/// missing and back without a keypress or another event. Returns true when
+/// the observed state changed and the frame should repaint.
+fn refresh_workspace_warning(state: &mut TuiState) -> bool {
+    let Some(warning) = state.workspace_warning.as_mut() else {
+        return false;
+    };
+    if warning.thread_id != state.thread.id {
+        return false;
+    }
+    let missing =
+        crate::projects::workspace_folder(std::path::Path::new(&warning.path)).is_missing();
+    if warning.missing == missing {
+        return false;
+    }
+    warning.missing = missing;
+    true
+}
+
+/// The composer hint for a paused send. The folder is checked live, so a
+/// restored folder reads as ready before Enter runs the gate again.
+fn workspace_warning_hint(state: &TuiState) -> Option<String> {
+    let warning = state.workspace_warning.as_ref()?;
+    if warning.thread_id != state.thread.id {
+        return None;
+    }
+    let folder = crate::projects::workspace_folder(std::path::Path::new(&state.thread.cwd));
+    if folder.is_missing() {
+        Some(format!(
+            "{}: {} | restore it and press enter, or /move <path>",
+            workspace_missing_label(folder),
+            warning.path
+        ))
+    } else {
+        Some("workspace folder is back | enter sends your prompt again".to_string())
+    }
+}
+
 fn context_warning(state: &TuiState) -> Option<String> {
     let window = *state.context_windows.get(&state.thread.id)?;
     if window <= 0 {
@@ -48808,6 +49028,8 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         // Put the action first, so a narrow composer never wraps the keys
         // behind the syntax.
         Some(format!("{suffix}; /{}", usage_display(usage)))
+    } else if let Some(hint) = workspace_warning_hint(state) {
+        Some(hint)
     } else {
         context_warning(state)
     }
@@ -51771,6 +51993,7 @@ mod tests {
             pane_drag: std::cell::Cell::new(None),
             context_windows: std::collections::HashMap::new(),
             context_used: std::collections::HashMap::new(),
+            workspace_warning: None,
             secondary_split: 50,
             secondary_history: Vec::new(),
             secondary_diff: None,
@@ -86919,6 +87142,324 @@ exit 1
     }
 
     #[test]
+    fn missing_workspace_pauses_enter_and_keeps_the_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().to_string_lossy().to_string();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("ship the fix".to_string());
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(
+            receiver.try_recv().is_err(),
+            "a missing folder pauses the send"
+        );
+        assert_eq!(state.input, "ship the fix");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("workspace folder missing"), "{notice}");
+        assert!(notice.contains(&root), "{notice}");
+        assert!(notice.contains("/move <path>"), "{notice}");
+        assert_eq!(
+            workspace_warning_hint(&state).as_deref(),
+            Some(
+                format!(
+                    "workspace folder missing: {root} | restore it and press enter, or /move <path>"
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_restored_workspace_lets_enter_send_again() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("ship the fix".to_string());
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        assert!(state.workspace_warning.is_some());
+
+        std::fs::create_dir_all(home.path()).unwrap();
+        assert_eq!(
+            workspace_warning_hint(&state).as_deref(),
+            Some("workspace folder is back | enter sends your prompt again")
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match receiver.try_recv().expect("the restored folder sends") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "ship the fix"),
+            _ => panic!("expected a submit command"),
+        }
+        assert_eq!(state.input, "");
+        assert!(state.workspace_warning.is_none());
+        assert!(workspace_warning_hint(&state).is_none());
+    }
+
+    #[test]
+    fn restoring_the_folder_notifies_the_idle_loop() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("ship the fix".to_string());
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(state.workspace_warning.is_some());
+        assert!(
+            !refresh_workspace_warning(&mut state),
+            "no change while missing"
+        );
+
+        std::fs::create_dir_all(home.path()).unwrap();
+        assert!(refresh_workspace_warning(&mut state), "restore repaints");
+        assert!(!refresh_workspace_warning(&mut state), "only once");
+        assert_eq!(
+            workspace_warning_hint(&state).as_deref(),
+            Some("workspace folder is back | enter sends your prompt again")
+        );
+    }
+
+    #[test]
+    fn a_missing_workspace_keeps_the_queue_on_turn_finish() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        enqueue_message(&mut state, &store, "queued prompt".into());
+        let thread_id = state.thread.id.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        std::fs::remove_dir_all(home.path()).unwrap();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+
+        assert!(receiver.try_recv().is_err(), "the queued prompt is held");
+        assert_eq!(state.queued_messages, vec!["queued prompt".to_string()]);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&thread_id)
+                .unwrap(),
+            vec!["queued prompt".to_string()]
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("1 queued message(s) kept"),
+            "{:?}",
+            state.notice
+        );
+        assert!(state.workspace_warning.is_some());
+    }
+
+    #[test]
+    fn a_missing_workspace_holds_a_due_limit_resume_until_the_folder_is_back() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
+        let reset = chrono::Utc::now().timestamp() - 1;
+        state.pending_resumes.push(PendingResume {
+            thread_id: state.thread.id.clone(),
+            provider: state.thread.provider_key.clone(),
+            prompt: "continue me".to_string(),
+            turn: 1,
+            due_at: reset,
+            reset_stamp: reset,
+        });
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        assert!(!fire_due_limit_resume(&mut state, &store, &sender));
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(state.pending_resumes.len(), 1, "the resume is kept");
+
+        std::fs::create_dir_all(home.path()).unwrap();
+        assert!(fire_due_limit_resume(&mut state, &store, &sender));
+        match receiver
+            .try_recv()
+            .expect("the resume fires once the folder is back")
+        {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "continue me"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn a_rejected_steer_is_queued_when_the_workspace_folder_is_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        std::fs::remove_dir_all(home.path()).unwrap();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::SteerRejected {
+                thread_id,
+                text: "redirect".into(),
+                reason: "the turn ended before the harness took the message".into(),
+            },
+            &sender,
+        );
+
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(state.queued_messages, vec!["redirect".to_string()]);
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("queued"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn move_command_clears_a_missing_workspace_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("ship it".to_string());
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(receiver.try_recv().is_err());
+        assert!(state.workspace_warning.is_some());
+
+        handle_command(&mut state, &store, &sender, &format!("/move {target_path}"));
+
+        assert_eq!(state.thread.cwd, target_path);
+        assert_eq!(
+            state.thread.project_root.as_deref(),
+            Some(target_path.as_str())
+        );
+        assert!(state.workspace_warning.is_none());
+        assert!(workspace_warning_hint(&state).is_none());
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("moved"),
+            "{:?}",
+            state.notice
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match receiver
+            .try_recv()
+            .expect("the kept prompt sends in the new folder")
+        {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "ship it"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn switching_threads_clears_a_missing_workspace_warning() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        assert_eq!(state.thread.id, first);
+        state.set_input("ship it".to_string());
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(state.workspace_warning.is_some());
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('2'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+        assert!(state.workspace_warning.is_none());
+        assert!(workspace_warning_hint(&state).is_none());
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('1'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, first);
+        assert!(state.workspace_warning.is_none());
+    }
+
+    #[test]
+    fn a_missing_workspace_holds_the_orchestrate_command_in_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        std::fs::remove_dir_all(home.path()).unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            "/orchestrate build the feature",
+        );
+
+        assert!(!state.orchestration_pending);
+        assert_eq!(state.input, "/orchestrate build the feature");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("workspace folder missing"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn projects_picker_marks_a_missing_root() {
+        let gone = tempfile::tempdir().unwrap();
+        let gone_root = gone.path().to_path_buf();
+        drop(gone);
+        let row = crate::projects::ProjectRow {
+            root: gone_root.to_string_lossy().to_string(),
+            name: "gone".into(),
+            threads: 1,
+            last_active: String::new(),
+            latest_thread: None,
+            latest_title: None,
+            config: crate::projects::ProjectConfigSummary::Missing,
+            trusted: false,
+            missing: true,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(160, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_projects_picker(frame, frame.area(), &[row], 0))
+            .unwrap();
+        let screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("| missing"), "{screen}");
+    }
+
+    #[test]
     fn logout_during_a_running_turn_asks_for_confirmation() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -94316,6 +94857,7 @@ exit 1
             latest_title: None,
             config: crate::projects::ProjectConfigSummary::Missing,
             trusted: false,
+            missing: false,
         };
         state.overlay = Overlay::ProjectsPicker {
             selected: 0,

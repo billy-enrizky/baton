@@ -168,6 +168,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Interactive API credential recipes | `scripts/auth_api_probe.py` | zero, drives the real picker and checks `config.json` |
 | Per-harness usage guidance in `/limits` | `scripts/limits_guidance_probe.py` | zero, fake Grok binary and an isolated home |
 | Thread move and session clear | `scripts/move_probe.py` | zero, seeded store and the real TUI |
+| Missing workspace recovery | `scripts/workspace_recovery_probe.py` | zero, fake Codex app server and the real TUI; a deleted folder pauses Enter with the prompt kept and no turn recorded, the restored folder sends the kept prompt, `/move` recovers, `/projects` marks the missing root, and `baton projects` text and JSON carry the missing flag |
 | Managed policy locked settings | `scripts/policy_settings_probe.py` | zero, drives `/settings` and `/status` under a policy |
 | Managed auto-memory policy and Claude turn environment | `scripts/memory_policy_probe.py`, `scripts/memory_policy_turn_probe.py` | zero, drives `/memory` and a fake Claude turn |
 | Claude `@` imports in `/memory` | `scripts/memory_import_probe.py` | zero, drives `/memory` with a project `CLAUDE.md` that imports `AGENTS.md` and an external `../outside.md`, and checks the external marker |

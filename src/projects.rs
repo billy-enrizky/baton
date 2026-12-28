@@ -10,6 +10,40 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
 
+/// What a thread's workspace folder looks like on disk right now. A deleted
+/// folder, a path that is not a directory, or a drive that is gone cannot
+/// hold a turn and pauses sending for recovery. A folder this process cannot
+/// read is left to the provider's own error, matching T3's unreachable-folder
+/// rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceFolder {
+    Ready,
+    Missing,
+    NotADirectory,
+    Unreadable,
+}
+
+impl WorkspaceFolder {
+    pub fn is_missing(self) -> bool {
+        matches!(
+            self,
+            WorkspaceFolder::Missing | WorkspaceFolder::NotADirectory
+        )
+    }
+}
+
+pub fn workspace_folder(path: &Path) -> WorkspaceFolder {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => WorkspaceFolder::Ready,
+        Ok(_) => WorkspaceFolder::NotADirectory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WorkspaceFolder::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            WorkspaceFolder::NotADirectory
+        }
+        Err(_) => WorkspaceFolder::Unreadable,
+    }
+}
+
 /// Resolves a directory to the root a project registration should store. A
 /// linked worktree resolves to the main repository root; a directory outside
 /// Git stays itself.
@@ -222,6 +256,7 @@ pub struct ProjectRow {
     pub latest_title: Option<String>,
     pub config: ProjectConfigSummary,
     pub trusted: bool,
+    pub missing: bool,
 }
 
 /// Groups every stored thread under its repository identity root and merges
@@ -251,6 +286,7 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
             latest_title: None,
             config: ProjectConfigSummary::Missing,
             trusted: false,
+            missing: false,
         });
         entry.threads += 1;
         if entry.latest_thread.is_none() {
@@ -277,6 +313,7 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
                 latest_title: None,
                 config: ProjectConfigSummary::Missing,
                 trusted: false,
+                missing: false,
             },
         );
     }
@@ -298,6 +335,7 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
                 latest_title: None,
                 config: ProjectConfigSummary::Missing,
                 trusted: false,
+                missing: false,
             },
         );
     }
@@ -311,6 +349,7 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
     });
     rows.truncate(limit);
     for row in &mut rows {
+        row.missing = workspace_folder(std::path::Path::new(&row.root)).is_missing();
         let path = crate::project_config::config_path(std::path::Path::new(&row.root));
         match crate::project_config::read_trust(std::path::Path::new(&row.root)) {
             Ok(Some(trust)) => {
@@ -491,6 +530,35 @@ mod tests {
             rows[0].last_active.as_str() > "2026-01-01T00:00:00.000Z",
             "the newer thread activity wins"
         );
+    }
+
+    #[test]
+    fn a_missing_or_file_project_root_is_marked_missing() {
+        let store = BatonStore::memory().unwrap();
+        let present = tempfile::tempdir().unwrap();
+        let gone = tempfile::tempdir().unwrap();
+        let gone_path = gone.path().to_path_buf();
+        drop(gone);
+        let holder = tempfile::tempdir().unwrap();
+        let file_path = holder.path().join("notes.txt");
+        std::fs::write(&file_path, "not a folder\n").unwrap();
+
+        thread(&store, "present", present.path());
+        thread(&store, "gone", &gone_path);
+        thread(&store, "file", &file_path);
+
+        let rows = list(&store, 10).unwrap();
+        let row = |root: &Path| {
+            rows.iter()
+                .find(|row| row.root == root.to_string_lossy())
+                .unwrap_or_else(|| panic!("no row for {}", root.display()))
+        };
+        assert_eq!(workspace_folder(present.path()), WorkspaceFolder::Ready);
+        assert!(!row(present.path()).missing);
+        assert_eq!(workspace_folder(&gone_path), WorkspaceFolder::Missing);
+        assert!(row(&gone_path).missing);
+        assert_eq!(workspace_folder(&file_path), WorkspaceFolder::NotADirectory);
+        assert!(row(&file_path).missing);
     }
 
     #[cfg(unix)]

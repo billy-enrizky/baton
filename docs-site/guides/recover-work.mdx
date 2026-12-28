@@ -10,6 +10,12 @@ A turn can fail, a harness can crash, or you can want an earlier state back. Bat
 
 Every TUI and `baton serve` launch appends a start line to `BATON_HOME/logs/baton.log`, and a panic appends its message and location. The file rotates at 4 MiB and keeps two older files. `/status` names the path, so you can attach the log to a bug report. The log never contains your prompt or arguments.
 
+## Recover a missing workspace folder
+
+If a thread's folder was deleted, renamed, or replaced by a file, Baton pauses the next send instead of failing the turn. The prompt stays in the composer and the notice names the path with `/move <path>`.
+
+Restore the folder at the same path and press Enter again, or run `/move <path>` to point the thread at another directory. `/projects` marks a missing project root with `| missing`, and both `baton projects` and `baton projects --json` report the missing flag.
+
 ## Retry a failed turn
 
 ```text

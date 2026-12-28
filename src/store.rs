@@ -4515,9 +4515,12 @@ impl BatonStore {
     /// the old working tree, so it must not survive the move.
     pub fn move_thread_cwd(&self, id: &str, cwd: &str) -> Result<usize> {
         let write = self.write()?;
+        let project_root = crate::worktree::project_identity_root(Path::new(cwd))
+            .map(|path| path.to_string_lossy().to_string())
+            .or_else(|| Path::new(cwd).is_dir().then(|| cwd.to_string()));
         let changed = write.execute(
-            "UPDATE threads SET cwd = ?, updated_at = ? WHERE id = ?",
-            params![cwd, now_iso(), id],
+            "UPDATE threads SET cwd = ?, project_root = ?, updated_at = ? WHERE id = ?",
+            params![cwd, project_root, now_iso(), id],
         )?;
         if changed == 0 {
             anyhow::bail!("thread {id} not found");

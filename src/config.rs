@@ -1532,6 +1532,14 @@ pub struct BatonConfigFile {
     /// startup, and `light` or `dark` forces one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Which key sends a composer prompt: `enter`, `ctrl-enter`, `shift-enter`,
+    /// or `ctrl-enter-multiline`. An absent or unknown value uses `enter`.
+    #[serde(
+        default,
+        rename = "sendShortcut",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub send_shortcut: Option<String>,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
@@ -1870,6 +1878,53 @@ pub fn theme_choice(home: &Path) -> ThemeChoice {
     load_config_file(home)
         .and_then(|file| file.theme)
         .and_then(|value| ThemeChoice::parse(&value))
+        .unwrap_or_default()
+}
+
+/// Which key sends a composer prompt. `Enter` sends on Enter and keeps
+/// Shift+Enter and Alt+Enter for newlines; `CtrlEnter` and `ShiftEnter` send on
+/// that chord and make plain Enter a newline; `CtrlEnterMultiline` also sends
+/// on Enter while the draft is one line and requires the chord once it holds a
+/// newline. The upstream `mod-enter` spellings are accepted as aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SendShortcut {
+    #[default]
+    Enter,
+    CtrlEnter,
+    ShiftEnter,
+    CtrlEnterMultiline,
+}
+
+impl SendShortcut {
+    pub const VALUES: [&'static str; 4] =
+        ["enter", "ctrl-enter", "shift-enter", "ctrl-enter-multiline"];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "enter" => Some(Self::Enter),
+            "ctrl-enter" | "mod-enter" => Some(Self::CtrlEnter),
+            "shift-enter" => Some(Self::ShiftEnter),
+            "ctrl-enter-multiline" | "mod-enter-multiline" => Some(Self::CtrlEnterMultiline),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::CtrlEnter => "ctrl-enter",
+            Self::ShiftEnter => "shift-enter",
+            Self::CtrlEnterMultiline => "ctrl-enter-multiline",
+        }
+    }
+}
+
+/// An unreadable file or an unknown value falls back to `enter` instead of
+/// rejecting the config.
+pub fn send_shortcut(home: &Path) -> SendShortcut {
+    load_config_file(home)
+        .and_then(|file| file.send_shortcut)
+        .and_then(|value| SendShortcut::parse(&value))
         .unwrap_or_default()
 }
 
@@ -3367,6 +3422,32 @@ mod tests {
     }
 
     #[test]
+    fn send_shortcut_reads_the_config_and_falls_back_to_enter() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::Enter);
+        std::fs::write(config_path(home.path()), r#"{"sendShortcut":"ctrl-enter"}"#).unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::CtrlEnter);
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"sendShortcut":"shift-enter"}"#,
+        )
+        .unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::ShiftEnter);
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"sendShortcut":"ctrl-enter-multiline"}"#,
+        )
+        .unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::CtrlEnterMultiline);
+        std::fs::write(config_path(home.path()), r#"{"sendShortcut":"mod-enter"}"#).unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::CtrlEnter);
+        std::fs::write(config_path(home.path()), r#"{"sendShortcut":"bogus"}"#).unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::Enter);
+        std::fs::write(config_path(home.path()), "{not json").unwrap();
+        assert_eq!(send_shortcut(home.path()), SendShortcut::Enter);
+    }
+
+    #[test]
     fn schedule_missed_run_policy_parses_and_falls_back() {
         let home = tempfile::tempdir().unwrap();
         assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
@@ -4733,6 +4814,7 @@ mod tests {
         // so the doc cannot fall behind the struct without a visible failure.
         let sample = BatonConfigFile {
             theme: None,
+            send_shortcut: Some("ctrl-enter".into()),
             notifications: NotificationsConfig {
                 bell: Some(true),
                 extra: BTreeMap::new(),

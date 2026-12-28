@@ -396,7 +396,7 @@ The transcript streams Markdown with reflowed prose, level-aware headings, check
 
 #### 6.5.1 Send and newline
 
-Enter sends. Shift+Enter or Alt+Enter adds a newline. Pasting a multi-line prompt keeps it in the composer.
+Enter sends. Shift+Enter or Alt+Enter adds a newline. Pasting a multi-line prompt keeps it in the composer. The `/settings` send shortcut row, or `"sendShortcut"` in `config.json`, picks `enter` (default), `ctrl-enter`, `shift-enter`, or `ctrl-enter-multiline`: under `ctrl-enter` and `shift-enter` a plain Enter adds a newline and the chord sends, under `ctrl-enter-multiline` a plain Enter sends a one-line draft and adds a newline once the draft contains a line break, Ctrl+Enter sends in every mode, Alt+Enter and Ctrl+Shift+Enter always add a newline, and a plain Enter with the completion list open accepts the highlighted row instead of sending. Composer hints name the active send and newline chords.
 
 #### 6.5.2 Interrupt and exit
 
@@ -445,7 +445,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/logout` | Sign out of a harness with its own logout command; pick one from the list or run `/logout codex`. Antigravity removes its isolated token files. A successful sign-out clears every stored native session for that provider across threads, and other providers keep theirs. This writes no billing mode |
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the goal on every open harness thread in this project; the status bar shows elapsed active time, and new threads inherit the goal |
-| `/settings` | Change the global default session mode, terminal bell, missed-run policy, and theme, and inspect harness settings |
+| `/settings` | Change the global default session mode, send shortcut, terminal bell, missed-run policy, and theme, and inspect harness settings |
 | `/theme` | Choose `auto`, `light`, or `dark`; bare `/theme` opens the settings theme row |
 | `/keymap` | Rebind the global diff, palette, terminal, model, switch, thread, and new-thread keys with a key-capture picker |
 | `/roles` | Inspect the four roles, models, and prompt sources |

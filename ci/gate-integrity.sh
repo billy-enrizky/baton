@@ -73,7 +73,7 @@ if [[ -d .github/workflows ]] && command -v ruby >/dev/null 2>&1; then
     end
     puts problems
     exit(problems.empty? ? 0 : 1)
-  RUBY
+RUBY
   ); then
     fail "GI008 a workflow job runs a repository script before any checkout: $workflows"
   fi

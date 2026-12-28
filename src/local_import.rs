@@ -250,18 +250,24 @@ pub fn import_local_shared(
     Ok(report)
 }
 
-fn discover_skills(cwd: &Path, sources: &LocalSources, report: &mut LocalImportReport) {
+fn discover_skills(
+    home: &Path,
+    cwd: &Path,
+    sources: &LocalSources,
+    report: &mut LocalImportReport,
+) {
     let extras: Vec<(PathBuf, &str)> = sources
         .extra_skill_roots
         .iter()
         .map(|(path, source)| (path.clone(), source.as_str()))
         .collect();
-    let mut skills = sync::scan_skills_from_roots(
+    let mut skills = sync::scan_skills_from_roots_at(
         cwd,
         &sources.claude_skills_root,
         &sources.codex_skills_root,
         &extras,
         &sources.claude_config_dir,
+        Some(home),
     );
     skills.sort_by(|left, right| left.name.cmp(&right.name));
     report.skills_found = skills.len();
@@ -380,7 +386,7 @@ fn discover_settings(cwd: &Path, sources: &LocalSources, report: &mut LocalImpor
 pub fn discover_local_state(home: &Path, cwd: &Path, sources: &LocalSources) -> LocalImportReport {
     let mut report = LocalImportReport::default();
     discover_mcp_servers(home, &sources.mcp_sources, &mut report);
-    discover_skills(cwd, sources, &mut report);
+    discover_skills(home, cwd, sources, &mut report);
     discover_settings(cwd, sources, &mut report);
     report
 }
@@ -437,17 +443,28 @@ pub fn resolve_local_skill(
     name: &str,
     from: &str,
 ) -> Option<PathBuf> {
+    resolve_local_skill_at(None, cwd, sources, name, from)
+}
+
+pub fn resolve_local_skill_at(
+    home: Option<&Path>,
+    cwd: &Path,
+    sources: &LocalSources,
+    name: &str,
+    from: &str,
+) -> Option<PathBuf> {
     let extras: Vec<(PathBuf, &str)> = sources
         .extra_skill_roots
         .iter()
         .map(|(path, source)| (path.clone(), source.as_str()))
         .collect();
-    sync::scan_skills_from_roots(
+    sync::scan_skills_from_roots_at(
         cwd,
         &sources.claude_skills_root,
         &sources.codex_skills_root,
         &extras,
         &sources.claude_config_dir,
+        home,
     )
     .into_iter()
     .find(|skill| skill.name == name && skill.source == from)

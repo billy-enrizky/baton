@@ -3,6 +3,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::types::ProviderId;
 
@@ -2007,6 +2008,78 @@ struct MarketplacePlugin {
     name: String,
     #[serde(default)]
     source: Option<Value>,
+    #[serde(default)]
+    skills: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudePluginManifest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    skills: Option<PluginSkillDirectories>,
+    #[serde(default)]
+    default_enabled: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PluginSkillDirectories {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl ClaudePluginManifest {
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref().filter(|name| !name.is_empty())
+    }
+
+    fn declared_skill_directories(&self) -> Vec<&str> {
+        match self.skills.as_ref() {
+            Some(PluginSkillDirectories::One(value)) => vec![value.as_str()],
+            Some(PluginSkillDirectories::Many(values)) => {
+                values.iter().map(String::as_str).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn default_disabled(&self) -> bool {
+        matches!(self.default_enabled, Some(Value::Bool(false)))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SyncedPlugins {
+    #[serde(default)]
+    plugins: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncedPluginRow {
+    #[serde(rename = "pluginId")]
+    _plugin_id: String,
+    name: String,
+    #[serde(default)]
+    generation: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeAccountConfig {
+    #[serde(default)]
+    oauth_account: Option<ClaudeOauthAccount>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeOauthAccount {
+    #[serde(default)]
+    organization_uuid: Option<String>,
+    #[serde(default)]
+    account_uuid: Option<Value>,
 }
 
 fn read_plugin_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -2197,7 +2270,7 @@ fn choose_plugin_record(
     records: &[InstalledPlugin],
     cwd: Option<&Path>,
     mut workspace: Option<&mut PluginWorkspace>,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, bool)> {
     let mut first = None;
     for record in records {
         if !plugin_record_applies(record, workspace.as_deref_mut()) {
@@ -2209,11 +2282,11 @@ fn choose_plugin_record(
         if first.is_none() {
             first = Some(install_path.clone());
         }
-        if install_path.is_dir() {
-            return Some(install_path);
+        if install_path.exists() {
+            return Some((install_path, true));
         }
     }
-    first
+    first.map(|path| (path, false))
 }
 
 fn contained_relative_path(value: &str) -> Option<PathBuf> {
@@ -2232,11 +2305,34 @@ fn contained_relative_path(value: &str) -> Option<PathBuf> {
     Some(contained)
 }
 
-fn live_plugin_path(
+fn marketplace_entry_skills(entry: &MarketplacePlugin) -> Option<Option<Vec<String>>> {
+    // An entry with a malformed skills list drops out like the CLI's schema
+    // decode, while an absent list keeps the plugin's own skill roots.
+    match entry.skills.as_ref() {
+        None => Some(None),
+        Some(Value::String(value)) => Some(Some(vec![value.clone()])),
+        Some(Value::Array(values)) => {
+            let directories = values
+                .iter()
+                .map(|value| value.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()?;
+            Some(Some(directories))
+        }
+        Some(_) => None,
+    }
+}
+
+fn is_marketplace_root_source(source: &str) -> bool {
+    source
+        .split(['/', '\\'])
+        .all(|segment| segment.is_empty() || segment == ".")
+}
+
+fn live_marketplace_entry(
     marketplaces: &BTreeMap<String, KnownMarketplace>,
     marketplace_name: &str,
     plugin_name: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, Option<Vec<String>>)> {
     let marketplace = marketplaces.get(marketplace_name)?;
     if marketplace.source.as_ref()?.source != "directory" {
         return None;
@@ -2250,65 +2346,578 @@ fn live_plugin_path(
             .join(".claude-plugin")
             .join("marketplace.json"),
     )?;
-    let source = manifest
+    let entry = manifest
         .plugins
         .iter()
-        .find(|plugin| plugin.name == plugin_name)?
-        .source
-        .as_ref()?
-        .as_str()?;
+        .find(|plugin| plugin.name == plugin_name)?;
+    let skills = marketplace_entry_skills(entry)?;
+    let source = entry.source.as_ref()?.as_str()?;
     let relative = contained_relative_path(source)?;
-    Some(install_location.join(relative))
+    let entry_skills = is_marketplace_root_source(source)
+        .then_some(skills)
+        .flatten();
+    Some((install_location.join(relative), entry_skills))
 }
 
-fn collect_plugin_skills(plugin_root: &Path, skills: &mut Vec<DiscoveredSkill>) {
-    let skills_root = plugin_root.join("skills");
-    if skills_root.is_dir() {
-        collect_skill_dirs(&skills_root, "claude", 0, skills);
-    } else if is_skill_dir(plugin_root) {
-        collect_skill_dirs(plugin_root, "claude", 0, skills);
+fn plugin_name_key(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+fn is_account_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            *byte == b'-'
+        } else {
+            byte.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn synced_plugin_directory_name(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|character| match character {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\' | '/' => '_',
+            other => other,
+        })
+        .collect();
+    replaced.trim_end_matches(['.', ' ']).to_string()
+}
+
+fn synced_plugin_generation(generation: Option<&serde_json::Number>) -> Option<u64> {
+    let value = generation?.as_f64()?;
+    if value.is_finite() && value.fract() == 0.0 && value >= 2.0 && value <= u64::MAX as f64 {
+        Some(value as u64)
+    } else {
+        None
     }
 }
 
-fn plugin_skills(
+fn read_claude_plugin_manifest(plugin_root: &Path) -> Option<ClaudePluginManifest> {
+    let manifest = read_plugin_json::<ClaudePluginManifest>(
+        &plugin_root.join(".claude-plugin").join("plugin.json"),
+    )?;
+    if manifest.name.as_deref() == Some("") {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn expand_plugin_home_path(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    #[cfg(windows)]
+    if let Some(rest) = raw.strip_prefix("~\\") {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn claude_account_config_path(settings_dir: &Path, home: &Path) -> PathBuf {
+    let config_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if config_dir.is_some() {
+        return settings_dir.join(".claude.json");
+    }
+    if settings_dir == home.join(".claude").as_path() {
+        return home.join(".claude.json");
+    }
+    settings_dir.join(".claude.json")
+}
+
+fn claude_settings_env_plugin_dirs(settings_dir: &Path, managed: Option<&Path>) -> Option<String> {
+    let mut resolved = None;
+    let mut paths = vec![(settings_dir.join("settings.json"), false)];
+    if let Some(managed) = managed {
+        paths.push((managed.to_path_buf(), true));
+    }
+    for (path, allow_root) in paths {
+        let Some(layer) = crate::harness_config::read_lenient_json(&path, allow_root) else {
+            continue;
+        };
+        let Some(env) = layer.get("env").and_then(Value::as_object) else {
+            continue;
+        };
+        if [
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_PLUGIN_DIRS",
+        ]
+        .iter()
+        .any(|key| env.get(*key).is_some_and(|value| !value.is_string()))
+        {
+            continue;
+        }
+        if let Some(Value::String(value)) = env.get("CLAUDE_CODE_PLUGIN_DIRS") {
+            resolved = Some(value.clone());
+        }
+    }
+    resolved
+}
+
+fn claude_launch_arg_plugin_directories(arguments: &[String]) -> Vec<String> {
+    let mut directories = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        let token = arguments[index].as_str();
+        if token == "--" {
+            break;
+        }
+        if let Some(value) = token.strip_prefix("--plugin-dir=") {
+            if !value.is_empty() {
+                directories.push(value.to_string());
+            }
+        } else if token == "--plugin-dir" {
+            if let Some(next) = arguments.get(index + 1) {
+                if !next.is_empty() && !next.starts_with("--") {
+                    directories.push(next.clone());
+                    index += 1;
+                }
+            }
+        }
+        index += 1;
+    }
+    directories
+}
+
+fn claude_launch_plugin_dirs_from_home(baton_home: &Path) -> Vec<String> {
+    let Some(file) = crate::config::load_config_file(baton_home) else {
+        return Vec::new();
+    };
+    let Some((_, leading)) = crate::config::command_override(&file, ProviderId::Claude) else {
+        return Vec::new();
+    };
+    claude_launch_arg_plugin_directories(&leading)
+}
+
+fn attach_claude_launch_plugin_dirs(
+    mut settings: ClaudeSkillSettings,
+    baton_home: &Path,
+) -> ClaudeSkillSettings {
+    settings.launch_plugin_dirs = claude_launch_plugin_dirs_from_home(baton_home);
+    settings
+}
+
+#[derive(Debug, Clone)]
+struct ClaudePluginContext {
+    home: PathBuf,
+    account_config_path: PathBuf,
+    organization_uuid: Option<String>,
+    account_uuid: Option<String>,
+    oauth_token_present: bool,
+    plugin_dirs_env: Option<String>,
+}
+
+impl ClaudePluginContext {
+    fn from_process(settings_dir: &Path) -> Self {
+        let home = crate::paths::user_home();
+        Self {
+            account_config_path: claude_account_config_path(settings_dir, &home),
+            home,
+            organization_uuid: std::env::var("CLAUDE_CODE_ORGANIZATION_UUID").ok(),
+            account_uuid: std::env::var("CLAUDE_CODE_ACCOUNT_UUID").ok(),
+            oauth_token_present: std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+                .ok()
+                .is_some_and(|token| !token.is_empty()),
+            plugin_dirs_env: std::env::var("CLAUDE_CODE_PLUGIN_DIRS").ok(),
+        }
+    }
+
+    fn isolated(settings_dir: &Path) -> Self {
+        Self {
+            home: crate::paths::user_home(),
+            account_config_path: settings_dir.join(".claude.json"),
+            organization_uuid: None,
+            account_uuid: None,
+            oauth_token_present: false,
+            plugin_dirs_env: None,
+        }
+    }
+}
+
+fn resolve_synced_plugin_bucket(context: &ClaudePluginContext) -> Option<String> {
+    let account = read_plugin_json::<ClaudeAccountConfig>(&context.account_config_path)
+        .and_then(|config| config.oauth_account);
+    let organization = context.organization_uuid.clone().or_else(|| {
+        account
+            .as_ref()
+            .and_then(|account| account.organization_uuid.clone())
+    })?;
+    if !is_account_uuid(&organization) {
+        return None;
+    }
+    let account_id =
+        if let Some(account) = account.as_ref().filter(|_| !context.oauth_token_present) {
+            let value = account.account_uuid.as_ref()?.as_str()?;
+            if !is_account_uuid(value) {
+                return None;
+            }
+            value.to_string()
+        } else if let Some(value) = context
+            .account_uuid
+            .as_deref()
+            .filter(|value| is_account_uuid(value))
+        {
+            value.to_string()
+        } else {
+            "unbound".to_string()
+        };
+    Some(format!(
+        "{}_{}",
+        organization.to_ascii_lowercase(),
+        account_id.to_ascii_lowercase()
+    ))
+}
+
+fn inline_plugin_install_paths(directory: &Path) -> Vec<PathBuf> {
+    if [".claude-plugin/plugin.json", "skills", "SKILL.md"]
+        .iter()
+        .any(|component| directory.join(component).exists())
+    {
+        return vec![directory.to_path_buf()];
+    }
+    let mut children = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let directory_entry = entry
+                .file_type()
+                .map(|kind| kind.is_dir() || kind.is_symlink())
+                .unwrap_or(false)
+                || path.is_dir();
+            if !directory_entry {
+                continue;
+            }
+            if path.join(".claude-plugin").join("plugin.json").exists() {
+                children.push(path);
+            }
+        }
+    }
+    children.sort();
+    children
+}
+
+fn contained_skill_directories(plugin_root: &Path, declared: &[&str]) -> Vec<PathBuf> {
+    let Ok(root_real) = std::fs::canonicalize(plugin_root) else {
+        return Vec::new();
+    };
+    let mut directories = Vec::new();
+    for relative in declared {
+        let candidate = plugin_root.join(relative);
+        let Ok(candidate_real) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if candidate_real.starts_with(&root_real) && candidate_real.is_dir() {
+            directories.push(candidate);
+        }
+    }
+    directories
+}
+
+fn plugin_skill_roots(
+    plugin_root: &Path,
+    manifest: Option<&ClaudePluginManifest>,
+    entry_skills: Option<&[String]>,
+) -> Vec<PathBuf> {
+    let default_directory = plugin_root.join("skills");
+    if let Some(entry_skills) = entry_skills {
+        let declared = entry_skills.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        let entry_directories = contained_skill_directories(plugin_root, &declared)
+            .into_iter()
+            .map(|directory| {
+                if absolute_lexical(&directory) == absolute_lexical(plugin_root) {
+                    default_directory.clone()
+                } else {
+                    directory
+                }
+            })
+            .filter(|root| seen.insert(canonical_or_lexical(&absolute_lexical(root))))
+            .collect::<Vec<_>>();
+        if !entry_directories.is_empty() {
+            return entry_directories;
+        }
+    }
+    let has_default = default_directory.is_dir();
+    let mut roots = Vec::new();
+    if has_default {
+        roots.push(default_directory);
+    }
+    if manifest
+        .and_then(|manifest| manifest.skills.as_ref())
+        .is_none()
+        && !has_default
+        && is_skill_dir(plugin_root)
+    {
+        roots.push(plugin_root.to_path_buf());
+    }
+    if let Some(manifest) = manifest {
+        let declared = manifest.declared_skill_directories();
+        roots.extend(contained_skill_directories(plugin_root, &declared));
+    }
+    let mut seen = BTreeSet::new();
+    roots
+        .into_iter()
+        .filter(|root| seen.insert(canonical_or_lexical(&absolute_lexical(root))))
+        .collect()
+}
+
+fn collect_plugin_skills(
+    plugin_root: &Path,
+    manifest: Option<&ClaudePluginManifest>,
+    entry_skills: Option<&[String]>,
+    skills: &mut Vec<DiscoveredSkill>,
+    seen: &mut BTreeSet<String>,
+) {
+    let mut found = Vec::new();
+    for root in plugin_skill_roots(plugin_root, manifest, entry_skills) {
+        collect_skill_dirs(&root, "claude", 0, &mut found);
+    }
+    found.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    for skill in found {
+        if seen.insert(skill.name.clone()) {
+            skills.push(skill);
+        }
+    }
+}
+
+fn collect_inline_plugin_skills(
+    settings: &ClaudeSkillSettings,
+    environment_plugin_dirs: Option<&str>,
+    cwd: Option<&Path>,
+    context: &ClaudePluginContext,
+    skills: &mut Vec<DiscoveredSkill>,
+    seen_skills: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut directories = Vec::new();
+    for raw in &settings.launch_plugin_dirs {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = Path::new(raw);
+        let resolved = if path.is_absolute() {
+            Some(absolute_lexical(path))
+        } else {
+            cwd.map(|cwd| absolute_lexical(&cwd.join(path)))
+        };
+        if let Some(resolved) = resolved {
+            directories.push(resolved);
+        }
+    }
+    if let Some(environment_plugin_dirs) = environment_plugin_dirs {
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        for entry in environment_plugin_dirs.split(separator) {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = expand_plugin_home_path(trimmed, &context.home);
+            if expanded.is_absolute() {
+                directories.push(absolute_lexical(&expanded));
+            }
+        }
+    }
+
+    let mut names = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    for directory in directories {
+        for install_path in inline_plugin_install_paths(&directory) {
+            if !seen_paths.insert(absolute_lexical(&install_path)) {
+                continue;
+            }
+            let manifest = read_claude_plugin_manifest(&install_path);
+            let fallback = install_path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("");
+            let prefix = manifest
+                .as_ref()
+                .and_then(ClaudePluginManifest::name)
+                .unwrap_or(fallback);
+            if prefix.is_empty() {
+                continue;
+            }
+            let setting = settings
+                .enabled_plugins
+                .get(&format!("{prefix}@inline"))
+                .copied();
+            let default_disabled = manifest
+                .as_ref()
+                .is_some_and(ClaudePluginManifest::default_disabled);
+            if setting == Some(false) || (setting.is_none() && default_disabled) {
+                continue;
+            }
+            let name = plugin_name_key(prefix);
+            if settings.managed_plugin_names.contains(&name) {
+                continue;
+            }
+            names.insert(name);
+            collect_plugin_skills(&install_path, manifest.as_ref(), None, skills, seen_skills);
+        }
+    }
+    names
+}
+
+fn disabled_synced_plugin_names(enabled_plugins: &BTreeMap<String, bool>) -> BTreeSet<String> {
+    enabled_plugins
+        .iter()
+        .filter_map(|(key, enabled)| {
+            if *enabled {
+                return None;
+            }
+            let name = key.strip_suffix("@synced")?;
+            (!name.is_empty()).then(|| plugin_name_key(name))
+        })
+        .collect()
+}
+
+fn plugin_skills_with_context(
     settings_dir: &Path,
     cwd: Option<&Path>,
-    enabled_plugins: &BTreeMap<String, bool>,
+    settings: &ClaudeSkillSettings,
+    context: &ClaudePluginContext,
 ) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
-    if !enabled_plugins.values().any(|enabled| *enabled) {
-        return skills;
-    }
-    let installed = read_plugin_json::<InstalledPlugins>(
-        &settings_dir.join("plugins").join("installed_plugins.json"),
-    )
-    .unwrap_or_default();
-    let marketplaces = read_plugin_json::<BTreeMap<String, KnownMarketplace>>(
-        &settings_dir.join("plugins").join("known_marketplaces.json"),
-    )
-    .unwrap_or_default();
+    let mut seen_skills = BTreeSet::new();
+    let mut claimed_plugin_names = BTreeSet::new();
 
-    let mut workspace = cwd.map(PluginWorkspace::new);
-    for (key, _) in enabled_plugins.iter().filter(|(_, enabled)| **enabled) {
-        let Some(records) = installed.plugins.get(key) else {
-            continue;
-        };
-        let Some(install_path) = choose_plugin_record(records, cwd, workspace.as_mut()) else {
-            continue;
-        };
-        let (plugin_name, marketplace_name) = plugin_key_parts(key);
-        let plugin_root = marketplace_name
-            .and_then(|marketplace| live_plugin_path(&marketplaces, marketplace, plugin_name))
-            .filter(|path| path.is_dir())
-            .unwrap_or(install_path);
-        collect_plugin_skills(&plugin_root, &mut skills);
+    let environment_plugin_dirs = settings
+        .settings_env_plugin_dirs
+        .as_deref()
+        .or(context.plugin_dirs_env.as_deref());
+    let inline_names = collect_inline_plugin_skills(
+        settings,
+        environment_plugin_dirs,
+        cwd,
+        context,
+        &mut skills,
+        &mut seen_skills,
+    );
+    claimed_plugin_names.extend(inline_names);
+
+    if settings.enabled_plugins.values().any(|enabled| *enabled) {
+        let installed = read_plugin_json::<InstalledPlugins>(
+            &settings_dir.join("plugins").join("installed_plugins.json"),
+        )
+        .unwrap_or_default();
+        let marketplaces = read_plugin_json::<BTreeMap<String, KnownMarketplace>>(
+            &settings_dir.join("plugins").join("known_marketplaces.json"),
+        )
+        .unwrap_or_default();
+
+        let mut workspace = cwd.map(PluginWorkspace::new);
+        for key in settings
+            .enabled_plugins
+            .iter()
+            .filter_map(|(key, enabled)| (*enabled).then_some(key))
+        {
+            let Some(records) = installed.plugins.get(key) else {
+                continue;
+            };
+            let Some((install_path, record_exists)) =
+                choose_plugin_record(records, cwd, workspace.as_mut())
+            else {
+                continue;
+            };
+            let (plugin_name, marketplace_name) = plugin_key_parts(key);
+            let fallback_name = key.split('@').next().unwrap_or("");
+            let live_entry = marketplace_name.and_then(|marketplace| {
+                live_marketplace_entry(&marketplaces, marketplace, plugin_name)
+            });
+            let entry_skills = live_entry.as_ref().and_then(|(_, skills)| skills.clone());
+            let plugin_root = live_entry
+                .map(|(path, _)| path)
+                .filter(|path| path.is_dir())
+                .unwrap_or(install_path);
+            let manifest = read_claude_plugin_manifest(&plugin_root);
+            let prefix = manifest
+                .as_ref()
+                .and_then(ClaudePluginManifest::name)
+                .unwrap_or(fallback_name);
+            if prefix.is_empty() {
+                continue;
+            }
+            let name = plugin_name_key(prefix);
+            if claimed_plugin_names.contains(&name) {
+                continue;
+            }
+            if record_exists {
+                claimed_plugin_names.insert(name);
+            }
+            collect_plugin_skills(
+                &plugin_root,
+                manifest.as_ref(),
+                entry_skills.as_deref(),
+                &mut skills,
+                &mut seen_skills,
+            );
+        }
     }
+
+    let synced_root = settings_dir.join("plugins").join("synced");
+    if !settings.synced_plugins_hidden && synced_root.exists() {
+        if let Some(bucket) = resolve_synced_plugin_bucket(context) {
+            let marker = synced_root.join(format!(".bucket-{bucket}"));
+            let bucket_path = synced_root.join(&bucket);
+            if marker.exists() {
+                if let Some(manifest) =
+                    read_plugin_json::<SyncedPlugins>(&bucket_path.join("manifest.json"))
+                {
+                    let disabled = disabled_synced_plugin_names(&settings.enabled_plugins);
+                    for row in manifest.plugins {
+                        let Ok(row) = serde_json::from_value::<SyncedPluginRow>(row) else {
+                            continue;
+                        };
+                        let directory_name = synced_plugin_directory_name(&row.name);
+                        if directory_name.is_empty() || directory_name.starts_with('.') {
+                            continue;
+                        }
+                        let directory = match synced_plugin_generation(row.generation.as_ref()) {
+                            Some(generation) => format!("{directory_name}~g{generation}"),
+                            None => directory_name.clone(),
+                        };
+                        let plugin_path = bucket_path.join(directory);
+                        let plugin_manifest = read_claude_plugin_manifest(&plugin_path);
+                        let prefix = plugin_manifest
+                            .as_ref()
+                            .and_then(ClaudePluginManifest::name)
+                            .unwrap_or(&directory_name);
+                        let name = plugin_name_key(prefix);
+                        if claimed_plugin_names.contains(&name) || disabled.contains(&name) {
+                            continue;
+                        }
+                        claimed_plugin_names.insert(name);
+                        collect_plugin_skills(
+                            &plugin_path,
+                            plugin_manifest.as_ref(),
+                            None,
+                            &mut skills,
+                            &mut seen_skills,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     skills.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
             .then_with(|| left.path.cmp(&right.path))
     });
-    skills.dedup_by(|left, right| left.name == right.name);
     skills
 }
 
@@ -2334,15 +2943,32 @@ fn skill_override_from_str(value: &str) -> Option<SkillOverride> {
 struct ClaudeSkillSettings {
     overrides: BTreeMap<String, SkillOverride>,
     enabled_plugins: BTreeMap<String, bool>,
+    managed_plugin_names: BTreeSet<String>,
+    synced_plugins_hidden: bool,
+    settings_env_plugin_dirs: Option<String>,
+    launch_plugin_dirs: Vec<String>,
 }
 
 /// Claude Code validates one settings file as a unit: a malformed
 /// `skillOverrides` or `enabledPlugins` map drops every skill setting in that
 /// file, while a non-boolean `enabledPlugins` entry deletes the lower-layer
 /// value for that plugin key. Later layers win.
+#[cfg(test)]
 fn read_claude_skill_settings(layers: &[Value]) -> ClaudeSkillSettings {
+    let layers = layers
+        .iter()
+        .cloned()
+        .map(|layer| (layer, false, false))
+        .collect::<Vec<_>>();
+    read_claude_skill_settings_layers(&layers)
+}
+
+/// `managed` marks the platform policy layer, whose boolean plugin keys lock
+/// inline copies of the same name. `project_shared` marks the project's shared
+/// `settings.json`, where Claude ignores `syncClaudeAiPlugins: false`.
+fn read_claude_skill_settings_layers(layers: &[(Value, bool, bool)]) -> ClaudeSkillSettings {
     let mut resolved = ClaudeSkillSettings::default();
-    for layer in layers {
+    for (layer, managed, project_shared) in layers {
         if layer
             .get("enabledPlugins")
             .is_some_and(|value| !value.is_object())
@@ -2366,11 +2992,19 @@ fn read_claude_skill_settings(layers: &[Value]) -> ClaudeSkillSettings {
             continue;
         };
         resolved.overrides.extend(overrides);
+        if !project_shared && matches!(layer.get("syncClaudeAiPlugins"), Some(Value::Bool(false))) {
+            resolved.synced_plugins_hidden = true;
+        }
         if let Some(plugins) = layer.get("enabledPlugins").and_then(Value::as_object) {
             for (key, value) in plugins {
                 match value.as_bool() {
                     Some(enabled) => {
                         resolved.enabled_plugins.insert(key.clone(), enabled);
+                        if *managed {
+                            if let Some((name, _)) = key.split_once('@') {
+                                resolved.managed_plugin_names.insert(plugin_name_key(name));
+                            }
+                        }
                     }
                     None => {
                         resolved.enabled_plugins.remove(key);
@@ -2420,13 +3054,18 @@ fn claude_skill_settings_with(
     cwd: Option<&Path>,
     managed: Option<&Path>,
 ) -> ClaudeSkillSettings {
+    let project_settings = cwd.map(|cwd| cwd.join(".claude").join("settings.json"));
     let layers = claude_skill_settings_paths(settings_dir, cwd, managed)
         .into_iter()
         .filter_map(|(path, allow_root)| {
-            crate::harness_config::read_lenient_json(&path, allow_root)
+            let value = crate::harness_config::read_lenient_json(&path, allow_root)?;
+            let project_shared = project_settings.as_deref() == Some(path.as_path());
+            Some((value, allow_root, project_shared))
         })
         .collect::<Vec<_>>();
-    read_claude_skill_settings(&layers)
+    let mut settings = read_claude_skill_settings_layers(&layers);
+    settings.settings_env_plugin_dirs = claude_settings_env_plugin_dirs(settings_dir, managed);
+    settings
 }
 
 /// A skill is hidden and not dispatched when its settings map turns it off.
@@ -2558,6 +3197,7 @@ fn scan_skill_roots_with_settings(
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
     let settings = claude_skill_settings_with(settings_dir, cwd, None);
+    let context = ClaudePluginContext::isolated(settings_dir);
     scan_skill_roots_with_resolved_settings(
         claude_root,
         codex_root,
@@ -2565,6 +3205,7 @@ fn scan_skill_roots_with_settings(
         settings_dir,
         cwd,
         &settings,
+        &context,
     )
 }
 
@@ -2575,7 +3216,11 @@ fn scan_skill_roots_with_extras(
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
-    let settings = claude_skill_settings(settings_dir, cwd);
+    let settings = attach_claude_launch_plugin_dirs(
+        claude_skill_settings(settings_dir, cwd),
+        &crate::paths::baton_home(),
+    );
+    let context = ClaudePluginContext::from_process(settings_dir);
     scan_skill_roots_with_resolved_settings(
         claude_root,
         codex_root,
@@ -2583,6 +3228,7 @@ fn scan_skill_roots_with_extras(
         settings_dir,
         cwd,
         &settings,
+        &context,
     )
 }
 
@@ -2593,6 +3239,7 @@ fn scan_skill_roots_with_resolved_settings(
     settings_dir: &Path,
     cwd: Option<&Path>,
     settings: &ClaudeSkillSettings,
+    context: &ClaudePluginContext,
 ) -> Vec<DiscoveredSkill> {
     let overrides = &settings.overrides;
     let mut skills = scan_skill_root(claude_root, "claude")
@@ -2608,7 +3255,7 @@ fn scan_skill_roots_with_resolved_settings(
             skill
         })
         .collect::<Vec<_>>();
-    for skill in plugin_skills(settings_dir, cwd, &settings.enabled_plugins) {
+    for skill in plugin_skills_with_context(settings_dir, cwd, settings, context) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }
@@ -2730,7 +3377,37 @@ pub fn scan_skills_from_roots(
     extras: &[(PathBuf, &str)],
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
-    scan_skills_with_extras(cwd, claude_root, codex_root, extras, settings_dir)
+    scan_skills_from_roots_at(cwd, claude_root, codex_root, extras, settings_dir, None)
+}
+
+pub(crate) fn scan_skills_from_roots_at(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &str)],
+    settings_dir: &Path,
+    baton_home: Option<&Path>,
+) -> Vec<DiscoveredSkill> {
+    let settings = match baton_home {
+        Some(baton_home) => attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings_dir, Some(cwd)),
+            baton_home,
+        ),
+        None => claude_skill_settings(settings_dir, Some(cwd)),
+    };
+    let context = match baton_home {
+        Some(_) => ClaudePluginContext::from_process(settings_dir),
+        None => ClaudePluginContext::isolated(settings_dir),
+    };
+    scan_skills_with_extras_and_settings(
+        cwd,
+        claude_root,
+        codex_root,
+        extras,
+        settings_dir,
+        &settings,
+        &context,
+    )
 }
 
 fn walk_skill_dirs(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -2862,11 +3539,20 @@ pub fn scan_skills_in_at(cwd: &Path, baton_home: &Path) -> Vec<DiscoveredSkill> 
             .into_iter()
             .map(|root| (root, "antigravity-profile")),
     );
-    scan_skills_with(
+    let settings_dir = crate::paths::claude_global_settings_dir();
+    let settings = attach_claude_launch_plugin_dirs(
+        claude_skill_settings(&settings_dir, Some(cwd)),
+        baton_home,
+    );
+    let context = ClaudePluginContext::from_process(&settings_dir);
+    scan_skills_with_extras_and_settings(
         cwd,
-        &crate::paths::claude_global_settings_dir().join("skills"),
+        &settings_dir.join("skills"),
         &crate::paths::codex_global_home().join("skills"),
         &extras,
+        &settings_dir,
+        &settings,
+        &context,
     )
 }
 
@@ -2879,18 +3565,24 @@ pub fn antigravity_profile_skill_roots(baton_home: &Path) -> [PathBuf; 2] {
     ]
 }
 
+#[cfg(test)]
 fn scan_skills_with(
     cwd: &Path,
     claude_root: &Path,
     codex_root: &Path,
     extras: &[(PathBuf, &'static str)],
 ) -> Vec<DiscoveredSkill> {
-    scan_skills_with_extras(
+    let settings_dir = crate::paths::claude_global_settings_dir();
+    let settings = claude_skill_settings_with(&settings_dir, Some(cwd), None);
+    let context = ClaudePluginContext::isolated(&settings_dir);
+    scan_skills_with_extras_and_settings(
         cwd,
         claude_root,
         codex_root,
         extras,
-        &crate::paths::claude_global_settings_dir(),
+        &settings_dir,
+        &settings,
+        &context,
     )
 }
 
@@ -2902,24 +3594,15 @@ fn scan_skills_with_settings(
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
     let settings = claude_skill_settings_with(settings_dir, Some(cwd), None);
-    scan_skills_with_extras_and_settings(cwd, claude_root, codex_root, &[], settings_dir, &settings)
-}
-
-fn scan_skills_with_extras(
-    cwd: &Path,
-    claude_root: &Path,
-    codex_root: &Path,
-    extras: &[(PathBuf, &str)],
-    settings_dir: &Path,
-) -> Vec<DiscoveredSkill> {
-    let settings = claude_skill_settings(settings_dir, Some(cwd));
+    let context = ClaudePluginContext::isolated(settings_dir);
     scan_skills_with_extras_and_settings(
         cwd,
         claude_root,
         codex_root,
-        extras,
+        &[],
         settings_dir,
         &settings,
+        &context,
     )
 }
 
@@ -2930,6 +3613,7 @@ fn scan_skills_with_extras_and_settings(
     extras: &[(PathBuf, &str)],
     settings_dir: &Path,
     settings: &ClaudeSkillSettings,
+    context: &ClaudePluginContext,
 ) -> Vec<DiscoveredSkill> {
     let overrides = &settings.overrides;
     let mut skills: Vec<DiscoveredSkill> = Vec::new();
@@ -2958,6 +3642,7 @@ fn scan_skills_with_extras_and_settings(
         settings_dir,
         Some(cwd),
         settings,
+        context,
     ) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
@@ -6092,5 +6777,737 @@ headers = { "X-Key" = "grok-header" }
             scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "plugin-skill");
+    }
+    const SYNCED_ORG: &str = "11111111-2222-4333-8444-555555555555";
+    const SYNCED_ACCOUNT: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+    const SYNCED_OTHER_ACCOUNT: &str = "77777777-8888-4999-aaaa-bbbbbbbbbbbb";
+    const SYNCED_GENERATED_NAME: &str = "0f6a7c9e-1111-4222-8333-444444444444";
+
+    fn write_synced_plugin_bucket(
+        settings_dir: &Path,
+        organization: &str,
+        account: &str,
+        suffix: &str,
+    ) -> PathBuf {
+        let synced = settings_dir.join("plugins").join("synced");
+        let bucket = synced.join(format!("{organization}_{account}"));
+        let pstack = bucket.join("pstack");
+        skill_with_description(
+            &pstack.join("skills"),
+            &format!("poteto-mode{suffix}"),
+            "synced",
+        );
+        write_json_file(
+            &pstack.join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({"name": "pstack"}),
+        );
+        let design = bucket.join(format!("{SYNCED_GENERATED_NAME}~g2"));
+        skill_with_description(
+            &design.join("skills"),
+            &format!("design-critique{suffix}"),
+            "synced",
+        );
+        write_json_file(
+            &design.join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({"name": "design"}),
+        );
+        write_json_file(
+            &bucket.join("manifest.json"),
+            serde_json::json!({
+                "lastUpdated": 1_761_990_000_000u64,
+                "plugins": [
+                    {"pluginId": "plugin_01pstack", "name": "pstack"},
+                    {
+                        "pluginId": "plugin_01design",
+                        "name": SYNCED_GENERATED_NAME,
+                        "generation": 2
+                    }
+                ]
+            }),
+        );
+        std::fs::write(synced.join(format!(".bucket-{organization}_{account}")), "").unwrap();
+        bucket
+    }
+
+    fn write_synced_account_config(settings_dir: &Path, organization: &str, account: &str) {
+        write_json_file(
+            &settings_dir.join(".claude.json"),
+            serde_json::json!({
+                "oauthAccount": {
+                    "organizationUuid": organization,
+                    "accountUuid": account
+                }
+            }),
+        );
+    }
+
+    fn install_plugin_record(settings_dir: &Path, key: &str, plugin_root: &Path) {
+        write_json_file(
+            &settings_dir.join("plugins").join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    key: [{
+                        "scope": "user",
+                        "installPath": plugin_root.to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+    }
+
+    fn inline_plugin(directory: &Path, plugin_name: Option<&str>, skill_name: &str) -> PathBuf {
+        let path = skill_with_description(&directory.join("skills"), skill_name, "inline");
+        if let Some(plugin_name) = plugin_name {
+            write_json_file(
+                &directory.join(".claude-plugin").join("plugin.json"),
+                serde_json::json!({"name": plugin_name}),
+            );
+        }
+        path
+    }
+
+    fn write_baton_plugin_dirs(baton_home: &Path, directories: &[&Path]) {
+        let mut argv = vec![serde_json::json!("claude")];
+        for directory in directories {
+            argv.push(serde_json::json!("--plugin-dir"));
+            argv.push(serde_json::json!(directory.to_str().unwrap()));
+        }
+        write_json_file(
+            &baton_home.join("config.json"),
+            serde_json::json!({"commandOverrides": {"claude": argv}}),
+        );
+    }
+
+    #[test]
+    fn synced_plugin_bucket_lists_the_signed_in_accounts_plugins() {
+        let settings = tempfile::tempdir().unwrap();
+        let bucket = write_synced_plugin_bucket(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT, "");
+        let other = write_synced_plugin_bucket(
+            settings.path(),
+            SYNCED_ORG,
+            SYNCED_OTHER_ACCOUNT,
+            "-other-account",
+        );
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        let context = ClaudePluginContext::isolated(settings.path());
+
+        let skills = plugin_skills_with_context(
+            settings.path(),
+            None,
+            &ClaudeSkillSettings::default(),
+            &context,
+        );
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["design-critique", "poteto-mode"]);
+        assert_eq!(
+            skills[0].path,
+            bucket
+                .join(format!("{SYNCED_GENERATED_NAME}~g2"))
+                .join("skills")
+                .join("design-critique")
+        );
+        assert_eq!(
+            skills[1].path,
+            bucket.join("pstack").join("skills").join("poteto-mode")
+        );
+        assert!(skills.iter().all(|skill| !skill.path.starts_with(&other)));
+    }
+
+    #[test]
+    fn a_synced_plugin_bucket_needs_its_marker() {
+        let settings = tempfile::tempdir().unwrap();
+        write_synced_plugin_bucket(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT, "");
+        std::fs::remove_file(
+            settings
+                .path()
+                .join("plugins")
+                .join("synced")
+                .join(format!(".bucket-{SYNCED_ORG}_{SYNCED_ACCOUNT}")),
+        )
+        .unwrap();
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        let context = ClaudePluginContext::isolated(settings.path());
+        assert!(plugin_skills_with_context(
+            settings.path(),
+            None,
+            &ClaudeSkillSettings::default(),
+            &context,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn another_accounts_synced_plugin_bucket_is_ignored() {
+        let settings = tempfile::tempdir().unwrap();
+        let other = write_synced_plugin_bucket(
+            settings.path(),
+            SYNCED_ORG,
+            SYNCED_OTHER_ACCOUNT,
+            "-other-account",
+        );
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        let context = ClaudePluginContext::isolated(settings.path());
+        let skills = plugin_skills_with_context(
+            settings.path(),
+            None,
+            &ClaudeSkillSettings::default(),
+            &context,
+        );
+        assert!(skills.is_empty());
+        assert!(other.join("pstack").exists());
+    }
+
+    #[test]
+    fn a_disabled_synced_plugin_is_hidden() {
+        let settings = tempfile::tempdir().unwrap();
+        write_synced_plugin_bucket(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT, "");
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"pstack@synced": false}}),
+        );
+        let resolved = claude_skill_settings_with(settings.path(), None, None);
+        let context = ClaudePluginContext::isolated(settings.path());
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["design-critique"]);
+    }
+
+    #[test]
+    fn sync_claude_ai_plugins_false_hides_synced_plugins() {
+        let settings = tempfile::tempdir().unwrap();
+        write_synced_plugin_bucket(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT, "");
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"syncClaudeAiPlugins": false}),
+        );
+        let resolved = claude_skill_settings_with(settings.path(), None, None);
+        assert!(resolved.synced_plugins_hidden);
+        let context = ClaudePluginContext::isolated(settings.path());
+        assert!(plugin_skills_with_context(settings.path(), None, &resolved, &context).is_empty());
+
+        // Claude ignores the switch in the project's shared settings file.
+        std::fs::remove_file(settings.path().join("settings.json")).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_json_file(
+            &project.path().join(".claude").join("settings.json"),
+            serde_json::json!({"syncClaudeAiPlugins": false}),
+        );
+        let resolved = claude_skill_settings_with(settings.path(), Some(project.path()), None);
+        assert!(!resolved.synced_plugins_hidden);
+        assert_eq!(
+            plugin_skills_with_context(settings.path(), Some(project.path()), &resolved, &context)
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn an_injected_claude_oauth_token_uses_the_environment_account() {
+        let settings = tempfile::tempdir().unwrap();
+        write_synced_plugin_bucket(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT, "");
+        write_synced_plugin_bucket(
+            settings.path(),
+            SYNCED_ORG,
+            SYNCED_OTHER_ACCOUNT,
+            "-other-account",
+        );
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        let mut context = ClaudePluginContext::isolated(settings.path());
+        context.oauth_token_present = true;
+        context.account_uuid = Some(SYNCED_OTHER_ACCOUNT.to_string());
+        let names = plugin_skills_with_context(
+            settings.path(),
+            None,
+            &ClaudeSkillSettings::default(),
+            &context,
+        )
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["design-critique-other-account", "poteto-mode-other-account"]
+        );
+    }
+
+    #[test]
+    fn claude_code_organization_uuid_overrides_the_stored_organization() {
+        let settings = tempfile::tempdir().unwrap();
+        let other_org = "22222222-3333-4444-8555-666666666666";
+        write_synced_plugin_bucket(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT, "");
+        write_synced_plugin_bucket(settings.path(), other_org, SYNCED_ACCOUNT, "-other-org");
+        write_synced_account_config(settings.path(), SYNCED_ORG, SYNCED_ACCOUNT);
+        let mut context = ClaudePluginContext::isolated(settings.path());
+        context.organization_uuid = Some(other_org.to_string());
+        let names = plugin_skills_with_context(
+            settings.path(),
+            None,
+            &ClaudeSkillSettings::default(),
+            &context,
+        )
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec!["design-critique-other-org", "poteto-mode-other-org"]
+        );
+    }
+
+    #[test]
+    fn inline_plugins_come_from_claude_launch_args() {
+        let settings = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let baton_home = tempfile::tempdir().unwrap();
+        let named = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        inline_plugin(named.path(), Some("acme"), "qa");
+        let local = workspace.path().join("local");
+        inline_plugin(&local, None, "lint");
+        let tools = bundle.path().join("tools");
+        inline_plugin(&tools, Some("tools"), "fmt");
+        let muted = workspace.path().join("muted");
+        inline_plugin(&muted, None, "hidden");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"muted@inline": false}}),
+        );
+        write_baton_plugin_dirs(
+            baton_home.path(),
+            &[named.path(), Path::new("local"), bundle.path(), &muted],
+        );
+
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), Some(workspace.path())),
+            baton_home.path(),
+        );
+        let context = ClaudePluginContext::isolated(settings.path());
+        let names = plugin_skills_with_context(
+            settings.path(),
+            Some(workspace.path()),
+            &resolved,
+            &context,
+        )
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect::<Vec<_>>();
+        assert_eq!(names, vec!["fmt", "lint", "qa"]);
+
+        // A relative --plugin-dir has nothing to resolve against without a cwd.
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["fmt", "qa"]);
+    }
+
+    #[test]
+    fn inline_plugin_bundle_lists_manifest_bearing_children() {
+        let settings = tempfile::tempdir().unwrap();
+        let baton_home = tempfile::tempdir().unwrap();
+        let batch = tempfile::tempdir().unwrap();
+        inline_plugin(&batch.path().join("tools"), Some("tools"), "fmt");
+        let plain = batch.path().join("plain");
+        std::fs::create_dir_all(plain.join("skills")).unwrap();
+        skill_with_description(&plain.join("skills"), "plain-skill", "no manifest");
+        write_baton_plugin_dirs(baton_home.path(), &[batch.path()]);
+
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        let context = ClaudePluginContext::isolated(settings.path());
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["fmt"]);
+    }
+
+    #[test]
+    fn settings_env_plugin_dirs_list_inline_plugins() {
+        let settings = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        inline_plugin(directory.path(), Some("envplug"), "env-skill");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({
+                "env": {"CLAUDE_CODE_PLUGIN_DIRS": directory.path().to_str().unwrap()}
+            }),
+        );
+        write_json_file(&settings.path().join(".claude.json"), serde_json::json!({}));
+        let resolved = claude_skill_settings_with(settings.path(), None, None);
+        assert_eq!(
+            resolved.settings_env_plugin_dirs.as_deref(),
+            Some(directory.path().to_str().unwrap())
+        );
+        let context = ClaudePluginContext::isolated(settings.path());
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["env-skill"]);
+    }
+
+    #[test]
+    fn plugin_dirs_env_expands_home_and_skips_relative_entries() {
+        let settings = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        inline_plugin(&home.path().join("plug"), Some("homeplug"), "home-skill");
+        let mut context = ClaudePluginContext::isolated(settings.path());
+        context.home = home.path().to_path_buf();
+        let plugin_dirs =
+            std::env::join_paths(["~/plug", "relative-plug"]).expect("join plugin dirs");
+        context.plugin_dirs_env = Some(plugin_dirs.to_string_lossy().to_string());
+        let names = plugin_skills_with_context(
+            settings.path(),
+            None,
+            &ClaudeSkillSettings::default(),
+            &context,
+        )
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect::<Vec<_>>();
+        assert_eq!(names, vec!["home-skill"]);
+    }
+
+    #[test]
+    fn a_default_disabled_inline_plugin_is_hidden() {
+        let settings = tempfile::tempdir().unwrap();
+        let baton_home = tempfile::tempdir().unwrap();
+        let disabled = tempfile::tempdir().unwrap();
+        inline_plugin(disabled.path(), Some("offplug"), "off-skill");
+        write_json_file(
+            &disabled.path().join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({"name": "offplug", "defaultEnabled": false}),
+        );
+        write_baton_plugin_dirs(baton_home.path(), &[disabled.path()]);
+
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        let context = ClaudePluginContext::isolated(settings.path());
+        assert!(plugin_skills_with_context(settings.path(), None, &resolved, &context).is_empty());
+
+        // A `<name>@inline` setting wins over the manifest default.
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"offplug@inline": true}}),
+        );
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        assert_eq!(
+            plugin_skills_with_context(settings.path(), None, &resolved, &context)
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>(),
+            vec!["off-skill"]
+        );
+    }
+
+    #[test]
+    fn managed_plugin_name_locks_inline_plugin() {
+        let settings = tempfile::tempdir().unwrap();
+        let baton_home = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        inline_plugin(plugin.path(), Some("acme"), "acme-skill");
+        write_baton_plugin_dirs(baton_home.path(), &[plugin.path()]);
+        let managed = settings.path().join("managed-settings.json");
+        write_json_file(
+            &managed,
+            serde_json::json!({"enabledPlugins": {"acme@market": true}}),
+        );
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings_with(settings.path(), None, Some(&managed)),
+            baton_home.path(),
+        );
+        assert!(resolved.managed_plugin_names.contains("acme"));
+        let context = ClaudePluginContext::isolated(settings.path());
+        assert!(plugin_skills_with_context(settings.path(), None, &resolved, &context).is_empty());
+
+        // The same key outside the managed layer does not lock the name.
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"acme@market": true}}),
+        );
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        assert!(!resolved.managed_plugin_names.contains("acme"));
+        assert_eq!(
+            plugin_skills_with_context(settings.path(), None, &resolved, &context)
+                .into_iter()
+                .map(|skill| skill.name)
+                .collect::<Vec<_>>(),
+            vec!["acme-skill"]
+        );
+    }
+
+    #[test]
+    fn an_inline_plugin_replaces_an_installed_plugin_of_the_same_name() {
+        let settings = tempfile::tempdir().unwrap();
+        let baton_home = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        let inline = tempfile::tempdir().unwrap();
+        skill_with_description(
+            &installed.path().join("skills"),
+            "installed-skill",
+            "installed",
+        );
+        write_json_file(
+            &installed.path().join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({"name": "shared"}),
+        );
+        inline_plugin(inline.path(), Some("shared"), "inline-skill");
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"shared@market": true}}),
+        );
+        install_plugin_record(settings.path(), "shared@market", installed.path());
+        write_baton_plugin_dirs(baton_home.path(), &[inline.path()]);
+
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        let context = ClaudePluginContext::isolated(settings.path());
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["inline-skill"]);
+
+        // Without the inline plugin the installed one is listed again.
+        std::fs::remove_file(baton_home.path().join("config.json")).unwrap();
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["installed-skill"]);
+    }
+
+    #[test]
+    fn plugin_manifest_skill_directories_stay_inside_the_plugin() {
+        let settings = tempfile::tempdir().unwrap();
+        let baton_home = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        skill_with_description(&outside.path().join("skills"), "outside-skill", "outside");
+        let plugin_root = plugin.path().join("demo");
+        std::fs::create_dir_all(&plugin_root).unwrap();
+        skill_with_description(&plugin_root.join("extra"), "declared-skill", "declared");
+        write_json_file(
+            &plugin_root.join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({"name": "demo", "skills": ["./extra", "../escape"]}),
+        );
+        write_baton_plugin_dirs(baton_home.path(), &[&plugin_root]);
+
+        let resolved = attach_claude_launch_plugin_dirs(
+            claude_skill_settings(settings.path(), None),
+            baton_home.path(),
+        );
+        let context = ClaudePluginContext::isolated(settings.path());
+        let names = plugin_skills_with_context(settings.path(), None, &resolved, &context)
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["declared-skill"]);
+    }
+
+    fn marketplace_entry_fixture(settings: &Path, marketplace: &Path, plugin: serde_json::Value) {
+        write_json_file(
+            &settings.join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"root@market": true}}),
+        );
+        write_json_file(
+            &settings.join("plugins").join("known_marketplaces.json"),
+            serde_json::json!({
+                "market": {
+                    "source": {"source": "directory"},
+                    "installLocation": marketplace.to_str().unwrap()
+                }
+            }),
+        );
+        write_json_file(
+            &marketplace.join(".claude-plugin").join("marketplace.json"),
+            serde_json::json!({"plugins": [plugin]}),
+        );
+        write_json_file(
+            &marketplace.join(".claude-plugin").join("plugin.json"),
+            serde_json::json!({"name": "root"}),
+        );
+    }
+
+    fn install_cached_plugin(settings: &Path, plugin: &Path) {
+        write_json_file(
+            &settings.join("plugins").join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "root@market": [{
+                        "scope": "user",
+                        "installPath": plugin.to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+    }
+
+    #[test]
+    fn a_root_sourced_marketplace_entry_skills_list_replaces_the_plugin_skills() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let marketplace = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        marketplace_entry_fixture(
+            settings.path(),
+            marketplace.path(),
+            serde_json::json!({"name": "root", "source": "./", "skills": ["./custom", "./more"]}),
+        );
+        skill_with_description(
+            &marketplace.path().join("skills"),
+            "ignored-skill",
+            "ignored",
+        );
+        skill_with_description(&marketplace.path().join("custom"), "one", "one");
+        skill_with_description(&marketplace.path().join("more"), "two", "two");
+        install_cached_plugin(settings.path(), cache.path());
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn a_non_root_source_marketplace_entry_skills_list_is_ignored() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let marketplace = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        marketplace_entry_fixture(
+            settings.path(),
+            marketplace.path(),
+            serde_json::json!({
+                "name": "root",
+                "source": "./plugins/demo",
+                "skills": ["./custom"]
+            }),
+        );
+        let live = marketplace.path().join("plugins").join("demo");
+        skill_with_description(&live.join("skills"), "default-skill", "default");
+        skill_with_description(&live.join("custom"), "custom-skill", "custom");
+        install_cached_plugin(settings.path(), cache.path());
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["default-skill"]);
+    }
+
+    #[test]
+    fn a_root_sourced_marketplace_entry_dot_skills_uses_the_default_folder() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let marketplace = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        marketplace_entry_fixture(
+            settings.path(),
+            marketplace.path(),
+            serde_json::json!({"name": "root", "source": "./", "skills": "./"}),
+        );
+        skill_with_description(
+            &marketplace.path().join("skills"),
+            "default-skill",
+            "default",
+        );
+        skill_with_description(&marketplace.path().join("other"), "other-skill", "other");
+        install_cached_plugin(settings.path(), cache.path());
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["default-skill"]);
+    }
+
+    #[test]
+    fn marketplace_entry_skills_outside_the_root_fall_back_to_the_plugin() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let marketplace = root.path().join("marketplace");
+        let escape = root.path().join("escape");
+        let cache = tempfile::tempdir().unwrap();
+        marketplace_entry_fixture(
+            settings.path(),
+            &marketplace,
+            serde_json::json!({"name": "root", "source": "./", "skills": ["../escape"]}),
+        );
+        skill_with_description(&escape.join("skills"), "escaped-skill", "escaped");
+        skill_with_description(&marketplace.join("skills"), "fallback", "fallback");
+        install_cached_plugin(settings.path(), cache.path());
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["fallback"]);
+    }
+
+    #[test]
+    fn a_malformed_marketplace_entry_skills_list_drops_the_live_folder() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let marketplace = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        marketplace_entry_fixture(
+            settings.path(),
+            marketplace.path(),
+            serde_json::json!({"name": "root", "source": "./plugins/demo", "skills": 42}),
+        );
+        let live = marketplace.path().join("plugins").join("demo");
+        skill_with_description(&live.join("skills"), "live-skill", "live");
+        skill_with_description(&cache.path().join("skills"), "cached-skill", "cached");
+        install_cached_plugin(settings.path(), cache.path());
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["cached-skill"]);
     }
 }

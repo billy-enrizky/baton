@@ -2236,6 +2236,12 @@ fn local_import_limit(args: Option<&Map<String, Value>>) -> usize {
         .min(crate::scanner::SESSION_SCAN_LIMIT as u64) as usize
 }
 
+fn same_skill_path(selected: &std::path::Path, resolved: &std::path::Path) -> bool {
+    let canonical =
+        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(selected) == canonical(resolved)
+}
+
 fn next_socket_schedule_run(expression: &str) -> Result<String, String> {
     let parsed = crate::schedule::parse(expression).map_err(|error| error.to_string())?;
     let next = crate::schedule::next_after_in(&parsed, chrono::Local::now())
@@ -2855,8 +2861,20 @@ fn handle_socket_line_with_pty(
                 )
             }
         };
+        let selected_path = match args.and_then(|args| args.get("path")) {
+            Some(Value::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "skill-publish args.path must be a string",
+                )
+            }
+        };
         let sources = crate::local_import::LocalSources::from_environment();
-        let Some(path) = crate::local_import::resolve_local_skill(&cwd, &sources, skill, from)
+        let Some(path) =
+            crate::local_import::resolve_local_skill_at(Some(home), &cwd, &sources, skill, from)
         else {
             return error_response(
                 id,
@@ -2864,6 +2882,23 @@ fn handle_socket_line_with_pty(
                 format!("skill {skill} from {from} was not found"),
             );
         };
+        if let Some(selected) = selected_path {
+            let selected = std::path::PathBuf::from(selected);
+            let selected = if selected.is_absolute() {
+                selected
+            } else {
+                cwd.join(selected)
+            };
+            if !same_skill_path(&selected, &path) {
+                return error_response(
+                    id,
+                    "conflict",
+                    format!(
+                        "skill {skill} from {from} changed since it was listed; refresh and try again"
+                    ),
+                );
+            }
+        }
         return match crate::local_import::publish_local_skill(&path, from, to, replace) {
             Ok(report) => {
                 let environment = engine
@@ -11445,13 +11480,32 @@ mod tests {
             )
         };
 
+        let conflict = request(
+            0,
+            json!({
+                "skill": "publish-fixture",
+                "from": "claude",
+                "to": "codex",
+                "path": &claude_dir.join("skills").join("other-fixture")
+            }),
+        );
         let first = request(
             1,
-            json!({"skill": "publish-fixture", "from": "claude", "to": "codex"}),
+            json!({
+                "skill": "publish-fixture",
+                "from": "claude",
+                "to": "codex",
+                "path": &source
+            }),
         );
         let again = request(
             2,
-            json!({"skill": "publish-fixture", "from": "claude", "to": "codex"}),
+            json!({
+                "skill": "publish-fixture",
+                "from": "claude",
+                "to": "codex",
+                "path": &source
+            }),
         );
         std::fs::write(
             source.join("SKILL.md"),
@@ -11464,7 +11518,13 @@ mod tests {
         );
         let replaced = request(
             4,
-            json!({"skill": "publish-fixture", "from": "claude", "to": "codex", "replace": true}),
+            json!({
+                "skill": "publish-fixture",
+                "from": "claude",
+                "to": "codex",
+                "replace": true,
+                "path": &source
+            }),
         );
         let installed = std::fs::read_to_string(
             codex_dir
@@ -11486,6 +11546,7 @@ mod tests {
             }
         }
 
+        assert_eq!(conflict["error"]["code"], "conflict", "{conflict}");
         assert_eq!(first["result"]["published"], true, "{first}");
         assert_eq!(again["result"]["already_published"], true, "{again}");
         assert_eq!(bad_replace["error"]["code"], "malformed_line");

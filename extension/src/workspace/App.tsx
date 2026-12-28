@@ -904,6 +904,7 @@ export function App() {
   const [skillPublish, setSkillPublish] = useState<{
     name: string;
     source: string;
+    path: string;
   } | null>(null);
   const [skillPublishTarget, setSkillPublishTarget] = useState("");
   const [skillPublishReplace, setSkillPublishReplace] = useState(false);
@@ -2156,8 +2157,8 @@ export function App() {
     return harnesses.find((harness) => harness.id === id)?.name ?? id;
   }
 
-  function openSkillPublish(skill: { name: string; source: string }) {
-    setSkillPublish({ name: skill.name, source: skill.source });
+  function openSkillPublish(skill: { name: string; source: string; path: string }) {
+    setSkillPublish({ name: skill.name, source: skill.source, path: skill.path });
     setSkillPublishTarget(defaultSkillPublishTarget(skill.source, skillTargets ?? []));
     setSkillPublishReplace(false);
     setSkillPublishNotice(null);
@@ -2180,6 +2181,7 @@ export function App() {
       const result = await request<SkillPublishResult>("skill-publish", {
         skill: skillPublish.name,
         from: skillPublish.source,
+        path: skillPublish.path,
         to: skillPublishTarget,
         replace: skillPublishReplace,
         cwd: thread?.cwd || cwd || undefined,

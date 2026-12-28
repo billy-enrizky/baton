@@ -604,6 +604,9 @@ pub(crate) fn probe_version_with_timeout(executable: &Path, timeout: Duration) -
     let output =
         crate::git_workflow::run_command_with_timeout(command, "harness --version", timeout)
             .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     if text.trim().is_empty() {
         text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1304,6 +1307,15 @@ pub(crate) fn find_executable_in(
     None
 }
 
+/// The absolute path for a harness program when PATH or a user install
+/// directory has it, so a GUI-launched host finds binaries an installer
+/// placed outside its own PATH.
+pub(crate) fn resolved_program(program: &str) -> std::ffi::OsString {
+    find_executable(program)
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from(program))
+}
+
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     let (platform, local_app_data) = if cfg!(windows) {
         (
@@ -1788,6 +1800,27 @@ mod tests {
             Some("tool has no version")
         );
         assert_eq!(parse_version_line("   "), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_rejects_a_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok");
+        crate::test_support::write_executable(&ok, "#!/bin/sh\necho 'codex-cli 0.179.0'\n");
+        assert_eq!(
+            probe_version_with_timeout(&ok, std::time::Duration::from_secs(5)).as_deref(),
+            Some("0.179.0")
+        );
+        let bad = dir.path().join("bad");
+        crate::test_support::write_executable(
+            &bad,
+            "#!/bin/sh\necho 'missing shared library'\nexit 7\n",
+        );
+        assert_eq!(
+            probe_version_with_timeout(&bad, std::time::Duration::from_secs(5)),
+            None
+        );
     }
 
     #[test]

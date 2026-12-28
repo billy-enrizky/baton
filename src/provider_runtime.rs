@@ -84,7 +84,7 @@ fn codex_adapter_for_command(
     codex_home: std::path::PathBuf,
 ) -> SharedAdapter {
     let cwd_for_codex = cwd.to_path_buf();
-    let spawn_program = program.clone();
+    let spawn_program = crate::doctor::resolved_program(&program);
     let spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> Result<TransportHalves> {
             let args = codex_spawn_args(&leading, &codex_home, auth_env)?;
@@ -155,11 +155,12 @@ pub fn build_claude_adapter_with_recorder(
     _cwd: &std::path::Path,
     recorder: ProcessRecorder,
 ) -> SharedAdapter {
+    let program = crate::doctor::resolved_program("claude");
     let spawner: crate::adapters::claude::ClaudeSpawner = Arc::new(
         move |input: &crate::adapters::TurnStartInput,
               session: Option<&NativeSessionRef>|
               -> Result<TransportHalves> {
-            let mut command = tokio::process::Command::new("claude");
+            let mut command = tokio::process::Command::new(&program);
             command.args(ClaudeAdapter::command_args(input, session));
             command.current_dir(&input.cwd);
             command.stdin(std::process::Stdio::piped());
@@ -193,7 +194,7 @@ fn opencode_command(
         Some((program, leading)) => (program.as_str(), leading.as_slice()),
         None => ("opencode", &[][..]),
     };
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::new(crate::doctor::resolved_program(program));
     command.args(leading);
     command.args(["serve", "--hostname=127.0.0.1", "--port", &port.to_string()]);
     command.env("OPENCODE_PASSWORD", password);

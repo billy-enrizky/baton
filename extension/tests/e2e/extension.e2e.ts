@@ -624,6 +624,7 @@ const forwardedEnv = {
   BATON_DEMO_STEER_WINDOW_SECONDS: "5",
   BATON_DEMO_WORKER_SECONDS: "10",
   BATON_DEMO_WORKER_GROUP_SECONDS: "10",
+  BATON_DEMO_ORCHESTRATION_SECONDS: "4",
   BATON_DEMO_TAB_URL: tabUrl,
   BATON_NATIVE_HOST_NO_AUTOSTART: autoStart ? "0" : "1",
   PATH: `${fakeBin}:/usr/bin:/bin`,
@@ -8707,7 +8708,12 @@ try {
     workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
     workspace.evaluate(async () => {
       sessionStorage.removeItem("batonWorkspaceOpen");
-      await chrome.storage.local.remove(["defaultCwd", "thread", "providerOnboardingDismissed"]);
+      await chrome.storage.local.remove([
+        "defaultCwd",
+        "thread",
+        "providerOnboardingDismissed",
+        "tourDone",
+      ]);
       location.reload();
     }),
   ]);
@@ -8744,6 +8750,170 @@ try {
     throw new Error("Start without a folder did not register the scratch workspace");
   }
   await workspace.locator("[data-provider-setup]").waitFor({ timeout: 15000 });
+  const getStarted = workspace.locator("[data-provider-setup='ready']");
+  await getStarted.waitFor({ timeout: 15000 });
+  if ((await workspace.locator("#provider-setup-heading").textContent()) !== "Get started") {
+    throw new Error("the new-thread landing did not show the Get started checklist");
+  }
+  for (const step of ["project", "connect"]) {
+    if (
+      (await getStarted
+        .locator(`[data-setup-step="${step}"]`)
+        .getAttribute("data-state")) !== "done"
+    ) {
+      throw new Error(`the Get started checklist did not mark ${step} done`);
+    }
+  }
+  if ((await getStarted.locator('[data-action="start-chatting"]').count()) !== 1) {
+    throw new Error("the Get started checklist is missing Start a thread");
+  }
+  if (
+    (await getStarted.locator('[data-action="run-orchestration-demo"]').count()) !== 1
+  ) {
+    throw new Error("the Get started checklist is missing the orchestration demo");
+  }
+  if (process.env.BATON_E2E_GET_STARTED_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_GET_STARTED_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  // First-run tour: spotlight steps, keyboard and button navigation, Skip
+  // persistence, and no repeat after a reload.
+  await getStarted.locator('[data-action="start-tour"]').click();
+  const tour = workspace.locator("[data-tour]");
+  await tour.waitFor({ timeout: 10000 });
+  if ((await tour.getAttribute("data-tour-step")) !== "composer") {
+    throw new Error(
+      `the tour did not start on the composer: ${await tour.getAttribute("data-tour-step")}`,
+    );
+  }
+  await workspace.locator("[data-tour-spot]").waitFor({ timeout: 10000 });
+  if (
+    (await workspace.locator("[data-tour-bubble] .tour__progress").textContent()) !==
+    "1 of 5"
+  ) {
+    throw new Error("the tour progress label is wrong");
+  }
+  if ((await workspace.locator('[data-action="tour-back"]').count()) !== 0) {
+    throw new Error("the first tour step should not show Back");
+  }
+  if (process.env.BATON_E2E_TOUR_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_TOUR_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await workspace.keyboard.press("ArrowRight");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-tour]")?.getAttribute("data-tour-step") === "picker",
+    undefined,
+    { timeout: 10000 },
+  );
+  await workspace.keyboard.press("ArrowLeft");
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-tour]")?.getAttribute("data-tour-step") === "composer",
+    undefined,
+    { timeout: 10000 },
+  );
+  for (let index = 0; index < 4; index++) {
+    await workspace.locator('[data-action="tour-next"]').click();
+  }
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector("[data-tour]")?.getAttribute("data-tour-step") === "palette",
+    undefined,
+    { timeout: 10000 },
+  );
+  if ((await workspace.locator("[data-tour-spot]").count()) !== 0) {
+    throw new Error("the command-palette tour step should not spotlight a target");
+  }
+  if ((await workspace.locator('[data-action="tour-next"]').textContent()) !== "Done") {
+    throw new Error("the last tour step should say Done");
+  }
+  await workspace.locator('[data-action="tour-skip"]').click();
+  await tour.waitFor({ state: "detached", timeout: 10000 });
+  const tourStored = await workspace.evaluate(async () => {
+    const stored = await chrome.storage.local.get("tourDone");
+    return stored.tourDone === true;
+  });
+  if (!tourStored) throw new Error("skipping the tour did not persist tourDone");
+
+  await Promise.all([
+    workspace.waitForNavigation({ waitUntil: "domcontentloaded" }),
+    workspace.evaluate(() => location.reload()),
+  ]);
+  await workspace.locator('[data-state="connected"]').waitFor({ timeout: 15000 });
+  await workspace.locator("[data-provider-setup='ready']").waitFor({ timeout: 15000 });
+  if ((await workspace.locator("[data-tour]").count()) !== 0) {
+    throw new Error("the tour opened again after tourDone was saved");
+  }
+
+  // The one-click orchestration demo dispatches three subagents in one thread.
+  // The mock gateway profile was saved for claude above, so switch to the
+  // scripted codex harness (the one that emits subagent activity) first.
+  await selectHarness(workspace, "codex");
+  await workspace.locator('[data-action="run-orchestration-demo"]').click();
+  const demoGroup = workspace.locator("[data-subagent-run-group]");
+  await demoGroup.waitFor({ timeout: 15000 });
+  await workspace.waitForFunction(
+    () => {
+      const summary = document.querySelector(
+        "[data-subagent-run-group] [data-subagent-run-summary]",
+      );
+      return summary?.textContent?.includes("Kicked off 3 subagents") === true;
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.waitForFunction(
+    () => {
+      const summary = document.querySelector(
+        "[data-subagent-run-group] [data-subagent-run-summary]",
+      );
+      return (
+        summary?.textContent?.includes("Ran 3 subagents") === true &&
+        summary.textContent.includes("completed")
+      );
+    },
+    undefined,
+    { timeout: 30000 },
+  );
+  const demoSummary = demoGroup.locator("[data-subagent-run-summary]");
+  if ((await demoSummary.getAttribute("aria-expanded")) === "false") {
+    await demoSummary.click();
+  }
+  const demoRows = demoGroup.locator("[data-subagent-run-row]");
+  if ((await demoRows.count()) !== 3) {
+    throw new Error(
+      `orchestration demo should show three subagents, saw ${await demoRows.count()}`,
+    );
+  }
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector(".transcript")
+        ?.textContent?.includes("The feature split is the easiest to grow.") === true,
+    undefined,
+    { timeout: 30000 },
+  );
+  if (process.env.BATON_E2E_ORCHESTRATION_DEMO_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await demoGroup.scrollIntoViewIfNeeded();
+    await settleTransitions(workspace);
+    await workspace.screenshot({
+      path: process.env.BATON_E2E_ORCHESTRATION_DEMO_SCREENSHOT,
+    });
+    if (previous) await workspace.setViewportSize(previous);
+  }
   if (process.env.BATON_E2E_PROVIDER_SETUP_SCREENSHOT) {
     const previous = workspace.viewportSize();
     await workspace.setViewportSize({ width: 1448, height: 1018 });

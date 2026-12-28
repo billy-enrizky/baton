@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { JSDOM } from "jsdom";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { Harness } from "../src/workspace/catalog";
 import { ProviderSetup } from "../src/workspace/ProviderSetup";
@@ -416,16 +416,101 @@ describe("provider setup sheet", () => {
     expect(document.querySelector("[data-provider-feedback='ok']")?.textContent).toContain("Signed in.");
   });
 
-  test("a ready harness shows the calm state with Add provider", async () => {
+  test("a ready onboarding harness shows the Get started checklist, demo, and tour", async () => {
     const ready = harness({
       auth: { ...harness().auth, api_key_present: true },
     });
-    await renderSetup({ harnesses: [ready], onStartChatting: () => undefined });
+    const started: string[] = [];
+    await renderSetup({
+      harnesses: [ready],
+      projectName: "AECON",
+      onStartChatting: () => started.push("start"),
+      onDemo: () => started.push("demo"),
+      onTour: () => started.push("tour"),
+    });
     expect(document.querySelector("[data-provider-setup='ready']")).not.toBeNull();
-    expect(document.querySelector("[data-action='start-chatting']")).not.toBeNull();
+    expect(document.querySelector("#provider-setup-heading")?.textContent).toBe("Get started");
+    expect(document.querySelector("[data-setup-step='project']")?.getAttribute("data-state")).toBe("done");
+    expect(document.querySelector("[data-setup-step='project']")?.textContent).toContain("AECON");
+    expect(document.querySelector("[data-setup-step='connect']")?.getAttribute("data-state")).toBe("done");
+    expect(document.querySelector("[data-setup-step='connect']")?.textContent).toContain("Claude Code");
+    await click(document.querySelector("[data-action='start-chatting']"));
+    await click(document.querySelector("[data-action='run-orchestration-demo']"));
+    await click(document.querySelector("[data-action='start-tour']"));
+    expect(started).toEqual(["start", "demo", "tour"]);
     await click(document.querySelector("[data-action='add-provider']"));
     await flush();
     expect(document.querySelector("[data-provider-setup='choose']")).not.toBeNull();
     expect(document.querySelectorAll("[data-setup-method]").length).toBe(7);
+  });
+
+  test("a ready harness in Settings shows the calm connected state", async () => {
+    const ready = harness({
+      auth: { ...harness().auth, api_key_present: true },
+    });
+    await renderSetup({ harnesses: [ready] });
+    expect(document.querySelector("[data-provider-setup='ready']")).not.toBeNull();
+    expect(document.querySelector("#provider-setup-heading")?.textContent).toBe("Connected");
+    expect(document.querySelector("[data-setup-step]")).toBeNull();
+    expect(document.querySelector("[data-action='start-chatting']")).toBeNull();
+    expect(document.querySelector("[data-action='run-orchestration-demo']")).toBeNull();
+    expect(document.querySelector("[data-action='start-tour']")).toBeNull();
+    await click(document.querySelector("[data-action='add-provider']"));
+    await flush();
+    expect(document.querySelector("[data-provider-setup='choose']")).not.toBeNull();
+    expect(document.querySelectorAll("[data-setup-method]").length).toBe(7);
+  });
+
+  test("connecting in onboarding shows the checklist instead of closing the sheet", async () => {
+    handler = (command, args) => {
+      if (command === "auth-options") return { ok: true, result: AUTH_OPTIONS };
+      if (command === "auth-test") {
+        return { ok: true, result: { ok: true, status_code: 200, message: "OK", hint: "", models: [] } };
+      }
+      if (command === "auth-save") {
+        return {
+          ok: true,
+          result: {
+            provider: args.provider,
+            profile: "default",
+            mode: "api",
+            source: "direct",
+            storage: "env-file",
+            activated: true,
+            description: "API key",
+          },
+        };
+      }
+      return { ok: true, result: {} };
+    };
+    const connected: string[] = [];
+    function Host() {
+      const [ready, setReady] = useState(false);
+      const item = harness({
+        auth: { ...harness().auth, api_key_present: ready },
+      });
+      return createElement(ProviderSetup, {
+        harnesses: [item],
+        profiles: null,
+        projectName: "AECON",
+        onConnected: (provider) => {
+          connected.push(provider);
+          setReady(true);
+        },
+        onStartChatting: () => undefined,
+        onDismiss: () => undefined,
+      });
+    }
+    await act(async () => {
+      root!.render(createElement(Host));
+    });
+    await flush();
+    await click(document.querySelector("[data-setup-method='api-key']"));
+    await flush();
+    await setValue(document.querySelector<HTMLInputElement>("input[name='providerApiKey']"), "sk-test");
+    await submitForm(document.querySelector("[data-provider-sheet='api-key']"));
+    const checklist = await waitFor(() => document.querySelector("[data-setup-step='project']"));
+    expect(checklist.textContent).toContain("AECON");
+    expect(connected).toEqual(["claude"]);
   });
 });

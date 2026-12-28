@@ -82,22 +82,22 @@ describe("composer selection", () => {
 
   test("narrows efforts to per-model reasoning levels and scopes remembered keys per profile", () => {
     const modelEfforts = {
-      "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017": ["default", "low", "high", "max", "persistent"],
-      "rits/Amazon-FMR/Ergo": ["default", "low", "medium", "persistent"],
+      "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017": ["default", "low", "high", "max", "persistent"],
+      "sample/Amazon-FMR/Ergo": ["default", "low", "medium", "persistent"],
     };
     const selection = resolveComposerSelection(
       {
         models: [
-          "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-          "rits/Amazon-FMR/Ergo",
+          "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+          "sample/Amazon-FMR/Ergo",
         ],
-        current: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        current: "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
         efforts: ["default", "low", "medium", "high"],
         modelEfforts,
       },
-      { model: "rits/Amazon-FMR/Ergo", effort: "max" },
+      { model: "sample/Amazon-FMR/Ergo", effort: "max" },
     );
-    expect(selection.model).toBe("rits/Amazon-FMR/Ergo");
+    expect(selection.model).toBe("sample/Amazon-FMR/Ergo");
     expect(selection.efforts).toEqual(["default", "low", "medium", "persistent"]);
     expect(selection.effort).toBe("default");
     expect(

@@ -2228,6 +2228,184 @@ fn read_native_frame(reader: &mut impl Read) -> serde_json::Value {
 
 #[cfg(unix)]
 #[test]
+fn fake_old_host_answers_ping_without_a_commit() {
+    let Ok(socket) = std::env::var("BATON_TEST_FAKE_OLD_HOST_SOCKET") else {
+        return;
+    };
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn stop(_: libc::c_int) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+    }
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    while !STOP.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && line.contains("\"ping\"") {
+                    stream
+                        .write_all(
+                            b"{\"v\":1,\"kind\":\"response\",\"id\":\"native-host-ping\",\"ok\":true,\"result\":{\"pong\":true}}\n",
+                        )
+                        .unwrap();
+                    let _ = stream.flush();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_host_replaces_an_outdated_server_on_reconnect() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("serve.sock");
+    let db_path = home.path().join("baton.sqlite");
+    drop(baton::store::BatonStore::open(&db_path).unwrap());
+
+    let exe = std::env::current_exe().unwrap();
+    let mut fake = Command::new(exe)
+        .args([
+            "--exact",
+            "fake_old_host_answers_ping_without_a_commit",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BATON_TEST_FAKE_OLD_HOST_SOCKET", &socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fake old host did not bind the socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let fake_pid = fake.id();
+    let fake_start = baton::process::process_start(fake_pid).expect("fake host start time");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute(
+        "INSERT INTO host_claim (singleton, host_id, kind, installation_id, pid, process_start, claimed_at, heartbeat_at) VALUES (1, 'old-host', 'serve', 'installation', ?, ?, ?, ?)",
+        rusqlite::params![
+            fake_pid,
+            fake_start,
+            chrono::Utc::now().to_rfc3339(),
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("native-host")
+        .arg("--socket")
+        .arg(&socket)
+        .env("BATON_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(read_native_frame(&mut stdout));
+    });
+    write_native_frame(
+        &mut stdin,
+        &serde_json::json!({"v": 1, "kind": "request", "id": 1, "command": "ping"}),
+    );
+    let response = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("native host did not replace the outdated server");
+    assert_eq!(response["result"]["pong"], true, "{response}");
+    assert_eq!(
+        response["result"]["commit"],
+        baton::version::COMMIT,
+        "{response}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fake.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "outdated host was not stopped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let store = baton::store::BatonStore::open(&db_path).unwrap();
+    let claim = store
+        .get_host_claim()
+        .unwrap()
+        .expect("replacement server should claim the store");
+    assert_ne!(claim.pid, fake_pid);
+    let replacement_pid = claim.pid;
+
+    // A second helper connection finds a current host and must leave it alone.
+    let mut second = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("native-host")
+        .arg("--socket")
+        .arg(&socket)
+        .env("BATON_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut second_stdin = second.stdin.take().unwrap();
+    let mut second_stdout = second.stdout.take().unwrap();
+    let (second_sender, second_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = second_sender.send(read_native_frame(&mut second_stdout));
+    });
+    write_native_frame(
+        &mut second_stdin,
+        &serde_json::json!({"v": 1, "kind": "request", "id": 2, "command": "ping"}),
+    );
+    let second_response = second_receiver
+        .recv_timeout(Duration::from_secs(20))
+        .expect("second native host did not answer ping");
+    assert_eq!(second_response["result"]["pong"], true, "{second_response}");
+    let claim_after = baton::store::BatonStore::open(&db_path)
+        .unwrap()
+        .get_host_claim()
+        .unwrap()
+        .expect("replacement server should keep its claim");
+    assert_eq!(
+        claim_after.pid, replacement_pid,
+        "a current host must not be replaced"
+    );
+    drop(second_stdin);
+    let _ = second.kill();
+    let _ = second.wait();
+
+    unsafe {
+        libc::kill(replacement_pid as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while baton::process::process_identity_alive(claim.pid, Some(&claim.process_start)) {
+        assert!(Instant::now() < deadline, "replacement server did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
 fn native_host_starts_a_missing_server_on_demand() {
     let home = tempfile::tempdir().unwrap();
     let socket = home.path().join("serve.sock");

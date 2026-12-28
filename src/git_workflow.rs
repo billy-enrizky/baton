@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -2362,6 +2362,53 @@ impl ChildJob {
 
     fn assign(&self, _child: &Child) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// A spawned child contained in its own process tree, so a cancel or timeout
+/// stops descendants as well. Long-running onboarding jobs use this.
+pub(crate) struct ContainedChild {
+    child: Child,
+    job: ChildJob,
+}
+
+impl ContainedChild {
+    pub(crate) fn spawn(command: &mut Command, label: &str) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let job =
+            ChildJob::new().with_context(|| format!("cannot create a job object for {label}"))?;
+        let mut child = spawn_child(command, label)?;
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).with_context(|| format!("cannot contain {label} in a job object"));
+        }
+        Ok(Self { child, job })
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub(crate) fn kill_tree(&mut self) {
+        kill_child_tree(&mut self.child, &self.job);
+        let _ = self.child.wait();
     }
 }
 

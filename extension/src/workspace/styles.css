@@ -54,6 +54,11 @@
   box-sizing: border-box;
 }
 
+html,
+body {
+  overflow-anchor: none;
+}
+
 body {
   margin: 0;
   min-width: 320px;
@@ -363,6 +368,7 @@ body {
 }
 
 .transcript {
+  overflow-anchor: none;
   padding-top: 24px;
 }
 
@@ -11674,9 +11680,13 @@ dialog.thread-delete::backdrop {
   left: 0;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  align-content: center;
   justify-content: center;
-  height: 32px;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 8px;
   pointer-events: none;
 }
 
@@ -11684,6 +11694,8 @@ dialog.thread-delete::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: min(100%, 400px);
   height: 28px;
   border: 1px solid var(--border-strong);
   border-radius: 999px;
@@ -11705,11 +11717,30 @@ dialog.thread-delete::backdrop {
   background: var(--surface-hover);
 }
 
+.transcript__follow-button[data-needs-you] {
+  border-color: color-mix(in srgb, var(--chart-3) 48%, var(--border-strong));
+  background: color-mix(in srgb, var(--chart-3) 11%, var(--surface-raised));
+}
+
+.transcript__follow-button[data-needs-you]:hover,
+.transcript__follow-button[data-needs-you]:focus-visible {
+  background: color-mix(in srgb, var(--chart-3) 17%, var(--surface-hover));
+}
+
+.transcript__follow-button[data-needs-you] > svg {
+  flex: 0 0 auto;
+  color: var(--chart-3);
+}
+
 .transcript__follow-button:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
   outline-offset: 2px;
 }
 
 .transcript__follow-summary {
+  min-width: 0;
+  overflow: hidden;
   color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

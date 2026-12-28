@@ -134,6 +134,7 @@ export function SubagentRun({
         className="subagent-run"
         data-subagent-run
         data-subagent-run-turn={run.turn}
+        data-anchor-key={`run:${run.turn}`}
       >
         <SubagentRunRow
           row={single}
@@ -165,6 +166,7 @@ export function SubagentRun({
       data-subagent-run
       data-subagent-run-turn={run.turn}
       data-subagent-run-group
+      data-anchor-key={`run:${run.turn}`}
     >
       <button
         type="button"

@@ -16,11 +16,13 @@ export function ReasoningRow({
   text,
   live = false,
   sanitize,
+  anchorKey,
 }: {
   messageId?: number;
   text: string;
   live?: boolean;
   sanitize?: (html: string) => string;
+  anchorKey?: string;
 }) {
   const [open, setOpen] = useState(live);
   const bodyId = useId();
@@ -30,6 +32,7 @@ export function ReasoningRow({
       className="reasoning-row"
       data-reasoning-row={messageId}
       data-reasoning-live={live ? "true" : undefined}
+      data-anchor-key={anchorKey}
     >
       <button
         type="button"

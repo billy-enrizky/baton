@@ -1119,6 +1119,36 @@ async function waitForSendState(
   );
 }
 
+// Sends one prompt and waits for a new assistant reply with the expected copy
+// while the composer is idle again, so a second send never races the first.
+async function sendPromptAndWaitForReply(
+  page: import("playwright").Page,
+  prompt: string,
+  expected: string,
+) {
+  const before = await page
+    .locator('.transcript article[data-role="assistant"]')
+    .count();
+  await page.locator('textarea[name="prompt"]').fill(prompt);
+  await page.locator('[data-action="send"]').click();
+  await page.waitForFunction(
+    ({ count, text }) => {
+      const transcript = document.querySelector(".transcript");
+      if (!transcript) return false;
+      return (
+        transcript.querySelectorAll('article[data-role="assistant"]').length > count &&
+        (transcript.textContent ?? "").includes(text) &&
+        document
+          .querySelector('[data-action="send"]')
+          ?.getAttribute("data-send-state") === "ready"
+      );
+    },
+    { count: before, text: expected },
+    { timeout: 30000 },
+  );
+  await settleTransitions(page);
+}
+
 async function openProjectPopover(page: import("playwright").Page) {
   const trigger = page.locator('[data-action="open-project-scope"]');
   await trigger.waitFor({ timeout: 15000 });
@@ -4844,6 +4874,102 @@ try {
     );
   }
 
+  // Manual scroll anchor: native CSS anchoring is disabled, so a paused
+  // reader's first visible row keeps its viewport offset when tool groups
+  // above it expand or collapse. Add two turns so the row after the tool
+  // group has enough document below it to sit near the top of the viewport.
+  await sendPromptAndWaitForReply(
+    workspace,
+    "rich sample",
+    "Offline edits now survive a reload",
+  );
+  await sendPromptAndWaitForReply(
+    workspace,
+    "rich sample",
+    "Offline edits now survive a reload",
+  );
+  const anchoredRow = await workspace.evaluate(() => {
+    const rows = Array.from(
+      document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+    );
+    let lastGroup = -1;
+    rows.forEach((row, index) => {
+      if (row.hasAttribute("data-tool-group")) lastGroup = index;
+    });
+    const target = rows[lastGroup + 1];
+    const key = target?.dataset.anchorKey ?? "";
+    if (lastGroup < 0 || !target || !key) return null;
+    const documentTop = target.getBoundingClientRect().top + window.scrollY;
+    window.dispatchEvent(new Event("wheel"));
+    window.scrollTo(0, documentTop + 24);
+    return {
+      key,
+      top: target.getBoundingClientRect().top,
+      scrollY: window.scrollY,
+    };
+  });
+  if (!anchoredRow) throw new Error("tool group anchor row was not found");
+  if (Math.abs(anchoredRow.top + 24) > 2) {
+    throw new Error(`anchor row did not scroll near the top: ${anchoredRow.top}`);
+  }
+  await workspace.waitForFunction(
+    () =>
+      window.scrollY > 0 &&
+      document
+        .querySelector("[data-transcript-follow]")
+        ?.getAttribute("data-following") === "false",
+    undefined,
+    { timeout: 5000 },
+  );
+  const anchoring = await workspace.evaluate(() => ({
+    html: getComputedStyle(document.documentElement).overflowAnchor,
+    body: getComputedStyle(document.body).overflowAnchor,
+    transcript: getComputedStyle(document.querySelector(".transcript")!).overflowAnchor,
+  }));
+  if (
+    anchoring.html !== "none" ||
+    anchoring.body !== "none" ||
+    anchoring.transcript !== "none"
+  ) {
+    throw new Error(`native scroll anchoring was not disabled: ${JSON.stringify(anchoring)}`);
+  }
+  await workspace.keyboard.press("Alt+Shift+T");
+  await workspace.waitForFunction(
+    (anchor) => {
+      const rows = Array.from(
+        document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+      );
+      const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
+      return (
+        Array.from(document.querySelectorAll("[data-tool-group]")).every(
+          (group) => group.getAttribute("data-tool-group-expanded") === "true",
+        ) &&
+        row !== undefined &&
+        Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5 &&
+        window.scrollY > anchor.scrollY + 20
+      );
+    },
+    anchoredRow,
+    { timeout: 5000 },
+  );
+  await workspace.keyboard.press("Alt+Shift+T");
+  await workspace.waitForFunction(
+    (anchor) => {
+      const rows = Array.from(
+        document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+      );
+      const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
+      return (
+        Array.from(document.querySelectorAll("[data-tool-group]")).every(
+          (group) => group.getAttribute("data-tool-group-expanded") === "false",
+        ) &&
+        row !== undefined &&
+        Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5
+      );
+    },
+    anchoredRow,
+    { timeout: 5000 },
+  );
   // Workspace rail, status bar, and thread switcher.
   await workspace.locator('[data-rail="activity"]').click();
   await workspace.waitForFunction(
@@ -5570,6 +5696,15 @@ try {
   await selectHarness(workspace, "codex");
   await openSessionSettings(workspace);
   await workspace.locator('input[name="cwd"]').fill(projectDir);
+  const interactionViewport = workspace.viewportSize();
+  await workspace.setViewportSize({ width: 1100, height: 900 });
+  // Give the new thread enough transcript height that the inline interaction
+  // card can actually be scrolled above the viewport.
+  await sendPromptAndWaitForReply(
+    workspace,
+    "chart sample",
+    "Everything else stays the same.",
+  );
   await workspace.locator('textarea[name="prompt"]').fill("approval turn");
   await workspace.locator('[data-action="send"]').click();
   const approval = workspace.locator("[data-approval-id]").first();
@@ -5582,6 +5717,69 @@ try {
   if (!approvalText?.includes("Run the demo command?")) {
     throw new Error(`approval summary missing: ${approvalText}`);
   }
+  // Below 1200px the interaction cards are inline, so scrolling away leaves
+  // the pending approval offscreen and raises the Needs you pill.
+  await workspace.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await workspace.waitForFunction(
+    () => {
+      const rect = document.querySelector("[data-approvals]")?.getBoundingClientRect();
+      return rect !== undefined && rect.bottom <= 0;
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  const needsYou = workspace.locator('[data-action="needs-you"]');
+  await needsYou.waitFor({ timeout: 10000 });
+  const needsYouText = (await needsYou.textContent()) ?? "";
+  if (
+    !needsYouText.includes("Needs you") ||
+    !needsYouText.includes("Run the demo command?") ||
+    (await needsYou.getAttribute("data-needs-you")) !== "approval"
+  ) {
+    throw new Error(`approval Needs you pill is wrong: ${needsYouText}`);
+  }
+  const overlappingPills = await workspace.evaluate(() => {
+    const first = document
+      .querySelector<HTMLElement>('[data-action="needs-you"]')
+      ?.getBoundingClientRect();
+    const second = document
+      .querySelector<HTMLElement>('[data-action="scroll-to-end"]')
+      ?.getBoundingClientRect();
+    if (!first || !second) return false;
+    return !(
+      first.right <= second.left ||
+      second.right <= first.left ||
+      first.bottom <= second.top ||
+      second.bottom <= first.top
+    );
+  });
+  if (overlappingPills) {
+    throw new Error("Needs you and Scroll to end pills overlap");
+  }
+  if (process.env.BATON_E2E_NEEDS_YOU_SCREENSHOT) {
+    await workspace.screenshot({ path: process.env.BATON_E2E_NEEDS_YOU_SCREENSHOT });
+  }
+  await needsYou.click();
+  await workspace.waitForFunction(
+    () => {
+      const rect = document.querySelector("[data-approvals]")?.getBoundingClientRect();
+      return (
+        rect !== undefined &&
+        rect.bottom > 0 &&
+        rect.top < window.innerHeight &&
+        document.querySelector('[data-action="needs-you"]') === null &&
+        document.activeElement?.getAttribute("data-action") === "approval-choice"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.setViewportSize(interactionViewport ?? { width: 1280, height: 900 });
+  await workspace.waitForFunction(
+    () => document.querySelector('[data-action="needs-you"]') === null,
+    undefined,
+    { timeout: 5000 },
+  );
   if (process.env.BATON_E2E_APPROVAL_SCREENSHOT) {
     const settingsDetails = workspace.locator("[data-session-settings]");
     const settingsWasOpen = (await settingsDetails.getAttribute("open")) !== null;
@@ -5617,6 +5815,7 @@ try {
     { timeout: 30000 },
   );
 
+  await workspace.setViewportSize({ width: 1100, height: 900 });
   await workspace.locator('textarea[name="prompt"]').fill("question turn");
   await workspace.locator('[data-action="send"]').click();
   const question = workspace.locator("[data-question-id]").first();
@@ -5625,6 +5824,41 @@ try {
     .locator(".sidebar [data-thread-approval]", { hasText: "Question" })
     .first()
     .waitFor({ timeout: 15000 });
+  await workspace.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await workspace.waitForFunction(
+    () => {
+      const rect = document.querySelector("[data-questions]")?.getBoundingClientRect();
+      return rect !== undefined && rect.bottom <= 0;
+    },
+    undefined,
+    { timeout: 5000 },
+  );
+  const questionNeedsYou = workspace.locator(
+    '[data-action="needs-you"][data-needs-you="question"]',
+  );
+  await questionNeedsYou.waitFor({ timeout: 10000 });
+  const questionNeedsYouText = (await questionNeedsYou.textContent()) ?? "";
+  if (
+    !questionNeedsYouText.includes("Needs you") ||
+    !questionNeedsYouText.includes("Pick a path")
+  ) {
+    throw new Error(`question Needs you pill is wrong: ${questionNeedsYouText}`);
+  }
+  await questionNeedsYou.click();
+  await workspace.waitForFunction(
+    () => {
+      const rect = document.querySelector("[data-questions]")?.getBoundingClientRect();
+      return (
+        rect !== undefined &&
+        rect.bottom > 0 &&
+        rect.top < window.innerHeight &&
+        document.querySelector('[data-action="needs-you"]') === null &&
+        document.activeElement?.getAttribute("data-action") === "question-option"
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
   await question.locator('[data-action="question-option"]', { hasText: "Alpha" }).click();
   await question.locator('[data-action="answer-question"]').click();
   await workspace
@@ -5633,6 +5867,7 @@ try {
   await workspace
     .locator(".sidebar [data-thread-approval]")
     .waitFor({ state: "detached", timeout: 15000 });
+  await workspace.setViewportSize(interactionViewport ?? { width: 1280, height: 900 });
   await workspace.waitForFunction(
     () =>
       document.querySelector('[data-action="send"]')?.textContent?.trim() ===

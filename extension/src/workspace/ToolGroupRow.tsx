@@ -26,6 +26,7 @@ export function ToolGroupRow({
       className="tool-group"
       data-tool-group={group.key}
       data-tool-group-expanded={expanded ? "true" : "false"}
+      data-anchor-key={`tool-group:${group.key}`}
     >
       <button
         type="button"

@@ -7255,6 +7255,7 @@ mod tests {
                 windows: Vec::new(),
                 spend: None,
                 local_usage: None,
+                reset_credits: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }))
         }

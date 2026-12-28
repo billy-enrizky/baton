@@ -412,6 +412,7 @@ fn parse_summary(raw: &str) -> Result<Option<RateLimitInfo>> {
         windows,
         spend: None,
         local_usage: None,
+        reset_credits: None,
         reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     }))
 }

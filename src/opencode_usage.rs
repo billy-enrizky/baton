@@ -92,6 +92,7 @@ impl OpenCodeUsageProbe {
             windows: Vec::new(),
             spend: None,
             local_usage: Some(local),
+            reset_credits: None,
             reported_at: chrono::Utc::now().to_rfc3339(),
         }))
     }

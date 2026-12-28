@@ -4,8 +4,10 @@
 Checks, for one tag:
 - the tag exists, is annotated, and its commit is on origin/main;
 - Cargo.toml at the tag names the tag's version;
-- the GitHub release exists with every platform archive and SHA256SUMS;
-- each archive's API digest matches the SHA256SUMS entry;
+- the GitHub release exists with every platform archive, installer, the update
+  manifest, and SHA256SUMS;
+- each asset's API digest matches the SHA256SUMS entry;
+- the update manifest names the tag and each archive's digest;
 - optionally, the Homebrew tap formula names the tag with the same digests;
 - optionally, the installed binary reports the tag's version and commit.
 
@@ -27,13 +29,36 @@ PLATFORMS = [
     "baton-x86_64-unknown-linux-gnu.tar.gz",
     "baton-x86_64-pc-windows-msvc.zip",
 ]
-# Homebrew serves the macOS and Linux archives; the Windows zip has no formula.
+INSTALLERS = [
+    "Baton-Linux-arm64.deb",
+    "Baton-Linux-x64.deb",
+    "Baton-macOS-arm64.pkg",
+    "Baton-macOS-x64.pkg",
+    "Baton-Windows-x64.msi",
+]
+UPDATE_MANIFEST = "update-manifest.json"
+UPDATE_TARGETS = {
+    "aarch64-apple-darwin": "baton-aarch64-apple-darwin.tar.gz",
+    "x86_64-apple-darwin": "baton-x86_64-apple-darwin.tar.gz",
+    "aarch64-unknown-linux-gnu": "baton-aarch64-unknown-linux-gnu.tar.gz",
+    "x86_64-unknown-linux-gnu": "baton-x86_64-unknown-linux-gnu.tar.gz",
+    "x86_64-pc-windows-msvc": "baton-x86_64-pc-windows-msvc.zip",
+}
+RELEASE_ASSETS = PLATFORMS + INSTALLERS + [UPDATE_MANIFEST]
+# Homebrew serves the macOS and Linux archives; the Windows zip and the
+# installers have no formula.
 TAP_PLATFORMS = [name for name in PLATFORMS if not name.endswith(".zip")]
 
 
 def run(command: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         command, cwd=cwd, capture_output=True, text=True, check=False
+    )
+
+
+def release_file(tag: str, repo: str, name: str) -> subprocess.CompletedProcess:
+    return run(
+        ["gh", "release", "download", tag, "--repo", repo, "-p", name, "-O", "-"]
     )
 
 
@@ -108,25 +133,56 @@ def main() -> int:
         record("release_not_draft", payload.get("isDraft") is False)
         for asset in payload.get("assets", []):
             digests[asset["name"]] = (asset.get("digest") or "").removeprefix("sha256:")
-        missing = [name for name in PLATFORMS + ["SHA256SUMS"] if name not in digests]
+        missing = [name for name in RELEASE_ASSETS + ["SHA256SUMS"] if name not in digests]
         record("release_has_every_asset", not missing, ", ".join(missing))
-        sums = run(
-            ["gh", "release", "download", args.tag, "--repo", args.repo, "-p", "SHA256SUMS", "-O", "-"]
-        )
+        sums = release_file(args.tag, args.repo, "SHA256SUMS")
         entries: dict[str, str] = {}
         for line in sums.stdout.splitlines():
             parts = line.split()
             if len(parts) == 2:
                 entries[parts[1]] = parts[0]
         record(
+            "sha256sums_covers_every_asset",
+            all(name in entries for name in RELEASE_ASSETS),
+            ", ".join(name for name in RELEASE_ASSETS if name not in entries),
+        )
+        record(
             "sha256sums_matches_api_digests",
-            all(entries.get(name) == digest for name, digest in digests.items() if name != "SHA256SUMS"),
+            all(
+                entries.get(name) == digest
+                for name, digest in digests.items()
+                if name != "SHA256SUMS"
+            ),
             ", ".join(
                 name
                 for name, digest in digests.items()
                 if name != "SHA256SUMS" and entries.get(name) != digest
             ),
         )
+        update_file = release_file(args.tag, args.repo, UPDATE_MANIFEST)
+        manifest_ok = False
+        manifest_detail = update_file.stderr.strip() or update_file.stdout[:200]
+        if update_file.returncode == 0:
+            try:
+                update = json.loads(update_file.stdout)
+                assets = update.get("assets", {})
+                version_ok = update.get("version") == args.tag
+                schema_ok = update.get("schemaVersion") == 1
+                targets_ok = all(
+                    target in assets
+                    and f"/releases/download/{args.tag}/{archive}"
+                    in str(assets[target].get("url", ""))
+                    and assets[target].get("sha256") == digests.get(archive)
+                    for target, archive in UPDATE_TARGETS.items()
+                )
+                manifest_ok = version_ok and schema_ok and targets_ok
+                manifest_detail = (
+                    f"version={update.get('version')} "
+                    f"schema={update.get('schemaVersion')} targets={sorted(assets)}"
+                )
+            except json.JSONDecodeError as error:
+                manifest_detail = f"invalid JSON: {error}"
+        record("update_manifest_matches_release", manifest_ok, manifest_detail)
 
     if args.tap:
         formula = args.tap / "Formula" / "baton.rb"

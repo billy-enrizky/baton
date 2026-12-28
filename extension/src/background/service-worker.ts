@@ -10,6 +10,8 @@ const LONG_COMMANDS = new Set([
   "openbrowser-install",
   "openbrowser-ensure",
   "harness-install",
+  "update-check",
+  "update-apply",
 ]);
 // Repository hooks (lint-staged, secret scanners) can hold a commit or push
 // well past the ordinary request budget.

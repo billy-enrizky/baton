@@ -33,9 +33,38 @@ async function detectPlatform(): Promise<HelperPlatform> {
   });
 }
 
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the textarea path.
+  }
+  try {
+    if (typeof document !== "undefined") {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      const copied = document.execCommand?.("copy") ?? false;
+      area.remove();
+      return copied;
+    }
+  } catch {
+    // Nothing else to try; the user can select the command.
+  }
+  return false;
+}
+
 /// Cold-start screen when the Baton Helper app is not installed yet. It names
-/// the installer for this computer, keeps the terminal fallback and raw error
-/// behind disclosures, and lets the workspace keep polling in the background.
+/// the installer for this computer, shows the three steps, offers a copyable
+/// one-line install command, keeps the terminal fallback and raw error behind
+/// disclosures, and lets the workspace keep polling in the background.
 export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
   const [platform, setPlatform] = useState<HelperPlatform>(() =>
     helperPlatform({
@@ -43,6 +72,7 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
       platform: typeof navigator === "undefined" ? "" : navigator.platform,
     }),
   );
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -59,12 +89,20 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
       ? chrome.runtime.id
       : "<extension-id>";
   const windows = platform.os === "windows";
+  const installCommand = windows
+    ? `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.ps1))) -ExtensionId ${extensionId}`
+    : `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install-helper.sh | sh -s -- --extension-id ${extensionId}`;
   const cliCommand = windows
     ? "irm https://raw.githubusercontent.com/billy-enrizky/baton/main/install.ps1 | iex"
     : "curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh";
   const hostCommand = windows
     ? `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/billy-enrizky/baton/main/extension/native/install.ps1))) -ExtensionId ${extensionId} -BatonBin (Get-Command baton).Source`
     : `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/extension/native/install.sh | sh -s -- --extension-id ${extensionId} --baton-bin "$(command -v baton)"`;
+
+  async function copyInstallCommand() {
+    const copiedNow = await writeClipboard(installCommand);
+    if (copiedNow) setCopied(true);
+  }
 
   return (
     <section
@@ -77,9 +115,17 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
         <h2 id="helper-setup-heading">Set up Baton Helper</h2>
       </header>
       <p className="helper-setup__lead">
-        Baton needs a helper app on this computer. Download the installer for{" "}
-        {platform.label}, open it, and this page connects on its own.
+        Baton needs a helper app on this computer.
       </p>
+      <ol className="helper-setup__steps" data-helper-steps>
+        <li>Download the installer for {platform.label}, or copy the command below.</li>
+        <li>
+          {windows
+            ? "Open the installer, choose More info then Run anyway if asked. Or paste the command into PowerShell and press Enter."
+            : "Open the installer and choose Open anyway if asked. Or paste the command into Terminal and press Return."}
+        </li>
+        <li>Come back here. This page connects on its own.</li>
+      </ol>
       <div className="helper-setup__actions">
         <a
           className="helper-setup__download"
@@ -98,6 +144,18 @@ export function HelperSetup({ detail, checking, onRetry }: HelperSetupProps) {
           disabled={checking}
         >
           {checking ? "Checking..." : "Try again"}
+        </button>
+      </div>
+      <div className="helper-setup__command" data-helper-command>
+        <code>{installCommand}</code>
+        <button
+          type="button"
+          className="helper-setup__copy"
+          data-action="copy-helper-command"
+          onClick={() => void copyInstallCommand()}
+          aria-live="polite"
+        >
+          {copied ? "Copied" : "Copy install command"}
         </button>
       </div>
       <details className="helper-setup__disclosure" data-helper-terminal>

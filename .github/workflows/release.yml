@@ -67,18 +67,28 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            family: linux
+            installer: Baton-Linux-x64.deb
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
+            family: linux
+            installer: Baton-Linux-arm64.deb
           - os: macos-15
             target: x86_64-apple-darwin
             archive: tar.gz
+            family: macos
+            installer: Baton-macOS-x64.pkg
           - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
+            family: macos
+            installer: Baton-macOS-arm64.pkg
           - os: windows-2025
             target: x86_64-pc-windows-msvc
             archive: zip
+            family: windows
+            installer: Baton-Windows-x64.msi
     steps:
       - name: Checkout guarded commit
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -106,6 +116,25 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: target/${{ matrix.target }}/release/baton.exe --version
+      - name: Resolve Chrome Web Store extension id
+        if: matrix.family != 'windows'
+        id: cws_unix
+        env:
+          CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
+        run: |
+          set -euo pipefail
+          id=$(python3 scripts/cws_extension_id.py)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+      - name: Resolve Chrome Web Store extension id (Windows)
+        if: matrix.family == 'windows'
+        id: cws_windows
+        shell: pwsh
+        env:
+          CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
+        run: |
+          $id = python scripts/cws_extension_id.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "id=$id" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Windows lib test compile
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -136,11 +165,50 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: Compress-Archive -Path target/${{ matrix.target }}/release/baton.exe -DestinationPath baton-${{ matrix.target }}.zip -CompressionLevel Optimal
+      - name: Build macOS installer
+        if: matrix.family == 'macos'
+        env:
+          EXTENSION_ID: ${{ steps.cws_unix.outputs.id }}
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          bash installers/macos/build-pkg.sh \
+            --target "${{ matrix.target }}" \
+            --baton-bin "target/${{ matrix.target }}/release/baton" \
+            --extension-id "$EXTENSION_ID" \
+            --version "$VERSION" \
+            --output "${{ matrix.installer }}"
+      - name: Build Linux installer
+        if: matrix.family == 'linux'
+        env:
+          EXTENSION_ID: ${{ steps.cws_unix.outputs.id }}
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          bash installers/linux/build-deb.sh \
+            --target "${{ matrix.target }}" \
+            --baton-bin "target/${{ matrix.target }}/release/baton" \
+            --extension-id "$EXTENSION_ID" \
+            --version "$VERSION" \
+            --output "${{ matrix.installer }}"
+      - name: Build Windows installer
+        if: matrix.family == 'windows'
+        shell: pwsh
+        env:
+          EXTENSION_ID: ${{ steps.cws_windows.outputs.id }}
+          VERSION: ${{ inputs.tag || github.ref_name }}
+        run: |
+          & ./installers/windows/build-msi.ps1 `
+            -Target "${{ matrix.target }}" `
+            -BatonExe "target/${{ matrix.target }}/release/baton.exe" `
+            -ExtensionId $env:EXTENSION_ID `
+            -Version $env:VERSION `
+            -Output "${{ matrix.installer }}"
       - name: Upload release asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: baton-${{ matrix.target }}
-          path: baton-${{ matrix.target }}.${{ matrix.archive }}
+          path: |
+            baton-${{ matrix.target }}.${{ matrix.archive }}
+            ${{ matrix.installer }}
           if-no-files-found: error
 
   publish:
@@ -173,22 +241,34 @@ jobs:
             baton-x86_64-pc-windows-msvc.zip
             baton-x86_64-unknown-linux-gnu.tar.gz
           )
-          assets=("${archives[@]}" SHA256SUMS)
+          installers=(
+            Baton-Linux-arm64.deb
+            Baton-Linux-x64.deb
+            Baton-macOS-arm64.pkg
+            Baton-macOS-x64.pkg
+            Baton-Windows-x64.msi
+          )
+          assets=("${archives[@]}" "${installers[@]}" update-manifest.json SHA256SUMS)
           expected=$(printf '%s\n' "${assets[@]}" | sort)
-          for asset in "${archives[@]}"; do
+          for asset in "${archives[@]}" "${installers[@]}"; do
             test -f "dist/$asset" || {
               echo "missing release asset: $asset" >&2
               exit 1
             }
           done
           count=$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')
-          test "$count" -eq 5 || {
-            echo "expected 5 release assets, found $count" >&2
+          test "$count" -eq 10 || {
+            echo "expected 10 release assets before manifest and checksums, found $count" >&2
+            exit 1
+          }
+          python3 scripts/write_update_manifest.py --dist dist --tag "$TAG" --repo "$GH_REPO"
+          test -f dist/update-manifest.json || {
+            echo "missing release asset: update-manifest.json" >&2
             exit 1
           }
           (
             cd dist
-            sha256sum "${archives[@]}" > SHA256SUMS
+            sha256sum "${archives[@]}" "${installers[@]}" update-manifest.json > SHA256SUMS
             sha256sum -c SHA256SUMS
             cat SHA256SUMS
           )
@@ -218,7 +298,7 @@ jobs:
           gh release upload "$TAG" dist/* --clobber
           actual=$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)
           test "$actual" = "$expected" || {
-            echo "release asset set does not match the expected six files" >&2
+            echo "release asset set does not match the expected twelve files" >&2
             printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
             exit 1
           }

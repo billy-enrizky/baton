@@ -2137,6 +2137,51 @@ body {
   font-size: 13px;
 }
 
+.settings-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.settings-update__message {
+  margin: 0;
+  color: var(--canvas-text);
+  font-size: 13px;
+}
+
+.settings-update button {
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+
+.settings-update button:hover:not(:disabled),
+.settings-update button:focus-visible {
+  background: var(--surface-hover);
+}
+
+.settings-update button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+
+.settings-update button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .settings__checkbox {
   display: flex;
   align-items: center;
@@ -11025,6 +11070,66 @@ button:active:not(:disabled) {
   color: var(--muted);
   font-size: 13px;
   line-height: 1.55;
+}
+
+.helper-setup__steps {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.helper-setup__steps li::marker {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.helper-setup__command {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.helper-setup__command code {
+  min-width: 0;
+  flex: 1;
+  align-self: center;
+  color: var(--canvas-text);
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.helper-setup__copy {
+  flex: 0 0 auto;
+  align-self: center;
+  border: 0;
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--canvas-text);
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.helper-setup__copy:hover,
+.helper-setup__copy:focus-visible {
+  background: var(--surface-hover);
+}
+
+.helper-setup__copy:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
 }
 
 .helper-setup__actions {

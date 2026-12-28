@@ -290,9 +290,30 @@ try {
     throw new Error("helper download must open in a new tab so this page keeps polling");
   }
   const lead = (await helper.locator(".helper-setup__lead").textContent()) ?? "";
-  if (!lead.includes("Download the installer for") || !lead.includes("connects on its own")) {
+  if (!lead.includes("Baton needs a helper app")) {
     throw new Error(`helper lead copy is wrong: ${lead}`);
   }
+  const steps = await helper.locator("[data-helper-steps] li").allTextContents();
+  if (
+    steps.length !== 3 ||
+    !steps[0]?.includes("Download the installer for") ||
+    !steps[1]?.includes("paste the command into Terminal") ||
+    !steps[2]?.includes("connects on its own")
+  ) {
+    throw new Error(`helper steps copy is wrong: ${steps.join(" | ")}`);
+  }
+  const copyCommand = helper.locator('[data-action="copy-helper-command"]');
+  if ((await copyCommand.count()) !== 1) {
+    throw new Error("helper setup must offer one copyable install command");
+  }
+  await copyCommand.click();
+  await workspace.waitForFunction(
+    () =>
+      document.querySelector('[data-action="copy-helper-command"]')?.textContent ===
+      "Copied",
+    undefined,
+    { timeout: 5000 },
+  );
   if (await helper.locator("[data-helper-terminal]").getAttribute("open") !== null) {
     throw new Error("Terminal setup should start collapsed");
   }

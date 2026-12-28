@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="Baton Helper"
+    Language="1033"
+    Version="$(var.Version)"
+    Manufacturer="Baton"
+    UpgradeCode="5F38B1B8-7D68-4F6E-9A3B-8F5A5E6C2C41">
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallPrivileges="limited"
+      InstallScope="perUser"
+      Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Baton Helper is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" />
+
+    <Feature Id="ProductFeature" Title="Baton Helper" Level="1">
+      <ComponentGroupRef Id="HelperFiles" />
+      <ComponentGroupRef Id="NativeHostRegistry" />
+    </Feature>
+  </Product>
+
+  <Fragment>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="BatonFolder" Name="Baton">
+          <Directory Id="INSTALLFOLDER" Name="Helper" />
+        </Directory>
+      </Directory>
+    </Directory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="HelperFiles" Directory="INSTALLFOLDER">
+      <Component Id="BatonExeComponent" Guid="*">
+        <File Id="BatonExeFile" Source="$(var.BatonExe)" KeyPath="yes" />
+      </Component>
+      <Component Id="NativeHostWrapperComponent" Guid="*">
+        <File Id="NativeHostWrapperFile" Source="$(var.WrapperCmd)" KeyPath="yes" />
+      </Component>
+      <Component Id="NativeHostManifestComponent" Guid="*">
+        <File Id="NativeHostManifestFile" Source="$(var.ManifestJson)" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="NativeHostRegistry" Directory="INSTALLFOLDER">
+      <Component Id="ChromeNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Google\Chrome\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+      <Component Id="ChromeForTestingNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Google\ChromeForTesting\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+      <Component Id="ChromiumNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Chromium\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+      <Component Id="BraveNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+      <Component Id="EdgeNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Microsoft\Edge\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+      <Component Id="VivaldiNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Vivaldi\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+      <Component Id="ArcNativeHostRegistry" Guid="*">
+        <RegistryValue Root="HKCU" Key="Software\Arc\NativeMessagingHosts\com.baton.host" Type="string" Value="[INSTALLFOLDER]com.baton.host.json" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

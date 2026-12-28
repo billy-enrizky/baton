@@ -88,8 +88,16 @@ describe("helper setup screen", () => {
     expect(download?.textContent).toBe("Download Baton Helper");
     expect(download?.getAttribute("href")?.startsWith(HELPER_RELEASES_URL)).toBe(true);
     const lead = document.querySelector(".helper-setup__lead")?.textContent ?? "";
-    expect(lead).toContain("Baton needs a helper app on this computer.");
-    expect(lead).toContain("this page connects on its own.");
+    expect(lead).toBe("Baton needs a helper app on this computer.");
+    const steps = Array.from(
+      document.querySelectorAll("[data-helper-steps] li"),
+      (item) => item.textContent ?? "",
+    );
+    expect(steps).toHaveLength(3);
+    expect(steps[0]).toContain("Download the installer for");
+    expect(steps[1]).toContain("choose Open anyway");
+    expect(steps[1]).toContain("paste the command into Terminal");
+    expect(steps[2]).toContain("This page connects on its own.");
     for (const jargon of [
       "native messaging host",
       "native host",
@@ -97,8 +105,61 @@ describe("helper setup screen", () => {
       "baton serve",
       "broker",
     ]) {
-      expect(lead.toLowerCase()).not.toContain(jargon);
+      expect(`${lead} ${steps.join(" ")}`.toLowerCase()).not.toContain(jargon);
     }
+  });
+
+  test("names PowerShell and the Windows installer on Windows", async () => {
+    const original = Object.getOwnPropertyDescriptor(dom.window.navigator, "userAgent");
+    Object.defineProperty(dom.window.navigator, "userAgent", {
+      configurable: true,
+      value:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.0.0 Safari/537.36",
+    });
+    try {
+      await renderHelper();
+      const steps = Array.from(
+        document.querySelectorAll("[data-helper-steps] li"),
+        (item) => item.textContent ?? "",
+      );
+      expect(steps[1]).toContain("Run anyway");
+      expect(steps[1]).toContain("PowerShell");
+      const command = document.querySelector("[data-helper-command] code")?.textContent ?? "";
+      expect(command).toContain("install-helper.ps1");
+      expect(command).toContain("-ExtensionId");
+    } finally {
+      if (original) {
+        Object.defineProperty(dom.window.navigator, "userAgent", original);
+      } else {
+        delete (dom.window.navigator as unknown as Record<string, unknown>).userAgent;
+      }
+    }
+  });
+
+  test("offers a copyable one-line install command", async () => {
+    const writes: string[] = [];
+    Object.defineProperty(dom.window.navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text);
+        },
+      },
+    });
+    await renderHelper();
+    const command = document.querySelector("[data-helper-command] code")?.textContent ?? "";
+    expect(command).toContain("install-helper.sh");
+    expect(command).toContain("--extension-id");
+    const copy = document.querySelector<HTMLButtonElement>(
+      '[data-action="copy-helper-command"]',
+    );
+    expect(copy?.textContent).toBe("Copy install command");
+    await click(copy);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(writes).toEqual([command]);
+    expect(copy?.textContent).toBe("Copied");
   });
 
   test("keeps terminal setup and technical details collapsed behind disclosures", async () => {

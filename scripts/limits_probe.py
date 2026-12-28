@@ -56,7 +56,31 @@ for line in sys.stdin:
         if marker:
             with open(marker, "a", encoding="utf-8") as handle:
                 handle.write(f"{reads}\\n")
-        used = 12 if reads == 1 else 34
+        credits = [
+            {
+                "id": "credit-soon",
+                "resetType": "codexRateLimits",
+                "status": "available",
+                "grantedAt": int(time.time()) - 3600,
+                "expiresAt": int(time.time()) + 7200,
+            },
+            {
+                "id": "credit-used",
+                "resetType": "codexRateLimits",
+                "status": "redeemed",
+                "grantedAt": int(time.time()) - 7200,
+                "expiresAt": int(time.time()) + 60,
+            },
+        ]
+        if reads == 1:
+            used, spend_used, remaining = 12, "8000", 68
+            reset_credits = {"availableCount": 2, "credits": credits}
+        elif reads == 2:
+            used, spend_used, remaining = 34, "12000", 52
+            reset_credits = {"availableCount": 2, "credits": credits}
+        else:
+            used, spend_used, remaining = 51, "15000", 40
+            reset_credits = {"availableCount": 0, "credits": []}
         snapshot = {
             "limitName": "Gateway",
             "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1767000000},
@@ -65,8 +89,8 @@ for line in sys.stdin:
             "individualLimit": {
                 "unit": "usd",
                 "limit": "25000",
-                "used": "8000" if reads == 1 else "12000",
-                "remainingPercent": 68 if reads == 1 else 52,
+                "used": spend_used,
+                "remainingPercent": remaining,
                 "resetsAt": 1767000000,
             },
             "spendControlReached": False,
@@ -77,25 +101,7 @@ for line in sys.stdin:
             "result": {
                 "rateLimits": snapshot,
                 "rateLimitsByLimitId": {"codex": snapshot},
-                "rateLimitResetCredits": {
-                    "availableCount": 2,
-                    "credits": [
-                        {
-                            "id": "credit-soon",
-                            "resetType": "codexRateLimits",
-                            "status": "available",
-                            "grantedAt": int(time.time()) - 3600,
-                            "expiresAt": int(time.time()) + 7200,
-                        },
-                        {
-                            "id": "credit-used",
-                            "resetType": "codexRateLimits",
-                            "status": "redeemed",
-                            "grantedAt": int(time.time()) - 7200,
-                            "expiresAt": int(time.time()) + 60,
-                        },
-                    ],
-                },
+                "rateLimitResetCredits": reset_credits,
             },
         })
     elif request_id is not None:
@@ -260,9 +266,38 @@ def main() -> int:
         second = screen_text(transcript, args.width, args.height)
         (evidence / "second-screen.txt").write_text(second + "\n")
 
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+        os.write(master, b"/limits\r")
+        third = wait_for_screen(
+            master,
+            "51% used",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
+        if third is None:
+            raise RuntimeError("the zero-credit live snapshot did not render")
+        third = wait_for_screen(
+            master,
+            "spend: 15000 / 25000 USD used, 40% remaining",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
+        if third is None:
+            raise RuntimeError("the zero-credit spend snapshot did not render")
+        pump(master, 0.3, transcript)
+        third = screen_text(transcript, args.width, args.height)
+        if "reset credits banked" in third:
+            raise RuntimeError("an explicit zero summary did not clear the banked reset credits")
+        (evidence / "third-screen.txt").write_text(third + "\n")
+
         reads = reads_file.read_text().splitlines() if reads_file.exists() else []
-        if len(reads) != 2:
-            raise RuntimeError(f"expected two on-demand reads, saw {len(reads)}")
+        if len(reads) != 3:
+            raise RuntimeError(f"expected three on-demand reads, saw {len(reads)}")
         os.write(master, b"\x1b")
         pump(master, 0.3, transcript)
         os.write(master, b"/quit\r")

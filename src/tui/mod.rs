@@ -3580,7 +3580,7 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         let guard = store.lock().unwrap();
         guard
             .load_rate_limits_matching(|provider| {
-                thread_rate_limit_digest(&guard, &home, &thread, provider)
+                Some(thread_rate_limit_binding(&guard, &home, &thread, provider))
             })
             .unwrap_or_default()
     };
@@ -3589,14 +3589,13 @@ pub fn run_tui(store: Arc<Mutex<BatonStore>>, launch: TuiLaunch) -> Result<()> {
         rate_limits
             .iter()
             .map(|(provider, info)| {
+                let binding = thread_rate_limit_binding(&guard, &home, &thread, *provider);
                 (
                     crate::types::ProviderKey::from(*provider),
                     LiveRateLimit {
                         info: info.clone(),
-                        profile: resolved_profile_target(&guard, &home, &thread.id, *provider),
-                        codex_profile_digest: thread_rate_limit_digest(
-                            &guard, &home, &thread, *provider,
-                        ),
+                        profile: (!binding.profile.is_empty()).then(|| binding.profile.clone()),
+                        codex_profile_digest: binding.codex_profile_digest,
                     },
                 )
             })
@@ -6416,6 +6415,7 @@ fn apply_engine_event(
                     if let Ok(guard) = state.store.lock() {
                         let _ = guard.save_rate_limits_for(
                             provider,
+                            profile.as_deref(),
                             codex_profile_digest.as_deref(),
                             &info,
                         );
@@ -8879,6 +8879,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 if let Ok(guard) = state.store.lock() {
                     let _ = guard.save_rate_limits_for(
                         provider,
+                        profile.as_deref(),
                         codex_profile_digest.as_deref(),
                         &info,
                     );
@@ -9392,6 +9393,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                     if let Ok(guard) = state.store.lock() {
                         let _ = guard.save_rate_limits_for(
                             *provider,
+                            profile.as_deref(),
                             codex_profile_digest.as_deref(),
                             &info,
                         );
@@ -40245,8 +40247,19 @@ fn apply_auth_mode(
     true
 }
 
-/// The native Codex profile digest for a thread's effective profile, used to
-/// filter stored rate-limit snapshots at startup.
+/// The profile and native Codex digest a stored rate-limit snapshot must carry
+/// to belong to the thread's current binding.
+fn thread_rate_limit_binding(
+    store: &BatonStore,
+    home: &std::path::Path,
+    thread: &ThreadRow,
+    provider: ProviderId,
+) -> crate::store::RateLimitBinding {
+    let profile = resolved_profile_target(store, home, &thread.id, provider);
+    let digest = thread_rate_limit_digest(store, home, thread, provider);
+    crate::store::RateLimitBinding::new(profile.as_deref(), digest.as_deref())
+}
+
 fn thread_rate_limit_digest(
     store: &BatonStore,
     home: &std::path::Path,
@@ -40317,14 +40330,9 @@ fn fresh_thread_provider_config(
 /// provider from rows that match the thread's current binding.
 fn refresh_rate_limits_for_thread(state: &mut TuiState, store: &BatonStore, thread: &ThreadRow) {
     let provider = thread.current_provider;
+    let binding = thread_rate_limit_binding(store, &state.home, thread, provider);
     let matching = store
-        .load_rate_limits_matching(|candidate| {
-            if candidate == provider {
-                thread_rate_limit_digest(store, &state.home, thread, provider)
-            } else {
-                None
-            }
-        })
+        .load_rate_limits_matching(|candidate| (candidate == provider).then(|| binding.clone()))
         .unwrap_or_default();
     state.rate_limits.remove(&provider);
     state
@@ -40338,13 +40346,8 @@ fn refresh_rate_limits_for_thread(state: &mut TuiState, store: &BatonStore, thre
             crate::types::ProviderKey::from(provider),
             LiveRateLimit {
                 info: info.clone(),
-                profile: resolved_profile_target(store, &state.home, &thread.id, provider),
-                codex_profile_digest: thread_rate_limit_digest(
-                    store,
-                    &state.home,
-                    thread,
-                    provider,
-                ),
+                profile: (!binding.profile.is_empty()).then(|| binding.profile.clone()),
+                codex_profile_digest: binding.codex_profile_digest.clone(),
             },
         );
     }
@@ -52349,7 +52352,7 @@ mod tests {
             let guard = store.lock().unwrap();
             guard
                 .load_rate_limits_matching(|provider| {
-                    thread_rate_limit_digest(&guard, home, &thread, provider)
+                    Some(thread_rate_limit_binding(&guard, home, &thread, provider))
                 })
                 .unwrap_or_default()
         };
@@ -52358,14 +52361,13 @@ mod tests {
             rate_limits
                 .iter()
                 .map(|(provider, info)| {
+                    let binding = thread_rate_limit_binding(&guard, home, &thread, *provider);
                     (
                         crate::types::ProviderKey::from(*provider),
                         LiveRateLimit {
                             info: info.clone(),
-                            profile: resolved_profile_target(&guard, home, &thread.id, *provider),
-                            codex_profile_digest: thread_rate_limit_digest(
-                                &guard, home, &thread, *provider,
-                            ),
+                            profile: (!binding.profile.is_empty()).then(|| binding.profile.clone()),
+                            codex_profile_digest: binding.codex_profile_digest,
                         },
                     )
                 })
@@ -78199,6 +78201,52 @@ exit 1
     }
 
     #[test]
+    fn an_explicit_zero_reset_credit_summary_clears_the_banked_count() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let mut first = codex_rate_limits();
+        first.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        let mut zero = codex_rate_limits();
+        zero.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 0,
+            next_expires_at: None,
+        });
+        for (info, expected) in [(first, 2), (zero, 0)] {
+            apply_turn_event(
+                &mut state,
+                TurnEvent::RateLimits {
+                    provider: ProviderId::Codex,
+                    key: ProviderId::Codex.into(),
+                    info: Box::new(info),
+                    profile: TurnProfileSnapshot::Unspecified,
+                    codex_profile_digest: None,
+                },
+            );
+            assert_eq!(
+                state.rate_limits[&ProviderId::Codex]
+                    .reset_credits
+                    .as_ref()
+                    .map(|credits| credits.available_count),
+                Some(expected)
+            );
+        }
+        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        assert_eq!(
+            stored[&ProviderId::Codex]
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(0),
+            "the zero summary persists"
+        );
+    }
+
+    #[test]
     fn a_rate_limit_update_for_another_profile_does_not_inherit_reset_credits() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -78235,7 +78283,13 @@ exit 1
                 codex_profile_digest: None,
             },
         );
-        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        let stored = store
+            .lock()
+            .unwrap()
+            .load_rate_limits_matching(|_| {
+                Some(crate::store::RateLimitBinding::new(Some("personal"), None))
+            })
+            .unwrap();
         assert!(
             stored[&ProviderId::Codex].reset_credits.is_none(),
             "another profile must not persist the open profile's banked credits"
@@ -78294,7 +78348,9 @@ exit 1
         let stored = store
             .lock()
             .unwrap()
-            .load_rate_limits_matching(|_| Some("digest-a".to_string()))
+            .load_rate_limits_matching(|_| {
+                Some(crate::store::RateLimitBinding::new(None, Some("digest-a")))
+            })
             .unwrap();
         assert_eq!(
             stored[&ProviderId::Codex]
@@ -78318,7 +78374,9 @@ exit 1
         let stored = store
             .lock()
             .unwrap()
-            .load_rate_limits_matching(|_| Some("digest-b".to_string()))
+            .load_rate_limits_matching(|_| {
+                Some(crate::store::RateLimitBinding::new(None, Some("digest-b")))
+            })
             .unwrap();
         assert!(
             stored[&ProviderId::Codex].reset_credits.is_none(),
@@ -78387,7 +78445,13 @@ exit 1
             &sender,
         );
 
-        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        let stored = store
+            .lock()
+            .unwrap()
+            .load_rate_limits_matching(|_| {
+                Some(crate::store::RateLimitBinding::new(Some("personal"), None))
+            })
+            .unwrap();
         assert!(
             stored[&ProviderId::Codex].reset_credits.is_none(),
             "another queried profile must not persist the open profile's banked credits"
@@ -78457,7 +78521,13 @@ exit 1
             },
         );
 
-        let stored = store.lock().unwrap().load_rate_limits().unwrap();
+        let stored = store
+            .lock()
+            .unwrap()
+            .load_rate_limits_matching(|_| {
+                Some(crate::store::RateLimitBinding::new(Some("personal"), None))
+            })
+            .unwrap();
         assert!(
             stored[&ProviderId::Codex].reset_credits.is_none(),
             "a background profile must not persist the open profile's banked credits"
@@ -78471,6 +78541,81 @@ exit 1
                 .map(|credits| credits.available_count),
             Some(1),
             "a background profile must not replace the open binding's credits"
+        );
+    }
+
+    #[test]
+    fn a_stored_snapshot_restores_only_for_the_profile_that_saved_it() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"personal"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut work = codex_rate_limits();
+        work.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 2,
+            next_expires_at: None,
+        });
+        store
+            .lock()
+            .unwrap()
+            .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &work)
+            .unwrap();
+
+        // Startup hydration for the active personal profile never loads work's
+        // snapshot, and no live entry relabels it as personal.
+        let mut state = test_state(home.path(), &store, Vec::new());
+        assert!(!state.rate_limits.contains_key(&ProviderId::Codex));
+        assert!(!state
+            .live_rate_limits
+            .contains_key(&crate::types::ProviderKey::from(ProviderId::Codex)));
+
+        // Opening a thread pinned to personal does not inherit work's row even
+        // though both profiles share the empty native Codex digest.
+        let personal_thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "personal".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&personal_thread.id, ProviderId::Codex, "personal")
+            .unwrap();
+        refresh_rate_limits_for_thread(&mut state, &store.lock().unwrap(), &personal_thread);
+        assert!(
+            !state.rate_limits.contains_key(&ProviderId::Codex),
+            "personal never inherits work's stored snapshot"
+        );
+
+        // A snapshot saved by personal restores for personal only.
+        let mut personal = codex_rate_limits();
+        personal.reset_credits = Some(crate::types::RateLimitResetCredits {
+            available_count: 1,
+            next_expires_at: None,
+        });
+        store
+            .lock()
+            .unwrap()
+            .save_rate_limits_for(ProviderId::Codex, Some("personal"), None, &personal)
+            .unwrap();
+        refresh_rate_limits_for_thread(&mut state, &store.lock().unwrap(), &personal_thread);
+        let live = &state.live_rate_limits[&crate::types::ProviderKey::from(ProviderId::Codex)];
+        assert_eq!(live.profile.as_deref(), Some("personal"));
+        assert_eq!(
+            live.info
+                .reset_credits
+                .as_ref()
+                .map(|credits| credits.available_count),
+            Some(1)
         );
     }
 
@@ -84498,7 +84643,7 @@ exit 1
         let stored = store
             .lock()
             .unwrap()
-            .load_rate_limits_matching(|_| None)
+            .load_rate_limits_matching(|_| Some(crate::store::RateLimitBinding::default()))
             .unwrap();
         assert_eq!(
             stored
@@ -108748,7 +108893,9 @@ exit 1
         assert!(store
             .lock()
             .unwrap()
-            .load_rate_limits()
+            .load_rate_limits_matching(|_| {
+                Some(crate::store::RateLimitBinding::new(Some("personal"), None))
+            })
             .unwrap()
             .contains_key(&ProviderId::Codex));
 

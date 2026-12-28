@@ -767,6 +767,23 @@ pub struct LiveReply {
     pub turn: i64,
 }
 
+/// The profile and native Codex binding a stored rate-limit snapshot belongs
+/// to. The empty profile names the provider entry, matching `profile_cooldowns`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RateLimitBinding {
+    pub profile: String,
+    pub codex_profile_digest: Option<String>,
+}
+
+impl RateLimitBinding {
+    pub fn new(profile: Option<&str>, codex_profile_digest: Option<&str>) -> Self {
+        Self {
+            profile: profile.unwrap_or("").to_string(),
+            codex_profile_digest: codex_profile_digest.map(str::to_string),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileCooldownRow {
     pub provider: ProviderId,
@@ -1152,7 +1169,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1508,7 +1525,8 @@ CREATE TABLE IF NOT EXISTS plans (
 CREATE TABLE IF NOT EXISTS provider_rate_limits (
   provider TEXT PRIMARY KEY,
   info TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  profile TEXT
 );
 CREATE TABLE IF NOT EXISTS idempotent_requests (
   key TEXT PRIMARY KEY CHECK (length(key) > 0),
@@ -1699,6 +1717,7 @@ SELECT
     profile_sign_outs.signed_out_at,
     profile_sign_outs.codex_profile_digest,
     provider_rate_limits.codex_profile_digest,
+    provider_rate_limits.profile,
     live_replies.thread_id,
     live_replies.text,
     live_replies.updated_at,
@@ -1786,6 +1805,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("profile_sign_outs", "signed_out_at"),
     ("profile_sign_outs", "codex_profile_digest"),
     ("provider_rate_limits", "codex_profile_digest"),
+    ("provider_rate_limits", "profile"),
     ("live_replies", "thread_id"),
     ("live_replies", "text"),
     ("live_replies", "updated_at"),
@@ -1839,6 +1859,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "profile_cooldowns", "codex_profile_digest", "TEXT")?;
     ensure_column(db, "profile_sign_outs", "codex_profile_digest", "TEXT")?;
     ensure_column(db, "provider_rate_limits", "codex_profile_digest", "TEXT")?;
+    ensure_column(db, "provider_rate_limits", "profile", "TEXT")?;
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
     ensure_column(db, "threads", "role", "TEXT")?;
     ensure_column(
@@ -4137,58 +4158,69 @@ impl BatonStore {
         provider: ProviderId,
         info: &crate::types::RateLimitInfo,
     ) -> Result<()> {
-        self.save_rate_limits_for(provider, None, info)
+        self.save_rate_limits_for(provider, None, None, info)
     }
 
-    /// Records the snapshot with the native Codex profile digest that produced
-    /// it, so a later binding change does not surface another provider's
-    /// windows.
+    /// Records the snapshot with the profile and native Codex profile digest
+    /// that produced it, so a later binding change does not surface another
+    /// profile's windows or banked reset credits.
     pub fn save_rate_limits_for(
         &self,
         provider: ProviderId,
+        profile: Option<&str>,
         codex_profile_digest: Option<&str>,
         info: &crate::types::RateLimitInfo,
     ) -> Result<()> {
         self.write_execute(
-            "INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest) VALUES (?, ?, ?, ?)
-             ON CONFLICT(provider) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at, codex_profile_digest = excluded.codex_profile_digest",
+            "INSERT INTO provider_rate_limits (provider, info, updated_at, codex_profile_digest, profile) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(provider) DO UPDATE SET info = excluded.info, updated_at = excluded.updated_at, codex_profile_digest = excluded.codex_profile_digest, profile = excluded.profile",
             params![
                 provider.as_str(),
                 serde_json::to_string(info)?,
                 now_iso(),
-                codex_profile_digest
+                codex_profile_digest,
+                profile.unwrap_or("")
             ],
         )?;
         Ok(())
     }
 
     pub fn load_rate_limits(&self) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
-        self.load_rate_limits_matching(|_| None)
+        self.load_rate_limits_matching(|_| Some(RateLimitBinding::default()))
     }
 
-    /// Loads only the snapshots whose stored digest matches the caller's
-    /// expected digest for that provider.
+    /// Loads only the snapshots whose stored profile and native Codex digest
+    /// match the binding the caller expects for that provider. A row saved
+    /// before profiles were recorded has no profile and matches no binding.
     pub fn load_rate_limits_matching(
         &self,
-        expected: impl Fn(ProviderId) -> Option<String>,
+        expected: impl Fn(ProviderId) -> Option<RateLimitBinding>,
     ) -> Result<HashMap<ProviderId, crate::types::RateLimitInfo>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT provider, info, codex_profile_digest FROM provider_rate_limits")?;
+        let mut statement = self.db.prepare(
+            "SELECT provider, info, codex_profile_digest, profile FROM provider_rate_limits",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         let mut limits = HashMap::new();
         for row in rows {
-            let (provider, info, digest) = row?;
+            let (provider, info, digest, profile) = row?;
             let Some(provider) = ProviderId::parse(&provider) else {
                 continue;
             };
-            if digest != expected(provider) {
+            let Some(profile) = profile else {
+                continue;
+            };
+            let stored = RateLimitBinding {
+                profile,
+                codex_profile_digest: digest,
+            };
+            if expected(provider).as_ref() != Some(&stored) {
                 continue;
             }
             if let Ok(info) = serde_json::from_str(&info) {
@@ -11328,6 +11360,7 @@ mod tests {
             ("profile_cooldowns", "codex_profile_digest"),
             ("profile_sign_outs", "codex_profile_digest"),
             ("provider_rate_limits", "codex_profile_digest"),
+            ("provider_rate_limits", "profile"),
             ("threads", "model_explicit"),
         ] {
             let found: i64 = store
@@ -16959,16 +16992,43 @@ CREATE TABLE audit_events (
             reported_at: "2026-12-24T03:00:00Z".into(),
         };
         store
-            .save_rate_limits_for(ProviderId::Codex, Some("b90a7eabd017798e"), &info)
+            .save_rate_limits_for(
+                ProviderId::Codex,
+                Some("work"),
+                Some("b90a7eabd017798e"),
+                &info,
+            )
             .unwrap();
         let matching = store
-            .load_rate_limits_matching(|_| Some("b90a7eabd017798e".to_string()))
+            .load_rate_limits_matching(|_| {
+                Some(RateLimitBinding::new(
+                    Some("work"),
+                    Some("b90a7eabd017798e"),
+                ))
+            })
             .unwrap();
         assert!(matching.contains_key(&ProviderId::Codex));
         let stale = store
-            .load_rate_limits_matching(|_| Some("0123456789abcdef".to_string()))
+            .load_rate_limits_matching(|_| {
+                Some(RateLimitBinding::new(
+                    Some("work"),
+                    Some("0123456789abcdef"),
+                ))
+            })
             .unwrap();
         assert!(!stale.contains_key(&ProviderId::Codex));
+        let other_profile = store
+            .load_rate_limits_matching(|_| {
+                Some(RateLimitBinding::new(
+                    Some("personal"),
+                    Some("b90a7eabd017798e"),
+                ))
+            })
+            .unwrap();
+        assert!(
+            !other_profile.contains_key(&ProviderId::Codex),
+            "another profile with the same digest never matches"
+        );
         assert!(
             !store
                 .load_rate_limits()

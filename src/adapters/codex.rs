@@ -2345,12 +2345,9 @@ fn rate_limit_response_info(response: &Value) -> Option<crate::types::RateLimitI
     )
     .or_else(|| rate_limit_info(response.get("rateLimits")));
     if info.is_none() {
-        if !reset_credits
-            .as_ref()
-            .is_some_and(|credits| credits.available_count > 0)
-        {
-            return None;
-        }
+        // An explicit summary, including a zero count, replaces the stored
+        // banked count. Only a missing or null summary stays absent.
+        reset_credits.as_ref()?;
         info = Some(crate::types::RateLimitInfo {
             plan_type: None,
             primary: None,
@@ -2612,12 +2609,26 @@ mod rate_limit_tests {
     }
 
     #[test]
-    fn an_empty_reset_credit_summary_without_a_snapshot_is_ignored() {
+    fn an_empty_reset_credit_summary_without_a_snapshot_clears_the_banked_count() {
         let response = serde_json::json!({
             "rateLimits": {},
             "rateLimitResetCredits": { "availableCount": 0, "credits": [] }
         });
-        assert!(rate_limit_response_info(&response).is_none());
+        let info = rate_limit_response_info(&response).expect("explicit zero summary");
+        let credits = info.reset_credits.expect("reset credits");
+        assert_eq!(credits.available_count, 0);
+        assert_eq!(credits.next_expires_at, None);
+
+        let missing = serde_json::json!({ "rateLimits": {} });
+        assert!(
+            rate_limit_response_info(&missing).is_none(),
+            "a missing summary stays absent"
+        );
+        let null = serde_json::json!({ "rateLimits": {}, "rateLimitResetCredits": null });
+        assert!(
+            rate_limit_response_info(&null).is_none(),
+            "a null summary stays absent"
+        );
     }
 
     #[test]

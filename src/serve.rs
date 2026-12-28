@@ -2117,7 +2117,39 @@ async fn serve_socket_client(
         }
         if matches!(
             socket_line_command(&line).as_deref(),
-            Some("auth-save" | "auth-test" | "gateway-models-fetch")
+            Some(
+                "harness-install-plan"
+                    | "harness-install"
+                    | "auth-test"
+                    | "gateway-models-fetch"
+            )
+        ) {
+            // Installer planning probes the local binary and provider tests
+            // wait on the network, both up to 10 seconds. Verify the grant
+            // under the store lock, then drop it so pings and other socket
+            // requests stay responsive.
+            let store = store.clone();
+            let engine = engine.clone();
+            let home = home.clone();
+            let responses = responses.clone();
+            tokio::task::spawn_blocking(move || {
+                let response =
+                    handle_unlocked_onboarding_shared(&store, &home, engine.as_ref(), &line);
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    let _ = responses.send(text);
+                }
+            });
+            continue;
+        }
+        if matches!(
+            socket_line_command(&line).as_deref(),
+            Some(
+                "auth-save"
+                    | "auth-login"
+                    | "auth-login-status"
+                    | "auth-login-cancel"
+                    | "harness-install-status"
+            )
         ) {
             // Credential probes and OS keychain calls can wait on the network
             // or an unlock prompt, so keep the socket reader responsive.
@@ -2313,6 +2345,7 @@ fn socket_command_scope(command: &str) -> &'static str {
         | "skill-publish"
         | "openbrowser-install"
         | "openbrowser-ensure"
+        | "harness-install"
         | "project-create"
         | "project-pick-folder"
         | "schedule-add"
@@ -2325,6 +2358,8 @@ fn socket_command_scope(command: &str) -> &'static str {
         "auth-api-key"
         | "auth-save"
         | "auth-test"
+        | "auth-login"
+        | "auth-login-cancel"
         | "gateway-models-fetch"
         | "tab-grant-create"
         | "tab-grant-revoke"
@@ -2417,6 +2452,62 @@ fn finish_local_import(
         }
         Err(error) => error_response(id, "internal", error.to_string()),
     }
+}
+
+/// Runs install planning and provider connection probes off the socket loop
+/// without holding the store lock during executable discovery, version
+/// probes, or network waits. The grant is checked under a short lock; a
+/// terminal install job is finalized under another short lock before the
+/// response goes out.
+fn handle_unlocked_onboarding_shared(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &std::path::Path,
+    engine: Option<&EnginePool>,
+    line: &str,
+) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return error_response(Value::Null, "malformed_line", "line is not JSON");
+    };
+    if value["v"].as_u64() != Some(PROTOCOL_VERSION) {
+        return error_response(Value::Null, "bad_version", "unsupported protocol version");
+    }
+    let id = value["id"].clone();
+    let command = value["command"].as_str().unwrap_or_default();
+    let grant = {
+        let store = store.lock().unwrap();
+        match verify_socket_grant(&store, &value, command, &id) {
+            Ok(Some(grant)) => grant,
+            Ok(None) => {
+                return error_response(id, "not_permitted", format!("{command} needs a grant"))
+            }
+            Err(response) => return response,
+        }
+    };
+    if command == "harness-install-plan" {
+        return crate::host_commands::harness_install_plan(id, &value);
+    }
+    if command == "auth-test" {
+        return crate::host_commands::auth_test(home, id, &value);
+    }
+    if command == "gateway-models-fetch" {
+        return crate::host_commands::gateway_models_fetch(home, id, &value);
+    }
+    let response = crate::host_commands::harness_install_inner(
+        engine,
+        &grant.grant_id,
+        id,
+        &value,
+        crate::host_commands::onboarding_backend(),
+    );
+    if let Some(job_id) = response
+        .get("result")
+        .and_then(|result| result.get("job_id"))
+        .and_then(Value::as_str)
+    {
+        let store = store.lock().unwrap();
+        crate::host_commands::finalize_onboarding_job_by_id(&store, job_id);
+    }
+    response
 }
 
 /// Runs one `local-import` line off the socket loop: verify the grant under
@@ -4029,6 +4120,26 @@ fn handle_socket_line_with_pty(
     }
     if command == "gateway-models-fetch" {
         return crate::host_commands::gateway_models_fetch(home, id, &value);
+    }
+    if command == "auth-login" {
+        let grant = grant.expect("auth-login requires a verified grant");
+        return crate::host_commands::auth_login(home, store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "auth-login-status" {
+        return crate::host_commands::auth_login_status(store, id, &value);
+    }
+    if command == "auth-login-cancel" {
+        return crate::host_commands::auth_login_cancel(store, id, &value);
+    }
+    if command == "harness-install-plan" {
+        return crate::host_commands::harness_install_plan(id, &value);
+    }
+    if command == "harness-install" {
+        let grant = grant.expect("harness-install requires a verified grant");
+        return crate::host_commands::harness_install(store, engine, &grant.grant_id, id, &value);
+    }
+    if command == "harness-install-status" {
+        return crate::host_commands::harness_install_status(store, id, &value);
     }
     if command == "git-settings" {
         return crate::host_commands::git_settings(id, &value);
@@ -13996,6 +14107,178 @@ exit 1
                 "{command}: {allowed}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onboarding_rpcs_gate_login_and_install_scopes() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let read = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let settings = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Settings]),
+        )
+        .unwrap();
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let pty = crate::pty_host::PtyRegistry::default();
+        let request = |grant: &crate::grants::MintedGrant, command: &str, id: u64, args: Value| {
+            json!({
+                "v": 1,
+                "kind": "request",
+                "id": id,
+                "command": command,
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+                "args": args,
+            })
+            .to_string()
+        };
+
+        for (id, command, args) in [
+            (1, "auth-login", json!({"provider": "codex"})),
+            (2, "auth-login-cancel", json!({})),
+            (3, "harness-install", json!({"provider": "codex"})),
+        ] {
+            let denied = handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(&read, command, id, args),
+                None,
+                &pty,
+            );
+            assert_eq!(
+                denied["error"]["code"], "not_permitted",
+                "{command}: {denied}"
+            );
+        }
+
+        for (id, command, args) in [
+            (4, "auth-login-status", json!({})),
+            (5, "auth-login-cancel", json!({})),
+            (6, "harness-install-status", json!({})),
+        ] {
+            let allowed = handle_socket_line_with_pty(
+                &store,
+                home.path(),
+                &request(&settings, command, id, args),
+                None,
+                &pty,
+            );
+            assert_eq!(
+                allowed["error"]["code"], "malformed_line",
+                "{command}: {allowed}"
+            );
+        }
+
+        let login = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&settings, "auth-login", 7, json!({})),
+            None,
+            &pty,
+        );
+        assert_eq!(login["error"]["code"], "malformed_line", "{login}");
+
+        let cancel = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&settings, "auth-login-cancel", 8, json!({})),
+            None,
+            &pty,
+        );
+        assert_eq!(cancel["error"]["code"], "malformed_line", "{cancel}");
+
+        let plan = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                "harness-install-plan",
+                9,
+                json!({"provider": "codex"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(plan["result"]["provider"], "codex");
+        assert!(plan["result"]["os"].is_string());
+
+        let plan_missing = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&read, "harness-install-plan", 10, json!({})),
+            None,
+            &pty,
+        );
+        assert_eq!(
+            plan_missing["error"]["code"], "malformed_line",
+            "{plan_missing}"
+        );
+
+        let install_missing = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&operate, "harness-install", 11, json!({})),
+            None,
+            &pty,
+        );
+        assert_eq!(
+            install_missing["error"]["code"], "malformed_line",
+            "{install_missing}"
+        );
+
+        let install_arbitrary = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &operate,
+                "harness-install",
+                12,
+                json!({"provider": "codex", "command": "echo pwned"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(
+            install_arbitrary["error"]["code"], "malformed_line",
+            "{install_arbitrary}"
+        );
+
+        let install_status = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(&read, "harness-install-status", 13, json!({})),
+            None,
+            &pty,
+        );
+        assert_eq!(
+            install_status["error"]["code"], "malformed_line",
+            "{install_status}"
+        );
+
+        let expired = handle_socket_line_with_pty(
+            &store,
+            home.path(),
+            &request(
+                &read,
+                "auth-login-status",
+                14,
+                json!({"job_id": "job-missing"}),
+            ),
+            None,
+            &pty,
+        );
+        assert_eq!(expired["error"]["code"], "not_found", "{expired}");
     }
 
     #[cfg(unix)]

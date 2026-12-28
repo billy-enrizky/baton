@@ -1088,9 +1088,10 @@ pub fn build_adapters(
         .unwrap_or_else(|| ("grok".to_string(), Vec::new()));
     let grok_spawn_program = grok_program.clone();
     let grok_spawn_leading = grok_leading.clone();
+    let grok_launch_program = crate::doctor::resolved_program(&grok_spawn_program);
     let grok_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
-            let mut command = tokio::process::Command::new(&grok_spawn_program);
+            let mut command = tokio::process::Command::new(&grok_launch_program);
             command.args(&grok_spawn_leading);
             command.args(["agent", "stdio"]);
             command.current_dir(&cwd_for_grok);
@@ -1126,6 +1127,7 @@ pub fn build_adapters(
         .unwrap_or_else(|| ("agy".to_string(), Vec::new()));
     let antigravity_spawn_program = antigravity_program.clone();
     let antigravity_spawn_leading = antigravity_leading.clone();
+    let antigravity_launch_program = crate::doctor::resolved_program(&antigravity_spawn_program);
     let antigravity_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
             std::fs::create_dir_all(&antigravity_gemini)?;
@@ -1136,7 +1138,7 @@ pub fn build_adapters(
             }
             // The agy CLI serves ACP itself. The explicit gemini dir and app
             // data dir keep baton's profile isolated from the user's IDE.
-            let mut command = tokio::process::Command::new(&antigravity_spawn_program);
+            let mut command = tokio::process::Command::new(&antigravity_launch_program);
             command.args(&antigravity_spawn_leading);
             command.arg("acp");
             command.arg("--gemini-dir").arg(&antigravity_gemini);
@@ -1178,12 +1180,13 @@ pub fn build_adapters(
             .unwrap_or_else(|| ("cursor-agent".to_string(), Vec::new()));
     let cursor_spawn_program = cursor_program.clone();
     let cursor_spawn_leading = cursor_leading.clone();
+    let cursor_launch_program = crate::doctor::resolved_program(&cursor_spawn_program);
     let cursor_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
             // Cursor's ACP authenticate opens a browser login. Fail fast with
             // a clear hint instead of hanging a headless turn.
             if auth_env.is_empty() {
-                let mut status_command = std::process::Command::new(&cursor_spawn_program);
+                let mut status_command = std::process::Command::new(&cursor_launch_program);
                 status_command.args(&cursor_spawn_leading).arg("status");
                 crate::windows_path::bound_windows_child_path_std(&mut status_command);
                 let status = status_command.output()?;
@@ -1200,7 +1203,7 @@ pub fn build_adapters(
                     );
                 }
             }
-            let mut command = tokio::process::Command::new(&cursor_spawn_program);
+            let mut command = tokio::process::Command::new(&cursor_launch_program);
             command.args(&cursor_spawn_leading);
             command.arg("acp");
             command.current_dir(&cwd_for_cursor);

@@ -5,7 +5,12 @@ const DEFAULT_TIMEOUT_MS = 15000;
 const LONG_TIMEOUT_MS = 120000;
 const TASKS_TIMEOUT_MS = 180000;
 const GIT_TIMEOUT_MS = 180000;
-const LONG_COMMANDS = new Set(["local-import", "openbrowser-install", "openbrowser-ensure"]);
+const LONG_COMMANDS = new Set([
+  "local-import",
+  "openbrowser-install",
+  "openbrowser-ensure",
+  "harness-install",
+]);
 // Repository hooks (lint-staged, secret scanners) can hold a commit or push
 // well past the ordinary request budget.
 const GIT_MUTATION_COMMANDS = new Set([

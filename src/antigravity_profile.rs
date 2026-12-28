@@ -296,9 +296,48 @@ pub fn login(home: &Path) -> Result<String> {
     login_with_binary(home, Path::new("agy"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpLoginOutcome {
+    SignedIn(String),
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
 pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    match login_with_binary_observable(
+        home,
+        binary,
+        &cancel,
+        std::time::Duration::from_secs(300),
+        &mut |_| {},
+    ) {
+        AcpLoginOutcome::SignedIn(summary) => Ok(summary),
+        AcpLoginOutcome::Cancelled => anyhow::bail!("Antigravity login cancelled"),
+        AcpLoginOutcome::TimedOut => {
+            anyhow::bail!("Antigravity did not answer the login request in time")
+        }
+        AcpLoginOutcome::Failed(message) => anyhow::bail!("{message}"),
+    }
+}
+
+/// Runs Antigravity's ACP Google sign-in and reports each stdout line to
+/// `on_line` while polling for cancel and the deadline.
+pub fn login_with_binary_observable(
+    home: &Path,
+    binary: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    timeout: std::time::Duration,
+    on_line: &mut dyn FnMut(&str),
+) -> AcpLoginOutcome {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
     let profile = home.join("antigravity").join("gemini");
-    fs::create_dir_all(&profile).context("create Antigravity profile")?;
+    if let Err(error) = fs::create_dir_all(&profile) {
+        return AcpLoginOutcome::Failed(format!("cannot create Antigravity profile: {error}"));
+    }
     let _ = prepare(&profile);
     let mut command = std::process::Command::new(binary);
     command
@@ -314,10 +353,23 @@ pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let mut child = command
-        .spawn()
-        .context("start `agy acp` for Antigravity login; install Antigravity or put agy on PATH")?;
-    let stdout = child.stdout.take().context("Antigravity stdout")?;
+    let mut child =
+        match crate::git_workflow::ContainedChild::spawn(&mut command, "Antigravity login") {
+            Ok(child) => child,
+            Err(error) => {
+                return AcpLoginOutcome::Failed(format!(
+                    "start `agy acp` for Antigravity login; install Antigravity or put agy on PATH: {error}"
+                ))
+            }
+        };
+    let Some(stdout) = child.take_stdout() else {
+        child.kill_tree();
+        return AcpLoginOutcome::Failed("Antigravity stdout was not captured".to_string());
+    };
+    let Some(mut stdin) = child.take_stdin() else {
+        child.kill_tree();
+        return AcpLoginOutcome::Failed("Antigravity stdin was not captured".to_string());
+    };
     let (sender, receiver) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -332,47 +384,133 @@ pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
             }
         }
     });
-    let mut stdin = child.stdin.take().context("Antigravity stdin")?;
-    let mut send = |value: serde_json::Value| -> Result<()> {
-        use std::io::Write;
-        writeln!(stdin, "{value}").context("write Antigravity request")?;
-        stdin.flush().context("flush Antigravity request")?;
-        Ok(())
+    let mut send = |value: serde_json::Value| -> std::result::Result<(), String> {
+        writeln!(stdin, "{value}")
+            .and_then(|_| stdin.flush())
+            .map_err(|error| format!("write Antigravity request: {error}"))
     };
-    let initialized = send(serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 2,
-            "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false },
-            "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
+    let started = Instant::now();
+    let outcome = (|| -> AcpLoginOutcome {
+        if let Err(error) = send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 2,
+                "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false },
+                "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
+            }
+        })) {
+            return AcpLoginOutcome::Failed(error);
         }
-    }));
-    let result = (|| -> Result<String> {
-        initialized?;
-        wait_for_response(&receiver, 1, std::time::Duration::from_secs(20))?;
-        send(serde_json::json!({
+        match wait_for_response_observable(
+            &receiver,
+            1,
+            started + Duration::from_secs(20).min(timeout),
+            cancel,
+            &mut child,
+            on_line,
+        ) {
+            WaitOutcome::Response(_) => {}
+            WaitOutcome::Cancelled => return AcpLoginOutcome::Cancelled,
+            WaitOutcome::TimedOut => {
+                return AcpLoginOutcome::Failed(
+                    "Antigravity did not answer the login request in time".to_string(),
+                )
+            }
+            WaitOutcome::Failed(message) => return AcpLoginOutcome::Failed(message),
+        }
+        if let Err(error) = send(serde_json::json!({
             "jsonrpc": "2.0",
             "id": 2,
             "method": "authenticate",
             "params": { "methodId": "oauth-personal" }
-        }))?;
-        let response = wait_for_response(&receiver, 2, std::time::Duration::from_secs(300))?;
-        let tier = response
-            .pointer("/result/_meta/antigravity/tier/name")
-            .and_then(|value| value.as_str());
-        Ok(match tier {
-            Some(name) => format!(
-                "Antigravity login finished ({})",
-                crate::sanitize::sanitize_terminal_text(name)
-            ),
-            None => "Antigravity login finished".to_string(),
-        })
+        })) {
+            return AcpLoginOutcome::Failed(error);
+        }
+        match wait_for_response_observable(
+            &receiver,
+            2,
+            started + timeout,
+            cancel,
+            &mut child,
+            on_line,
+        ) {
+            WaitOutcome::Response(response) => {
+                let tier = response
+                    .pointer("/result/_meta/antigravity/tier/name")
+                    .and_then(|value| value.as_str());
+                AcpLoginOutcome::SignedIn(match tier {
+                    Some(name) => format!(
+                        "Antigravity login finished ({})",
+                        crate::sanitize::sanitize_terminal_text(name)
+                    ),
+                    None => "Antigravity login finished".to_string(),
+                })
+            }
+            WaitOutcome::Cancelled => AcpLoginOutcome::Cancelled,
+            WaitOutcome::TimedOut => AcpLoginOutcome::TimedOut,
+            WaitOutcome::Failed(message) => AcpLoginOutcome::Failed(message),
+        }
     })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    child.kill_tree();
+    outcome
+}
+
+enum WaitOutcome {
+    Response(serde_json::Value),
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+fn wait_for_response_observable(
+    receiver: &std::sync::mpsc::Receiver<String>,
+    id: i64,
+    deadline: std::time::Instant,
+    cancel: &std::sync::atomic::AtomicBool,
+    child: &mut crate::git_workflow::ContainedChild,
+    on_line: &mut dyn FnMut(&str),
+) -> WaitOutcome {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return WaitOutcome::Cancelled;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return WaitOutcome::TimedOut;
+        }
+        let wait = (deadline - now).min(Duration::from_millis(100));
+        match receiver.recv_timeout(wait) {
+            Ok(line) => {
+                on_line(&line);
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if value.get("id").and_then(serde_json::Value::as_i64) != Some(id) {
+                    continue;
+                }
+                if let Some(error) = value.get("error") {
+                    return WaitOutcome::Failed(format!("Antigravity login failed: {error}"));
+                }
+                return WaitOutcome::Response(value);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return WaitOutcome::Failed(
+                        "Antigravity closed before answering the login request".to_string(),
+                    );
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return WaitOutcome::Failed(
+                    "Antigravity closed before answering the login request".to_string(),
+                );
+            }
+        }
+    }
 }
 
 /// Removes the isolated Antigravity sign-in. Only the OAuth token files are
@@ -419,39 +557,6 @@ pub fn logout(home: &Path) -> Result<String> {
     } else {
         "no stored Antigravity sign-in".to_string()
     })
-}
-
-fn wait_for_response(
-    receiver: &std::sync::mpsc::Receiver<String>,
-    id: i64,
-    timeout: std::time::Duration,
-) -> Result<serde_json::Value> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            anyhow::bail!("Antigravity did not answer the login request in time");
-        }
-        let line = match receiver.recv_timeout(remaining) {
-            Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                anyhow::bail!("Antigravity did not answer the login request in time")
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                anyhow::bail!("Antigravity closed before answering the login request")
-            }
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if value.get("id").and_then(|value| value.as_i64()) != Some(id) {
-            continue;
-        }
-        if let Some(error) = value.get("error") {
-            anyhow::bail!("Antigravity login failed: {error}");
-        }
-        return Ok(value);
-    }
 }
 
 #[cfg(test)]

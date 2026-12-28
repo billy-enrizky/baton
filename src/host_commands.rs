@@ -1539,6 +1539,340 @@ pub fn set_api_key(
     set_api_key_with_keychain(home, store, engine, grant_id, id, value, keychain.as_ref())
 }
 
+pub(crate) fn onboarding_backend() -> std::sync::Arc<dyn crate::onboarding::OnboardingBackend> {
+    std::sync::Arc::new(crate::onboarding::SystemBackend)
+}
+
+fn onboarding_environment(engine: Option<&EnginePool>) -> String {
+    engine
+        .map(EnginePool::environment)
+        .unwrap_or_else(|| "unclaimed".into())
+}
+
+fn job_snapshot_payload(snapshot: &crate::onboarding::JobSnapshot, reused: bool) -> Value {
+    let mut payload = crate::onboarding::snapshot_json(snapshot);
+    payload["reused"] = json!(reused);
+    payload
+}
+
+fn required_job_id(
+    args: &serde_json::Map<String, Value>,
+    command: &str,
+) -> Result<String, AuthRpcError> {
+    match args.get("job_id").and_then(Value::as_str).map(str::trim) {
+        Some(job_id) if !job_id.is_empty() && job_id.len() <= 128 => Ok(job_id.to_string()),
+        _ => Err(AuthRpcError::Invalid(format!(
+            "{command} args.job_id is required"
+        ))),
+    }
+}
+
+fn lookup_onboarding_job(id: &Value, job_id: &str) -> Result<crate::onboarding::JobHandle, Value> {
+    crate::onboarding::with_registry(|registry| registry.get(job_id)).ok_or_else(|| {
+        crate::serve::error_response(
+            id.clone(),
+            "not_found",
+            "That setup step is no longer available. Start it again.",
+        )
+    })
+}
+
+fn finalize_onboarding_job(store: &BatonStore, handle: &crate::onboarding::JobHandle) {
+    let Some(terminal) = crate::onboarding::pending_finalization(handle) else {
+        return;
+    };
+    let snapshot = &terminal.snapshot;
+    let provider = snapshot.provider;
+    let mut complete = true;
+    match snapshot.kind {
+        crate::onboarding::JobKind::Login
+            if snapshot.state == crate::onboarding::JobState::Succeeded =>
+        {
+            let profile = snapshot
+                .profile
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+            let key = crate::profile_cooldown::key(&profile);
+            if store.clear_profile_signed_out(provider, key).is_err() {
+                complete = false;
+            } else {
+                match audit::grant_event(
+                    &terminal.grant_id,
+                    &terminal.environment,
+                    Some(provider.as_str()),
+                    None,
+                    AuditAction::HarnessLogin,
+                    &json!({
+                        "provider": provider.as_str(),
+                        "profile": profile,
+                    }),
+                ) {
+                    Ok(event) if store.append_audit_event(&event).is_ok() => {}
+                    _ => complete = false,
+                }
+            }
+        }
+        crate::onboarding::JobKind::Install => {
+            match audit::grant_event_with_result(
+                &terminal.grant_id,
+                &terminal.environment,
+                Some(provider.as_str()),
+                None,
+                AuditAction::HarnessInstall,
+                &json!({
+                    "provider": provider.as_str(),
+                    "state": snapshot.state.as_str(),
+                    "path": snapshot.path,
+                    "version": snapshot.version,
+                }),
+                snapshot.state.as_str(),
+            ) {
+                Ok(event) if store.append_audit_event(&event).is_ok() => {}
+                _ => complete = false,
+            }
+        }
+        _ => {}
+    }
+    if complete {
+        crate::onboarding::mark_finalized(handle);
+    }
+}
+
+pub(crate) fn finalize_onboarding_job_by_id(store: &BatonStore, job_id: &str) {
+    let Some(handle) =
+        crate::onboarding::with_registry(|registry| registry.get(job_id))
+    else {
+        return;
+    };
+    finalize_onboarding_job(store, &handle);
+}
+
+fn finalize_terminal_response(store: &BatonStore, response: &Value) {
+    if let Some(job_id) = response
+        .get("result")
+        .and_then(|result| result.get("job_id"))
+        .and_then(Value::as_str)
+    {
+        finalize_onboarding_job_by_id(store, job_id);
+    }
+}
+
+fn onboarding_start_error(id: Value, error: crate::onboarding::StartJobError) -> Value {
+    match error {
+        crate::onboarding::StartJobError::NotInstalled(message) => {
+            crate::serve::error_response(id, "not_installed", message)
+        }
+        crate::onboarding::StartJobError::Conflict(message) => {
+            crate::serve::error_response(id, "conflict", message)
+        }
+    }
+}
+
+pub fn auth_login(
+    home: &Path,
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+) -> Value {
+    auth_login_with_backend(
+        home,
+        store,
+        engine,
+        grant_id,
+        id,
+        value,
+        onboarding_backend(),
+    )
+}
+
+fn auth_login_with_backend(
+    home: &Path,
+    _store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+    backend: std::sync::Arc<dyn crate::onboarding::OnboardingBackend>,
+) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    let provider = match required_provider(args, "auth-login") {
+        Ok(provider) => provider,
+        Err(error) => return error.into_response(id),
+    };
+    let profile = match normalized_profile(args) {
+        Ok(profile) => profile,
+        Err(error) => return error.into_response(id),
+    };
+    let environment = onboarding_environment(engine);
+    let created = crate::onboarding::with_registry(|registry| {
+        crate::onboarding::create_login_job(
+            registry,
+            provider,
+            &profile,
+            grant_id,
+            &environment,
+            backend.as_ref(),
+        )
+    });
+    let (handle, start) = match created {
+        Ok(pair) => pair,
+        Err(error) => return onboarding_start_error(id, error),
+    };
+    if start {
+        crate::onboarding::start_login_job(handle.clone(), home.to_path_buf(), backend);
+    }
+    let snapshot = crate::onboarding::snapshot(&handle);
+    let reused = !start && snapshot.state == crate::onboarding::JobState::Running;
+    crate::serve::response(id, job_snapshot_payload(&snapshot, reused))
+}
+
+pub fn auth_login_status(store: &BatonStore, id: Value, value: &Value) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    let job_id = match required_job_id(args, "auth-login-status") {
+        Ok(job_id) => job_id,
+        Err(error) => return error.into_response(id),
+    };
+    let handle = match lookup_onboarding_job(&id, &job_id) {
+        Ok(handle) => handle,
+        Err(error) => return error,
+    };
+    let snapshot = crate::onboarding::snapshot(&handle);
+    finalize_onboarding_job(store, &handle);
+    crate::serve::response(id, crate::onboarding::snapshot_json(&snapshot))
+}
+
+pub fn auth_login_cancel(store: &BatonStore, id: Value, value: &Value) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    let job_id = match required_job_id(args, "auth-login-cancel") {
+        Ok(job_id) => job_id,
+        Err(error) => return error.into_response(id),
+    };
+    let handle = match lookup_onboarding_job(&id, &job_id) {
+        Ok(handle) => handle,
+        Err(error) => return error,
+    };
+    let snapshot = crate::onboarding::cancel(&handle);
+    finalize_onboarding_job(store, &handle);
+    crate::serve::response(id, crate::onboarding::snapshot_json(&snapshot))
+}
+
+pub fn harness_install_plan(id: Value, value: &Value) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    let provider = match required_provider(args, "harness-install-plan") {
+        Ok(provider) => provider,
+        Err(error) => return error.into_response(id),
+    };
+    crate::serve::response(
+        id,
+        crate::onboarding::plan_json(provider, &crate::onboarding::SystemBackend),
+    )
+}
+
+pub fn harness_install(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+) -> Value {
+    harness_install_with_backend(store, engine, grant_id, id, value, onboarding_backend())
+}
+
+fn harness_install_with_backend(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+    backend: std::sync::Arc<dyn crate::onboarding::OnboardingBackend>,
+) -> Value {
+    let response = harness_install_inner(engine, grant_id, id, value, backend);
+    finalize_terminal_response(store, &response);
+    response
+}
+
+/// Starts an install job without touching the store so executable discovery
+/// and version probes never hold the socket's store lock.
+pub(crate) fn harness_install_inner(
+    engine: Option<&EnginePool>,
+    grant_id: &str,
+    id: Value,
+    value: &Value,
+    backend: std::sync::Arc<dyn crate::onboarding::OnboardingBackend>,
+) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    if ["command", "argv", "shell", "script"]
+        .iter()
+        .any(|key| args.contains_key(*key))
+    {
+        return crate::serve::error_response(
+            id,
+            "malformed_line",
+            "harness-install only accepts a built-in harness name",
+        );
+    }
+    let provider = match required_provider(args, "harness-install") {
+        Ok(provider) => provider,
+        Err(error) => return error.into_response(id),
+    };
+    let environment = onboarding_environment(engine);
+    let (handle, start) = crate::onboarding::with_registry(|registry| {
+        crate::onboarding::create_install_job(
+            registry,
+            provider,
+            grant_id,
+            &environment,
+            backend.as_ref(),
+        )
+    });
+    if start {
+        crate::onboarding::start_install_job(
+            handle.clone(),
+            provider,
+            crate::paths::user_home(),
+            backend,
+        );
+    }
+    let snapshot = crate::onboarding::snapshot(&handle);
+    let reused = !start && snapshot.state == crate::onboarding::JobState::Running;
+    crate::serve::response(id, job_snapshot_payload(&snapshot, reused))
+}
+
+pub fn harness_install_status(store: &BatonStore, id: Value, value: &Value) -> Value {
+    let args = match command_args(&id, value) {
+        Ok(args) => args,
+        Err(error) => return error,
+    };
+    let job_id = match required_job_id(args, "harness-install-status") {
+        Ok(job_id) => job_id,
+        Err(error) => return error.into_response(id),
+    };
+    let handle = match lookup_onboarding_job(&id, &job_id) {
+        Ok(handle) => handle,
+        Err(error) => return error,
+    };
+    let snapshot = crate::onboarding::snapshot(&handle);
+    finalize_onboarding_job(store, &handle);
+    crate::serve::response(id, crate::onboarding::snapshot_json(&snapshot))
+}
+
 fn git_config_value(cwd: &Path, key: &str) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -3615,5 +3949,421 @@ mod tests {
         );
         assert_eq!(resolved.api_key.as_deref(), Some("inline-old-key"));
         assert_eq!(resolved.api_source, Some(ApiSource::Vercel));
+    }
+
+    struct OnboardingTestBackend {
+        executable: Option<PathBuf>,
+        outcome: crate::onboarding::StepOutcome,
+        wait_for_cancel: bool,
+    }
+
+    impl crate::onboarding::OnboardingBackend for OnboardingTestBackend {
+        fn platform(&self) -> crate::onboarding::InstallPlatform {
+            crate::onboarding::InstallPlatform::host()
+        }
+
+        fn arch(&self) -> &'static str {
+            std::env::consts::ARCH
+        }
+
+        fn find_executable(&self, _name: &str) -> Option<PathBuf> {
+            self.executable.clone()
+        }
+
+        fn find_tool(&self, _name: &str) -> Option<PathBuf> {
+            Some(PathBuf::from("tool"))
+        }
+
+        fn probe_version(&self, _executable: &Path) -> Option<String> {
+            Some("1.2.3".to_string())
+        }
+
+        fn run_login(
+            &self,
+            _provider: ProviderId,
+            _home: &Path,
+            cancel: &std::sync::atomic::AtomicBool,
+            _timeout: Duration,
+            _on_line: &mut dyn FnMut(&str),
+        ) -> crate::onboarding::StepOutcome {
+            if self.wait_for_cancel {
+                while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return crate::onboarding::StepOutcome::Cancelled;
+            }
+            self.outcome.clone()
+        }
+
+        fn run_action(
+            &self,
+            _action: &crate::onboarding::InstallAction,
+            _work_dir: &Path,
+            _cancel: &std::sync::atomic::AtomicBool,
+            _timeout: Duration,
+            _on_line: &mut dyn FnMut(&str),
+        ) -> crate::onboarding::StepOutcome {
+            self.outcome.clone()
+        }
+    }
+
+    fn onboarding_job_record(
+        kind: crate::onboarding::JobKind,
+        provider: ProviderId,
+        profile: Option<&str>,
+        state: crate::onboarding::JobState,
+    ) -> crate::onboarding::JobRecord {
+        let finished = state.is_terminal();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0);
+        crate::onboarding::JobRecord {
+            snapshot: crate::onboarding::JobSnapshot {
+                id: format!("job-{}", uuid::Uuid::new_v4()),
+                kind,
+                provider,
+                profile: profile.map(str::to_string),
+                state,
+                started_at: now,
+                finished_at: finished.then_some(now),
+                oauth_url: Some("https://example.test/oauth?code=SECRET-OAUTH".to_string()),
+                device_code: Some("ABCD-EFGH".to_string()),
+                message: "done".to_string(),
+                hint: String::new(),
+                exit_code: finished.then_some(0),
+                lines: vec!["installer output SECRET-LINE".to_string()],
+                steps: Vec::new(),
+                step_index: 0,
+                installed: (kind == crate::onboarding::JobKind::Install)
+                    .then_some(state == crate::onboarding::JobState::Succeeded),
+                path: None,
+                version: None,
+                output_bytes: 0,
+            },
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            finalized: false,
+            grant_id: "grant-onboarding".to_string(),
+            environment: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn login_status_clears_sign_out_and_records_one_audit_row() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .mark_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
+        let record = onboarding_job_record(
+            crate::onboarding::JobKind::Login,
+            ProviderId::Codex,
+            Some("work"),
+            crate::onboarding::JobState::Succeeded,
+        );
+        let job_id = record.snapshot.id.clone();
+        crate::onboarding::with_registry(|registry| registry.insert(record));
+
+        let response = auth_login_status(&store, json!(1), &json!({"args": {"job_id": job_id}}));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["state"], "succeeded");
+        assert_eq!(response["result"]["provider"], "codex");
+        assert_eq!(response["result"]["profile"], "work");
+        assert_eq!(
+            response["result"]["oauth_url"],
+            "https://example.test/oauth?code=SECRET-OAUTH"
+        );
+        assert!(store.list_profile_sign_outs().unwrap().is_empty());
+        let events = store.list_audit_events(10).unwrap();
+        let login_rows: Vec<_> = events
+            .iter()
+            .filter(|event| event.action == "harness.login")
+            .collect();
+        assert_eq!(login_rows.len(), 1, "{events:?}");
+        assert_eq!(login_rows[0].target.as_deref(), Some("codex"));
+        assert_eq!(login_rows[0].scope, "settings");
+        assert_eq!(login_rows[0].actor, "grant-onboarding");
+        assert_eq!(login_rows[0].result, "ok");
+        assert_eq!(
+            login_rows[0].payload_digest,
+            crate::audit::payload_digest(&json!({
+                "provider": "codex",
+                "profile": "work",
+            }))
+            .unwrap()
+        );
+
+        let again = auth_login_status(&store, json!(2), &json!({"args": {"job_id": job_id}}));
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(
+            store
+                .list_audit_events(10)
+                .unwrap()
+                .iter()
+                .filter(|event| event.action == "harness.login")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn login_cancel_sticks_and_failed_login_is_not_audited() {
+        let store = BatonStore::memory().unwrap();
+        let record = onboarding_job_record(
+            crate::onboarding::JobKind::Login,
+            ProviderId::Claude,
+            Some("default"),
+            crate::onboarding::JobState::Running,
+        );
+        let job_id = record.snapshot.id.clone();
+        crate::onboarding::with_registry(|registry| registry.insert(record));
+
+        let cancelled = auth_login_cancel(&store, json!(1), &json!({"args": {"job_id": job_id}}));
+        assert_eq!(cancelled["ok"], true, "{cancelled}");
+        assert_eq!(cancelled["result"]["state"], "cancelled");
+
+        let status = auth_login_status(&store, json!(2), &json!({"args": {"job_id": job_id}}));
+        assert_eq!(status["result"]["state"], "cancelled");
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .all(|event| event.action != "harness.login"));
+
+        let failed = onboarding_job_record(
+            crate::onboarding::JobKind::Login,
+            ProviderId::Claude,
+            Some("default"),
+            crate::onboarding::JobState::Failed,
+        );
+        let failed_id = failed.snapshot.id.clone();
+        crate::onboarding::with_registry(|registry| registry.insert(failed));
+        let status = auth_login_status(&store, json!(3), &json!({"args": {"job_id": failed_id}}));
+        assert_eq!(status["result"]["state"], "failed");
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .all(|event| event.action != "harness.login"));
+
+        let missing = auth_login_status(
+            &store,
+            json!(4),
+            &json!({"args": {"job_id": "job-missing"}}),
+        );
+        assert_eq!(missing["error"]["code"], "not_found");
+    }
+
+    #[test]
+    fn install_status_records_terminal_audit_without_output_lines() {
+        let store = BatonStore::memory().unwrap();
+        let mut record = onboarding_job_record(
+            crate::onboarding::JobKind::Install,
+            ProviderId::Grok,
+            None,
+            crate::onboarding::JobState::Succeeded,
+        );
+        record.snapshot.path = Some("/home/user/.grok/bin/grok".to_string());
+        record.snapshot.version = Some("1.2.3".to_string());
+        let job_id = record.snapshot.id.clone();
+        crate::onboarding::with_registry(|registry| registry.insert(record));
+
+        let response =
+            harness_install_status(&store, json!(1), &json!({"args": {"job_id": job_id}}));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["state"], "succeeded");
+        assert_eq!(response["result"]["installed"], true);
+        assert_eq!(response["result"]["path"], "/home/user/.grok/bin/grok");
+
+        let events = store.list_audit_events(10).unwrap();
+        let row = events
+            .iter()
+            .find(|event| event.action == "harness.install")
+            .unwrap_or_else(|| panic!("install audit row missing: {events:?}"));
+        assert_eq!(row.target.as_deref(), Some("grok"));
+        assert_eq!(row.scope, "operate");
+        assert_eq!(row.result, "succeeded");
+        assert_eq!(row.actor, "grant-onboarding");
+        assert_eq!(
+            row.payload_digest,
+            crate::audit::payload_digest(&json!({
+                "provider": "grok",
+                "state": "succeeded",
+                "path": "/home/user/.grok/bin/grok",
+                "version": "1.2.3",
+            }))
+            .unwrap()
+        );
+
+        let again = harness_install_status(&store, json!(2), &json!({"args": {"job_id": job_id}}));
+        assert_eq!(again["ok"], true);
+        assert_eq!(
+            store
+                .list_audit_events(10)
+                .unwrap()
+                .iter()
+                .filter(|event| event.action == "harness.install")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn harness_install_plan_is_structured_and_install_accepts_only_harness_names() {
+        let plan = harness_install_plan(json!(1), &json!({"args": {"provider": "claude"}}));
+        assert_eq!(plan["ok"], true, "{plan}");
+        assert_eq!(plan["result"]["provider"], "claude");
+        assert_eq!(plan["result"]["binary"], "claude");
+        assert!(plan["result"]["os"].is_string());
+        assert!(plan["result"]["prerequisites"].is_array());
+        assert!(plan["result"]["steps"].is_array());
+        assert_eq!(plan["result"]["supported"], true);
+
+        let missing = harness_install_plan(json!(2), &json!({"args": {}}));
+        assert_eq!(missing["error"]["code"], "malformed_line");
+
+        let store = BatonStore::memory().unwrap();
+        let arbitrary = harness_install(
+            &store,
+            None,
+            "grant",
+            json!(3),
+            &json!({"args": {"provider": "claude", "command": "echo hi"}}),
+        );
+        assert_eq!(arbitrary["error"]["code"], "malformed_line");
+        let no_provider = harness_install(&store, None, "grant", json!(4), &json!({"args": {}}));
+        assert_eq!(no_provider["error"]["code"], "malformed_line");
+    }
+
+    #[test]
+    fn login_handler_reuses_and_cancels_jobs_and_marks_subscription_on_success() {
+        let home = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+
+        let missing_backend = std::sync::Arc::new(OnboardingTestBackend {
+            executable: None,
+            outcome: crate::onboarding::StepOutcome::Cancelled,
+            wait_for_cancel: false,
+        });
+        let missing = auth_login_with_backend(
+            home.path(),
+            &store,
+            None,
+            "grant-login",
+            json!(0),
+            &json!({"args": {"provider": "cursor"}}),
+            missing_backend,
+        );
+        assert_eq!(missing["error"]["code"], "not_installed", "{missing}");
+
+        let pending_backend = std::sync::Arc::new(OnboardingTestBackend {
+            executable: Some(PathBuf::from("/fake/codex")),
+            outcome: crate::onboarding::StepOutcome::Exited {
+                code: Some(0),
+                success: true,
+            },
+            wait_for_cancel: true,
+        });
+        let first = auth_login_with_backend(
+            home.path(),
+            &store,
+            None,
+            "grant-login",
+            json!(1),
+            &json!({"args": {"provider": "codex", "profile": "desk"}}),
+            pending_backend.clone(),
+        );
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["result"]["state"], "running");
+        assert_eq!(first["result"]["reused"], false);
+        let first_id = first["result"]["job_id"].as_str().unwrap().to_string();
+
+        let second = auth_login_with_backend(
+            home.path(),
+            &store,
+            None,
+            "grant-login",
+            json!(2),
+            &json!({"args": {"provider": "codex", "profile": "desk"}}),
+            pending_backend,
+        );
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(second["result"]["job_id"], first_id.as_str());
+        assert_eq!(second["result"]["reused"], true);
+
+        let cancelled = auth_login_cancel(&store, json!(3), &json!({"args": {"job_id": first_id}}));
+        assert_eq!(cancelled["ok"], true, "{cancelled}");
+        assert_eq!(cancelled["result"]["state"], "cancelled");
+
+        let success_backend = std::sync::Arc::new(OnboardingTestBackend {
+            executable: Some(PathBuf::from("/fake/codex")),
+            outcome: crate::onboarding::StepOutcome::Exited {
+                code: Some(0),
+                success: true,
+            },
+            wait_for_cancel: false,
+        });
+        let third = auth_login_with_backend(
+            home.path(),
+            &store,
+            None,
+            "grant-login",
+            json!(4),
+            &json!({"args": {"provider": "codex", "profile": "desk"}}),
+            success_backend,
+        );
+        assert_eq!(third["ok"], true, "{third}");
+        let job_id = third["result"]["job_id"].as_str().unwrap().to_string();
+        assert_ne!(job_id, first_id);
+
+        let mut state = String::new();
+        for _ in 0..200 {
+            let status = auth_login_status(&store, json!(5), &json!({"args": {"job_id": job_id}}));
+            state = status["result"]["state"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if state != "running" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state, "succeeded");
+        let file = config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.profiles["codex"]["desk"].mode,
+            Some(config::AuthMode::Subscription)
+        );
+        assert!(store
+            .list_audit_events(10)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "harness.login"));
+    }
+
+    #[test]
+    fn install_handler_returns_installed_snapshot_without_running_installers() {
+        let store = BatonStore::memory().unwrap();
+        let backend = std::sync::Arc::new(OnboardingTestBackend {
+            executable: Some(PathBuf::from("/fake/codex")),
+            outcome: crate::onboarding::StepOutcome::Exited {
+                code: Some(0),
+                success: true,
+            },
+            wait_for_cancel: false,
+        });
+        let response = harness_install_with_backend(
+            &store,
+            None,
+            "grant-install",
+            json!(1),
+            &json!({"args": {"provider": "codex"}}),
+            backend,
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["state"], "succeeded");
+        assert_eq!(response["result"]["reused"], false);
+        assert_eq!(response["result"]["installed"], true);
+        assert_eq!(response["result"]["path"], "/fake/codex");
+        assert_eq!(response["result"]["version"], "1.2.3");
     }
 }

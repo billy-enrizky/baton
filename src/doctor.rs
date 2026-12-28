@@ -593,16 +593,20 @@ fn latest_line(update: &HarnessUpdate) -> Option<String> {
         .map(|note| format!("latest: unknown ({note})"))
 }
 
-fn probe_version(executable: &Path) -> Option<String> {
+pub(crate) fn probe_version(executable: &Path) -> Option<String> {
+    probe_version_with_timeout(executable, VERSION_PROBE_TIMEOUT)
+}
+
+pub(crate) fn probe_version_with_timeout(executable: &Path, timeout: Duration) -> Option<String> {
     let mut command = std::process::Command::new(executable);
     command.arg("--version").stdin(std::process::Stdio::null());
     crate::windows_path::bound_windows_child_path_std(&mut command);
-    let output = crate::git_workflow::run_command_with_timeout(
-        command,
-        "harness --version",
-        VERSION_PROBE_TIMEOUT,
-    )
-    .ok()?;
+    let output =
+        crate::git_workflow::run_command_with_timeout(command, "harness --version", timeout)
+            .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     if text.trim().is_empty() {
         text = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1220,32 +1224,117 @@ fn provider_config_file(provider: ProviderId) -> Option<PathBuf> {
     }
 }
 
-pub fn find_executable(name: &str) -> Option<PathBuf> {
-    let direct = Path::new(name);
-    if direct.components().count() > 1 {
-        return is_executable_file(direct).then(|| direct.to_path_buf());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecutablePlatform {
+    Unix,
+    Windows,
+}
+
+fn suffix_list(platform: ExecutablePlatform) -> &'static [&'static str] {
+    match platform {
+        ExecutablePlatform::Unix => &[""],
+        ExecutablePlatform::Windows => &["", ".exe", ".cmd", ".bat", ".com"],
     }
-    let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
-        for suffix in executable_suffixes() {
-            let candidate = directory.join(format!("{name}{suffix}"));
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
+}
+
+fn search_directory(directory: &Path, name: &str, platform: ExecutablePlatform) -> Option<PathBuf> {
+    for suffix in suffix_list(platform) {
+        let candidate = directory.join(format!("{name}{suffix}"));
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
     }
     None
 }
 
-fn executable_suffixes() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["", ".exe", ".cmd", ".bat", ".com"]
-    } else {
-        &[""]
+/// Directories installers write to that a Chrome-launched native host does not
+/// inherit from a login shell PATH.
+pub(crate) fn user_executable_dirs(
+    platform: ExecutablePlatform,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    match platform {
+        ExecutablePlatform::Unix => vec![
+            home.join(".local").join("bin"),
+            home.join(".opencode").join("bin"),
+            home.join(".grok").join("bin"),
+        ],
+        ExecutablePlatform::Windows => {
+            let mut dirs = Vec::new();
+            if let Some(local) = local_app_data {
+                dirs.push(
+                    local
+                        .join("Programs")
+                        .join("OpenAI")
+                        .join("Codex")
+                        .join("bin"),
+                );
+                dirs.push(local.join("cursor-agent"));
+                dirs.push(local.join("agy").join("bin"));
+            }
+            dirs.push(home.join(".grok").join("bin"));
+            dirs.push(home.join(".opencode").join("bin"));
+            dirs.push(home.join(".local").join("bin"));
+            dirs
+        }
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn find_executable_in(
+    name: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    platform: ExecutablePlatform,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    let direct = Path::new(name);
+    if direct.components().count() > 1 {
+        return is_executable_file(direct).then(|| direct.to_path_buf());
+    }
+    if let Some(path) = path_env {
+        for directory in std::env::split_paths(path) {
+            if let Some(found) = search_directory(&directory, name, platform) {
+                return Some(found);
+            }
+        }
+    }
+    for directory in user_executable_dirs(platform, home, local_app_data) {
+        if let Some(found) = search_directory(&directory, name, platform) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The absolute path for a harness program when PATH or a user install
+/// directory has it, so a GUI-launched host finds binaries an installer
+/// placed outside its own PATH.
+pub(crate) fn resolved_program(program: &str) -> std::ffi::OsString {
+    find_executable(program)
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| std::ffi::OsString::from(program))
+}
+
+pub fn find_executable(name: &str) -> Option<PathBuf> {
+    let (platform, local_app_data) = if cfg!(windows) {
+        (
+            ExecutablePlatform::Windows,
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        )
+    } else {
+        (ExecutablePlatform::Unix, None)
+    };
+    find_executable_in(
+        name,
+        std::env::var_os("PATH").as_deref(),
+        platform,
+        &crate::paths::user_home(),
+        local_app_data.as_deref(),
+    )
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -1554,6 +1643,121 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn write_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_executable_in_keeps_path_order_and_falls_back_to_user_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let user_bin = home.path().join(".local/bin/codex");
+        let path_bin = bin.path().join("codex");
+        write_executable(&user_bin);
+        write_executable(&path_bin);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            find_executable_in(
+                "codex",
+                Some(bin.path().as_os_str()),
+                ExecutablePlatform::Unix,
+                home.path(),
+                None,
+            )
+            .as_deref(),
+            Some(path_bin.as_path())
+        );
+        assert_eq!(
+            find_executable_in(
+                "codex",
+                Some(empty.path().as_os_str()),
+                ExecutablePlatform::Unix,
+                home.path(),
+                None,
+            )
+            .as_deref(),
+            Some(user_bin.as_path())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_user_dirs_cover_installer_locations() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        for (relative, name) in [
+            (".local/bin/claude", "claude"),
+            (".opencode/bin/opencode", "opencode"),
+            (".grok/bin/grok", "grok"),
+        ] {
+            let path = home.path().join(relative);
+            write_executable(&path);
+            assert_eq!(
+                find_executable_in(
+                    name,
+                    Some(empty.path().as_os_str()),
+                    ExecutablePlatform::Unix,
+                    home.path(),
+                    None,
+                )
+                .as_deref(),
+                Some(path.as_path()),
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_user_dirs_cover_installer_locations() {
+        let home = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                local.path().join("Programs/OpenAI/Codex/bin/codex.exe"),
+                "codex",
+            ),
+            (
+                local.path().join("cursor-agent/cursor-agent.cmd"),
+                "cursor-agent",
+            ),
+            (local.path().join("agy/bin/agy.exe"), "agy"),
+            (home.path().join(".grok/bin/grok.exe"), "grok"),
+            (home.path().join(".opencode/bin/opencode.exe"), "opencode"),
+            (home.path().join(".local/bin/claude.exe"), "claude"),
+        ];
+        for (path, _name) in &cases {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        for (path, name) in &cases {
+            assert_eq!(
+                find_executable_in(
+                    name,
+                    Some(empty.path().as_os_str()),
+                    ExecutablePlatform::Windows,
+                    home.path(),
+                    Some(local.path()),
+                )
+                .as_deref(),
+                Some(path.as_path()),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn find_executable_requires_the_execute_bit() {
         use std::os::unix::fs::PermissionsExt;
@@ -1596,6 +1800,27 @@ mod tests {
             Some("tool has no version")
         );
         assert_eq!(parse_version_line("   "), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_rejects_a_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = dir.path().join("ok");
+        crate::test_support::write_executable(&ok, "#!/bin/sh\necho 'codex-cli 0.179.0'\n");
+        assert_eq!(
+            probe_version_with_timeout(&ok, std::time::Duration::from_secs(5)).as_deref(),
+            Some("0.179.0")
+        );
+        let bad = dir.path().join("bad");
+        crate::test_support::write_executable(
+            &bad,
+            "#!/bin/sh\necho 'missing shared library'\nexit 7\n",
+        );
+        assert_eq!(
+            probe_version_with_timeout(&bad, std::time::Duration::from_secs(5)),
+            None
+        );
     }
 
     #[test]

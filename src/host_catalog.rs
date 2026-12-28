@@ -10,7 +10,7 @@ use crate::models;
 use crate::store::BatonStore;
 use crate::types::{ProviderId, ProviderKey};
 
-fn provider_label(provider: ProviderId) -> &'static str {
+pub(crate) fn provider_label(provider: ProviderId) -> &'static str {
     match provider {
         ProviderId::Claude => "Claude Code",
         ProviderId::Codex => "Codex",

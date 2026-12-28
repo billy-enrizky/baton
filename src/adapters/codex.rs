@@ -1729,6 +1729,42 @@ impl BatonAdapter for CodexAdapter {
         Ok(account_usage_response_info(&response))
     }
 
+    async fn consume_rate_limit_reset_credit(
+        &mut self,
+        auth_env: &[(String, String)],
+        idempotency_key: &str,
+        credit_id: Option<&str>,
+    ) -> Result<crate::types::RateLimitResetCreditOutcome> {
+        if idempotency_key.trim().is_empty() {
+            anyhow::bail!("idempotency key must not be empty");
+        }
+        if credit_id.is_some_and(|id| id.trim().is_empty()) {
+            anyhow::bail!("credit id must not be empty");
+        }
+        let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
+        self.lifecycle.starting("reset-credit");
+        let runtime = self.ensure_runtime(auth_env).await?;
+        self.ensure_initialized(&runtime).await?;
+        let mut params = json!({ "idempotencyKey": idempotency_key });
+        if let Some(credit_id) = credit_id {
+            params["creditId"] = json!(credit_id);
+        }
+        let response = request_on(
+            &runtime,
+            &self.next_id,
+            "account/rateLimitResetCredit/consume",
+            params,
+            Duration::from_secs(15),
+        )
+        .await?;
+        let raw = response
+            .get("outcome")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("codex reset-credit response carried no outcome"))?;
+        crate::types::RateLimitResetCreditOutcome::parse(raw)
+            .ok_or_else(|| anyhow::anyhow!("codex returned an unknown reset-credit outcome: {raw}"))
+    }
+
     async fn fork_session(&mut self, input: ForkSessionInput) -> Result<Option<String>> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("native-fork");
@@ -2303,8 +2339,8 @@ fn account_usage_response_info(response: &Value) -> Option<crate::types::Account
 }
 
 /// Banked reset credits from an `account/rateLimits/read` response. The list
-/// can be capped by the backend, so `availableCount` is authoritative and the
-/// earliest expiry comes from the available rows that are present.
+/// can be capped by the backend, so `availableCount` is authoritative; detail
+/// rows keep the available credits for the picker and the earliest expiry.
 fn rate_limit_reset_credits(value: &Value) -> Option<crate::types::RateLimitResetCredits> {
     let summary = value.get("rateLimitResetCredits")?;
     if summary.is_null() {
@@ -2315,22 +2351,46 @@ fn rate_limit_reset_credits(value: &Value) -> Option<crate::types::RateLimitRese
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .max(0);
-    let next_expires_at = summary
+    let credits = summary
         .get("credits")
         .and_then(Value::as_array)
-        .and_then(|credits| {
+        .map(|credits| {
             credits
                 .iter()
-                .filter(|credit| {
-                    credit.get("status").and_then(Value::as_str) == Some("available")
+                .filter(|credit| credit.get("status").and_then(Value::as_str) == Some("available"))
+                .filter_map(|credit| {
+                    let id = credit.get("id").and_then(Value::as_str)?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    Some(crate::types::RateLimitResetCredit {
+                        id: id.to_string(),
+                        expires_at: credit
+                            .get("expiresAt")
+                            .and_then(Value::as_i64)
+                            .filter(|stamp| *stamp > 0),
+                        title: credit
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty())
+                            .map(str::to_string),
+                        description: credit
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|description| !description.is_empty())
+                            .map(str::to_string),
+                    })
                 })
-                .filter_map(|credit| credit.get("expiresAt").and_then(Value::as_i64))
-                .filter(|stamp| *stamp > 0)
-                .min()
-        });
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let next_expires_at = credits.iter().filter_map(|credit| credit.expires_at).min();
     Some(crate::types::RateLimitResetCredits {
         available_count,
         next_expires_at,
+        credits,
     })
 }
 
@@ -2591,6 +2651,78 @@ mod rate_limit_tests {
         let credits = info.reset_credits.expect("reset credits");
         assert_eq!(credits.available_count, 2);
         assert_eq!(credits.next_expires_at, Some(1_767_003_600));
+    }
+
+    #[test]
+    fn reset_credit_details_keep_only_available_rows_with_ids() {
+        let response = serde_json::json!({
+            "rateLimits": {},
+            "rateLimitResetCredits": {
+                "availableCount": 1,
+                "credits": [
+                    {
+                        "id": "  earliest  ",
+                        "status": "available",
+                        "expiresAt": 1_767_003_600,
+                        "title": "  Full reset  ",
+                        "description": "  Reset your current usage limits  "
+                    },
+                    {"id": "spent", "status": "redeemed", "expiresAt": 1_767_000_000},
+                    {"id": "pending", "status": "redeeming", "expiresAt": 1_767_004_000},
+                    {"id": "  ", "status": "available", "expiresAt": 1_767_005_000},
+                    {
+                        "id": "never-expires",
+                        "status": "available",
+                        "expiresAt": 0,
+                        "title": "   ",
+                        "description": ""
+                    }
+                ]
+            }
+        });
+        let info = rate_limit_response_info(&response).expect("parsed");
+        let credits = info.reset_credits.expect("reset credits");
+        assert_eq!(credits.available_count, 1);
+        assert_eq!(credits.next_expires_at, Some(1_767_003_600));
+        assert_eq!(credits.credits.len(), 2);
+        assert_eq!(credits.credits[0].id, "earliest");
+        assert_eq!(credits.credits[0].expires_at, Some(1_767_003_600));
+        assert_eq!(credits.credits[0].title.as_deref(), Some("Full reset"));
+        assert_eq!(
+            credits.credits[0].description.as_deref(),
+            Some("Reset your current usage limits")
+        );
+        assert_eq!(credits.credits[1].id, "never-expires");
+        assert_eq!(credits.credits[1].expires_at, None);
+        assert_eq!(credits.credits[1].title, None);
+        assert_eq!(credits.credits[1].description, None);
+    }
+
+    #[test]
+    fn reset_credit_outcomes_parse_the_codex_strings() {
+        use crate::types::RateLimitResetCreditOutcome;
+        assert_eq!(
+            RateLimitResetCreditOutcome::parse("reset"),
+            Some(RateLimitResetCreditOutcome::Reset)
+        );
+        assert_eq!(
+            RateLimitResetCreditOutcome::parse("nothingToReset"),
+            Some(RateLimitResetCreditOutcome::NothingToReset)
+        );
+        assert_eq!(
+            RateLimitResetCreditOutcome::parse("noCredit"),
+            Some(RateLimitResetCreditOutcome::NoCredit)
+        );
+        assert_eq!(
+            RateLimitResetCreditOutcome::parse("alreadyRedeemed"),
+            Some(RateLimitResetCreditOutcome::AlreadyRedeemed)
+        );
+        assert_eq!(RateLimitResetCreditOutcome::parse("unexpected"), None);
+        assert_eq!(RateLimitResetCreditOutcome::parse(""), None);
+        assert_eq!(
+            serde_json::to_value(RateLimitResetCreditOutcome::NothingToReset).unwrap(),
+            serde_json::json!("nothingToReset")
+        );
     }
 
     #[test]

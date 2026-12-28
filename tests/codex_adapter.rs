@@ -1318,6 +1318,133 @@ async fn codex_adapter_reads_rate_limits_without_a_turn() {
     adapter.dispose().await.unwrap();
 }
 
+async fn fake_server_reset_credit(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    params_sender: tokio::sync::mpsc::UnboundedSender<Value>,
+    outcome: &'static str,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "account/rateLimitResetCredit/consume" => {
+                let _ = params_sender.send(frame.get("params").cloned().unwrap_or(Value::Null));
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_spends_a_reset_credit_with_camel_case_params() {
+    let (params_sender, mut params_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            let params_sender = params_sender.clone();
+            tokio::spawn(fake_server_reset_credit(
+                server_read,
+                server_write,
+                params_sender,
+                "reset",
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.consume_rate_limit_reset_credit(&[], "key-1", Some("credit-1")),
+    )
+    .await
+    .expect("consume completes")
+    .expect("consume succeeds");
+    assert_eq!(outcome, baton::types::RateLimitResetCreditOutcome::Reset);
+    let params = params_receiver.try_recv().expect("one consume request");
+    assert_eq!(
+        params,
+        json!({ "idempotencyKey": "key-1", "creditId": "credit-1" })
+    );
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_reset_credit_without_a_credit_id_omits_the_field() {
+    let (params_sender, mut params_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            let params_sender = params_sender.clone();
+            tokio::spawn(fake_server_reset_credit(
+                server_read,
+                server_write,
+                params_sender,
+                "nothingToReset",
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.consume_rate_limit_reset_credit(&[], "key-2", None),
+    )
+    .await
+    .expect("consume completes")
+    .expect("consume succeeds");
+    assert_eq!(
+        outcome,
+        baton::types::RateLimitResetCreditOutcome::NothingToReset
+    );
+    let params = params_receiver.try_recv().expect("one consume request");
+    assert_eq!(params, json!({ "idempotencyKey": "key-2" }));
+    assert!(params.get("creditId").is_none());
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_refuses_a_reset_credit_without_a_key_before_spawning() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            panic!("an empty key must be refused before the runtime starts");
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let error = adapter
+        .consume_rate_limit_reset_credit(&[], "  ", Some("credit-1"))
+        .await
+        .expect_err("an empty key is refused");
+    assert!(error.to_string().contains("idempotency key"), "{error}");
+    let error = adapter
+        .consume_rate_limit_reset_credit(&[], "key-3", Some("  "))
+        .await
+        .expect_err("an empty credit id is refused");
+    assert!(error.to_string().contains("credit id"), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_adapter_reports_mcp_task_progress_on_the_running_row() {
     let spawner = Arc::new(

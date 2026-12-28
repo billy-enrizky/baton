@@ -14402,11 +14402,13 @@ CREATE TABLE audit_events (
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let mut personal = sample_rate_limits();
         personal.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &work)
@@ -14471,6 +14473,7 @@ CREATE TABLE audit_events (
         saved.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &saved)
@@ -14514,6 +14517,7 @@ CREATE TABLE audit_events (
         newer_live.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 0,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let mut later = sample_rate_limits();
         later.reported_at = "2026-11-26T07:00:00Z".into();
@@ -14543,16 +14547,19 @@ CREATE TABLE audit_events (
         work.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let mut work_other = work.clone();
         work_other.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let mut personal = sample_rate_limits();
         personal.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 5,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), Some("digest-a"), &work)
@@ -14644,6 +14651,7 @@ CREATE TABLE audit_events (
         full.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), Some("digest-a"), &full)
@@ -14659,6 +14667,7 @@ CREATE TABLE audit_events (
             reset_credits: Some(crate::types::RateLimitResetCredits {
                 available_count: 0,
                 next_expires_at: None,
+                credits: Vec::new(),
             }),
             local_usage: None,
             reported_at: "2026-11-26T04:00:00Z".into(),
@@ -14705,6 +14714,7 @@ CREATE TABLE audit_events (
         later.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         later.reported_at = "2026-11-26T05:00:00Z".into();
         let merged = store
@@ -14730,6 +14740,7 @@ CREATE TABLE audit_events (
         full.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &full)
@@ -14755,6 +14766,7 @@ CREATE TABLE audit_events (
         saved.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 2,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &saved)
@@ -14763,6 +14775,7 @@ CREATE TABLE audit_events (
         live.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 0,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let incoming = sample_rate_limits();
         let merged = store
@@ -14789,6 +14802,7 @@ CREATE TABLE audit_events (
         newer.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 5,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         store
             .save_rate_limits_for(ProviderId::Codex, Some("work"), None, &newer)
@@ -14797,6 +14811,7 @@ CREATE TABLE audit_events (
         older_live.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 1,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let incoming = sample_rate_limits();
         let merged = store
@@ -14892,6 +14907,7 @@ CREATE TABLE audit_events (
         kept.reset_credits = Some(crate::types::RateLimitResetCredits {
             available_count: 3,
             next_expires_at: None,
+            credits: Vec::new(),
         });
         let kept = serde_json::to_string(&kept).unwrap();
         let other = serde_json::to_string(&sample_rate_limits()).unwrap();

@@ -456,6 +456,45 @@ pub struct RateLimitResetCredits {
     /// Unix seconds when the next available credit expires, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_expires_at: Option<i64>,
+    /// Detailed available rows a provider returned for the picker. Older
+    /// stored snapshots read as an empty list and fall back to a full reset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<RateLimitResetCredit>,
+}
+
+/// One available banked reset credit, when the provider returns detail rows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RateLimitResetCredit {
+    pub id: String,
+    /// Unix seconds when the credit expires, when it expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Outcome of spending one banked reset credit through a provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RateLimitResetCreditOutcome {
+    Reset,
+    NothingToReset,
+    NoCredit,
+    AlreadyRedeemed,
+}
+
+impl RateLimitResetCreditOutcome {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "reset" => Some(Self::Reset),
+            "nothingToReset" => Some(Self::NothingToReset),
+            "noCredit" => Some(Self::NoCredit),
+            "alreadyRedeemed" => Some(Self::AlreadyRedeemed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

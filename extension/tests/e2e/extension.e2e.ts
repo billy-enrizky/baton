@@ -4956,23 +4956,45 @@ try {
     { timeout: 5000 },
   );
   await workspace.keyboard.press("Alt+Shift+T");
-  await workspace.waitForFunction(
-    (anchor) => {
+  try {
+    await workspace.waitForFunction(
+      (anchor) => {
+        const rows = Array.from(
+          document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
+        );
+        const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
+        return (
+          Array.from(document.querySelectorAll("[data-tool-group]")).every(
+            (group) => group.getAttribute("data-tool-group-expanded") === "false",
+          ) &&
+          row !== undefined &&
+          Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5
+        );
+      },
+      anchoredRow,
+      { timeout: 5000 },
+    );
+  } catch (error) {
+    const state = await workspace.evaluate((anchor) => {
       const rows = Array.from(
         document.querySelectorAll<HTMLElement>(".transcript > [data-anchor-key]"),
       );
       const row = rows.find((entry) => entry.dataset.anchorKey === anchor.key);
-      return (
-        Array.from(document.querySelectorAll("[data-tool-group]")).every(
-          (group) => group.getAttribute("data-tool-group-expanded") === "false",
-        ) &&
-        row !== undefined &&
-        Math.abs(row.getBoundingClientRect().top - anchor.top) <= 1.5
-      );
-    },
-    anchoredRow,
-    { timeout: 5000 },
-  );
+      return {
+        groups: Array.from(document.querySelectorAll("[data-tool-group]")).map(
+          (group) => group.getAttribute("data-tool-group-expanded"),
+        ),
+        rowTop: row?.getBoundingClientRect().top ?? null,
+        anchorTop: anchor.top,
+        scrollY: window.scrollY,
+        anchorScrollY: anchor.scrollY,
+        following: document
+          .querySelector("[data-transcript-follow]")
+          ?.getAttribute("data-following"),
+      };
+    }, anchoredRow);
+    throw new Error(`anchor collapse failed: ${JSON.stringify(state)} (${String(error)})`);
+  }
   // Workspace rail, status bar, and thread switcher.
   await workspace.locator('[data-rail="activity"]').click();
   await workspace.waitForFunction(

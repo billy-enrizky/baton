@@ -127,6 +127,7 @@ import {
 import { anyInteractionVisible, firstNeedsYou, type NeedsYouAsk } from "./needsYou";
 import {
   anchorDelta,
+  anchorStaleForScroll,
   firstVisibleAnchor,
   type ScrollAnchor,
 } from "./scrollAnchor";
@@ -1130,7 +1131,7 @@ export function App() {
         };
       })
       .filter((row) => row.key !== "" && row.height > 0);
-    return firstVisibleAnchor(rows);
+    return firstVisibleAnchor(rows, window.scrollY);
   }
 
   function restoreScrollAnchor() {
@@ -1138,6 +1139,9 @@ export function App() {
     if (!anchor || followRef.current.following || !transcriptVisibleRef.current) {
       return;
     }
+    // A poll can re-render while a smooth scroll is in flight; restoring from
+    // the previous scroll position would cancel the scroll.
+    if (anchorStaleForScroll(anchor, window.scrollY)) return;
     const row = transcriptAnchorRows().find(
       (child) => child.dataset.anchorKey === anchor.key,
     );
@@ -1148,6 +1152,9 @@ export function App() {
     const delta = anchorDelta(anchor, row.getBoundingClientRect().top);
     if (Math.abs(delta) < 0.5) return;
     window.scrollBy(0, delta);
+    // The restore moved the window; keep the anchor current for the next
+    // reflow before the scroll event refreshes it.
+    scrollAnchorRef.current = { ...anchor, scrollTop: window.scrollY };
   }
 
   function scrollToTranscriptEnd(behavior: ScrollBehavior = "auto") {

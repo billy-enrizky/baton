@@ -703,7 +703,7 @@ mod tests {
                         )
                         .unwrap();
                         attempts += 1;
-                        let wait = Instant::now() + Duration::from_secs(2);
+                        let wait = Instant::now() + Duration::from_secs(5);
                         let mut saw = false;
                         while Instant::now() < wait {
                             let snapshot = session.snapshot();

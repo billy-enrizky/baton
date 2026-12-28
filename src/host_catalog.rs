@@ -503,7 +503,7 @@ mod tests {
             r#"{
                 "models": [
                     {
-                        "slug": "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                        "slug": "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
                         "supported_reasoning_levels": [
                             {"effort": "low"},
                             {"effort": "high"},
@@ -511,7 +511,7 @@ mod tests {
                         ]
                     },
                     {
-                        "slug": "rits/Amazon-FMR/Ergo",
+                        "slug": "sample/Amazon-FMR/Ergo",
                         "supported_reasoning_levels": [
                             {"effort": "low"},
                             {"effort": "medium"}
@@ -523,7 +523,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             codex_home.path().join("litellm-ergo.config.toml"),
-            "model = \"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\nmodel_provider = \"litellm\"\nmodel_catalog_json = \"litellm-model-catalog.json\"\n",
+            "model = \"sample/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\nmodel_provider = \"litellm\"\nmodel_catalog_json = \"litellm-model-catalog.json\"\n",
         )
         .unwrap();
         std::fs::write(
@@ -552,20 +552,23 @@ mod tests {
             Some("litellm-ergo"),
         );
         assert_eq!(ergo["profile"], "litellm-ergo");
-        assert_eq!(ergo["current"], "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        assert_eq!(
+            ergo["current"],
+            "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        );
         assert_eq!(
             ergo["models"],
             json!([
-                "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
-                "rits/Amazon-FMR/Ergo"
+                "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "sample/Amazon-FMR/Ergo"
             ])
         );
         assert_eq!(
-            ergo["model_efforts"]["rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"],
+            ergo["model_efforts"]["sample/deepseek-ai/DeepSeek-V4.1-Flash-1017"],
             json!(["default", "low", "high", "max"])
         );
         assert_eq!(
-            ergo["model_efforts"]["rits/Amazon-FMR/Ergo"],
+            ergo["model_efforts"]["sample/Amazon-FMR/Ergo"],
             json!(["default", "low", "medium"])
         );
 
@@ -585,7 +588,7 @@ mod tests {
         assert!(!default["models"]
             .as_array()
             .unwrap()
-            .contains(&json!("rits/Amazon-FMR/Ergo")));
+            .contains(&json!("sample/Amazon-FMR/Ergo")));
     }
 
     #[test]

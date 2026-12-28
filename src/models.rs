@@ -1268,12 +1268,12 @@ mod tests {
         let path = dir.path().join("catalog.json");
         std::fs::write(
             &path,
-            r#"{"models":[{"slug":"rits/deepseek","default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"low"},{"effort":"max"}]},{"slug":"plain"}]}"#,
+            r#"{"models":[{"slug":"sample/deepseek","default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"low"},{"effort":"max"}]},{"slug":"plain"}]}"#,
         )
         .unwrap();
         let listings = read_codex_model_catalog(&path);
         assert_eq!(listings.len(), 2);
-        assert_eq!(listings[0].id, "rits/deepseek");
+        assert_eq!(listings[0].id, "sample/deepseek");
         assert_eq!(listings[0].efforts, vec!["low", "max"]);
         assert_eq!(listings[0].default_effort.as_deref(), Some("max"));
         assert_eq!(listings[1].default_effort, None);

@@ -361,7 +361,7 @@ writeFileSync(
   JSON.stringify({
     models: [
       {
-        slug: "rits/ergo-fixture",
+        slug: "sample/ergo-fixture",
         supported_reasoning_levels: [
           { effort: "low" },
           { effort: "high" },
@@ -369,7 +369,7 @@ writeFileSync(
         ],
       },
       {
-        slug: "rits/flash-fixture",
+        slug: "sample/flash-fixture",
         supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }],
       },
     ],
@@ -377,7 +377,7 @@ writeFileSync(
 );
 writeFileSync(
   join(codexHome, "ergo-catalog.config.toml"),
-  `model_provider = "litellm"\nmodel = "rits/ergo-fixture"\nmodel_catalog_json = ${JSON.stringify(ergoCatalogPath)}\n`,
+  `model_provider = "litellm"\nmodel = "sample/ergo-fixture"\nmodel_catalog_json = ${JSON.stringify(ergoCatalogPath)}\n`,
 );
 const codexSessionDir = join(codexHome, "sessions", "2026", "12", "23");
 mkdirSync(codexSessionDir, { recursive: true });
@@ -2678,7 +2678,7 @@ try {
   const modelCount = await workspace.locator("[data-picker-model]").count();
   if (modelCount < 1) throw new Error("no models loaded for codex");
   // Prove the 4-step cascade inside one open popover:
-  // Harness (codex) -> Profile (ergo) -> Model (rits/flash-fixture) -> Effort (medium).
+  // Harness (codex) -> Profile (ergo) -> Model (sample/flash-fixture) -> Effort (medium).
   await workspace.locator('[data-picker-profile="ergo"]').waitFor({ timeout: 15000 });
   await workspace.locator('[data-picker-profile="ergo"]').click();
   await workspace.waitForFunction(
@@ -2689,8 +2689,8 @@ try {
       );
       return (
         models.length === 2 &&
-        models.includes("rits/ergo-fixture") &&
-        models.includes("rits/flash-fixture") &&
+        models.includes("sample/ergo-fixture") &&
+        models.includes("sample/flash-fixture") &&
         !models.includes("gpt-6.3-astra")
       );
     },
@@ -2722,9 +2722,9 @@ try {
     });
     if (previous) await workspace.setViewportSize(previous);
   }
-  await workspace.locator('[data-picker-model="rits/flash-fixture"]').click();
+  await workspace.locator('[data-picker-model="sample/flash-fixture"]').click();
   // Popover stays open after model selection so effort can be chosen next,
-  // and efforts narrow strictly to rits/flash-fixture's supported levels.
+  // and efforts narrow strictly to sample/flash-fixture's supported levels.
   await workspace.waitForFunction(
     () => {
       const efforts = Array.from(
@@ -2748,7 +2748,7 @@ try {
   if (
     (await composerTrigger(workspace, "harness")) !== "codex" ||
     (await composerTrigger(workspace, "profile")) !== "ergo" ||
-    (await composerTrigger(workspace, "model")) !== "rits/flash-fixture" ||
+    (await composerTrigger(workspace, "model")) !== "sample/flash-fixture" ||
     (await composerTrigger(workspace, "effort")) !== "medium"
   ) {
     throw new Error(

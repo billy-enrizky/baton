@@ -3727,26 +3727,26 @@ mod tests {
         let codex_home = tempfile::tempdir().unwrap();
         std::fs::write(
             codex_home.path().join("config.toml"),
-            "model = \"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\nmodel_catalog_json = \"litellm-model-catalog.json\"\n",
+            "model = \"sample/deepseek-ai/DeepSeek-V4.1-Flash-1017\"\nmodel_catalog_json = \"litellm-model-catalog.json\"\n",
         )
         .unwrap();
         std::fs::write(
             codex_home.path().join("litellm-model-catalog.json"),
-            r#"{"models":[{"slug":"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017","default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"}]}]}"#,
+            r#"{"models":[{"slug":"sample/deepseek-ai/DeepSeek-V4.1-Flash-1017","default_reasoning_level":"max","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"}]}]}"#,
         )
         .unwrap();
         let source = crate::config::ModelSource::Fallback;
         let listing = super::codex_model_listing_in(
             codex_home.path(),
             None,
-            "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
         )
         .expect("the profile catalog lists the model");
 
         assert_eq!(
             super::effective_reasoning_effort(
                 ProviderId::Codex,
-                "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
                 Some("persistent".to_string()),
                 &source,
                 Some(&listing),
@@ -3758,7 +3758,7 @@ mod tests {
         assert_eq!(
             super::effective_reasoning_effort(
                 ProviderId::Codex,
-                "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                "sample/deepseek-ai/DeepSeek-V4.1-Flash-1017",
                 Some("high".to_string()),
                 &source,
                 Some(&listing),

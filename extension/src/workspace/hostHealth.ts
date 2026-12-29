@@ -6,8 +6,11 @@ export type TransportHealthEvent =
 
 const TRANSPORT_ERROR_PATTERNS = [
   "native host timed out",
+  "native host ping timed out",
   "native host disconnected",
   "native host unavailable",
+  "native host has exited",
+  "native messaging host",
   "specified native messaging host not found",
   "bridge error",
   "could not establish connection",
@@ -23,6 +26,12 @@ export function isTransportError(detail: string): boolean {
   const lower = detail.trim().toLowerCase();
   if (!lower) return false;
   return TRANSPORT_ERROR_PATTERNS.some((pattern) => lower.includes(pattern));
+}
+
+/// Status-bar sentence for an unreachable helper. Transport wording stays in
+/// the collapsed Technical details; the visible copy says what happened.
+export function transportDetailMessage(detail: string): string {
+  return isTransportError(detail) ? "Baton Helper is not responding." : detail;
 }
 
 /// Immediately picks a non-stale preview model when switching harnesses so the

@@ -881,6 +881,7 @@ struct PoolState {
     store: Option<Arc<Mutex<BatonStore>>>,
     home: PathBuf,
     engines: BTreeMap<PathBuf, PooledEngine>,
+    stopped: bool,
 }
 
 struct PooledEngine {
@@ -895,6 +896,7 @@ impl EnginePool {
                 store: Some(store),
                 home: home.to_path_buf(),
                 engines: BTreeMap::new(),
+                stopped: false,
             })),
         }
     }
@@ -923,6 +925,7 @@ impl EnginePool {
                 store: None,
                 home,
                 engines,
+                stopped: false,
             })),
         }
     }
@@ -990,6 +993,9 @@ impl EnginePool {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("engine pool lock poisoned"))?;
+        if state.stopped {
+            anyhow::bail!("engine pool is stopped");
+        }
         if let Some(engine) = state.engines.get(&project) {
             return Ok(engine.link.clone());
         }
@@ -1095,6 +1101,7 @@ impl EnginePool {
             let Ok(mut state) = self.inner.lock() else {
                 return;
             };
+            state.stopped = true;
             std::mem::take(&mut state.engines)
         };
         for (_, engine) in engines {
@@ -1506,7 +1513,17 @@ pub async fn socket_loop(
             _ = terminate.recv() => break Ok(()),
             line = host_receiver.recv(), if stdin_open => {
                 match line {
-                    Some(line) => handle_host_command(&store, home, &line),
+                    Some(line) => {
+                        let store = store.clone();
+                        let home = home.to_path_buf();
+                        if let Err(error) = tokio::task::spawn_blocking(move || {
+                            handle_host_command(&store, &home, &line);
+                        })
+                        .await
+                        {
+                            eprintln!("baton: host command failed: {error}");
+                        }
+                    }
                     None => stdin_open = false,
                 }
             }
@@ -2165,6 +2182,33 @@ fn socket_line_command(line: &str) -> Option<String> {
         .and_then(|value| value["command"].as_str().map(str::to_string))
 }
 
+/// The reply body every `ping` carries, whether it arrives on the host socket
+/// or the native host's stdio loop.
+fn ping_result() -> Value {
+    json!({
+        "pong": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": PROTOCOL_VERSION,
+        "commit": crate::version::COMMIT,
+    })
+}
+
+/// Answers a `ping` line without the store lock or the socket reader loop.
+/// A long git, task, provider, or import command can hold the store; a
+/// readiness probe has to answer anyway or Chrome tears down a healthy native
+/// messaging port. The envelope checks match `handle_socket_line_with_pty`:
+/// a valid protocol version is enough, so an older client that omits `kind`
+/// still gets a pong.
+fn ping_line_response(line: &str) -> Value {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return error_response(Value::Null, "malformed_line", "line is not JSON");
+    };
+    if value["v"].as_u64() != Some(PROTOCOL_VERSION) {
+        return error_response(Value::Null, "bad_version", "unsupported protocol version");
+    }
+    response(value["id"].clone(), ping_result())
+}
+
 /// One client connection to the host. Unix streams verify the peer uid;
 /// Windows named pipes rely on the default per-user pipe ACL.
 trait HostClientStream:
@@ -2225,6 +2269,31 @@ where
             }
         }
     });
+    // Store-dependent requests run on one blocking worker in arrival order,
+    // so a slow git, task, session, or provider command cannot finish after a
+    // later selection (such as two back-to-back model changes) and overwrite
+    // it. The reader loop stays free to answer pings while the worker waits.
+    let (store_lines, mut store_lines_receiver) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let store_worker = {
+        let store = store.clone();
+        let engine = engine.clone();
+        let home = home.clone();
+        let pty = pty.clone();
+        let responses = responses.clone();
+        tokio::task::spawn_blocking(move || {
+            while let Some(line) = store_lines_receiver.blocking_recv() {
+                let response = {
+                    let store = store.lock().unwrap();
+                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
+                };
+                if let Ok(text) = serde_json::to_vec(&response) {
+                    if responses.send(text).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+    };
     let mut lines = BufReader::new(read).lines();
     let mut read_error = None;
     loop {
@@ -2236,7 +2305,18 @@ where
                 break;
             }
         };
-        if socket_line_command(&line).as_deref() == Some("local-import") {
+        let command = socket_line_command(&line);
+        if command.as_deref() == Some("ping") {
+            // The Chrome native host multiplexes every extension request onto
+            // one connection, and a readiness probe must answer even while a
+            // git, task, provider, or import request holds the store.
+            let text = serde_json::to_vec(&ping_line_response(&line))?;
+            responses
+                .send(text)
+                .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
+            continue;
+        }
+        if command.as_deref() == Some("local-import") {
             // The Chrome native host multiplexes every extension request onto
             // one connection, and a home directory scan can take seconds, so
             // local-import runs off the loop while the rest of the loop keeps
@@ -2254,7 +2334,7 @@ where
             continue;
         }
         if matches!(
-            socket_line_command(&line).as_deref(),
+            command.as_deref(),
             Some(
                 "harness-install-plan"
                     | "harness-install"
@@ -2281,43 +2361,15 @@ where
             });
             continue;
         }
-        if matches!(
-            socket_line_command(&line).as_deref(),
-            Some(
-                "auth-save"
-                    | "auth-login"
-                    | "auth-login-status"
-                    | "auth-login-cancel"
-                    | "harness-install-status"
-            )
-        ) {
-            // Credential probes and OS keychain calls can wait on the network
-            // or an unlock prompt, so keep the socket reader responsive.
-            let store = store.clone();
-            let engine = engine.clone();
-            let home = home.clone();
-            let pty = pty.clone();
-            let responses = responses.clone();
-            tokio::task::spawn_blocking(move || {
-                let response = {
-                    let store = store.lock().unwrap();
-                    handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
-                };
-                if let Ok(text) = serde_json::to_vec(&response) {
-                    let _ = responses.send(text);
-                }
-            });
-            continue;
+        // Credential probes, OS keychain calls, git and gh subprocesses,
+        // browser-tool installs, session scans, attachment writes, and every
+        // ordinary store request are handled in arrival order by the worker.
+        if store_lines.send(line).is_err() {
+            break;
         }
-        let response = {
-            let store = store.lock().unwrap();
-            handle_socket_line_with_pty(&store, &home, &line, engine.as_ref(), &pty)
-        };
-        let text = serde_json::to_vec(&response)?;
-        responses
-            .send(text)
-            .map_err(|_| anyhow::anyhow!("socket writer stopped"))?;
     }
+    drop(store_lines);
+    let _ = store_worker.await;
     drop(responses);
     let _ = writer.await;
     match read_error {
@@ -9527,15 +9579,7 @@ pub fn handle_line(store: &BatonStore, line: &str) -> Option<Value> {
         ));
     };
     let result = match command {
-        "ping" => Some(response(
-            id.clone(),
-            json!({
-                "pong": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": PROTOCOL_VERSION,
-                "commit": crate::version::COMMIT,
-            }),
-        )),
+        "ping" => Some(response(id.clone(), ping_result())),
         "claim-info" => match store.get_host_claim() {
             Ok(claim) => Some(response(
                 id.clone(),
@@ -9605,25 +9649,57 @@ pub async fn stdio_loop(store: &BatonStore) -> Result<()> {
 
 /// Runs the due-work tick for the host. Schedule rows claim their next run,
 /// and pending limit resumes claim their failed turn before either submits.
+/// A shutdown signal stops new ticks; the caller awaits this task so an
+/// in-flight tick finishes before engines stop.
 pub async fn schedule_loop(
     store: Arc<Mutex<BatonStore>>,
     home: PathBuf,
     pool: EnginePool,
     policy: Option<crate::policy::LoadedPolicy>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    match store.lock().unwrap().reclaim_orphaned_schedule_claims() {
-        Ok(0) => {}
-        Ok(count) => eprintln!("baton: reclaimed {count} orphaned schedule claim(s)"),
-        Err(error) => eprintln!("baton: schedule reclaim failed: {error}"),
+    // Serve runs on a current-thread runtime shared with socket clients. A
+    // scheduler tick that waits on the store lock on that runtime would freeze
+    // ping replies and every other socket request until a slow git or task
+    // command finishes.
+    let reclaim_store = store.clone();
+    match tokio::task::spawn_blocking(move || {
+        reclaim_store
+            .lock()
+            .unwrap()
+            .reclaim_orphaned_schedule_claims()
+    })
+    .await
+    {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => eprintln!("baton: reclaimed {count} orphaned schedule claim(s)"),
+        Ok(Err(error)) => eprintln!("baton: schedule reclaim failed: {error}"),
+        Err(error) => eprintln!("baton: schedule reclaim task failed: {error}"),
     }
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
-        interval.tick().await;
-        if let Err(error) = fire_due_schedules_with_policy(&store, &home, &pool, policy.as_ref()) {
-            eprintln!("baton: scheduler: {error}");
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = interval.tick() => {}
         }
-        if let Err(error) = fire_due_resumes(&store, &home, &pool) {
-            eprintln!("baton: resume scheduler: {error}");
+        let store = store.clone();
+        let home = home.clone();
+        let pool = pool.clone();
+        let policy = policy.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if let Err(error) =
+                fire_due_schedules_with_policy(&store, &home, &pool, policy.as_ref())
+            {
+                eprintln!("baton: scheduler: {error}");
+            }
+            if let Err(error) = fire_due_resumes(&store, &home, &pool) {
+                eprintln!("baton: resume scheduler: {error}");
+            }
+        })
+        .await
+        {
+            eprintln!("baton: scheduler task failed: {error}");
         }
     }
 }
@@ -19240,6 +19316,528 @@ exit 1
                 None => std::env::remove_var(name),
             }
         }
+    }
+
+    #[test]
+    fn socket_ping_envelopes_match_the_socket_protocol() {
+        let pong = ping_line_response(r#"{"v":1,"kind":"request","id":11,"command":"ping"}"#);
+        assert_eq!(pong["id"], 11, "{pong}");
+        assert_eq!(pong["result"]["pong"], true, "{pong}");
+        assert_eq!(pong["result"]["protocol"], PROTOCOL_VERSION);
+
+        let bad_version =
+            ping_line_response(r#"{"v":2,"kind":"request","id":12,"command":"ping"}"#);
+        assert_eq!(bad_version["error"]["code"], "bad_version", "{bad_version}");
+        assert_eq!(
+            bad_version["error"]["message"], "unsupported protocol version",
+            "{bad_version}"
+        );
+
+        let legacy = ping_line_response(r#"{"v":1,"id":13,"command":"ping"}"#);
+        assert_eq!(legacy["id"], 13, "{legacy}");
+        assert_eq!(legacy["ok"], true, "{legacy}");
+        assert_eq!(legacy["result"]["pong"], true, "{legacy}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_ping_answers_while_the_store_lock_is_held() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+
+        // Hold the store the way a slow git, task, or provider request does,
+        // on its own thread so the guard never crosses an await.
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        locked_rx.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (answered, reply) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let line = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 7,
+                "command": "ping",
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+            })
+            .to_string();
+            write.write_all(line.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.flush().await.unwrap();
+            let mut reply = String::new();
+            let answered = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut reply),
+            )
+            .await
+            .is_ok();
+            if answered {
+                drop(write);
+                tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                    .await
+                    .expect("the socket client ends when the client closes")
+                    .unwrap()
+                    .unwrap();
+            }
+            (answered, reply)
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        assert!(
+            answered,
+            "a ping must answer while another request holds the store: {reply}"
+        );
+        let ping: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(ping["id"], 7, "{ping}");
+        assert_eq!(ping["ok"], true, "{ping}");
+        assert_eq!(ping["result"]["pong"], true, "{ping}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_ping_overtakes_a_request_waiting_on_a_held_store() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read]),
+        )
+        .unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first_answered, first_reply, second_reply) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let status = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 8,
+                "command": "status",
+                "grant_id": grant.summary.grant_id,
+                "secret": grant.secret,
+            })
+            .to_string();
+            let ping = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 9,
+                "command": "ping",
+            })
+            .to_string();
+            write.write_all(status.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.write_all(ping.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.flush().await.unwrap();
+
+            let mut first_reply = String::new();
+            let first_answered = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut first_reply),
+            )
+            .await
+            .is_ok();
+
+            // Let the request that waited on the held store finish.
+            let _ = release_tx.send(());
+            let mut second_reply = String::new();
+            if first_answered {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut second_reply),
+                )
+                .await;
+            }
+            drop(write);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+            (first_answered, first_reply, second_reply)
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        assert!(
+            first_answered,
+            "a ping behind a request waiting on the store must answer: {first_reply}"
+        );
+        let pong: Value = serde_json::from_str(&first_reply).unwrap();
+        assert_eq!(pong["id"], 9, "{pong}");
+        assert_eq!(pong["result"]["pong"], true, "{pong}");
+        let status: Value = serde_json::from_str(&second_reply).unwrap();
+        assert_eq!(status["id"], 8, "{status}");
+        assert_eq!(status["ok"], true, "{status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_keeps_store_requests_in_arrival_order() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let thread_id = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .expect("the protocol thread")
+            .id;
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store.lock().unwrap(),
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (first_answer, first_reply, second_reply, third_reply) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let config = |id: u64, model: &str| {
+                json!({
+                    "v": 1,
+                    "kind": "request",
+                    "id": id,
+                    "command": "thread-config",
+                    "grant_id": &grant.summary.grant_id,
+                    "secret": &grant.secret,
+                    "args": {"thread": &thread_id, "model": model},
+                })
+                .to_string()
+            };
+            let first = config(1, "first-model");
+            let second = config(2, "second-model");
+            let ping = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 3,
+                "command": "ping",
+            })
+            .to_string();
+            for line in [&first, &second, &ping] {
+                write.write_all(line.as_bytes()).await.unwrap();
+                write.write_all(b"\n").await.unwrap();
+            }
+            write.flush().await.unwrap();
+
+            let mut first_reply = String::new();
+            let first_answer = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    reader.read_line(&mut first_reply),
+                )
+                .await,
+                Ok(Ok(n)) if n > 0
+            );
+
+            // Seeing the ping reply proves both earlier config lines were read
+            // and queued while the store was held. Release the store so the
+            // worker can apply them in that arrival order.
+            let _ = release_tx.send(());
+            let mut second_reply = String::new();
+            let mut third_reply = String::new();
+            if first_answer {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut second_reply),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    reader.read_line(&mut third_reply),
+                )
+                .await;
+            }
+            drop(write);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+            (first_answer, first_reply, second_reply, third_reply)
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        assert!(
+            first_answer,
+            "a ping must answer while both config requests wait: {first_reply}"
+        );
+        let pong: Value = serde_json::from_str(&first_reply).unwrap();
+        assert_eq!(pong["id"], 3, "{pong}");
+        assert_eq!(pong["result"]["pong"], true, "{pong}");
+        let first_config: Value = serde_json::from_str(&second_reply).unwrap();
+        assert_eq!(first_config["id"], 1, "{first_config}");
+        assert_eq!(first_config["ok"], true, "{first_config}");
+        let second_config: Value = serde_json::from_str(&third_reply).unwrap();
+        assert_eq!(second_config["id"], 2, "{second_config}");
+        assert_eq!(second_config["ok"], true, "{second_config}");
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.current_model.as_deref(),
+            Some("second-model"),
+            "the last selection in arrival order must win"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scheduler_tick_does_not_block_a_socket_ping_while_the_store_is_held() {
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = EnginePool::new(store.clone(), home.path());
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let scheduler = runtime.spawn(schedule_loop(
+            store.clone(),
+            home.path().to_path_buf(),
+            pool,
+            None,
+            shutdown,
+        ));
+        // Let the start-up reclaim and first due-work tick finish while the
+        // store is free.
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(6));
+        });
+        locked_rx.recv().unwrap();
+
+        let started = std::time::Instant::now();
+        let (answered, reply) = runtime.block_on(async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            // A long store request holds the store across the next scheduler
+            // interval. On a current-thread runtime a synchronous store lock in
+            // schedule_loop would freeze this sleep, the socket reader, and the
+            // ping behind it until the lock is released.
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(serve_socket_client(
+                store.clone(),
+                server,
+                None,
+                home.path().to_path_buf(),
+                crate::pty_host::PtyRegistry::default(),
+            ));
+            let (read, mut write) = client.into_split();
+            let mut reader = BufReader::new(read);
+            let ping = json!({
+                "v": 1,
+                "kind": "request",
+                "id": 15,
+                "command": "ping",
+            })
+            .to_string();
+            write.write_all(ping.as_bytes()).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            write.flush().await.unwrap();
+            let mut reply = String::new();
+            let answered = matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    reader.read_line(&mut reply),
+                )
+                .await,
+                Ok(Ok(n)) if n > 0
+            );
+            drop(write);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), task).await;
+            (answered, reply)
+        });
+        let elapsed = started.elapsed();
+        scheduler.abort();
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+
+        assert!(
+            answered && elapsed < std::time::Duration::from_secs(4),
+            "a ping must answer while the scheduler waits on a held store: answered={answered} elapsed={elapsed:?} reply={reply}"
+        );
+        let pong: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(pong["id"], 15, "{pong}");
+        assert_eq!(pong["result"]["pong"], true, "{pong}");
+    }
+
+    #[test]
+    fn a_stopped_pool_refuses_to_start_an_engine() {
+        use std::sync::{Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let pool = EnginePool::new(store, home.path());
+        pool.stop_all();
+        let error = pool
+            .engine_for(project.path())
+            .err()
+            .expect("a stopped pool must not start another engine");
+        assert!(error.to_string().contains("stopped"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduler_shutdown_waits_for_the_tick_in_flight() {
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let (_dir, store) = claimed_store();
+        let store = Arc::new(Mutex::new(store));
+        let home = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = EnginePool::new(store.clone(), home.path());
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let mut scheduler = runtime.spawn(schedule_loop(
+            store.clone(),
+            home.path().to_path_buf(),
+            pool,
+            None,
+            shutdown,
+        ));
+        // Let the start-up reclaim and first due-work tick finish while the
+        // store is free.
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let locker_store = store.clone();
+        let locker = std::thread::spawn(move || {
+            let _guard = locker_store.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(6));
+        });
+        locked_rx.recv().unwrap();
+        // Hold the store across the next interval so the tick's blocking work
+        // is active when shutdown starts.
+        runtime.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        });
+        stop.send(true).unwrap();
+        let joined_while_held = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut scheduler)
+                .await
+                .is_ok()
+        });
+        let _ = release_tx.send(());
+        locker.join().unwrap();
+        let joined_after_release = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut scheduler)
+                .await
+                .is_ok()
+        });
+
+        assert!(
+            !joined_while_held,
+            "shutdown must wait for the in-flight scheduler tick"
+        );
+        assert!(
+            joined_after_release,
+            "the scheduler must stop once the in-flight tick finishes"
+        );
     }
 
     #[test]

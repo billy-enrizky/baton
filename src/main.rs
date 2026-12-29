@@ -6814,12 +6814,14 @@ fn run_serve(
             let root = std::env::current_dir()?;
             let mut engine = Some(serve::ServeEngine::start(shared.clone(), home, &root)?);
             let pool = engine.as_ref().map(serve::ServeEngine::pool);
+            let (scheduler_stop, scheduler_shutdown) = tokio::sync::watch::channel(false);
             let scheduler = pool.as_ref().map(|pool| {
                 runtime.spawn(serve::schedule_loop(
                     shared.clone(),
                     home.to_path_buf(),
                     pool.clone(),
                     policy.cloned(),
+                    scheduler_shutdown,
                 ))
             });
             let result = runtime.block_on(serve::socket_loop(
@@ -6830,7 +6832,12 @@ fn run_serve(
                 pool,
             ));
             if let Some(scheduler) = scheduler {
-                scheduler.abort();
+                // A tick runs on a blocking thread that abort cannot cancel, so
+                // new ticks stop and the active tick joins before engines stop.
+                let _ = scheduler_stop.send(true);
+                if let Err(error) = runtime.block_on(scheduler) {
+                    eprintln!("baton: scheduler shutdown: {error}");
+                }
             }
             if let Some(engine) = engine.as_mut() {
                 engine.stop();

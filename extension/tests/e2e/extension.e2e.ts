@@ -43,6 +43,7 @@ const budgetLimits = {
   jsHeapBytes: 48 * 1024 * 1024,
 };
 const budgets: Record<string, number> = {};
+let pingDuringPushMs: number | null = null;
 // Repository hooks can hold a commit or push past the ordinary 15s wait.
 const GIT_RESULT_TIMEOUT_MS = 180000;
 const tabServer = Bun.serve({
@@ -9488,9 +9489,60 @@ try {
   const pushPrSection = workspace.locator("[data-push-pr-section]").first();
   await pushPrSection.locator("summary").click();
   await pushPrSection.locator('select[name="pushRemote"]').selectOption("localpush");
+  // A pre-push hook holds git-push on the host until the test releases it, so
+  // the push is still running whenever the ping is evaluated. A ping sent
+  // through Chrome while the hook runs must answer at once instead of waiting
+  // behind the push or reporting a ping timeout.
+  const prePushHook = join(projectDir, ".git", "hooks", "pre-push");
+  const prePushStarted = join(projectDir, ".git", "hooks", "pre-push-started");
+  const prePushRelease = join(projectDir, ".git", "hooks", "pre-push-release");
+  const slowPushHook = process.platform !== "win32";
+  if (slowPushHook) {
+    writeFileSync(
+      prePushHook,
+      `#!/bin/sh\ntouch '${prePushStarted}'\ni=0\nwhile [ ! -f '${prePushRelease}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n`,
+    );
+    chmodSync(prePushHook, 0o755);
+  }
   await pushPrSection.locator('[data-action="review-git-push"]').click();
   await pushPrSection.locator('[data-action="confirm-git-push"]').click();
+  if (slowPushHook) {
+    try {
+      const hookDeadline = Date.now() + 10000;
+      while (!existsSync(prePushStarted) && Date.now() < hookDeadline) Bun.sleepSync(25);
+      if (!existsSync(prePushStarted)) {
+        throw new Error("the pre-push hook did not start before the ping check");
+      }
+      const pingWhilePushing = (await workspace.evaluate(async () => {
+        const started = performance.now();
+        const reply = await chrome.runtime.sendMessage({
+          type: "baton-request",
+          request: { v: 1, kind: "request", id: 99123, command: "ping" },
+        });
+        return {
+          ok: reply?.ok === true && reply?.response?.ok === true,
+          elapsed: Math.round(performance.now() - started),
+          raw: JSON.stringify(reply),
+        };
+      })) as { ok: boolean; elapsed: number; raw: string };
+      if (!pingWhilePushing.ok) {
+        throw new Error(`ping during a running push failed: ${pingWhilePushing.raw}`);
+      }
+      if (pingWhilePushing.elapsed > 2000) {
+        throw new Error(
+          `ping waited ${pingWhilePushing.elapsed}ms behind a running git push`,
+        );
+      }
+      pingDuringPushMs = pingWhilePushing.elapsed;
+    } finally {
+      // Release the hook even when the ping assertion fails so the push ends.
+      writeFileSync(prePushRelease, "release\n");
+      rmSync(prePushHook, { force: true });
+      rmSync(prePushStarted, { force: true });
+    }
+  }
   await pushPrSection.locator("[data-push-result]").waitFor({ timeout: GIT_RESULT_TIMEOUT_MS });
+  if (slowPushHook) rmSync(prePushRelease, { force: true });
   const pushResultText = (
     await pushPrSection.locator("[data-push-result]").textContent()
   )?.trim();
@@ -10379,6 +10431,32 @@ try {
   if (!unreachableStatus?.includes("Baton host not reachable")) {
     throw new Error(`host unreachable status is wrong: ${unreachableStatus}`);
   }
+  const recoveryMessage = (
+    await workspace.locator(".workspace__status-recovery .workspace__detail").textContent()
+  )?.trim();
+  if (recoveryMessage !== "Baton Helper is not responding.") {
+    throw new Error(`host recovery copy is wrong: ${recoveryMessage}`);
+  }
+  const recoveryDetails = await workspace.evaluate(() => {
+    const details = document.querySelector<HTMLDetailsElement>(
+      "[data-recovery-details]",
+    );
+    return {
+      open: details?.open ?? null,
+      summary: details?.querySelector("summary")?.textContent?.trim() ?? null,
+      detail: details?.querySelector("code")?.textContent ?? null,
+    };
+  });
+  if (recoveryDetails.open !== false || recoveryDetails.summary !== "Technical details") {
+    throw new Error(
+      `recovery details should start collapsed: ${JSON.stringify(recoveryDetails)}`,
+    );
+  }
+  if (recoveryDetails.detail !== "Error: native host timed out") {
+    throw new Error(
+      `recovery details lost the raw transport error: ${JSON.stringify(recoveryDetails)}`,
+    );
+  }
   // Restore the real transport and click Reconnect in one page task: a
   // background request that lands first would flip the bridge to connected on
   // its own and detach the button before Playwright's click lands.
@@ -10739,6 +10817,7 @@ try {
       tabAuditRows: tabActions.length,
       snapshotRedacted: true,
       consoleErrors: errors.length,
+      pingDuringPushMs,
       budgets,
       budgetLimits,
     }),

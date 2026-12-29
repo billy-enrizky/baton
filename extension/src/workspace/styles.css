@@ -8920,6 +8920,29 @@ button:active:not(:disabled) {
   opacity: 0.45;
 }
 
+.workspace__status-details {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.workspace__status-details > summary {
+  cursor: pointer;
+}
+
+.workspace__status-details > summary:hover {
+  color: var(--canvas-text);
+}
+
+.workspace__status-details code {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-family: "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Worker panes in the right panel, Orca worker anatomy. */
 .right-panel[data-active="worker"] .right-panel__body {
   padding: 0;

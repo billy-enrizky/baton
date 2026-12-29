@@ -4688,6 +4688,215 @@ try {
     throw new Error(`rich user bubble did not render its Markdown: ${JSON.stringify(userBubble)}`);
   }
 
+  // Reply quotes: replying to an assistant message sends a quote of it to the
+  // agent and shows it as one compact line in the user's bubble; the strip can
+  // jump to the original message, and Escape or the cancel button clears it.
+  await sendPromptAndWaitForReply(workspace, "plain reply target", "rewrote the file");
+  await waitForSendState(workspace, "ready");
+  const replyAssistant = workspace
+    .locator('.transcript article[data-role="assistant"]:not([data-live="true"])')
+    .last();
+  await replyAssistant.locator('[data-action="reply-message"]').click();
+  const replyStrip = workspace.locator("[data-reply-strip]");
+  await replyStrip.waitFor({ timeout: 15000 });
+  const replyStripLabel = await replyStrip.getAttribute("aria-label");
+  const replyStripText = (await replyStrip.textContent()) ?? "";
+  if (
+    replyStripLabel !== "Replying to Codex" ||
+    !replyStripText.includes("Replying to Codex") ||
+    !replyStripText.includes("rewrote the file")
+  ) {
+    throw new Error(
+      `reply strip did not name its target: ${replyStripLabel} / ${replyStripText}`,
+    );
+  }
+  await replyStrip.locator('[data-action="reveal-reply-target"]').click();
+  const replyLanded = workspace.locator(".transcript article[data-reply-landed]");
+  await replyLanded.first().waitFor({ timeout: 15000 });
+  if ((await workspace.locator("[data-composer-input]").getAttribute("data-expanded")) !== "true") {
+    throw new Error("revealing the reply target collapsed the composer");
+  }
+  if (!((await replyLanded.first().textContent()) ?? "").includes("rewrote the file")) {
+    throw new Error("revealing the reply target did not mark the original message");
+  }
+  if (process.env.BATON_E2E_REPLY_STRIP_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_REPLY_STRIP_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  await promptInput.fill("Reply body here");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () => {
+      if (document.querySelector("[data-reply-strip]") !== null) return false;
+      const rows = document.querySelectorAll('.transcript article[data-role="user"]');
+      const last = rows[rows.length - 1];
+      return (last?.querySelector("[data-reply-quote]")?.textContent ?? "").includes(
+        "Replied to Codex",
+      );
+    },
+    undefined,
+    { timeout: 30000 },
+  );
+  await waitForSendState(workspace, "ready");
+  await settleTransitions(workspace);
+  const repliedBubble = await workspace
+    .locator('.transcript article[data-role="user"]')
+    .last()
+    .evaluate((article) => ({
+      chip: article.querySelector("[data-reply-quote]")?.textContent ?? "",
+      title: article.querySelector("[data-reply-quote]")?.getAttribute("title") ?? "",
+      bubble: article.querySelector(".transcript__bubble")?.textContent ?? "",
+    }));
+  if (
+    !repliedBubble.chip.includes("Replied to Codex") ||
+    !repliedBubble.chip.includes("rewrote the file") ||
+    repliedBubble.title !== "rewrote the file" ||
+    repliedBubble.bubble.includes("Replying to") ||
+    !repliedBubble.bubble.includes("Reply body here")
+  ) {
+    throw new Error(
+      `reply bubble did not show its quote compactly: ${JSON.stringify(repliedBubble)}`,
+    );
+  }
+  const replyDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  try {
+    const sentReply = replyDb
+      .query("select text from messages where role = 'user' and text like ? order by id desc limit 1")
+      .get("%Reply body here%") as { text: string } | null;
+    const expectedReply =
+      "> Replying to the earlier message from Codex:\n> rewrote the file\n\nReply body here";
+    if (sentReply?.text !== expectedReply) {
+      throw new Error(`sent reply quote did not reach the agent: ${JSON.stringify(sentReply)}`);
+    }
+  } finally {
+    replyDb.close();
+  }
+  if (process.env.BATON_E2E_REPLY_QUOTE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_REPLY_QUOTE_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+
+  // Replying to the user's own message, Escape in the message box, and the
+  // strip's cancel button clear the reply without sending anything.
+  const replyOwnMessage = workspace.locator('.transcript article[data-role="user"]').last();
+  await replyOwnMessage.locator('[data-action="reply-message"]').click();
+  await replyStrip.waitFor({ timeout: 15000 });
+  if ((await replyStrip.getAttribute("aria-label")) !== "Replying to your message") {
+    throw new Error(
+      `own-message reply strip was mislabelled: ${await replyStrip.getAttribute("aria-label")}`,
+    );
+  }
+  await promptInput.focus();
+  await workspace.keyboard.press("Escape");
+  await replyStrip.waitFor({ state: "detached", timeout: 15000 });
+  await workspace.waitForFunction(
+    () => (document.querySelector("[data-reply-status]")?.textContent ?? "").includes("Reply cancelled"),
+    undefined,
+    { timeout: 5000 },
+  );
+  await replyOwnMessage.locator('[data-action="reply-message"]').click();
+  await replyStrip.waitFor({ timeout: 15000 });
+  await replyStrip.locator('[data-action="cancel-reply"]').click();
+  await replyStrip.waitFor({ state: "detached", timeout: 15000 });
+
+  // A reply queued behind a running turn keeps its quote when edited and
+  // saved, while the edit box shows the user's own words only.
+  await waitForSendState(workspace, "ready");
+  await promptInput.fill("slow reply base");
+  await workspace.locator('[data-action="send"]').click();
+  await workspace.waitForFunction(
+    () =>
+      document
+        .querySelector('[data-action="send"]')
+        ?.textContent?.includes("Turn running") === true,
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace
+    .locator('.transcript article[data-role="assistant"]:not([data-live="true"])')
+    .last()
+    .locator('[data-action="reply-message"]')
+    .click();
+  await replyStrip.waitFor({ timeout: 15000 });
+  await promptInput.fill("queued reply body");
+  await workspace.waitForFunction(
+    () => {
+      const button = document.querySelector<HTMLButtonElement>('[data-action="send"]');
+      return (
+        button !== null &&
+        !button.disabled &&
+        button.getAttribute("data-send-state") === "queue" &&
+        button.textContent?.includes("Queue prompt") === true
+      );
+    },
+    undefined,
+    { timeout: 15000 },
+  );
+  await workspace.locator('[data-action="send"]').click();
+  const queuedReplyRow = workspace.locator("[data-queue-id]", {
+    hasText: "queued reply body",
+  });
+  await queuedReplyRow.waitFor({ timeout: 15000 });
+  const queuedReplyQuote = await queuedReplyRow.locator("[data-reply-quote]").textContent();
+  const queuedReplyBody = await queuedReplyRow.locator(".queue-text__body").textContent();
+  if (
+    !(queuedReplyQuote ?? "").includes("Replied to Codex") ||
+    (queuedReplyBody ?? "").trim() !== "queued reply body"
+  ) {
+    throw new Error(
+      `queued reply did not show its quote: ${queuedReplyQuote} / ${queuedReplyBody}`,
+    );
+  }
+  if (process.env.BATON_E2E_REPLY_QUEUE_SCREENSHOT) {
+    const previous = workspace.viewportSize();
+    await workspace.setViewportSize({ width: 1448, height: 1018 });
+    await settleTransitions(workspace);
+    await workspace.screenshot({ path: process.env.BATON_E2E_REPLY_QUEUE_SCREENSHOT });
+    if (previous) await workspace.setViewportSize(previous);
+  }
+  const queuedReplyId = await queuedReplyRow.getAttribute("data-queue-id");
+  if (!queuedReplyId) throw new Error("missing data-queue-id on the queued reply row");
+  await queuedReplyRow.locator('[data-action="edit-queued"]').click();
+  const queuedReplyEditRow = workspace.locator(`[data-queue-id="${queuedReplyId}"]`);
+  const queuedReplyInput = queuedReplyEditRow.locator("[data-queue-edit-input]");
+  await queuedReplyInput.waitFor({ timeout: 15000 });
+  if ((await queuedReplyInput.inputValue()) !== "queued reply body") {
+    throw new Error(
+      `queued reply edit showed the quote text: ${await queuedReplyInput.inputValue()}`,
+    );
+  }
+  await queuedReplyInput.fill("queued reply edited");
+  await queuedReplyEditRow.locator('[data-action="save-queued-edit"]').click();
+  const editedReplyRow = workspace.locator("[data-queue-id]", {
+    hasText: "queued reply edited",
+  });
+  await editedReplyRow.waitFor({ timeout: 15000 });
+  const editedReplyQuote = await editedReplyRow.locator("[data-reply-quote]").textContent();
+  if (!(editedReplyQuote ?? "").includes("Replied to Codex")) {
+    throw new Error(`edited queued reply lost its quote: ${editedReplyQuote}`);
+  }
+  const queuedReplyDb = new Database(join(batonHome, "baton.sqlite"), { readonly: true });
+  try {
+    const queued = queuedReplyDb
+      .query("select text from queued_messages order by id desc limit 1")
+      .get() as { text: string } | null;
+    const expectedQueued =
+      "> Replying to the earlier message from Codex:\n> rewrote the file\n\nqueued reply edited";
+    if (queued?.text !== expectedQueued) {
+      throw new Error(`queued reply quote was not preserved: ${JSON.stringify(queued)}`);
+    }
+  } finally {
+    queuedReplyDb.close();
+  }
+  await editedReplyRow.locator('[data-action="delete-queued"]').click();
+  await editedReplyRow.waitFor({ state: "detached", timeout: 15000 });
+
   // Transcript follow: new output off screen raises Scroll to end; the button
   // returns to the end and hides the pill, follow keeps the end in view while
   // the reply streams, and a finished transcript never raises the pill on its own.
@@ -6729,13 +6938,12 @@ try {
       document.querySelector<HTMLButtonElement>('[data-action="send"]')?.click();
     });
     await workspace.locator("[data-question-id]").first().waitFor({ timeout: 30000 });
-    const notificationCount = await workspace.evaluate(async () => {
-      const shown = await chrome.notifications.getAll();
-      return Object.keys(shown).length;
-    });
-    if (notificationCount < 1) {
-      throw new Error("question did not create a browser notification");
-    }
+    await waitForAsyncCondition(
+      workspace,
+      async () => Object.keys(await chrome.notifications.getAll()).length >= 1,
+      undefined,
+      "the question browser notification",
+    );
     await workspace.evaluate(async () => {
       const current = await chrome.windows.getCurrent();
       if (current.id !== undefined) {

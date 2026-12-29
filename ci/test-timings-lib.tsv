@@ -230,7 +230,7 @@ adapters::opencode::tests::prompt_body_without_images_has_no_files_list	0.006
 adapters::opencode::tests::shell_output_summary_reads_the_last_line_and_counts_lines	0.006
 adapters::opencode::tests::sse_lines_hold_a_partial_record_until_its_newline	0.006
 adapters::opencode::tests::sse_lines_survive_a_split_multibyte_character	0.006
-adapters::opencode::tests::the_provider_list_is_a_flat_model_catalog	0.006
+adapters::opencode::tests::the_provider_list_is_a_flat_model_catalog_with_variants	0.006
 adapters::opencode::tests::tool_output_comes_from_fetched_metadata	0.006
 adapters::tests::a_child_reader_strips_a_terminal_title_escape	0.007
 adapters::tests::a_tidy_command_drops_a_leading_cd_and_assignments	0.006

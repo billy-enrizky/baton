@@ -3786,10 +3786,10 @@ fn exec_refuses_effort_on_a_harness_without_a_level() {
         let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
         store
             .create_thread(NewThread {
-                title: "opencode thread".into(),
+                title: "antigravity thread".into(),
                 cwd: home.path().to_string_lossy().to_string(),
-                provider_key: Some(baton::types::ProviderKey::from_stored("opencode")),
-                current_provider: ProviderId::OpenCode,
+                provider_key: Some(baton::types::ProviderKey::from_stored("antigravity")),
+                current_provider: ProviderId::Antigravity,
                 current_model: Some("m-1".into()),
             })
             .unwrap()
@@ -3803,12 +3803,12 @@ fn exec_refuses_effort_on_a_harness_without_a_level() {
         .unwrap();
     assert!(
         !output.status.success(),
-        "an OpenCode thread must refuse --effort: {}",
+        "an Antigravity thread must refuse --effort: {}",
         String::from_utf8_lossy(&output.stdout)
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("opencode does not support --effort"),
+        stderr.contains("antigravity does not support --effort"),
         "the refusal names the harness: {stderr}"
     );
 
